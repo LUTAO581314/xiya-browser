@@ -1,0 +1,571 @@
+import { invoke } from '@tauri-apps/api/core';
+import type {
+  AppSettings,
+  AppStateResponse,
+  CookieBotConfig,
+  CookieBotStatus,
+  CreateProfileInput,
+  CreateProxyInput,
+  CreateTeamMemberInput,
+  ExportedCookies,
+  ExtensionItem,
+  IpCheckResult,
+  KernelInfo,
+  LocalApiCheck,
+  LocalApiStatus,
+  NetworkAddress,
+  Profile,
+  ProxyView,
+  RelayConfig,
+  RelayStatus,
+  RemoteConsoleConfig,
+  RemoteConsoleStatus,
+  RunningSessionView,
+  SessionTabSummary,
+  TeamAuditLog,
+  TeamAuditQuery,
+  TeamLease,
+  TeamStatus,
+  TeamUser,
+  UpdateTeamMemberInput,
+  WebhookConfig
+} from './types';
+
+function isTauriRuntime(): boolean {
+  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
+
+function localTimestamp(): string {
+  const now = new Date();
+  return new Date(now.getTime() - now.getTimezoneOffset() * 60_000)
+    .toISOString().slice(0, 16).replace('T', ' ');
+}
+
+// In-browser fallback state when previewing Vite without Tauri host
+const fallbackState: AppStateResponse = {
+  groups: [],
+  profiles: [],
+  proxies: [],
+  extensions: [],
+  settings: {
+    theme: 'darkA',
+    accent: 'indigo',
+    density: 'table',
+    uiLang: 'zh-CN',
+    kernelVersion: '148.0.7778.215',
+    soundCaptchaAlert: true,
+    soundMuteAuto: true,
+    autoCloseIdle: true,
+    autoCheckUpdate: true,
+    autoStartTray: false,
+    launchRequireProxy: false,
+    launchSingleLock: true,
+    dnsBlocklist: true,
+    guardWebrtc: true,
+    localEncryption: false,
+    zeroTelemetry: true,
+    ephemeralDefault: false,
+    trashDays: 30,
+    disableCanvasSpoof: false,
+    debugLogLevel: 'info'
+  },
+  runningSessions: [],
+  kernels: [
+    {
+      version: '148.0.7778.215',
+      status: 'recommended',
+      publishedAt: '2026-06-21T04:34:00Z',
+      patchesPublic: true,
+      notes: 'M0 全 12 项实测通过，默认稳定内核',
+      installed: true,
+      executablePath: 'kernel/148.0.7778.215/chrome.exe',
+      isDefault: true
+    }
+  ],
+  dataDir: '%LOCALAPPDATA%\\XiyaBrowser\\data',
+  dpapiProtected: false
+};
+
+export const api = {
+  isTauri: isTauriRuntime,
+
+  async localApiStatus(): Promise<LocalApiStatus> {
+    return invoke<LocalApiStatus>('get_local_api');
+  },
+
+  async configureLocalApi(enabled: boolean, port: number): Promise<LocalApiStatus> {
+    return invoke<LocalApiStatus>('configure_local_api', { enabled, port });
+  },
+
+  async rotateLocalApiToken(): Promise<LocalApiStatus> {
+    return invoke<LocalApiStatus>('rotate_local_api_token');
+  },
+
+  async checkLocalApi(): Promise<LocalApiCheck> {
+    return invoke<LocalApiCheck>('check_local_api');
+  },
+
+  async setSessionTakeover(session: RunningSessionView, needsHuman: boolean): Promise<void> {
+    return invoke('set_session_takeover', { profileId: session.profileId, pid: session.pid, needsHuman });
+  },
+
+  async listSessionTabs(profileId: string, pid: number): Promise<SessionTabSummary[]> {
+    return invoke<SessionTabSummary[]>('list_session_tabs', { profileId, pid });
+  },
+
+  async injectProfileCookies(profileId: string, cookies?: string, url?: string): Promise<number> {
+    if (!isTauriRuntime()) throw new Error('Cookie 注入需要在 Tauri 桌面端中执行');
+    return invoke<number>('inject_profile_cookies', {
+      profileId,
+      cookies: cookies?.trim() ? cookies : null,
+      url: url?.trim() ? url : null
+    });
+  },
+
+  async exportProfileCookies(profileId: string, save = false): Promise<ExportedCookies> {
+    if (!isTauriRuntime()) throw new Error('Cookie 导出需要在 Tauri 桌面端中执行');
+    return invoke<ExportedCookies>('export_profile_cookies', { profileId, save });
+  },
+
+  async startCookieBot(config: CookieBotConfig): Promise<CookieBotStatus> {
+    if (!isTauriRuntime()) throw new Error('Cookie Bot 需要在 Tauri 桌面端中运行');
+    return invoke<CookieBotStatus>('start_cookie_bot', { config });
+  },
+
+  async getCookieBotStatus(): Promise<CookieBotStatus> {
+    if (!isTauriRuntime()) {
+      return { running: false, mode: '', startedAt: null, current: null, cancelRequested: false, targets: [], logs: [] };
+    }
+    return invoke<CookieBotStatus>('get_cookie_bot_status');
+  },
+
+  async stopCookieBot(): Promise<CookieBotStatus> {
+    if (!isTauriRuntime()) throw new Error('Cookie Bot 需要在 Tauri 桌面端中运行');
+    return invoke<CookieBotStatus>('stop_cookie_bot');
+  },
+
+  async getAppState(): Promise<AppStateResponse> {
+    if (!isTauriRuntime()) return structuredClone(fallbackState);
+    return invoke<AppStateResponse>('get_app_state');
+  },
+
+  async saveSettings(settings: AppSettings): Promise<AppSettings> {
+    if (!isTauriRuntime()) {
+      fallbackState.settings = settings;
+      return settings;
+    }
+    return invoke<AppSettings>('save_settings', { settings });
+  },
+
+  async createGroup(name: string): Promise<string[]> {
+    if (!isTauriRuntime()) {
+      if (!fallbackState.groups.includes(name)) fallbackState.groups.push(name);
+      return [...fallbackState.groups];
+    }
+    return invoke<string[]>('create_group', { name });
+  },
+
+  async deleteGroup(name: string): Promise<string[]> {
+    if (!isTauriRuntime()) {
+      fallbackState.groups = fallbackState.groups.filter((g) => g !== name);
+      fallbackState.profiles = fallbackState.profiles.map((p) =>
+        p.group === name ? { ...p, group: '' } : p
+      );
+      return [...fallbackState.groups];
+    }
+    return invoke<string[]>('delete_group', { name });
+  },
+
+  async createProfile(input: CreateProfileInput): Promise<Profile> {
+    if (!isTauriRuntime()) {
+      const p: Profile = {
+        id: 'prof-' + Math.random().toString(36).slice(2, 10),
+        uuid: crypto.randomUUID(),
+        name: input.name,
+        group: input.group || '',
+        platform: input.platform || '',
+        windowColor: input.windowColor || '#4F46E5',
+        tags: input.tags || [],
+        note: input.note || '',
+        accountUsername: input.accountUsername || '',
+        accountPassword: input.accountPassword || '',
+        cookies: input.cookies || '',
+        seed: input.seed || 100001,
+        os: input.os || 'windows',
+        osVersion: input.osVersion || '',
+        brand: input.brand || 'Chrome',
+        brandVersion: input.brandVersion || '',
+        userAgent: input.userAgent || '',
+        cpuCores: input.cpuCores ?? 8,
+        deviceMemory: input.deviceMemory || 16,
+        lang: input.lang || 'en-US',
+        acceptLang: input.acceptLang || 'en-US,en',
+        timezone: input.timezone || 'America/New_York',
+        autoTimezoneByIp: input.autoTimezoneByIp ?? true,
+        autoLangByIp: input.autoLangByIp ?? false,
+        geolocationMode: input.geolocationMode || 'prompt',
+        screenWidth: input.screenWidth ?? 0,
+        screenHeight: input.screenHeight ?? 0,
+        hardwareAcceleration: input.hardwareAcceleration ?? true,
+        proxyId: input.proxyId || null,
+        extensionIds: input.extensionIds || [],
+        startUrl: input.startUrl || '',
+        defaultMode: input.defaultMode || 'manual',
+        clearOnClose: Boolean(input.clearOnClose),
+        disableCanvasSpoof: Boolean(input.disableCanvasSpoof),
+        disableWebglSpoof: Boolean(input.disableWebglSpoof),
+        disableAudioSpoof: Boolean(input.disableAudioSpoof),
+        disableClientRectsSpoof: Boolean(input.disableClientRectsSpoof),
+        disableFontSpoof: Boolean(input.disableFontSpoof),
+        webrtcPolicy: input.webrtcPolicy || 'disable_non_proxied_udp',
+        doNotTrack: input.doNotTrack || 'default',
+        portScanProtection: input.portScanProtection ?? true,
+        diskEncrypted: false,
+        totpSecret: input.totpSecret || null,
+        customArgs: '',
+        createdAt: localTimestamp(),
+        lastLaunch: null,
+        sessions: 0,
+        runtimeMin: 0,
+        recentEvents: ['浏览器预览模式创建']
+      };
+      fallbackState.profiles.unshift(p);
+      return p;
+    }
+    return invoke<Profile>('create_profile', { input });
+  },
+
+  async updateProfile(profileId: string, updates: Partial<Profile>): Promise<Profile> {
+    if (!isTauriRuntime()) {
+      const index = fallbackState.profiles.findIndex((p) => p.id === profileId);
+      if (index < 0) throw new Error('找不到环境');
+      const profile = { ...fallbackState.profiles[index], ...updates };
+      profile.name = profile.name.trim();
+      if (!profile.name) throw new Error('环境名称不能为空');
+      fallbackState.profiles[index] = profile;
+      return structuredClone(profile);
+    }
+    return invoke<Profile>('update_profile', { profileId, updates });
+  },
+
+  async cloneProfile(profileId: string): Promise<Profile> {
+    if (isTauriRuntime()) return invoke<Profile>('clone_profile', { profileId });
+    const original = fallbackState.profiles.find((p) => p.id === profileId);
+    if (!original) throw new Error('找不到环境');
+    const uuid = crypto.randomUUID();
+    const names = new Set(fallbackState.profiles.map((p) => p.name));
+    const seeds = new Set(fallbackState.profiles.map((p) => p.seed));
+    const baseName = `${original.name} - 副本`;
+    let name = baseName;
+    for (let copy = 2; names.has(name); copy += 1) name = `${baseName} ${copy}`;
+    let seed = 100_000 + Math.floor(Math.random() * 900_000);
+    for (let attempts = 0; seeds.has(seed); attempts += 1) {
+      if (attempts === 900_000) throw new Error('可用环境种子已用完');
+      seed = seed === 999_999 ? 100_000 : seed + 1;
+    }
+    const createdAt = localTimestamp();
+    const profile = {
+      ...structuredClone(original), id: `prof-${uuid}`, uuid, name, seed, cookies: '',
+      createdAt, lastLaunch: null, sessions: 0, runtimeMin: 0,
+      recentEvents: [`${createdAt} 克隆环境配置`]
+    };
+    fallbackState.profiles.unshift(profile);
+    return structuredClone(profile);
+  },
+
+  async deleteProfile(profileId: string): Promise<void> {
+    if (!isTauriRuntime()) {
+      fallbackState.profiles = fallbackState.profiles.filter((p) => p.id !== profileId);
+      return;
+    }
+    return invoke<void>('delete_profile', { profileId });
+  },
+
+  async deleteProfiles(profileIds: string[]): Promise<void> {
+    if (!isTauriRuntime()) {
+      const ids = new Set(profileIds);
+      fallbackState.profiles = fallbackState.profiles.filter((profile) => !ids.has(profile.id));
+      return;
+    }
+    return invoke<void>('delete_profiles', { profileIds });
+  },
+
+  async launchProfile(profileId: string, mode?: string): Promise<RunningSessionView> {
+    if (!isTauriRuntime()) {
+      throw new Error('请通过 pnpm tauri dev 或 Xiya Browser 桌面端启动真实内核进程');
+    }
+    return invoke<RunningSessionView>('launch_profile', { profileId, mode: mode ?? null });
+  },
+
+  async closeProfile(profileId: string): Promise<boolean> {
+    if (!isTauriRuntime()) return false;
+    return invoke<boolean>('close_profile', { profileId });
+  },
+
+  async listRunning(): Promise<RunningSessionView[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke<RunningSessionView[]>('list_running');
+  },
+
+  async getProfileCliPreview(profileId: string): Promise<string> {
+    if (!isTauriRuntime()) return 'chrome.exe --fingerprint=...';
+    return invoke<string>('get_profile_cli_preview', { profileId });
+  },
+
+  async createProxy(input: CreateProxyInput): Promise<ProxyView> {
+    if (!isTauriRuntime()) {
+      const px: ProxyView = {
+        id: 'px-' + Math.random().toString(36).slice(2, 10),
+        label: input.label,
+        proxyType: input.proxyType,
+        host: input.host,
+        port: input.port,
+        username: input.username || '',
+        hasPassword: Boolean(input.password),
+        expectedCountry: (input.expectedCountry || '').toUpperCase(),
+        lastCheck: null
+      };
+      fallbackState.proxies.push(px);
+      return px;
+    }
+    return invoke<ProxyView>('create_proxy', { input });
+  },
+
+  async deleteProxy(proxyId: string): Promise<void> {
+    if (!isTauriRuntime()) {
+      fallbackState.proxies = fallbackState.proxies.filter((p) => p.id !== proxyId);
+      fallbackState.profiles = fallbackState.profiles.map((p) =>
+        p.proxyId === proxyId ? { ...p, proxyId: null } : p
+      );
+      return;
+    }
+    return invoke<void>('delete_proxy', { proxyId });
+  },
+
+  async updateProxy(proxyId: string, input: CreateProxyInput): Promise<ProxyView> {
+    if (isTauriRuntime()) return invoke<ProxyView>('update_proxy', { proxyId, input });
+    const index = fallbackState.proxies.findIndex((proxy) => proxy.id === proxyId);
+    if (index < 0) throw new Error('找不到代理');
+    const previous = fallbackState.proxies[index];
+    const updated: ProxyView = {
+      ...previous,
+      label: input.label,
+      proxyType: input.proxyType,
+      host: input.host,
+      port: input.port,
+      username: input.username || '',
+      hasPassword: input.password === undefined ? previous.hasPassword : Boolean(input.password),
+      expectedCountry: (input.expectedCountry || '').toUpperCase(),
+      lastCheck: null
+    };
+    fallbackState.proxies[index] = updated;
+    return structuredClone(updated);
+  },
+
+  async testProxy(proxyId: string): Promise<IpCheckResult> {
+    if (!isTauriRuntime()) {
+      throw new Error('代理连通性检测需要在 Tauri 桌面端中执行');
+    }
+    return invoke<IpCheckResult>('test_proxy', { proxyId });
+  },
+
+  async listExtensions(): Promise<ExtensionItem[]> {
+    if (!isTauriRuntime()) return [...fallbackState.extensions];
+    return invoke<ExtensionItem[]>('list_extensions');
+  },
+
+  async chooseExtensionFolder(): Promise<string | null> {
+    return invoke<string | null>('choose_extension_folder');
+  },
+
+  async importExtensionDir(dirPath: string, scope?: string): Promise<ExtensionItem> {
+    if (!isTauriRuntime()) {
+      throw new Error('本地目录导入需要在 Tauri 桌面端中执行');
+    }
+    return invoke<ExtensionItem>('import_extension_dir', { dirPath, scope: scope ?? null });
+  },
+
+  async updateExtensionScope(extId: string, scope: string, enabled: boolean): Promise<ExtensionItem> {
+    if (!isTauriRuntime()) {
+      const ext = fallbackState.extensions.find((e) => e.id === extId);
+      if (!ext) throw new Error('Not found');
+      ext.scope = scope;
+      ext.enabled = enabled;
+      return ext;
+    }
+    return invoke<ExtensionItem>('update_extension_scope', { extId, scope, enabled });
+  },
+
+  async deleteExtension(extId: string): Promise<void> {
+    if (!isTauriRuntime()) {
+      fallbackState.extensions = fallbackState.extensions.filter((e) => e.id !== extId);
+      return;
+    }
+    return invoke<void>('delete_extension', { extId });
+  },
+
+  async listKernels(): Promise<KernelInfo[]> {
+    if (!isTauriRuntime()) return [...fallbackState.kernels];
+    return invoke<KernelInfo[]>('list_kernels');
+  },
+
+  async openDataDir(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    return invoke<void>('open_data_dir');
+  },
+
+  // ---- M3 团队协作（Team Server）----
+
+  async getTeamStatus(): Promise<TeamStatus> {
+    if (!isTauriRuntime()) {
+      return {
+        enabled: false,
+        loggedIn: false,
+        serverUrl: '',
+        username: '',
+        userId: '',
+        role: '',
+        allowedGroups: [],
+        deviceName: '',
+        vaultKeySet: false,
+        health: null,
+        locks: [],
+        profiles: [],
+        events: [],
+        lastError: '浏览器预览模式不会连接 Team Server，请使用 Tauri 桌面端'
+      };
+    }
+    return invoke<TeamStatus>('get_team_status');
+  },
+
+  async teamBootstrap(serverUrl: string, username: string, password: string): Promise<TeamStatus> {
+    return invoke<TeamStatus>('team_bootstrap', { serverUrl, username, password });
+  },
+
+  async teamLogin(serverUrl: string, username: string, password: string): Promise<TeamStatus> {
+    return invoke<TeamStatus>('team_login', { serverUrl, username, password });
+  },
+
+  async teamLogout(): Promise<TeamStatus> {
+    return invoke<TeamStatus>('team_logout');
+  },
+
+  async teamGenerateVaultKey(): Promise<string> {
+    return invoke<string>('team_generate_vault_key');
+  },
+
+  async teamSetVaultKey(vaultKey: string): Promise<TeamStatus> {
+    return invoke<TeamStatus>('team_set_vault_key', { vaultKey });
+  },
+
+  async teamSyncPull(): Promise<TeamStatus> {
+    return invoke<TeamStatus>('team_sync_pull');
+  },
+
+  async teamPushProfile(profileId: string): Promise<string> {
+    return invoke<string>('team_push_profile', { profileId });
+  },
+
+  async teamListMembers(): Promise<TeamUser[]> {
+    return invoke<TeamUser[]>('team_list_members');
+  },
+
+  async teamCreateMember(input: CreateTeamMemberInput): Promise<TeamUser[]> {
+    return invoke<TeamUser[]>('team_create_member', { input });
+  },
+
+  async teamUpdateMember(memberId: string, input: UpdateTeamMemberInput): Promise<TeamUser[]> {
+    return invoke<TeamUser[]>('team_update_member', { memberId, input });
+  },
+
+  async teamListLocks(): Promise<TeamLease[]> {
+    return invoke<TeamLease[]>('team_list_locks');
+  },
+
+  async teamForceUnlock(profileId: string): Promise<TeamLease[]> {
+    return invoke<TeamLease[]>('team_force_unlock', { profileId });
+  },
+
+  async teamListAuditLogs(query?: TeamAuditQuery): Promise<TeamAuditLog[]> {
+    return invoke<TeamAuditLog[]>('team_list_audit_logs', {
+      action: query?.action ?? null,
+      targetId: query?.targetId ?? null,
+      limit: query?.limit ?? null
+    });
+  },
+
+  // ---- M4 远程监工与手机告警推送（Webhook）----
+
+  async getRemoteConsole(): Promise<RemoteConsoleStatus> {
+    if (!isTauriRuntime()) {
+      return {
+        enabled: false,
+        bindHost: '127.0.0.1',
+        port: 18950,
+        accessToken: '',
+        publicBaseUrl: '',
+        allowCredentialCopy: false,
+        running: false,
+        online: 0,
+        accessUrl: null,
+        error: '浏览器预览模式不会启动远程监工服务，请使用 Tauri 桌面端',
+        networkAddresses: []
+      };
+    }
+    return invoke<RemoteConsoleStatus>('get_remote_console');
+  },
+
+  async saveRemoteConsole(config: RemoteConsoleConfig): Promise<RemoteConsoleStatus> {
+    if (!isTauriRuntime()) throw new Error('远程监工需要在 Tauri 桌面端中配置');
+    return invoke<RemoteConsoleStatus>('save_remote_console', { config });
+  },
+
+  async rotateRemoteConsoleToken(): Promise<RemoteConsoleStatus> {
+    if (!isTauriRuntime()) throw new Error('远程监工需要在 Tauri 桌面端中配置');
+    return invoke<RemoteConsoleStatus>('rotate_remote_console_token');
+  },
+
+  async listNetworkAddresses(): Promise<NetworkAddress[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke<NetworkAddress[]>('list_network_addresses');
+  },
+
+  // ---- 经 Team Server 反向中继 ----
+
+  async getRelayStatus(): Promise<RelayStatus> {
+    if (!isTauriRuntime()) {
+      return {
+        enabled: false,
+        hostId: '',
+        running: false,
+        connected: false,
+        reconnects: 0,
+        lastError: '浏览器预览模式不会连接 Team Server 中继，请使用 Tauri 桌面端',
+        relayUrl: null
+      };
+    }
+    return invoke<RelayStatus>('get_relay_status');
+  },
+
+  async saveRelayConfig(config: RelayConfig): Promise<RelayStatus> {
+    if (!isTauriRuntime()) throw new Error('反向中继需要在 Tauri 桌面端中配置');
+    return invoke<RelayStatus>('save_relay_config', { config });
+  },
+
+  async getWebhookConfig(): Promise<WebhookConfig> {
+    if (!isTauriRuntime()) {
+      return { enabled: false, provider: 'feishu', url: '', chatId: '', secret: '' };
+    }
+    return invoke<WebhookConfig>('get_webhook_config');
+  },
+
+  async saveWebhookConfig(config: WebhookConfig): Promise<WebhookConfig> {
+    if (!isTauriRuntime()) throw new Error('手机告警推送需要在 Tauri 桌面端中配置');
+    return invoke<WebhookConfig>('save_webhook_config', { config });
+  },
+
+  async testWebhook(): Promise<string> {
+    if (!isTauriRuntime()) throw new Error('手机告警推送需要在 Tauri 桌面端中配置');
+    return invoke<string>('test_webhook');
+  }
+};

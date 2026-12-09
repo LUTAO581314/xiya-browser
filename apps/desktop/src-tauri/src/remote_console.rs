@@ -1,0 +1,1955 @@
+//! M4 远程监工服务：把主机上运行中的单个浏览器窗口通过 CDP Screencast 实时投屏到手机/笔记本浏览器，
+//! 并透传鼠标/滚轮/文本/键盘事件，另提供远程启停环境、标签页切换、导航等监工能力。
+//!
+//! 安全模型（默认关闭，安全优先）：
+//! - 仅 `enabled == true` 时监听；绑定地址默认 `127.0.0.1`，可切换为局域网 / Tailscale / `0.0.0.0`。
+//! - 所有 `/remote/api/*`（除 `/login`）与 `/remote/ws/*` 必须携带有效 Session Cookie 或 Bearer Token。
+//! - 口令使用常量时间比较；同一客户端 IP 1 分钟内连续失败 8 次锁定 60 秒。
+//! - 远程标记人工接管会刷新桌面端状态，并可经 Webhook 推送到手机。
+
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use axum::body::{Body, Bytes};
+use axum::extract::ws::{Message as RemoteMessage, WebSocket, WebSocketUpgrade};
+use axum::extract::{ConnectInfo, Path, Query, State};
+use axum::http::header::{AUTHORIZATION, COOKIE, SET_COOKIE};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use futures_util::{SinkExt, StreamExt};
+use subtle::ConstantTimeEq;
+use tauri::{AppHandle, Emitter, Manager, State as TauriState};
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+
+use crate::cdp;
+use crate::launcher::{active_agent_port, list_running_sessions};
+use crate::models::PersistedState;
+use crate::webhook::{self, WebhookConfig};
+use crate::AppContext;
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const SESSION_COOKIE: &str = "xiya_remote";
+const SESSION_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+/// 登录失败限流：窗口 60 秒内最多 8 次失败，超限锁定 60 秒。
+const LOGIN_MAX_FAILS: u32 = 8;
+const LOGIN_FAIL_WINDOW: Duration = Duration::from_secs(60);
+const LOGIN_LOCK: Duration = Duration::from_secs(60);
+/// 内嵌到二进制里的移动端单页应用，不依赖 Node/Nginx 或任何 CDN。
+const REMOTE_UI: &str = include_str!("remote_ui.html");
+
+// ---------------------------------------------------------------------------
+// 配置持久化
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RemoteConsoleConfig {
+    /// 默认关闭；必须由用户在桌面端主动开启。
+    pub enabled: bool,
+    /// 默认仅本机；可填本机局域网 / Tailscale IPv4 或 `0.0.0.0`。
+    pub bind_host: String,
+    pub port: u16,
+    /// 首次自动生成的高熵访问口令；服务端常量时间比对。
+    pub access_token: String,
+    /// 选填，用于告警推送里拼远程监工直达链接，如 `http://100.64.0.12:18950`。
+    pub public_base_url: String,
+    /// 是否允许远程端复制环境的账号/密码（默认关闭）。
+    pub allow_credential_copy: bool,
+}
+
+impl Default for RemoteConsoleConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind_host: "127.0.0.1".to_string(),
+            port: 18950,
+            access_token: String::new(),
+            public_base_url: String::new(),
+            allow_credential_copy: false,
+        }
+    }
+}
+
+/// 本机可绑定的 IPv4 地址（供桌面端下拉选择）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkAddress {
+    pub address: String,
+    pub label: String,
+    /// `loopback` | `lan` | `tailscale` | `other`
+    pub kind: String,
+}
+
+fn new_token() -> String {
+    // 两个 UUID v4（各 128 位随机）拼接，约 256 位熵，足够抵抗离线爆破。
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 运行状态与桌面端视图
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub struct Controller {
+    inner: Arc<Mutex<Runtime>>,
+    /// 全部远程登录会话；重启服务时保留，重置口令时整体清空。
+    session_store: Arc<SessionStore>,
+    pub(crate) online: Arc<AtomicUsize>,
+}
+
+impl Default for Controller {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(Runtime::default())),
+            session_store: Arc::new(SessionStore::new()),
+            online: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+#[derive(Default)]
+struct Runtime {
+    port: Option<u16>,
+    /// 实际绑定的套接字地址（含监听 IP），供反向中继选择正确目标。
+    address: Option<SocketAddr>,
+    accept: Option<JoinHandle<()>>,
+    error: Option<String>,
+    shutdown: Option<watch::Sender<bool>>,
+}
+
+impl Controller {
+    pub fn stop(&self) {
+        if let Ok(mut runtime) = self.inner.lock() {
+            runtime.stop();
+        }
+    }
+
+    /// 本机访问远程监工服务的实际目标地址：`ip:port`。
+    ///
+    /// 监听 `0.0.0.0`（所有网卡）时，本机回环访问使用 `127.0.0.1:{port}`；
+    /// 监听具体网卡地址时直接使用该地址，避免反向中继误连回环导致 502。
+    pub(crate) fn local_target(&self) -> Option<String> {
+        let runtime = self.inner.lock().ok()?;
+        runtime.address.map(target_from_addr)
+    }
+
+    /// 清空全部远程登录会话（重置口令 / 主动登出全部设备）。
+    pub fn clear_sessions(&self) {
+        self.session_store.clear();
+    }
+}
+
+impl Runtime {
+    fn stop(&mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(true);
+        }
+        if let Some(task) = self.accept.take() {
+            task.abort();
+        }
+        self.port = None;
+        self.address = None;
+    }
+}
+
+/// 把监听套接字地址转换为本机访问目标：未指定 IP（0.0.0.0 / ::）时退回回环。
+fn target_from_addr(addr: SocketAddr) -> String {
+    if addr.ip().is_unspecified() {
+        format!("127.0.0.1:{}", addr.port())
+    } else {
+        addr.to_string()
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Status {
+    enabled: bool,
+    bind_host: String,
+    port: u16,
+    access_token: String,
+    public_base_url: String,
+    allow_credential_copy: bool,
+    running: bool,
+    online: usize,
+    access_url: Option<String>,
+    error: Option<String>,
+    network_addresses: Vec<NetworkAddress>,
+}
+
+// ---------------------------------------------------------------------------
+// 会话与登录限流（纯逻辑，便于单测）
+// ---------------------------------------------------------------------------
+
+pub(crate) struct SessionStore {
+    inner: Mutex<HashMap<String, Instant>>,
+}
+
+impl SessionStore {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn create(&self, now: Instant) -> String {
+        let sid = new_token();
+        if let Ok(mut sessions) = self.inner.lock() {
+            sessions.retain(|_, expires| *expires > now);
+            sessions.insert(sid.clone(), now + SESSION_TTL);
+        }
+        sid
+    }
+
+    fn validate(&self, sid: &str, now: Instant) -> bool {
+        let Ok(mut sessions) = self.inner.lock() else {
+            return false;
+        };
+        sessions.retain(|_, expires| *expires > now);
+        sessions.get(sid).is_some_and(|expires| *expires > now)
+    }
+
+    fn remove(&self, sid: &str) {
+        if let Ok(mut sessions) = self.inner.lock() {
+            sessions.remove(sid);
+        }
+    }
+
+    fn clear(&self) {
+        if let Ok(mut sessions) = self.inner.lock() {
+            sessions.clear();
+        }
+    }
+}
+
+#[derive(Default)]
+struct Attempts {
+    fails: u32,
+    window_start: Option<Instant>,
+    locked_until: Option<Instant>,
+}
+
+pub(crate) struct LoginLimiter {
+    inner: Mutex<HashMap<IpAddr, Attempts>>,
+}
+
+impl LoginLimiter {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// 返回剩余锁定秒数；`None` 表示当前可以尝试。
+    fn locked_seconds(&self, ip: IpAddr, now: Instant) -> Option<u64> {
+        let Ok(mut attempts) = self.inner.lock() else {
+            return None;
+        };
+        let entry = attempts.entry(ip).or_default();
+        match entry.locked_until {
+            Some(until) if until > now => Some((until - now).as_secs().max(1)),
+            Some(_) => {
+                entry.locked_until = None;
+                entry.fails = 0;
+                entry.window_start = None;
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// 记录一次失败；首次触发锁定时返回锁定秒数。
+    fn record_failure(&self, ip: IpAddr, now: Instant) -> Option<u64> {
+        let Ok(mut attempts) = self.inner.lock() else {
+            return None;
+        };
+        let entry = attempts.entry(ip).or_default();
+        if entry.locked_until.is_some_and(|until| until > now) {
+            return entry
+                .locked_until
+                .map(|until| (until - now).as_secs().max(1));
+        }
+        match entry.window_start {
+            Some(started) if now.duration_since(started) < LOGIN_FAIL_WINDOW => {
+                entry.fails += 1;
+            }
+            _ => {
+                entry.fails = 1;
+                entry.window_start = Some(now);
+            }
+        }
+        if entry.fails >= LOGIN_MAX_FAILS {
+            entry.locked_until = Some(now + LOGIN_LOCK);
+            entry.fails = 0;
+            entry.window_start = None;
+            return Some(LOGIN_LOCK.as_secs());
+        }
+        None
+    }
+
+    fn record_success(&self, ip: IpAddr) {
+        if let Ok(mut attempts) = self.inner.lock() {
+            attempts.remove(&ip);
+        }
+    }
+}
+
+fn session_cookie(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(COOKIE)?.to_str().ok()?;
+    for part in raw.split(';') {
+        let mut pair = part.trim().splitn(2, '=');
+        let name = pair.next()?.trim();
+        if name == SESSION_COOKIE {
+            return pair.next().map(|value| value.trim().to_string());
+        }
+    }
+    None
+}
+
+fn bearer_token(headers: &HeaderMap) -> Option<String> {
+    let value = headers.get(AUTHORIZATION)?.to_str().ok()?.trim();
+    let token = value.strip_prefix("Bearer ").or_else(|| value.strip_prefix("bearer "))?;
+    Some(token.trim().to_string())
+}
+
+fn tokens_match(provided: &str, expected: &str) -> bool {
+    let a = provided.as_bytes();
+    let b = expected.as_bytes();
+    a.len() == b.len() && bool::from(a.ct_eq(b))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AuthError {
+    Missing,
+    Invalid,
+}
+
+/// 校验 `Authorization: Bearer <accessToken>` 或 `xiya_remote` 会话 Cookie。
+pub(crate) fn authorize_headers(
+    headers: &HeaderMap,
+    token: &str,
+    sessions: &SessionStore,
+    now: Instant,
+) -> Result<(), AuthError> {
+    if let Some(bearer) = bearer_token(headers) {
+        return if tokens_match(&bearer, token) {
+            Ok(())
+        } else {
+            Err(AuthError::Invalid)
+        };
+    }
+    match session_cookie(headers) {
+        Some(sid) if sessions.validate(&sid, now) => Ok(()),
+        Some(_) => Err(AuthError::Invalid),
+        None => Err(AuthError::Missing),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Screencast 帧处理 / 坐标与 URL 校验（纯逻辑）
+// ---------------------------------------------------------------------------
+
+/// 记录投屏帧与 ack，确保每帧都回发 `Page.screencastFrameAck`（否则 Chrome 会停推）。
+#[derive(Default)]
+pub(crate) struct ScreencastState {
+    pub frames: u64,
+    pub acks: u64,
+    pub last_session_id: Option<i64>,
+    pub last_frame: Option<(u32, u32)>,
+}
+
+impl ScreencastState {
+    /// 处理一条 `Page.screencastFrame` 事件：返回 `(ack params, 要转发给远程端的 frame 消息)`。
+    pub fn handle_frame(&mut self, params: &Value) -> Result<(Value, Value), String> {
+        let data = params
+            .get("data")
+            .and_then(Value::as_str)
+            .filter(|data| !data.is_empty())
+            .ok_or_else(|| "CDP 帧缺少 data 字段".to_string())?;
+        let session_id = params
+            .get("sessionId")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| "CDP 帧缺少 sessionId".to_string())?;
+        let metadata = params
+            .get("metadata")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let device_width = metadata
+            .get("deviceWidth")
+            .and_then(Value::as_u64)
+            .unwrap_or(1280)
+            .clamp(1, 100_000) as u32;
+        let device_height = metadata
+            .get("deviceHeight")
+            .and_then(Value::as_u64)
+            .unwrap_or(800)
+            .clamp(1, 100_000) as u32;
+        self.frames += 1;
+        self.acks += 1;
+        self.last_session_id = Some(session_id);
+        self.last_frame = Some((device_width, device_height));
+        Ok((
+            json!({ "sessionId": session_id }),
+            json!({
+                "type": "frame",
+                "data": data,
+                "deviceWidth": device_width,
+                "deviceHeight": device_height,
+                "pageScaleFactor": metadata.get("pageScaleFactor").cloned().unwrap_or(json!(1.0)),
+                "offsetTop": metadata.get("offsetTop").cloned().unwrap_or(json!(0.0)),
+            }),
+        ))
+    }
+}
+
+/// 把远程端归一化/视口坐标 clamp 到页面可视区域内（NaN 视为 0）。
+pub(crate) fn clamp_point(x: f64, y: f64, width: u32, height: u32) -> (f64, f64) {
+    let max_x = (width.max(1) as f64 - 1.0).max(0.0);
+    let max_y = (height.max(1) as f64 - 1.0).max(0.0);
+    (x.max(0.0).min(max_x), y.max(0.0).min(max_y))
+}
+
+/// CDP `buttons` 位掩码：左键 1、右键 2、中键 4（移动/释放时为 0）。
+pub(crate) fn mouse_button_mask(button: &str) -> u32 {
+    match button {
+        "left" => 1,
+        "right" => 2,
+        "middle" => 4,
+        _ => 0,
+    }
+}
+
+/// 根据当前按下位掩码与本次鼠标动作，算出应回传给 CDP 的 `buttons`。
+///
+/// `move` 期间保持当前按下的位，滑块/拖拽控件才能看到 `e.buttons === 1`。
+pub(crate) fn apply_mouse_mask(current: u32, action: &str, button: &str) -> u32 {
+    match action {
+        "down" => current | mouse_button_mask(button),
+        "up" => current & !mouse_button_mask(button),
+        _ => current,
+    }
+}
+
+/// 远程导航只允许 http/https（拒绝 `file://`、`javascript:` 等危险协议）。
+pub(crate) fn validate_navigate_url(raw: &str) -> Result<String, String> {
+    let url = raw.trim();
+    if url.is_empty() {
+        return Err("导航地址不能为空".to_string());
+    }
+    let parsed = reqwest::Url::parse(url).map_err(|_| "导航地址格式无效".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("导航地址仅支持 http:// 或 https://".to_string());
+    }
+    if parsed.host_str().is_none() {
+        return Err("导航地址缺少主机名".to_string());
+    }
+    Ok(url.to_string())
+}
+
+#[derive(Deserialize)]
+struct TargetEntry {
+    #[serde(default)]
+    id: String,
+    #[serde(rename = "type", default)]
+    kind: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default, rename = "webSocketDebuggerUrl")]
+    ws_url: String,
+}
+
+/// 解析 `/json/list`：只保留 http(s) 的 page 级标签页，title 截断到 160 字符。
+pub(crate) fn targets_from_list(bytes: &[u8]) -> Result<Vec<Value>, String> {
+    let entries: Vec<TargetEntry> =
+        serde_json::from_slice(bytes).map_err(|_| "浏览器返回的标签页列表无效".to_string())?;
+    Ok(entries
+        .into_iter()
+        .filter(|entry| entry.kind == "page" && !entry.id.is_empty())
+        .filter(|entry| {
+            reqwest::Url::parse(&entry.url)
+                .map(|url| matches!(url.scheme(), "http" | "https"))
+                .unwrap_or(false)
+        })
+        .take(50)
+        .map(|entry| {
+            json!({
+                "id": entry.id,
+                "title": entry.title.chars().take(160).collect::<String>(),
+                "url": entry.url,
+                "wsUrl": entry.ws_url,
+            })
+        })
+        .collect())
+}
+
+fn page_ws_from_targets(bytes: &[u8], target_id: &str) -> Result<String, String> {
+    let entries: Vec<TargetEntry> = serde_json::from_slice(bytes)
+        .map_err(|_| "浏览器返回的标签页列表无效".to_string())?;
+    entries
+        .into_iter()
+        .find(|entry| entry.kind == "page" && entry.id == target_id && !entry.ws_url.is_empty())
+        .map(|entry| entry.ws_url)
+        .ok_or_else(|| format!("找不到标签页: {target_id}"))
+}
+
+// ---------------------------------------------------------------------------
+// 本机 IPv4 探测
+// ---------------------------------------------------------------------------
+
+/// 根据 IPv4 地址段判断用途（供 UI 标注与安全提示）。
+pub(crate) fn classify_ip(ip: &str) -> &'static str {
+    let Ok(address) = ip.parse::<Ipv4Addr>() else {
+        return "other";
+    };
+    if address.is_loopback() {
+        return "loopback";
+    }
+    let octets = address.octets();
+    // Tailscale 使用 100.64.0.0/10（CGNAT 段）。
+    if octets[0] == 100 && (64..=127).contains(&octets[1]) {
+        return "tailscale";
+    }
+    let lan = octets[0] == 10
+        || (octets[0] == 172 && (16..=31).contains(&octets[1]))
+        || (octets[0] == 192 && octets[1] == 168);
+    if lan {
+        "lan"
+    } else {
+        "other"
+    }
+}
+
+fn detect_addresses_uncached() -> Vec<NetworkAddress> {
+    let mut found: Vec<NetworkAddress> = Vec::new();
+    if let Ok(output) = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Get-NetIPAddress -AddressFamily IPv4 | ForEach-Object { \"$($_.IPAddress)|$($_.InterfaceAlias)\" }",
+        ])
+        .output()
+    {
+        let text = String::from_utf8_lossy(&output.stdout);
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let mut parts = line.splitn(2, '|');
+            let address = parts.next().unwrap_or_default().trim();
+            let alias = parts.next().unwrap_or_default().trim();
+            if address.parse::<Ipv4Addr>().is_err() || address.starts_with("169.254.") {
+                continue;
+            }
+            let kind = classify_ip(address);
+            let prefix = match kind {
+                "loopback" => "本机",
+                "lan" => "局域网",
+                "tailscale" => "Tailscale",
+                _ => "其他网卡",
+            };
+            let label = if alias.is_empty() {
+                format!("{prefix} {address}")
+            } else {
+                format!("{prefix} {address}（{alias}）")
+            };
+            if !found.iter().any(|item| item.address == address) {
+                found.push(NetworkAddress {
+                    address: address.to_string(),
+                    label,
+                    kind: kind.to_string(),
+                });
+            }
+        }
+    }
+    if let Ok(socket) = std::net::UdpSocket::bind(("0.0.0.0", 0)) {
+        if socket.connect(("8.8.8.8", 80)).is_ok() {
+            if let Ok(local) = socket.local_addr() {
+                let address = local.ip().to_string();
+                if !found.iter().any(|item| item.address == address) {
+                    found.push(NetworkAddress {
+                        label: format!("局域网 {address}"),
+                        kind: classify_ip(&address).to_string(),
+                        address,
+                    });
+                }
+            }
+        }
+    }
+    if !found.iter().any(|item| item.kind == "loopback") {
+        found.insert(
+            0,
+            NetworkAddress {
+                address: "127.0.0.1".to_string(),
+                label: "本机 127.0.0.1".to_string(),
+                kind: "loopback".to_string(),
+            },
+        );
+    }
+    found
+}
+
+/// 本机 IPv4 列表缓存 5 秒，避免每次打开面板都启动 PowerShell。
+pub fn detect_network_addresses() -> Vec<NetworkAddress> {
+    type Cache = Mutex<Option<(Instant, Vec<NetworkAddress>)>>;
+    static CACHE: OnceLock<Cache> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(cache) = cache.lock() {
+        if let Some((stamp, addresses)) = cache.as_ref() {
+            if stamp.elapsed() < Duration::from_secs(5) && !addresses.is_empty() {
+                return addresses.clone();
+            }
+        }
+    }
+    let addresses = detect_addresses_uncached();
+    if let Ok(mut cache) = cache.lock() {
+        *cache = Some((Instant::now(), addresses.clone()));
+    }
+    addresses
+}
+
+// ---------------------------------------------------------------------------
+// 服务端状态与路由
+// ---------------------------------------------------------------------------
+
+struct ServerState {
+    app: AppHandle,
+    ctx: AppContext,
+    config: RemoteConsoleConfig,
+    sessions: Arc<SessionStore>,
+    limiter: LoginLimiter,
+    online: Arc<AtomicUsize>,
+    shutdown: watch::Receiver<bool>,
+}
+
+fn config_of(ctx: &AppContext) -> Result<RemoteConsoleConfig, String> {
+    ctx.read(|state| Ok(state.remote_console.clone()))
+}
+
+fn ensure_token(app: &AppHandle) -> Result<RemoteConsoleConfig, String> {
+    let ctx = app.state::<AppContext>();
+    let mut config = config_of(&ctx)?;
+    if config.access_token.trim().is_empty() {
+        config.access_token = new_token();
+        ctx.change(|state| {
+            state.remote_console = config.clone();
+            Ok(())
+        })?;
+    }
+    Ok(config)
+}
+
+fn access_url(config: &RemoteConsoleConfig, port: u16) -> Option<String> {
+    if port == 0 {
+        return None;
+    }
+    let base = config.public_base_url.trim().trim_end_matches('/');
+    if !base.is_empty() {
+        return Some(format!("{base}/remote"));
+    }
+    let host = if config.bind_host == "0.0.0.0" {
+        detect_network_addresses()
+            .into_iter()
+            .find(|item| item.kind != "loopback")
+            .map(|item| item.address)
+            .unwrap_or_else(|| "127.0.0.1".to_string())
+    } else {
+        config.bind_host.clone()
+    };
+    Some(format!("http://{host}:{port}/remote"))
+}
+
+fn build_status(app: &AppHandle) -> Result<Status, String> {
+    let ctx = app.state::<AppContext>();
+    let config = ensure_token(app)?;
+    let controller = &ctx.remote_console;
+    let (running_port, error) = {
+        let runtime = controller
+            .inner
+            .lock()
+            .map_err(|_| "远程监工状态锁异常".to_string())?;
+        (runtime.port, runtime.error.clone())
+    };
+    Ok(Status {
+        enabled: config.enabled,
+        bind_host: config.bind_host.clone(),
+        port: config.port,
+        access_token: config.access_token.clone(),
+        public_base_url: config.public_base_url.clone(),
+        allow_credential_copy: config.allow_credential_copy,
+        running: running_port.is_some(),
+        online: controller.online.load(Ordering::SeqCst),
+        access_url: running_port.and_then(|port| access_url(&config, port)),
+        error,
+        network_addresses: detect_network_addresses(),
+    })
+}
+
+/// 按当前持久化配置重启远程监听（停止旧实例后按需重新绑定）。
+fn restart(app: &AppHandle) {
+    let ctx = app.state::<AppContext>();
+    let mut runtime = match ctx.remote_console.inner.lock() {
+        Ok(runtime) => runtime,
+        Err(_) => return,
+    };
+    runtime.stop();
+    runtime.error = None;
+    let config = match ensure_token(app) {
+        Ok(config) => config,
+        Err(error) => {
+            runtime.error = Some(error);
+            return;
+        }
+    };
+    if !config.enabled {
+        return;
+    }
+    let ip: IpAddr = match config.bind_host.parse() {
+        Ok(ip) => ip,
+        Err(_) => {
+            runtime.error = Some("监听地址无效：请填写本机 IPv4 或 0.0.0.0".to_string());
+            return;
+        }
+    };
+    let socket = match std::net::TcpListener::bind(SocketAddr::new(ip, config.port)) {
+        Ok(socket) => socket,
+        Err(error) => {
+            runtime.error = Some(format!("远程监工监听失败：{error}"));
+            return;
+        }
+    };
+    let bound = socket.local_addr().ok();
+    let port = bound.map(|addr| addr.port()).unwrap_or(config.port);
+    if socket.set_nonblocking(true).is_err() {
+        runtime.error = Some("远程监工监听失败：无法设置非阻塞模式".to_string());
+        return;
+    }
+    let listener = match TcpListener::from_std(socket) {
+        Ok(listener) => listener,
+        Err(error) => {
+            runtime.error = Some(format!("远程监工监听失败：{error}"));
+            return;
+        }
+    };
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let state = Arc::new(ServerState {
+        app: app.clone(),
+        ctx: (*ctx).clone(),
+        config,
+        sessions: ctx.remote_console.session_store.clone(),
+        limiter: LoginLimiter::new(),
+        online: ctx.remote_console.online.clone(),
+        shutdown: shutdown_rx,
+    });
+    runtime.port = Some(port);
+    runtime.address = bound;
+    runtime.shutdown = Some(shutdown_tx);
+    runtime.accept = Some(tokio::spawn(serve(state, listener)));
+}
+
+/// 应用启动时按持久化配置决定是否监听。
+pub async fn start_if_enabled(app: AppHandle) {
+    let enabled = app
+        .try_state::<AppContext>()
+        .and_then(|ctx| ctx.read(|state| Ok(state.remote_console.enabled)).ok())
+        .unwrap_or(false);
+    if enabled {
+        restart(&app);
+    }
+}
+
+/// 远程监工的访问基地址：优先使用 Team Server 反向中继地址，其次 `publicBaseUrl`。
+pub(crate) fn remote_base(state: &PersistedState) -> String {
+    if let Some(base) = crate::relay::relay_remote_base(state) {
+        return base;
+    }
+    let base = state
+        .remote_console
+        .public_base_url
+        .trim()
+        .trim_end_matches('/');
+    if base.is_empty() {
+        String::new()
+    } else {
+        format!("{base}/remote")
+    }
+}
+
+/// 告警推送里的远程监工直达链接（中继优先，其次 `publicBaseUrl`）。
+pub(crate) fn alert_link(state: &PersistedState, profile_id: &str) -> String {
+    if let Some(link) = crate::relay::relay_alert_link(state, profile_id) {
+        return link;
+    }
+    let base = remote_base(state);
+    if base.is_empty() {
+        String::new()
+    } else {
+        format!("{base}#/view/{profile_id}")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tauri 命令
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn get_remote_console(app: AppHandle) -> Result<Status, String> {
+    build_status(&app)
+}
+
+#[tauri::command]
+pub async fn save_remote_console(
+    app: AppHandle,
+    config: RemoteConsoleConfig,
+) -> Result<Status, String> {
+    let mut config = config;
+    config.bind_host = config.bind_host.trim().to_string();
+    if config.bind_host.is_empty() {
+        config.bind_host = "127.0.0.1".to_string();
+    }
+    if config.bind_host.parse::<IpAddr>().is_err() {
+        return Err("监听地址无效：请填写本机 IPv4 或 0.0.0.0".to_string());
+    }
+    if config.port == 0 {
+        return Err("端口必须在 1-65535 之间".to_string());
+    }
+    config.public_base_url = config.public_base_url.trim().trim_end_matches('/').to_string();
+    if !config.public_base_url.is_empty() {
+        let parsed = reqwest::Url::parse(&config.public_base_url)
+            .map_err(|_| "公网访问地址格式无效".to_string())?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err("公网访问地址仅支持 http:// 或 https://".to_string());
+        }
+    }
+    if config.access_token.trim().is_empty() {
+        config.access_token = new_token();
+    }
+    config.access_token = config.access_token.trim().to_string();
+    let ctx = app.state::<AppContext>();
+    ctx.change(|state| {
+        state.remote_console = config.clone();
+        Ok(())
+    })?;
+    restart(&app);
+    build_status(&app)
+}
+
+#[tauri::command]
+pub async fn rotate_remote_console_token(app: AppHandle) -> Result<Status, String> {
+    let ctx = app.state::<AppContext>();
+    ctx.change(|state| {
+        state.remote_console.access_token = new_token();
+        Ok(())
+    })?;
+    // 重启服务并清空全部在线会话（旧 Cookie 立刻失效）。
+    ctx.remote_console.clear_sessions();
+    restart(&app);
+    build_status(&app)
+}
+
+#[tauri::command]
+pub async fn list_network_addresses() -> Result<Vec<NetworkAddress>, String> {
+    Ok(detect_network_addresses())
+}
+
+#[tauri::command]
+pub async fn get_webhook_config(ctx: TauriState<'_, AppContext>) -> Result<WebhookConfig, String> {
+    ctx.read(|state| Ok(state.webhook.clone()))
+}
+
+#[tauri::command]
+pub async fn save_webhook_config(
+    ctx: TauriState<'_, AppContext>,
+    config: WebhookConfig,
+) -> Result<WebhookConfig, String> {
+    let mut config = config;
+    config.provider = config.provider.trim().to_lowercase();
+    if !webhook::PROVIDERS.contains(&config.provider.as_str()) {
+        return Err(format!("不支持的推送渠道: {}", config.provider));
+    }
+    config.url = config.url.trim().to_string();
+    config.chat_id = config.chat_id.trim().to_string();
+    config.secret = config.secret.trim().to_string();
+    if !config.url.is_empty() && !cdp::is_http_url(&config.url) {
+        return Err("Webhook 地址必须以 http:// 或 https:// 开头".to_string());
+    }
+    if config.enabled {
+        webhook::validate_config(&config)?;
+    }
+    ctx.change(|state| {
+        state.webhook = config.clone();
+        Ok(())
+    })?;
+    Ok(config)
+}
+
+#[tauri::command]
+pub async fn test_webhook(app: AppHandle) -> Result<String, String> {
+    webhook::send_test(&app).await
+}
+
+// ---------------------------------------------------------------------------
+// HTTP 服务
+// ---------------------------------------------------------------------------
+
+fn json_response(status: StatusCode, value: Value) -> Response {
+    let mut response = (status, Json(value)).into_response();
+    response.headers_mut().insert(
+        "cache-control",
+        HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+fn error_response(status: StatusCode, message: impl Into<String>) -> Response {
+    json_response(status, json!({ "error": message.into() }))
+}
+
+fn auth_error_response(error: AuthError) -> Response {
+    match error {
+        AuthError::Missing => error_response(StatusCode::UNAUTHORIZED, "未登录或会话已过期，请先登录"),
+        AuthError::Invalid => error_response(StatusCode::UNAUTHORIZED, "登录已失效，请重新登录"),
+    }
+}
+
+/// 统一构造文本帧（兼容 axum/tungstenite 对 Text 负载类型的不同版本）。
+fn text_message(value: &Value) -> RemoteMessage {
+    RemoteMessage::Text(value.to_string().into())
+}
+
+fn check_auth(state: &ServerState, headers: &HeaderMap) -> Result<(), Response> {
+    authorize_headers(
+        headers,
+        &state.config.access_token,
+        &state.sessions,
+        Instant::now(),
+    )
+    .map_err(auth_error_response)
+}
+
+fn parse_body<T: for<'de> Deserialize<'de>>(body: &Bytes) -> Result<T, Response> {
+    if body.is_empty() {
+        return Err(error_response(StatusCode::BAD_REQUEST, "请求体不能为空"));
+    }
+    serde_json::from_slice(body).map_err(|_| error_response(StatusCode::BAD_REQUEST, "请求体不是合法 JSON"))
+}
+
+async fn serve(state: Arc<ServerState>, listener: TcpListener) {
+    let router = Router::new()
+        .route("/remote", get(index_page))
+        .route("/remote/", get(index_page))
+        .route("/remote/api/login", post(api_login))
+        .route("/remote/api/logout", post(api_logout))
+        .route("/remote/api/overview", get(api_overview))
+        .route("/remote/api/profiles/{id}/launch", post(api_launch))
+        .route("/remote/api/profiles/{id}/close", post(api_close))
+        .route("/remote/api/profiles/{id}/takeover", post(api_takeover))
+        .route("/remote/api/profiles/{id}/targets", get(api_targets))
+        .route("/remote/api/profiles/{id}/navigate", post(api_navigate))
+        .route("/remote/api/profiles/{id}/reload", post(api_reload))
+        .route("/remote/api/profiles/{id}/back", post(api_back))
+        .route("/remote/api/profiles/{id}/credentials", get(api_credentials))
+        .route("/remote/api/cookie-bot/stop", post(api_cookie_bot_stop))
+        .route("/remote/ws/screencast/{id}", get(ws_screencast))
+        .fallback(|| async { error_response(StatusCode::NOT_FOUND, "接口不存在") })
+        .with_state(state);
+    if let Err(error) = axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    {
+        eprintln!("远程监工服务已退出：{error}");
+    }
+}
+
+async fn index_page() -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "text/html; charset=utf-8")
+        .header("cache-control", "no-store")
+        .body(Body::from(REMOTE_UI))
+        .unwrap_or_else(|_| error_response(StatusCode::INTERNAL_SERVER_ERROR, "页面加载失败"))
+}
+
+async fn api_login(
+    State(state): State<Arc<ServerState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    _headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let now = Instant::now();
+    let ip = addr.ip();
+    if let Some(retry) = state.limiter.locked_seconds(ip, now) {
+        return json_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({ "error": "尝试过于频繁，请稍后再试", "retryAfterSeconds": retry }),
+        );
+    }
+    #[derive(Deserialize)]
+    struct LoginBody {
+        token: String,
+    }
+    let body: LoginBody = match parse_body(&body) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    if tokens_match(body.token.trim(), &state.config.access_token) {
+        state.limiter.record_success(ip);
+        let sid = state.sessions.create(now);
+        let cookie = format!(
+            "{SESSION_COOKIE}={sid}; HttpOnly; SameSite=Strict; Path=/remote; Max-Age={}",
+            SESSION_TTL.as_secs()
+        );
+        let mut response = json_response(StatusCode::OK, json!({ "ok": true }));
+        if let Ok(value) = HeaderValue::from_str(&cookie) {
+            response.headers_mut().insert(SET_COOKIE, value);
+        }
+        return response;
+    }
+    if let Some(retry) = state.limiter.record_failure(ip, now) {
+        return json_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({ "error": "尝试过于频繁，请稍后再试", "retryAfterSeconds": retry }),
+        );
+    }
+    error_response(StatusCode::UNAUTHORIZED, "口令错误")
+}
+
+async fn api_logout(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(sid) = session_cookie(&headers) {
+        state.sessions.remove(&sid);
+    }
+    let mut response = json_response(StatusCode::OK, json!({ "ok": true }));
+    let clear = format!(
+        "{SESSION_COOKIE}=; HttpOnly; SameSite=Strict; Path=/remote; Max-Age=0"
+    );
+    if let Ok(value) = HeaderValue::from_str(&clear) {
+        response.headers_mut().insert(SET_COOKIE, value);
+    }
+    response
+}
+
+async fn api_overview(State(state): State<Arc<ServerState>>, headers: HeaderMap) -> Response {
+    if let Err(response) = check_auth(&state, &headers) {
+        return response;
+    }
+    let sessions = list_running_sessions(&state.ctx.sessions).await;
+    let ctx = &state.ctx;
+    let cookie_bot = crate::cookie_bot::snapshot_shared(&state.app.state::<crate::cookie_bot::CookieBotManager>());
+    let payload = ctx.read(|persisted| {
+        let profiles: Vec<Value> = persisted
+            .profiles
+            .iter()
+            .map(|profile| {
+                let running = sessions
+                    .iter()
+                    .find(|view| view.profile_id == profile.id);
+                let proxy_label = profile
+                    .proxy_id
+                    .as_ref()
+                    .and_then(|proxy_id| persisted.proxies.iter().find(|proxy| &proxy.id == proxy_id))
+                    .map(|proxy| format!("{}:{}", proxy.host, proxy.port))
+                    .unwrap_or_default();
+                json!({
+                    "id": profile.id,
+                    "name": profile.name,
+                    "group": profile.group,
+                    "platform": profile.platform,
+                    "startUrl": profile.start_url,
+                    "running": running.is_some(),
+                    "mode": running.map(|view| view.mode.clone()),
+                    "cdpPort": running.and_then(|view| view.cdp_port),
+                    "needsHuman": running.map(|view| view.needs_human).unwrap_or(false),
+                    "proxyLabel": proxy_label,
+                    "supported": true,
+                })
+            })
+            .collect();
+        Ok(profiles)
+    })
+    .unwrap_or_default();
+    json_response(
+        StatusCode::OK,
+        json!({
+            "host": {
+                "title": "Xiya Browser",
+                "version": VERSION,
+                "bindHost": state.config.bind_host,
+                "port": state.config.port,
+                "online": state.online.load(Ordering::SeqCst),
+                "allowCredentialCopy": state.config.allow_credential_copy,
+                "accessUrl": access_url(&state.config, state.config.port),
+            },
+            "profiles": payload,
+            "cookieBot": {
+                "running": cookie_bot.running,
+                "mode": cookie_bot.mode,
+                "current": cookie_bot.current,
+                "logs": cookie_bot.logs.iter().rev().take(5).cloned().collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>(),
+            },
+        }),
+    )
+}
+
+fn profile_not_found(id: &str) -> Response {
+    error_response(StatusCode::BAD_REQUEST, format!("找不到环境: {id}"))
+}
+
+async fn api_launch(
+    State(state): State<Arc<ServerState>>,
+    Path(profile_id): Path<String>,
+    headers: HeaderMap,
+    _body: Bytes,
+) -> Response {
+    if let Err(response) = check_auth(&state, &headers) {
+        return response;
+    }
+    match crate::launch_profile_in(&state.ctx, profile_id.clone(), Some("agent".to_string())).await {
+        Ok(view) => {
+            let _ = state.app.emit("local-api-state-changed", ());
+            json_response(
+                StatusCode::OK,
+                json!({
+                    "profileId": view.profile_id,
+                    "mode": view.mode,
+                    "pid": view.pid,
+                    "cdpPort": view.cdp_port,
+                    "wsEndpoint": view.ws_endpoint,
+                    "status": "running",
+                }),
+            )
+        }
+        Err(error) => error_response(StatusCode::BAD_REQUEST, error),
+    }
+}
+
+async fn api_close(
+    State(state): State<Arc<ServerState>>,
+    Path(profile_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(response) = check_auth(&state, &headers) {
+        return response;
+    }
+    match crate::close_profile_in(&state.ctx, profile_id).await {
+        Ok(closed) => {
+            let _ = state.app.emit("local-api-state-changed", ());
+            json_response(StatusCode::OK, json!({ "closed": closed }))
+        }
+        Err(error) => error_response(StatusCode::BAD_REQUEST, error),
+    }
+}
+
+async fn api_takeover(
+    State(state): State<Arc<ServerState>>,
+    Path(profile_id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(response) = check_auth(&state, &headers) {
+        return response;
+    }
+    #[derive(Deserialize)]
+    struct TakeoverBody {
+        #[serde(rename = "needsHuman")]
+        needs_human: bool,
+    }
+    let body: TakeoverBody = match parse_body(&body) {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let sessions = list_running_sessions(&state.ctx.sessions).await;
+    let Some(view) = sessions.iter().find(|view| view.profile_id == profile_id) else {
+        return profile_not_found(&profile_id);
+    };
+    let pid = view.pid;
+    match crate::set_session_takeover_in(&state.app, &state.ctx, &profile_id, pid, body.needs_human)
+        .await
+    {
+        Ok(()) => {
+            let _ = state.app.emit("local-api-state-changed", ());
+            json_response(
+                StatusCode::OK,
+                json!({ "ok": true, "needsHuman": body.needs_human }),
+            )
+        }
+        Err(error) => error_response(StatusCode::BAD_REQUEST, error),
+    }
+}
+
+async fn fetch_targets_json(cdp_port: u16) -> Result<Vec<u8>, String> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(3))
+        .build()
+        .map_err(|error| error.to_string())?;
+    let response = client
+        .get(format!("http://127.0.0.1:{cdp_port}/json/list"))
+        .send()
+        .await
+        .map_err(|_| "浏览器暂未提供标签页列表".to_string())?;
+    if !response.status().is_success() {
+        return Err("浏览器未返回标签页列表".to_string());
+    }
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|_| "读取标签页列表超时".to_string())?;
+    Ok(bytes.to_vec())
+}
+
+async fn page_ws_for(
+    ctx: &AppContext,
+    profile_id: &str,
+    target_id: Option<&str>,
+) -> Result<String, String> {
+    let port = active_agent_port(&ctx.sessions, profile_id).await?;
+    if let Some(target_id) = target_id.filter(|id| !id.is_empty()) {
+        let listing = fetch_targets_json(port).await?;
+        page_ws_from_targets(&listing, target_id)
+    } else {
+        cdp::wait_page_ws(port, cdp::DEFAULT_CDP_TIMEOUT).await
+    }
+}
+
+async fn api_targets(
+    State(state): State<Arc<ServerState>>,
+    Path(profile_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(response) = check_auth(&state, &headers) {
+        return response;
+    }
+    let port = match active_agent_port(&state.ctx.sessions, &profile_id).await {
+        Ok(port) => port,
+        Err(error) => return error_response(StatusCode::BAD_REQUEST, error),
+    };
+    match fetch_targets_json(port).await.and_then(|listing| targets_from_list(&listing)) {
+        Ok(targets) => json_response(StatusCode::OK, json!({ "targets": targets })),
+        Err(error) => error_response(StatusCode::BAD_REQUEST, error),
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct PageCommandBody {
+    #[serde(default)]
+    url: String,
+    #[serde(default, rename = "targetId")]
+    target_id: Option<String>,
+}
+
+async fn read_page_command(body: &Bytes, require_url: bool) -> Result<PageCommandBody, Response> {
+    if body.is_empty() {
+        return Ok(PageCommandBody::default());
+    }
+    let parsed: PageCommandBody = parse_body(body)?;
+    if require_url {
+        validate_navigate_url(&parsed.url).map_err(|error| error_response(StatusCode::BAD_REQUEST, error))?;
+    }
+    Ok(parsed)
+}
+
+async fn run_page_command(
+    state: &Arc<ServerState>,
+    profile_id: &str,
+    page: &PageCommandBody,
+    command: &'static str,
+) -> Response {
+    let ws_url = match page_ws_for(&state.ctx, profile_id, page.target_id.as_deref()).await {
+        Ok(ws_url) => ws_url,
+        Err(error) => return error_response(StatusCode::BAD_REQUEST, error),
+    };
+    let mut client = match cdp::CdpClient::connect(&ws_url).await {
+        Ok(client) => client,
+        Err(error) => {
+            return error_response(StatusCode::BAD_REQUEST, format!("连接浏览器调试接口失败：{error}"))
+        }
+    };
+    let result = match command {
+        "navigate" => {
+            let _ = client.call("Page.enable", json!({})).await;
+            client
+                .call("Page.navigate", json!({ "url": page.url.trim() }))
+                .await
+                .map(|_| ())
+        }
+        "reload" => {
+            let _ = client.call("Page.enable", json!({})).await;
+            client.call("Page.reload", json!({ "ignoreCache": true })).await.map(|_| ())
+        }
+        "back" => client
+            .call(
+                "Runtime.evaluate",
+                json!({ "expression": "history.back()", "returnByValue": true }),
+            )
+            .await
+            .map(|_| ()),
+        _ => Err("未知页面指令".to_string()),
+    };
+    drop(client);
+    match result {
+        Ok(()) => json_response(StatusCode::OK, json!({ "ok": true })),
+        Err(error) => error_response(StatusCode::BAD_REQUEST, error),
+    }
+}
+
+async fn api_navigate(
+    State(state): State<Arc<ServerState>>,
+    Path(profile_id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(response) = check_auth(&state, &headers) {
+        return response;
+    }
+    let page = match read_page_command(&body, true).await {
+        Ok(page) => page,
+        Err(response) => return response,
+    };
+    run_page_command(&state, &profile_id, &page, "navigate").await
+}
+
+async fn api_reload(
+    State(state): State<Arc<ServerState>>,
+    Path(profile_id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(response) = check_auth(&state, &headers) {
+        return response;
+    }
+    let page = match read_page_command(&body, false).await {
+        Ok(page) => page,
+        Err(response) => return response,
+    };
+    run_page_command(&state, &profile_id, &page, "reload").await
+}
+
+async fn api_back(
+    State(state): State<Arc<ServerState>>,
+    Path(profile_id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(response) = check_auth(&state, &headers) {
+        return response;
+    }
+    let page = match read_page_command(&body, false).await {
+        Ok(page) => page,
+        Err(response) => return response,
+    };
+    run_page_command(&state, &profile_id, &page, "back").await
+}
+
+async fn api_credentials(
+    State(state): State<Arc<ServerState>>,
+    Path(profile_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(response) = check_auth(&state, &headers) {
+        return response;
+    }
+    if !state.config.allow_credential_copy {
+        return error_response(StatusCode::FORBIDDEN, "主机未开启远程复制凭据");
+    }
+    if let Err(error) = crate::team_sync::ensure_cookie_export_allowed(&state.ctx) {
+        return error_response(StatusCode::FORBIDDEN, error);
+    }
+    match state.ctx.read(|persisted| {
+        persisted
+            .profiles
+            .iter()
+            .find(|profile| profile.id == profile_id)
+            .map(|profile| {
+                json!({
+                    "profileId": profile.id,
+                    "username": profile.account_username,
+                    "password": profile.account_password,
+                })
+            })
+            .ok_or_else(|| format!("找不到环境: {profile_id}"))
+    }) {
+        Ok(value) => json_response(StatusCode::OK, value),
+        Err(error) => error_response(StatusCode::BAD_REQUEST, error),
+    }
+}
+
+async fn api_cookie_bot_stop(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(response) = check_auth(&state, &headers) {
+        return response;
+    }
+    let manager = state.app.state::<crate::cookie_bot::CookieBotManager>();
+    match crate::cookie_bot::request_stop_shared(&manager) {
+        Ok(_) => {
+            let _ = state.app.emit("local-api-state-changed", ());
+            json_response(StatusCode::OK, json!({ "ok": true }))
+        }
+        Err(error) => error_response(StatusCode::BAD_REQUEST, error),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ScreencastQuery {
+    #[serde(default)]
+    target_id: Option<String>,
+    #[serde(default)]
+    quality: Option<u8>,
+    #[serde(default)]
+    max_width: Option<u32>,
+}
+
+async fn ws_screencast(
+    State(state): State<Arc<ServerState>>,
+    Path(profile_id): Path<String>,
+    Query(query): Query<ScreencastQuery>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if let Err(response) = check_auth(&state, &headers) {
+        return response;
+    }
+    let ws_url = match page_ws_for(&state.ctx, &profile_id, query.target_id.as_deref()).await {
+        Ok(ws_url) => ws_url,
+        Err(error) => return error_response(StatusCode::BAD_REQUEST, error),
+    };
+    let quality = query.quality.unwrap_or(65).clamp(20, 95);
+    let max_width = query.max_width.unwrap_or(1280).clamp(320, 3840);
+    let shutdown = state.shutdown.clone();
+    let app = state.app.clone();
+    let online = state.online.clone();
+    ws.on_upgrade(move |socket| async move {
+        run_screencast(app, socket, ws_url, quality, max_width, online, shutdown).await;
+    })
+}
+
+struct OnlineGuard {
+    online: Arc<AtomicUsize>,
+    app: AppHandle,
+}
+
+impl Drop for OnlineGuard {
+    fn drop(&mut self) {
+        self.online.fetch_sub(1, Ordering::SeqCst);
+        let _ = self.app.emit("local-api-state-changed", ());
+    }
+}
+
+fn key_descriptor(key: &str) -> Option<(i64, &'static str)> {
+    Some(match key {
+        "Enter" => (13, "Enter"),
+        "Backspace" => (8, "Backspace"),
+        "Tab" => (9, "Tab"),
+        "Escape" => (27, "Escape"),
+        "ArrowLeft" => (37, "ArrowLeft"),
+        "ArrowUp" => (38, "ArrowUp"),
+        "ArrowRight" => (39, "ArrowRight"),
+        "ArrowDown" => (40, "ArrowDown"),
+        "Delete" => (46, "Delete"),
+        "Home" => (36, "Home"),
+        "End" => (35, "End"),
+        "PageUp" => (33, "PageUp"),
+        "PageDown" => (34, "PageDown"),
+        " " => (32, "Space"),
+        _ => return None,
+    })
+}
+
+async fn run_screencast(
+    app: AppHandle,
+    socket: WebSocket,
+    ws_url: String,
+    quality: u8,
+    max_width: u32,
+    online: Arc<AtomicUsize>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    online.fetch_add(1, Ordering::SeqCst);
+    let _guard = OnlineGuard {
+        online,
+        app: app.clone(),
+    };
+    let (mut remote_tx, mut remote_rx) = socket.split();
+    let (cdp_ws, _) = match tokio_tungstenite::connect_async(&ws_url).await {
+        Ok(connection) => connection,
+        Err(error) => {
+            let _ = remote_tx
+                .send(text_message(&json!({ "type": "error", "message": format!("连接浏览器调试接口失败：{error}") })))
+                .await;
+            return;
+        }
+    };
+    let (mut cdp_tx, mut cdp_rx) = cdp_ws.split();
+    let mut next_id: u64 = 1;
+    let mut tracker = ScreencastState::default();
+    // 跟踪按键状态：部分滑块/拖拽控件在 mousemove 期间会校验 e.buttons === 1。
+    let mut mouse_buttons: u32 = 0;
+
+    async fn cdp_command(
+        tx: &mut futures_util::stream::SplitSink<
+            tokio_tungstenite::WebSocketStream<
+                tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+            >,
+            tokio_tungstenite::tungstenite::Message,
+        >,
+        next_id: &mut u64,
+        method: &str,
+        params: Value,
+    ) -> Result<(), String> {
+        let id = *next_id;
+        *next_id += 1;
+        tx.send(tokio_tungstenite::tungstenite::Message::Text(
+            json!({ "id": id, "method": method, "params": params }).to_string(),
+        ))
+        .await
+        .map_err(|error| error.to_string())
+    }
+
+    let _ = cdp_command(&mut cdp_tx, &mut next_id, "Page.enable", json!({})).await;
+    let start_params = json!({
+        "format": "jpeg",
+        "quality": quality,
+        "maxWidth": max_width,
+        "maxHeight": 900,
+        "everyNthFrame": 1,
+    });
+    let _ = cdp_command(&mut cdp_tx, &mut next_id, "Page.startScreencast", start_params).await;
+    let _ = remote_tx
+        .send(text_message(&json!({ "type": "ready", "targetId": ws_url })))
+        .await;
+
+    let mut viewport = (max_width, 900u32);
+    'outer: loop {
+        tokio::select! {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() || shutdown.has_changed().is_err() {
+                    break 'outer;
+                }
+            }
+            incoming = cdp_rx.next() => {
+                let text = match incoming {
+                    Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) => text,
+                    None => break 'outer,
+                    _ => continue,
+                };
+                let Ok(message) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                if message.get("method").and_then(Value::as_str) != Some("Page.screencastFrame") {
+                    continue;
+                }
+                let params = message.get("params").cloned().unwrap_or_else(|| json!({}));
+                match tracker.handle_frame(&params) {
+                    Ok((ack, frame)) => {
+                        // 必须先 ack，再转发帧；否则 Chrome 发完几帧后停止推送。
+                        let _ = cdp_command(&mut cdp_tx, &mut next_id, "Page.screencastFrameAck", ack).await;
+                        if let Some((width, height)) = tracker.last_frame {
+                            viewport = (width, height);
+                        }
+                        if remote_tx.send(text_message(&frame)).await.is_err() {
+                            break 'outer;
+                        }
+                    }
+                    Err(_) => continue,
+                }
+            }
+            incoming = remote_rx.next() => {
+                let Some(Ok(message)) = incoming else {
+                    break 'outer;
+                };
+                let text = match message {
+                    RemoteMessage::Text(text) => text.as_str().to_string(),
+                    RemoteMessage::Close(_) => break 'outer,
+                    _ => continue,
+                };
+                let Ok(command) = serde_json::from_str::<Value>(&text) else {
+                    continue;
+                };
+                let kind = command.get("type").and_then(Value::as_str).unwrap_or_default();
+                match kind {
+                    "mouse" => {
+                        let action = command.get("action").and_then(Value::as_str).unwrap_or("move");
+                        let (x, y) = clamp_point(
+                            command.get("x").and_then(Value::as_f64).unwrap_or(0.0),
+                            command.get("y").and_then(Value::as_f64).unwrap_or(0.0),
+                            viewport.0,
+                            viewport.1,
+                        );
+                        let button = command
+                            .get("button")
+                            .and_then(Value::as_str)
+                            .unwrap_or(if action == "move" { "none" } else { "left" });
+                        let click_count = command.get("clickCount").and_then(Value::as_u64).unwrap_or(1);
+                        let event_type = match action {
+                            "down" => "mousePressed",
+                            "up" => "mouseReleased",
+                            _ => "mouseMoved",
+                        };
+                        // down/move/up 统一维护按下的位掩码：move 期间保留 buttons=1，
+                        // 让校验 e.buttons === 1 的滑块/拖拽控件正常工作。
+                        mouse_buttons = apply_mouse_mask(mouse_buttons, action, button);
+                        let buttons = mouse_buttons;
+                        let params = json!({
+                            "type": event_type,
+                            "x": x,
+                            "y": y,
+                            "button": button,
+                            "buttons": buttons,
+                            "clickCount": click_count,
+                            "modifiers": 0,
+                        });
+                        let _ = cdp_command(&mut cdp_tx, &mut next_id, "Input.dispatchMouseEvent", params).await;
+                    }
+                    "wheel" => {
+                        let (x, y) = clamp_point(
+                            command.get("x").and_then(Value::as_f64).unwrap_or(0.0),
+                            command.get("y").and_then(Value::as_f64).unwrap_or(0.0),
+                            viewport.0,
+                            viewport.1,
+                        );
+                        let params = json!({
+                            "type": "mouseWheel",
+                            "x": x,
+                            "y": y,
+                            "deltaX": command.get("deltaX").and_then(Value::as_f64).unwrap_or(0.0),
+                            "deltaY": command.get("deltaY").and_then(Value::as_f64).unwrap_or(0.0),
+                            "modifiers": 0,
+                        });
+                        let _ = cdp_command(&mut cdp_tx, &mut next_id, "Input.dispatchMouseEvent", params).await;
+                    }
+                    "text" => {
+                        let text = command.get("text").and_then(Value::as_str).unwrap_or_default();
+                        if !text.is_empty() {
+                            let _ = cdp_command(&mut cdp_tx, &mut next_id, "Input.insertText", json!({ "text": text })).await;
+                        }
+                    }
+                    "key" => {
+                        let key = command.get("key").and_then(Value::as_str).unwrap_or_default();
+                        if let Some((code, name)) = key_descriptor(key) {
+                            let down = json!({
+                                "type": "keyDown",
+                                "key": key,
+                                "code": name,
+                                "windowsVirtualKeyCode": code,
+                                "nativeVirtualKeyCode": code,
+                                "text": if key == "Enter" { "\r" } else { "" },
+                            });
+                            let up = json!({
+                                "type": "keyUp",
+                                "key": key,
+                                "code": name,
+                                "windowsVirtualKeyCode": code,
+                                "nativeVirtualKeyCode": code,
+                            });
+                            let _ = cdp_command(&mut cdp_tx, &mut next_id, "Input.dispatchKeyEvent", down).await;
+                            let _ = cdp_command(&mut cdp_tx, &mut next_id, "Input.dispatchKeyEvent", up).await;
+                        }
+                    }
+                    "quality" => {
+                        let next_quality = command
+                            .get("quality")
+                            .and_then(Value::as_u64)
+                            .map(|value| value.clamp(20, 95) as u8)
+                            .unwrap_or(quality);
+                        let next_width = command
+                            .get("maxWidth")
+                            .and_then(Value::as_u64)
+                            .map(|value| value.clamp(320, 3840) as u32)
+                            .unwrap_or(max_width);
+                        let _ = cdp_command(&mut cdp_tx, &mut next_id, "Page.stopScreencast", json!({})).await;
+                        let params = json!({
+                            "format": "jpeg",
+                            "quality": next_quality,
+                            "maxWidth": next_width,
+                            "maxHeight": 900,
+                            "everyNthFrame": 1,
+                        });
+                        let _ = cdp_command(&mut cdp_tx, &mut next_id, "Page.startScreencast", params).await;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // 断连回收：立即停止编码，避免后台持续耗 CPU。
+    let _ = cdp_command(&mut cdp_tx, &mut next_id, "Page.stopScreencast", json!({})).await;
+    let _ = cdp_tx.close().await;
+    let _ = remote_tx
+        .send(text_message(&json!({ "type": "closed" })))
+        .await;
+    let _ = remote_tx.close().await;
+}
+
+// ---------------------------------------------------------------------------
+// 单测
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    fn sessions() -> SessionStore {
+        SessionStore::new()
+    }
+
+    #[test]
+    fn auth_requires_bearer_or_valid_session_cookie() {
+        let now = Instant::now();
+        let sessions = sessions();
+        let mut headers = HeaderMap::new();
+        assert_eq!(
+            authorize_headers(&headers, "token", &sessions, now),
+            Err(AuthError::Missing)
+        );
+
+        headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer wrong"));
+        assert_eq!(
+            authorize_headers(&headers, "token", &sessions, now),
+            Err(AuthError::Invalid)
+        );
+
+        headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer token"));
+        assert_eq!(authorize_headers(&headers, "token", &sessions, now), Ok(()));
+
+        let sid = sessions.create(now);
+        let mut cookie_headers = HeaderMap::new();
+        cookie_headers.insert(
+            COOKIE,
+            HeaderValue::from_str(&format!("theme=dark; {SESSION_COOKIE}={sid}")).unwrap(),
+        );
+        assert_eq!(
+            authorize_headers(&cookie_headers, "token", &sessions, now),
+            Ok(())
+        );
+        assert_eq!(
+            authorize_headers(
+                &cookie_headers,
+                "token",
+                &sessions,
+                now + Duration::from_secs(24 * 60 * 60 + 1)
+            ),
+            Err(AuthError::Invalid)
+        );
+
+        // 重置口令/登出时清空全部会话，旧 Cookie 立即失效。
+        let sid = sessions.create(now);
+        sessions.clear();
+        let cleared = HeaderMap::from_iter([(
+            COOKIE,
+            HeaderValue::from_str(&format!("{SESSION_COOKIE}={sid}")).unwrap(),
+        )]);
+        assert_eq!(
+            authorize_headers(&cleared, "token", &sessions, now),
+            Err(AuthError::Invalid)
+        );
+    }
+
+    #[test]
+    fn login_failure_lockout_triggers_after_eight_attempts_per_ip() {
+        let limiter = LoginLimiter::new();
+        let now = Instant::now();
+        let ip: IpAddr = "100.64.0.9".parse().unwrap();
+        for _ in 0..(LOGIN_MAX_FAILS - 1) {
+            assert_eq!(limiter.record_failure(ip, now), None);
+        }
+        assert_eq!(limiter.locked_seconds(ip, now), None);
+        assert_eq!(limiter.record_failure(ip, now), Some(60));
+        assert_eq!(limiter.locked_seconds(ip, now), Some(60));
+        assert!(limiter.record_failure(ip, now + Duration::from_secs(5)).is_some());
+        // 其他 IP 不受影响；锁定到期后恢复。
+        let other: IpAddr = "192.168.1.5".parse().unwrap();
+        assert_eq!(limiter.locked_seconds(other, now), None);
+        let later = now + Duration::from_secs(61);
+        assert_eq!(limiter.locked_seconds(ip, later), None);
+        // 成功登录清理失败计数。
+        limiter.record_success(ip);
+        for _ in 0..(LOGIN_MAX_FAILS - 1) {
+            assert_eq!(limiter.record_failure(ip, later), None);
+        }
+    }
+
+    #[test]
+    fn clamp_point_keeps_coordinates_inside_viewport() {
+        assert_eq!(clamp_point(12.5, 30.0, 1280, 800), (12.5, 30.0));
+        assert_eq!(clamp_point(-5.0, -1.0, 1280, 800), (0.0, 0.0));
+        assert_eq!(clamp_point(5000.0, 5000.0, 1280, 800), (1279.0, 799.0));
+        assert_eq!(clamp_point(f64::NAN, f64::NAN, 0, 0), (0.0, 0.0));
+    }
+
+    #[test]
+    fn mouse_mask_tracks_drag_and_release() {
+        // 按下 -> 拖拽（move 必须保持 buttons=1）-> 抬起。
+        let mut mask = 0;
+        mask = apply_mouse_mask(mask, "down", "left");
+        assert_eq!(mask, 1);
+        mask = apply_mouse_mask(mask, "move", "left");
+        assert_eq!(mask, 1, "拖拽期间 buttons 必须保持 1");
+        mask = apply_mouse_mask(mask, "up", "left");
+        assert_eq!(mask, 0);
+        assert_eq!(mouse_button_mask("right"), 2);
+        assert_eq!(mouse_button_mask("middle"), 4);
+        assert_eq!(mouse_button_mask("none"), 0);
+        // 右键按下 + 左键移动不会互相干扰。
+        let mut mask = apply_mouse_mask(0, "down", "right");
+        mask = apply_mouse_mask(mask, "down", "left");
+        assert_eq!(mask, 3);
+        assert_eq!(apply_mouse_mask(mask, "up", "left"), 2);
+    }
+
+    #[test]
+    fn navigate_url_check_rejects_dangerous_schemes() {
+        assert_eq!(
+            validate_navigate_url("  https://example.com/path?q=1  ").unwrap(),
+            "https://example.com/path?q=1"
+        );
+        assert!(validate_navigate_url("http://127.0.0.1:8080").is_ok());
+        assert!(validate_navigate_url("file:///C:/Windows/win.ini").is_err());
+        assert!(validate_navigate_url("javascript:alert(1)").is_err());
+        assert!(validate_navigate_url("   ").is_err());
+        assert!(validate_navigate_url("https://").is_err());
+    }
+
+    #[test]
+    fn screencast_frame_requires_ack_and_extracts_metadata() {
+        let mut state = ScreencastState::default();
+        let (ack, frame) = state
+            .handle_frame(&json!({
+                "data": "AAAA",
+                "sessionId": 7,
+                "metadata": {
+                    "deviceWidth": 1280,
+                    "deviceHeight": 800,
+                    "pageScaleFactor": 1.5,
+                    "offsetTop": 12,
+                }
+            }))
+            .unwrap();
+        assert_eq!(ack, json!({ "sessionId": 7 }));
+        assert_eq!(frame["type"], "frame");
+        assert_eq!(frame["data"], "AAAA");
+        assert_eq!(frame["deviceWidth"], 1280);
+        assert_eq!(frame["deviceHeight"], 800);
+        assert_eq!(frame["pageScaleFactor"], 1.5);
+        assert_eq!(state.frames, 1);
+        assert_eq!(state.acks, 1);
+        assert_eq!(state.last_session_id, Some(7));
+        assert_eq!(state.last_frame, Some((1280, 800)));
+
+        assert!(state.handle_frame(&json!({ "sessionId": 8 })).is_err());
+        assert!(state.handle_frame(&json!({ "data": "AA", "sessionId": 9 })).is_ok());
+        assert_eq!(state.frames, 2);
+        assert_eq!(state.acks, 2);
+    }
+
+    #[test]
+    fn targets_list_keeps_only_page_targets() {
+        let targets = targets_from_list(
+            r#"[
+              {"id":"A","type":"page","title":"示例","url":"https://example.com/","webSocketDebuggerUrl":"ws://x/a"},
+              {"id":"B","type":"service_worker","title":"worker","url":"https://example.com/sw.js","webSocketDebuggerUrl":"ws://x/b"},
+              {"id":"C","type":"page","title":"设置","url":"chrome://settings/","webSocketDebuggerUrl":"ws://x/c"},
+              {"id":"D","type":"page","title":"小说","url":"https://example.com/novel","webSocketDebuggerUrl":"ws://x/d"}
+            ]"#
+            .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets[0]["id"], "A");
+        assert_eq!(targets[1]["id"], "D");
+        assert_eq!(targets[0]["title"], "示例");
+    }
+
+    #[test]
+    fn page_ws_lookup_matches_target_id() {
+        let listing = r#"[
+          {"id":"page-1","type":"page","title":"T","url":"https://example.com/","webSocketDebuggerUrl":"ws://127.0.0.1/devtools/page/page-1"}
+        ]"#
+        .as_bytes();
+        assert_eq!(
+            page_ws_from_targets(listing, "page-1").unwrap(),
+            "ws://127.0.0.1/devtools/page/page-1"
+        );
+        assert!(page_ws_from_targets(listing, "missing").is_err());
+    }
+
+    #[test]
+    fn ip_kind_classification_marks_tailscale_and_lan() {
+        assert_eq!(classify_ip("127.0.0.1"), "loopback");
+        assert_eq!(classify_ip("100.64.0.12"), "tailscale");
+        assert_eq!(classify_ip("100.127.255.1"), "tailscale");
+        assert_eq!(classify_ip("100.10.0.1"), "other");
+        assert_eq!(classify_ip("192.168.1.104"), "lan");
+        assert_eq!(classify_ip("10.64.4.10"), "lan");
+        assert_eq!(classify_ip("172.20.3.4"), "lan");
+        assert_eq!(classify_ip("8.8.8.8"), "other");
+        assert_eq!(classify_ip("not-an-ip"), "other");
+    }
+
+    #[test]
+    fn access_url_prefers_public_base_or_bind_host() {
+        let mut config = RemoteConsoleConfig::default();
+        assert_eq!(
+            access_url(&config, 18950).unwrap(),
+            "http://127.0.0.1:18950/remote"
+        );
+        config.public_base_url = "http://100.64.0.12:18950/".to_string();
+        assert_eq!(
+            access_url(&config, 18950).unwrap(),
+            "http://100.64.0.12:18950/remote"
+        );
+        assert_eq!(access_url(&config, 0), None);
+    }
+
+    #[test]
+    fn alert_link_only_built_when_public_base_url_configured() {
+        let mut state = PersistedState::default();
+        assert!(alert_link(&state, "p1").is_empty());
+        state.remote_console.public_base_url = "http://100.64.0.12:18950".to_string();
+        assert_eq!(
+            alert_link(&state, "p1"),
+            "http://100.64.0.12:18950/remote#/view/p1"
+        );
+    }
+
+    #[test]
+    fn local_target_uses_configured_bind_ip_and_loopback_for_unspecified() {
+        assert_eq!(
+            target_from_addr("0.0.0.0:18950".parse().unwrap()),
+            "127.0.0.1:18950"
+        );
+        assert_eq!(
+            target_from_addr("192.168.1.10:18950".parse().unwrap()),
+            "192.168.1.10:18950"
+        );
+        assert_eq!(
+            target_from_addr("127.0.0.1:18950".parse().unwrap()),
+            "127.0.0.1:18950"
+        );
+    }
+}

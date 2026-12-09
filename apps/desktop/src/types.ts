@@ -1,0 +1,410 @@
+export type ThemeId = 'darkA' | 'lightD';
+export type AccentId = 'indigo' | 'emerald' | 'sky' | 'amber';
+export type DensityMode = 'table' | 'card';
+export type MainTabId = 'profiles' | 'proxies' | 'extensions' | 'api' | 'team' | 'settings';
+
+export interface IpCheckResult {
+  ok: boolean;
+  exitIp?: string | null;
+  country?: string | null;
+  timezone?: string | null;
+  latencyMs: number;
+  checkedAt: string;
+  error?: string | null;
+}
+
+export interface ProxyView {
+  id: string;
+  label: string;
+  proxyType: 'http' | 'socks5' | string;
+  host: string;
+  port: number;
+  username: string;
+  hasPassword: boolean;
+  expectedCountry: string;
+  lastCheck?: IpCheckResult | null;
+}
+
+export interface ExtensionItem {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  path: string;
+  scope: 'ALL' | 'FB' | 'TK' | 'WA' | 'MANUAL' | string;
+  enabled: boolean;
+}
+
+export interface Profile {
+  id: string;
+  uuid: string;
+  name: string;
+  group: string;
+  platform: string;
+  windowColor: string;
+  tags: string[];
+  note: string;
+  accountUsername: string;
+  accountPassword: string;
+  cookies: string;
+  seed: number;
+  os: 'windows' | 'macos' | 'linux' | string;
+  osVersion: string;
+  brand: 'Chrome' | 'Edge' | 'Opera' | 'Vivaldi' | string;
+  brandVersion: string;
+  userAgent: string;
+  cpuCores: number;
+  deviceMemory: number;
+  lang: string;
+  acceptLang: string;
+  timezone: string;
+  autoTimezoneByIp: boolean;
+  autoLangByIp: boolean;
+  geolocationMode: 'prompt' | 'allow' | 'block' | string;
+  screenWidth: number;
+  screenHeight: number;
+  hardwareAcceleration: boolean;
+  proxyId?: string | null;
+  extensionIds: string[];
+  startUrl: string;
+  defaultMode: 'manual' | 'agent' | string;
+  clearOnClose: boolean;
+  disableCanvasSpoof: boolean;
+  disableWebglSpoof: boolean;
+  disableAudioSpoof: boolean;
+  disableClientRectsSpoof: boolean;
+  disableFontSpoof: boolean;
+  webrtcPolicy: 'disable_non_proxied_udp' | 'proxy_only' | 'default' | string;
+  doNotTrack: 'default' | 'on' | 'off' | string;
+  portScanProtection: boolean;
+  diskEncrypted: boolean;
+  totpSecret?: string | null;
+  customArgs: string;
+  createdAt: string;
+  lastLaunch?: string | null;
+  sessions: number;
+  runtimeMin: number;
+  recentEvents: string[];
+}
+
+export interface AppSettings {
+  theme: ThemeId;
+  accent: AccentId;
+  density: DensityMode;
+  uiLang: string;
+  kernelVersion: string;
+  soundCaptchaAlert: boolean;
+  soundMuteAuto: boolean;
+  autoCloseIdle: boolean;
+  autoCheckUpdate: boolean;
+  autoStartTray: boolean;
+  launchRequireProxy: boolean;
+  launchSingleLock: boolean;
+  dnsBlocklist: boolean;
+  guardWebrtc: boolean;
+  localEncryption: boolean;
+  zeroTelemetry: boolean;
+  ephemeralDefault: boolean;
+  trashDays: number;
+  disableCanvasSpoof: boolean;
+  debugLogLevel: string;
+}
+
+export interface RunningSessionView {
+  needsHuman: boolean;
+  profileId: string;
+  mode: string;
+  pid: number;
+  cdpPort?: number | null;
+  wsEndpoint?: string | null;
+  bridgePort?: number | null;
+  startedAt: string;
+}
+
+export interface LocalApiStatus {
+  apiEnabled: boolean;
+  apiPort: number;
+  apiToken: string;
+  address: string | null;
+  error: string | null;
+}
+
+export interface SessionTabSummary {
+  title: string;
+  origin: string;
+}
+
+export interface LocalApiCheck {
+  latencyMs: number;
+  response: { ok: boolean; data: { version: string; kernelVersion: string; runningSessions: number } };
+}
+
+export interface KernelInfo {
+  version: string;
+  status: string;
+  publishedAt: string;
+  patchesPublic: boolean;
+  notes: string;
+  installed: boolean;
+  executablePath?: string | null;
+  isDefault: boolean;
+}
+
+export interface AppStateResponse {
+  groups: string[];
+  profiles: Profile[];
+  proxies: ProxyView[];
+  extensions: ExtensionItem[];
+  settings: AppSettings;
+  runningSessions: RunningSessionView[];
+  kernels: KernelInfo[];
+  dataDir: string;
+  dpapiProtected: boolean;
+}
+
+export interface CreateProfileInput {
+  name: string;
+  group?: string;
+  platform?: string;
+  windowColor?: string;
+  tags?: string[];
+  note?: string;
+  accountUsername?: string;
+  accountPassword?: string;
+  cookies?: string;
+  totpSecret?: string;
+  seed?: number;
+  os?: string;
+  osVersion?: string;
+  brand?: string;
+  brandVersion?: string;
+  userAgent?: string;
+  cpuCores?: number;
+  deviceMemory?: number;
+  lang?: string;
+  acceptLang?: string;
+  timezone?: string;
+  autoTimezoneByIp?: boolean;
+  autoLangByIp?: boolean;
+  geolocationMode?: string;
+  screenWidth?: number;
+  screenHeight?: number;
+  hardwareAcceleration?: boolean;
+  proxyId?: string | null;
+  extensionIds?: string[];
+  startUrl?: string;
+  defaultMode?: string;
+  clearOnClose?: boolean;
+  disableCanvasSpoof?: boolean;
+  disableWebglSpoof?: boolean;
+  disableAudioSpoof?: boolean;
+  disableClientRectsSpoof?: boolean;
+  disableFontSpoof?: boolean;
+  webrtcPolicy?: string;
+  doNotTrack?: string;
+  portScanProtection?: boolean;
+}
+
+export interface CreateProxyInput {
+  label: string;
+  proxyType: 'http' | 'socks5';
+  host: string;
+  port: number;
+  username?: string;
+  password?: string;
+  expectedCountry?: string;
+}
+
+export interface ExportedCookies {
+  profileId: string;
+  count: number;
+  cookiesJson: string;
+  cookies: unknown[];
+  saved: boolean;
+}
+
+export type CookieBotMode = 'warmup' | 'keepalive';
+
+export interface CookieBotConfig {
+  mode: CookieBotMode;
+  profileIds: string[];
+  sites?: string[];
+  minDwellSecs?: number;
+  maxDwellSecs?: number;
+  inspectUrl?: string;
+  keywords?: string[];
+  holdSecs?: number;
+}
+
+export type CookieBotTargetState =
+  | 'pending'
+  | 'launching'
+  | 'visiting'
+  | 'waiting'
+  | 'done'
+  | 'needs_human'
+  | 'failed'
+  | 'cancelled'
+  | string;
+
+export interface CookieBotTarget {
+  profileId: string;
+  profileName: string;
+  state: CookieBotTargetState;
+  detail: string;
+}
+
+export interface CookieBotStatus {
+  running: boolean;
+  mode: string;
+  startedAt?: string | null;
+  current?: string | null;
+  cancelRequested: boolean;
+  targets: CookieBotTarget[];
+  logs: string[];
+}
+
+export type TeamRole = 'owner' | 'admin' | 'operator' | 'viewer';
+
+export interface TeamHealth {
+  version: string;
+  bootstrapped: boolean;
+}
+
+export interface TeamUser {
+  id: string;
+  username: string;
+  role: TeamRole | string;
+  allowedGroups: string[];
+  disabled: boolean;
+  createdAt: string;
+}
+
+export interface TeamLease {
+  leaseId: string;
+  profileId: string;
+  holderUserId: string;
+  holderUsername: string;
+  deviceName: string;
+  acquiredAt: string;
+  expiresAt: string;
+}
+
+export interface TeamProfileMeta {
+  profileId: string;
+  group: string;
+  revision: number;
+  encryptedMetadata: string;
+  snapshotRevision: number;
+  snapshotSize: number;
+  updatedAt: string;
+  updatedBy: string;
+  activeLock: TeamLease | null;
+}
+
+export interface TeamAuditLog {
+  id: number;
+  action: string;
+  actorId: string;
+  actorUsername: string;
+  targetId: string;
+  detail: string;
+  createdAt: string;
+}
+
+export interface TeamStatus {
+  enabled: boolean;
+  loggedIn: boolean;
+  serverUrl: string;
+  username: string;
+  userId: string;
+  role: TeamRole | string;
+  allowedGroups: string[];
+  deviceName: string;
+  vaultKeySet: boolean;
+  health: TeamHealth | null;
+  locks: TeamLease[];
+  profiles: TeamProfileMeta[];
+  events: string[];
+  lastError: string | null;
+}
+
+export interface CreateTeamMemberInput {
+  username: string;
+  password: string;
+  role: string;
+  allowedGroups: string[];
+}
+
+export interface UpdateTeamMemberInput {
+  role?: string;
+  allowedGroups?: string[];
+  disabled?: boolean;
+  password?: string;
+}
+
+export interface TeamAuditQuery {
+  action?: string;
+  targetId?: string;
+  limit?: number;
+}
+
+// ---- M4 远程监工与手机告警推送 ----
+
+export type RemoteAddressKind = 'loopback' | 'lan' | 'tailscale' | 'other';
+
+export interface NetworkAddress {
+  address: string;
+  label: string;
+  kind: RemoteAddressKind;
+}
+
+export interface RemoteConsoleConfig {
+  enabled: boolean;
+  bindHost: string;
+  port: number;
+  /** 由后端首次自动生成，前端只读展示 / 复制 / 重置。 */
+  accessToken: string;
+  publicBaseUrl: string;
+  allowCredentialCopy: boolean;
+}
+
+export interface RemoteConsoleStatus extends RemoteConsoleConfig {
+  running: boolean;
+  online: number;
+  accessUrl: string | null;
+  error: string | null;
+  networkAddresses: NetworkAddress[];
+}
+
+export type WebhookProvider = 'feishu' | 'wecom' | 'telegram' | 'bark' | 'custom';
+
+export interface WebhookConfig {
+  enabled: boolean;
+  provider: string;
+  url: string;
+  chatId: string;
+  secret: string;
+}
+
+// ---- 经 Team Server 反向中继 ----
+
+export interface RelayConfig {
+  enabled: boolean;
+  hostId: string;
+}
+
+export interface RelayStatus {
+  enabled: boolean;
+  hostId: string;
+  /** 中继客户端后台任务是否在运行 */
+  running: boolean;
+  /** 是否已连上 team-server 隧道 */
+  connected: boolean;
+  /** 累计重连次数 */
+  reconnects: number;
+  /** 最近一次错误，无错误为 null */
+  lastError: string | null;
+  /** 形如 https://team.example.com/relay/my-pc/remote，未配置时为 null */
+  relayUrl: string | null;
+}

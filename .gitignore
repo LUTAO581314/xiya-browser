@@ -1,0 +1,23 @@
+node_modules/
+dist/
+target/
+*.log
+*.zip
+*.tar.xz
+*.dmg
+*.msi
+*.exe
+*.bak
+.DS_Store
+Thumbs.db
+.env
+.env.local
+
+# Keep kernel/manifest.json tracked; ignore downloaded binaries under kernel/<version>/
+kernel/*/
+!kernel/manifest.json
+
+# Generated Tauri schema files & local runtime profile data
+apps/desktop/src-tauri/gen/schemas/
+data/
+apps/team-server/data/

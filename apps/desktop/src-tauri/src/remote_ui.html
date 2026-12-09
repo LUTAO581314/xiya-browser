@@ -1,0 +1,2706 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'self' ws: wss:; base-uri 'none'; form-action 'none'">
+<title>Xiya 远程监工台</title>
+<!--
+  单文件 · 零外部依赖 · 可离线内网使用。
+  所有后端返回的字符串一律通过 textContent / value / title 渲染，页面中不存在 innerHTML 拼接。
+-->
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #070a0f;
+    --bg-elevated: #0d121b;
+    --surface: #111823;
+    --surface-2: #17202e;
+    --border: #243044;
+    --border-strong: #334155;
+    --text: #eef3fb;
+    --muted: #93a1b5;
+    --accent: #4f8cff;
+    --accent-2: #38bdf8;
+    --success: #22c55e;
+    --warning: #f59e0b;
+    --danger: #ef4444;
+    --radius: 14px;
+    --radius-sm: 10px;
+    --shadow: 0 12px 32px rgba(0, 0, 0, .38);
+    --font: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", Roboto, "Helvetica Neue", Arial, sans-serif;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  }
+
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body { margin: 0; padding: 0; min-height: 100%; }
+  html { background: var(--bg); }
+  body {
+    min-height: 100vh;
+    min-height: 100dvh;
+    font-family: var(--font);
+    font-size: 15px;
+    line-height: 1.5;
+    color: var(--text);
+    background:
+      radial-gradient(900px 480px at 15% -10%, rgba(79, 140, 255, .12), transparent 65%),
+      radial-gradient(700px 420px at 105% 0%, rgba(56, 189, 248, .08), transparent 60%),
+      var(--bg);
+    -webkit-font-smoothing: antialiased;
+    -webkit-tap-highlight-color: transparent;
+  }
+  body.viewer-open { overflow: hidden; }
+  h1, h2, h3, p { margin: 0; }
+  button, input, select, textarea { font: inherit; color: inherit; }
+  button { -webkit-tap-highlight-color: transparent; }
+  .small { font-size: 13px; }
+  .muted { color: var(--muted); }
+
+  ::selection { background: rgba(79, 140, 255, .35); }
+  ::-webkit-scrollbar { width: 10px; height: 10px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: #263247; border-radius: 8px; }
+  ::-webkit-scrollbar-thumb:hover { background: #334155; }
+
+  /* ---------- 通用控件 ---------- */
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    min-height: 40px;
+    padding: 0 14px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+    color: var(--text);
+    font-size: 14px;
+    font-weight: 650;
+    line-height: 1.2;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background .15s ease, border-color .15s ease, opacity .15s ease, transform .1s ease;
+    user-select: none;
+  }
+  .btn:hover:not(:disabled) { background: #1d293a; border-color: var(--border-strong); }
+  .btn:active:not(:disabled) { transform: translateY(1px); }
+  .btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .btn:disabled { opacity: .42; cursor: not-allowed; }
+  .btn-primary {
+    background: linear-gradient(180deg, #5b95ff, #356fe0);
+    border-color: #5f96ff;
+    color: #fff;
+    text-shadow: 0 1px 1px rgba(0, 0, 0, .25);
+  }
+  .btn-primary:hover:not(:disabled) { background: linear-gradient(180deg, #6fa2ff, #3f7bf0); border-color: #82b0ff; }
+  .btn-warn {
+    background: rgba(245, 158, 11, .15);
+    border-color: rgba(245, 158, 11, .45);
+    color: #fde68a;
+  }
+  .btn-warn:hover:not(:disabled) { background: rgba(245, 158, 11, .24); border-color: rgba(245, 158, 11, .65); }
+  .btn-danger {
+    background: rgba(239, 68, 68, .11);
+    border-color: rgba(239, 68, 68, .35);
+    color: #fca5a5;
+  }
+  .btn-danger:hover:not(:disabled) { background: rgba(239, 68, 68, .2); border-color: rgba(239, 68, 68, .55); }
+  .btn-ghost { background: transparent; border-color: transparent; color: var(--muted); }
+  .btn-ghost:hover:not(:disabled) { background: rgba(148, 163, 184, .1); border-color: var(--border); color: var(--text); }
+  .btn-sm { min-height: 32px; padding: 0 10px; font-size: 12.5px; border-radius: 8px; }
+  .btn-block { width: 100%; min-height: 48px; font-size: 16px; }
+
+  .input-text, .input-select {
+    width: 100%;
+    min-height: 42px;
+    padding: 0 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: #0a0f17;
+    color: var(--text);
+    outline: none;
+    transition: border-color .15s ease, box-shadow .15s ease;
+  }
+  .input-text::placeholder { color: #5f6f84; }
+  .input-text:hover, .input-select:hover { border-color: var(--border-strong); }
+  .input-text:focus, .input-select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(79, 140, 255, .16); }
+  .input-select { cursor: pointer; }
+  .input-text:disabled, .input-select:disabled { opacity: .5; cursor: not-allowed; }
+
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: #64748b; flex: none; }
+  .dot-ok { background: var(--success); box-shadow: 0 0 8px rgba(34, 197, 94, .8); }
+  .dot-off { background: #64748b; }
+
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 24px;
+    padding: 0 9px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--surface-2);
+    color: var(--muted);
+    font-size: 12px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+  .chip-soft { background: rgba(79, 140, 255, .1); border-color: rgba(79, 140, 255, .25); color: #9cc2ff; }
+  .chip-ok { background: rgba(34, 197, 94, .1); border-color: rgba(34, 197, 94, .3); color: #86efac; }
+  .chip-warn { background: rgba(245, 158, 11, .12); border-color: rgba(245, 158, 11, .4); color: #fcd34d; }
+  .chip-muted { background: rgba(148, 163, 184, .08); border-color: var(--border); color: var(--muted); }
+
+  .alert {
+    margin-top: 12px;
+    padding: 10px 12px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-sm);
+    font-size: 13px;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+  }
+  .alert-error { background: rgba(239, 68, 68, .12); border-color: rgba(239, 68, 68, .35); color: #fecaca; }
+  .alert-info { background: rgba(56, 189, 248, .1); border-color: rgba(56, 189, 248, .3); color: #bae6fd; }
+
+  /* ---------- 启动遮罩 ---------- */
+  .boot {
+    position: fixed;
+    inset: 0;
+    z-index: 300;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 14px;
+    background: var(--bg);
+    color: var(--muted);
+    font-size: 13.5px;
+  }
+  .boot-spinner {
+    width: 30px;
+    height: 30px;
+    border: 3px solid rgba(79, 140, 255, .18);
+    border-top-color: var(--accent);
+    border-radius: 50%;
+    animation: boot-spin .9s linear infinite;
+  }
+  @keyframes boot-spin { to { transform: rotate(360deg); } }
+
+  /* ---------- 登录 ---------- */
+  .login-screen {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 100vh;
+    min-height: 100dvh;
+    padding: 24px 16px calc(24px + env(safe-area-inset-bottom));
+  }
+  .login-card {
+    position: relative;
+    width: min(440px, 100%);
+    padding: 28px;
+    overflow: hidden;
+    border: 1px solid var(--border);
+    border-radius: 20px;
+    background: linear-gradient(180deg, rgba(23, 32, 46, .96), rgba(13, 18, 27, .985));
+    box-shadow: var(--shadow);
+  }
+  .login-card::before {
+    content: "";
+    position: absolute;
+    inset: 0 0 auto;
+    height: 1px;
+    background: linear-gradient(90deg, transparent, rgba(79, 140, 255, .75), transparent);
+  }
+  .login-brand { display: flex; align-items: flex-start; gap: 14px; margin-bottom: 24px; }
+  .login-brand .brand-icon { font-size: 32px; line-height: 1; filter: drop-shadow(0 0 12px rgba(79, 140, 255, .45)); }
+  .login-brand h1 { font-size: 22px; letter-spacing: .3px; }
+  .login-brand p { margin-top: 3px; font-size: 12.5px; color: var(--muted); }
+  .field-label { display: block; margin-bottom: 7px; font-size: 13px; font-weight: 650; color: var(--muted); }
+  .password-row { display: flex; gap: 8px; }
+  .password-row .input-text { flex: 1 1 auto; min-width: 0; }
+  .password-row .btn { flex: 0 0 auto; }
+  .login-hint { margin-top: 16px; font-size: 12.5px; line-height: 1.6; color: #7c8da3; }
+  .login-foot { margin-top: 20px; font-size: 12px; text-align: center; color: #5f7086; }
+  #btn-login { margin-top: 14px; }
+
+  /* ---------- 总览 ---------- */
+  .overview-screen { display: flex; flex-direction: column; min-height: 100vh; min-height: 100dvh; }
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 30;
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    flex-wrap: wrap;
+    padding: 14px clamp(16px, 3vw, 28px);
+    border-bottom: 1px solid var(--border);
+    background: rgba(7, 10, 15, .84);
+    -webkit-backdrop-filter: blur(14px) saturate(1.2);
+    backdrop-filter: blur(14px) saturate(1.2);
+  }
+  .brand { display: flex; align-items: center; gap: 12px; flex: 1 1 340px; min-width: 0; }
+  .brand-icon-s { font-size: 26px; line-height: 1; flex: none; filter: drop-shadow(0 0 10px rgba(79, 140, 255, .35)); }
+  .brand h1 { font-size: 21px; letter-spacing: .3px; white-space: nowrap; }
+  .brand p { margin-top: 2px; font-size: 12.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .top-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .stat {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 34px;
+    padding: 0 12px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--surface);
+    color: var(--muted);
+    font-size: 13px;
+    white-space: nowrap;
+  }
+  .stat b { color: var(--text); font-size: 14px; font-weight: 700; }
+
+  .bot-alert {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin: 12px clamp(16px, 3vw, 28px) 0;
+    padding: 12px 14px;
+    border: 1px solid rgba(245, 158, 11, .38);
+    border-radius: 12px;
+    background: rgba(245, 158, 11, .11);
+    color: #fde68a;
+    font-size: 13.5px;
+  }
+  .bot-alert-content { flex: 1 1 300px; display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+  .alert-line { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; }
+  .alert-sub { color: #fcd34d; opacity: .92; font-size: 12.5px; overflow-wrap: anywhere; }
+  .bot-alert .btn { flex: 0 0 auto; }
+
+  .error-panel {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin: 12px clamp(16px, 3vw, 28px) 0;
+    padding: 14px 16px;
+    border: 1px solid rgba(239, 68, 68, .35);
+    border-radius: 12px;
+    background: rgba(239, 68, 68, .09);
+    color: #fecaca;
+  }
+  .error-panel p { margin-top: 4px; font-size: 13px; color: #fca5a5; overflow-wrap: anywhere; }
+
+  .overview-main {
+    flex: 1 0 auto;
+    width: 100%;
+    max-width: 1320px;
+    margin: 0 auto;
+    padding: 16px clamp(16px, 3vw, 28px) 34px;
+  }
+  .filterbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; }
+  .filterbar .input-select { width: auto; min-width: 134px; flex: 0 0 auto; }
+  .filterbar .input-text { flex: 1 1 220px; min-width: 0; }
+  .filter-summary { margin-left: auto; font-size: 12.5px; color: var(--muted); white-space: nowrap; }
+
+  .profile-grid { display: grid; grid-template-columns: 1fr; gap: 14px; }
+  .profile-card {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    padding: 16px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: linear-gradient(180deg, rgba(23, 32, 46, .92), rgba(15, 21, 31, .98));
+    box-shadow: 0 4px 18px rgba(0, 0, 0, .18);
+    transition: border-color .15s ease;
+  }
+  .profile-card:hover { border-color: #31435e; }
+  .profile-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+  .profile-title-wrap { min-width: 0; }
+  .profile-name {
+    overflow: hidden;
+    font-size: 17px;
+    font-weight: 700;
+    letter-spacing: .2px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .profile-meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 6px; font-size: 12.5px; color: var(--muted); }
+  .profile-meta-text { white-space: nowrap; }
+
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex: none;
+    height: 26px;
+    padding: 0 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 700;
+    white-space: nowrap;
+  }
+  .badge .dot { width: 6px; height: 6px; }
+  .badge-ok { border: 1px solid rgba(34, 197, 94, .35); background: rgba(34, 197, 94, .12); color: #86efac; }
+  .badge-ok .dot { background: var(--success); box-shadow: 0 0 6px rgba(34, 197, 94, .7); }
+  .badge-warn { border: 1px solid rgba(245, 158, 11, .42); background: rgba(245, 158, 11, .14); color: #fde68a; }
+  .badge-warn .dot { background: var(--warning); }
+  .badge-off { border: 1px solid rgba(100, 116, 139, .3); background: rgba(100, 116, 139, .14); color: #cbd5e1; }
+  .badge-off .dot { background: #64748b; }
+
+  .profile-url {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    min-width: 0;
+    margin-top: 12px;
+    padding: 8px 10px;
+    border: 1px solid #1c2636;
+    border-radius: 9px;
+    background: #0a0f17;
+    font-size: 12.5px;
+  }
+  .url-label { flex: none; color: #64748b; }
+  .url-value {
+    overflow: hidden;
+    color: #a9c1dd;
+    font-family: var(--mono);
+    font-size: 12px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .profile-info { display: flex; align-items: center; gap: 6px 14px; flex-wrap: wrap; margin-top: 10px; font-size: 12px; color: var(--muted); }
+  .card-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 14px; }
+  .card-actions .btn { flex: 1 1 104px; min-height: 42px; padding: 0 10px; font-size: 13.5px; }
+
+  .empty-state { grid-column: 1 / -1; padding: 48px 20px; text-align: center; border: 1px dashed var(--border); border-radius: var(--radius); background: rgba(17, 24, 35, .4); }
+  .empty-state .empty-icon { font-size: 34px; margin-bottom: 10px; }
+  .empty-state h3 { font-size: 16px; margin-bottom: 6px; }
+  .empty-state p { font-size: 13px; color: var(--muted); }
+
+  .footer {
+    display: flex;
+    align-items: center;
+    gap: 6px 18px;
+    flex-wrap: wrap;
+    margin-top: auto;
+    padding: 18px clamp(16px, 3vw, 28px) calc(18px + env(safe-area-inset-bottom));
+    border-top: 1px solid var(--border);
+    color: #64748b;
+    font-size: 12px;
+  }
+  .footer-url { color: #7c8da3; font-family: var(--mono); font-size: 11.5px; overflow-wrap: anywhere; }
+  .footer-note { margin-left: auto; }
+  #footer-access:empty { display: none; }
+
+  /* ---------- 投屏 ---------- */
+  .viewer-screen {
+    display: flex;
+    flex-direction: column;
+    height: 100vh;
+    height: 100dvh;
+    overflow: hidden;
+    background: #000;
+  }
+  .viewer-toolbar {
+    display: flex;
+    flex: 0 0 auto;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border);
+    background: linear-gradient(180deg, #0c1119, #0a0e15);
+  }
+  .vt-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+  .vt-main .vt-title { display: flex; flex: 1 1 200px; flex-direction: column; gap: 2px; min-width: 0; }
+  .vt-name-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+  .vt-name-row h2 {
+    max-width: min(46vw, 460px);
+    overflow: hidden;
+    font-size: 17px;
+    font-weight: 700;
+    letter-spacing: .2px;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .vt-main .muted { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .vt-group { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .vt-label { flex: none; color: var(--muted); font-size: 12px; }
+  .vt-group .input-select { width: auto; min-height: 40px; }
+  #v-target { max-width: min(38vw, 340px); min-width: 132px; }
+  .vt-address { display: flex; flex: 1 1 260px; gap: 6px; min-width: 0; }
+  .vt-address .input-text { min-height: 40px; font-family: var(--mono); font-size: 13px; }
+  .vt-address .btn { flex: none; }
+  #v-quality { min-width: 116px; }
+
+  .conn-chip { transition: color .15s ease, border-color .15s ease, background .15s ease; }
+  .conn-connecting, .conn-waiting { border-color: rgba(96, 165, 250, .4); background: rgba(96, 165, 250, .1); color: #93c5fd; }
+  .conn-ready { border-color: rgba(34, 197, 94, .32); background: rgba(34, 197, 94, .1); color: #86efac; }
+  .conn-off { border-color: rgba(239, 68, 68, .32); background: rgba(239, 68, 68, .1); color: #fca5a5; }
+
+  .takeover-banner {
+    flex: 0 0 auto;
+    padding: 7px 14px;
+    border-bottom: 1px solid rgba(245, 158, 11, .35);
+    background: rgba(245, 158, 11, .14);
+    color: #fde68a;
+    font-size: 12.5px;
+    text-align: center;
+  }
+
+  .viewer-stage {
+    position: relative;
+    display: flex;
+    flex: 1 1 0;
+    align-items: center;
+    justify-content: center;
+    min-height: 120px;
+    overflow: hidden;
+    background: #000;
+  }
+  #screen-canvas {
+    display: block;
+    width: 100%;
+    height: auto;
+    max-width: 100%;
+    max-height: 100%;
+    background: #000;
+    cursor: crosshair;
+    outline: none;
+    touch-action: none;
+  }
+  #screen-canvas:focus-visible { outline: 1px solid rgba(79, 140, 255, .75); outline-offset: -1px; }
+
+  .viewer-overlay {
+    position: absolute;
+    inset: 0;
+    z-index: 5;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+    background: rgba(3, 6, 10, .72);
+    -webkit-backdrop-filter: blur(3px);
+    backdrop-filter: blur(3px);
+  }
+  .overlay-card {
+    width: min(390px, 100%);
+    padding: 22px 20px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: rgba(15, 21, 31, .94);
+    box-shadow: var(--shadow);
+    text-align: center;
+  }
+  .overlay-title { font-size: 16px; font-weight: 700; }
+  .overlay-detail { margin-top: 8px; font-size: 13px; line-height: 1.55; color: var(--muted); overflow-wrap: anywhere; }
+  .overlay-card .btn { margin-top: 16px; min-height: 44px; }
+
+  .viewer-controls {
+    display: flex;
+    flex: 0 0 auto;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 7px 12px;
+    border-top: 1px solid #161e2a;
+    background: #0a0e15;
+  }
+  .seg { display: inline-flex; gap: 3px; padding: 3px; border: 1px solid var(--border); border-radius: 10px; background: #0d131d; }
+  .seg-btn {
+    height: 30px;
+    padding: 0 12px;
+    border: 0;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--muted);
+    font-size: 12.5px;
+    font-weight: 650;
+    cursor: pointer;
+  }
+  .seg-btn.active { background: rgba(79, 140, 255, .18); color: #bfdbfe; box-shadow: inset 0 0 0 1px rgba(79, 140, 255, .35); }
+  .seg-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  #mode-hint { min-width: 0; font-size: 12px; }
+
+  .credential-panel {
+    display: flex;
+    flex: 0 0 auto;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 9px 12px;
+    border-top: 1px solid var(--border);
+    background: #0b1119;
+  }
+  .cred-row { display: flex; flex: 1 1 250px; align-items: center; gap: 6px; min-width: 0; }
+  .cred-row > span { flex: none; }
+  .cred-row .input-text { min-height: 36px; font-family: var(--mono); font-size: 13px; }
+  .cred-hint { flex: 1 1 100%; font-size: 11.5px; color: var(--muted); }
+
+  .composer {
+    display: flex;
+    flex: 0 0 auto;
+    flex-direction: column;
+    gap: 7px;
+    padding: 9px 12px calc(9px + env(safe-area-inset-bottom));
+    border-top: 1px solid var(--border);
+    background: #0c1119;
+  }
+  .composer-row { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+  .composer-row .input-text { flex: 1 1 240px; min-width: 0; min-height: 42px; }
+  .composer-row .btn { flex: none; }
+  .composer-keys { gap: 6px; }
+  .key-btn { min-width: 72px; }
+  .keys-hint { margin-left: auto; font-size: 11.5px; }
+
+  .kb-capture {
+    position: fixed;
+    left: 0;
+    bottom: 0;
+    z-index: -1;
+    width: 1px;
+    height: 1px;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    opacity: .01;
+    resize: none;
+    pointer-events: none;
+    font-size: 16px;
+  }
+
+  /* ---------- Toast ---------- */
+  .toast {
+    position: fixed;
+    top: max(14px, env(safe-area-inset-top));
+    left: 50%;
+    z-index: 400;
+    max-width: min(92vw, 560px);
+    padding: 10px 18px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: #17202e;
+    color: var(--text);
+    box-shadow: var(--shadow);
+    font-size: 14px;
+    text-align: center;
+    overflow-wrap: anywhere;
+    opacity: 0;
+    pointer-events: none;
+    transform: translateX(-50%) translateY(-8px);
+    transition: opacity .18s ease, transform .18s ease;
+  }
+  .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+  .toast-ok { border-color: rgba(34, 197, 94, .45); background: #0f2418; color: #bbf7d0; }
+  .toast-error { border-color: rgba(239, 68, 68, .5); background: #2a1114; color: #fecaca; }
+
+  @media (min-width: 760px) {
+    .profile-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+  }
+
+  @media (max-width: 600px) {
+    body { font-size: 15px; }
+    .input-text, .input-select { font-size: 16px; }
+    .login-card { padding: 22px 18px; border-radius: 16px; }
+    .login-brand h1 { font-size: 20px; }
+    .topbar { gap: 10px; padding: 12px 14px; }
+    .brand { flex: 1 1 100%; }
+    .brand h1 { font-size: 19px; }
+    .brand p { white-space: normal; }
+    .top-actions { width: 100%; }
+    .stat { flex: 1 1 auto; justify-content: center; height: 32px; font-size: 12px; }
+    .top-actions .btn { flex: 1 1 auto; min-height: 40px; }
+    .bot-alert { margin: 10px 14px 0; }
+    .bot-alert .btn { flex: 1 1 100%; min-height: 40px; }
+    .error-panel { margin: 10px 14px 0; }
+    .overview-main { padding: 12px 14px 28px; }
+    .filterbar { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .filterbar .input-select { width: 100%; min-width: 0; }
+    .filterbar .input-text { grid-column: 1 / -1; order: -1; }
+    .filter-summary { grid-column: 1 / -1; margin: 0; text-align: right; }
+    .card-actions { gap: 7px; }
+    .card-actions .btn { flex: 1 1 100%; min-height: 46px; font-size: 14.5px; }
+    .footer { padding-bottom: calc(16px + env(safe-area-inset-bottom)); }
+    .footer-note { margin-left: 0; }
+    .viewer-toolbar { padding: 8px 10px; gap: 6px; max-height: 46dvh; overflow-y: auto; }
+    .vt-main .vt-title .muted { display: none; }
+    .vt-name-row h2 { max-width: 58vw; font-size: 16px; }
+    .vt-label { display: none; }
+    .vt-controls { gap: 6px; }
+    .vt-address { flex: 1 1 100%; order: -2; }
+    .vt-controls > .vt-group:first-child { flex: 1 1 100%; }
+    #v-target { flex: 1 1 auto; max-width: none; min-width: 0; }
+    #v-quality { min-width: 0; }
+    .vt-controls .btn { min-height: 40px; }
+    .vt-address .btn { min-height: 40px; }
+    .viewer-controls { padding: 6px 10px; gap: 6px; }
+    #mode-hint { font-size: 11px; }
+    .composer { padding: 8px 10px calc(8px + env(safe-area-inset-bottom)); }
+    .composer-row .input-text { flex: 1 1 100%; }
+    .composer-row .btn { flex: 1 1 auto; min-height: 44px; }
+    .composer-keys .key-btn { flex: 1 1 0; min-width: 0; min-height: 38px; font-size: 12.5px; }
+    .keys-hint { display: none; }
+    #btn-credentials { flex: 1 1 100%; }
+    .overlay-card { padding: 20px 16px; }
+  }
+
+  @media (max-width: 380px) {
+    .vt-name-row h2 { max-width: 46vw; }
+    .stat { padding: 0 8px; }
+  }
+
+  @media (max-height: 520px) and (orientation: landscape) {
+    .viewer-toolbar { max-height: 40dvh; overflow-y: auto; }
+    .composer { padding-top: 6px; padding-bottom: 6px; }
+    .composer-keys { display: none; }
+    .takeover-banner { padding: 4px 10px; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    * { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
+  }
+</style>
+</head>
+<body>
+
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+<div id="boot" class="boot">
+  <div class="boot-spinner" aria-hidden="true"></div>
+  <p>正在连接主机…</p>
+</div>
+
+<!-- ==================== 登录 ==================== -->
+<section id="screen-login" class="screen login-screen" hidden>
+  <div class="login-card">
+    <div class="login-brand">
+      <span class="brand-icon" aria-hidden="true">🛰️</span>
+      <div>
+        <h1>Xiya 远程监工台</h1>
+        <p>远程启动 · 单窗口投屏 · 人工接管</p>
+      </div>
+    </div>
+    <form id="login-form" novalidate>
+      <label class="field-label" for="login-token">访问口令</label>
+      <div class="password-row">
+        <input id="login-token" class="input-text" type="password" placeholder="请输入主机访问口令" autocomplete="current-password" autocapitalize="off" spellcheck="false" inputmode="text">
+        <button id="btn-toggle-password" class="btn btn-ghost" type="button" aria-label="显示口令">👁 显示</button>
+      </div>
+      <div id="login-error" class="alert alert-error" role="alert" hidden></div>
+      <button id="btn-login" class="btn btn-primary btn-block" type="submit">登录</button>
+    </form>
+    <p class="login-hint">口令仅用于本次登录，服务端通过 HttpOnly Cookie 保持会话；本页不会在 localStorage 中保存口令。请勿在公共网络使用弱口令。</p>
+    <p class="login-foot">Xiya Browser · 建议通过 Tailscale 等私有网络访问</p>
+  </div>
+</section>
+
+<!-- ==================== 总览 ==================== -->
+<section id="screen-overview" class="screen overview-screen" hidden>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-icon-s" aria-hidden="true">🛰️</span>
+      <div style="min-width:0">
+        <h1>Xiya 远程监工台</h1>
+        <p id="overview-subtitle">正在读取主机信息…</p>
+      </div>
+    </div>
+    <div class="top-actions">
+      <span class="stat" title="远程主机在线状态"><span id="stat-online-dot" class="dot dot-off"></span>在线 <b id="stat-online">0</b></span>
+      <span class="stat" title="正在运行的环境数">运行中 <b id="stat-running">0</b></span>
+      <button id="btn-refresh" class="btn" type="button">⟳ 刷新</button>
+      <button id="btn-logout" class="btn btn-ghost" type="button">登出</button>
+    </div>
+  </header>
+
+  <div id="bot-alert" class="bot-alert" role="status" hidden></div>
+
+  <div id="overview-error" class="error-panel" role="alert" hidden>
+    <div>
+      <strong>无法读取主机总览</strong>
+      <p id="overview-error-msg"></p>
+    </div>
+    <button id="btn-retry-overview" class="btn" type="button">重试</button>
+  </div>
+
+  <main class="overview-main">
+    <div class="filterbar">
+      <select id="filter-group" class="input-select" aria-label="按分组筛选">
+        <option value="">全部分组</option>
+      </select>
+      <input id="filter-q" class="input-text" type="search" placeholder="搜索环境名 / 分组 / 地址 / 代理" aria-label="搜索环境" autocomplete="off">
+      <select id="filter-status" class="input-select" aria-label="按状态筛选">
+        <option value="all">全部状态</option>
+        <option value="running">运行中</option>
+        <option value="needsHuman">待接管</option>
+      </select>
+      <span id="filter-summary" class="filter-summary"></span>
+    </div>
+    <div id="profile-grid" class="profile-grid"></div>
+  </main>
+
+  <footer class="footer">
+    <span id="footer-version">Xiya Browser</span>
+    <span id="footer-listen"></span>
+    <span id="footer-access" class="footer-url"></span>
+    <span class="footer-note">单文件离线界面 · 凭据不落盘</span>
+  </footer>
+</section>
+
+<!-- ==================== 单窗口投屏 ==================== -->
+<section id="screen-viewer" class="screen viewer-screen" hidden>
+  <header class="viewer-toolbar">
+    <div class="vt-row vt-main">
+      <button id="btn-back" class="btn btn-ghost" type="button">← 返回</button>
+      <div class="vt-title">
+        <div class="vt-name-row">
+          <h2 id="v-profile-name">环境</h2>
+          <span id="v-takeover-chip" class="chip chip-ok">自动运行</span>
+          <span id="v-conn-chip" class="chip chip-muted conn-chip">连接中…</span>
+        </div>
+        <p id="v-profile-meta" class="muted"></p>
+      </div>
+      <button id="btn-takeover" class="btn btn-warn" type="button">标记人工接管</button>
+    </div>
+    <div class="vt-row vt-controls">
+      <div class="vt-group">
+        <label class="vt-label" for="v-target">标签页</label>
+        <select id="v-target" class="input-select" aria-label="选择远程标签页" disabled>
+          <option value="">正在读取标签页…</option>
+        </select>
+      </div>
+      <div class="vt-group">
+        <button id="btn-page-back" class="btn" type="button" title="远程页面后退">⬅</button>
+        <button id="btn-page-reload" class="btn" type="button" title="刷新远程页面">⟳</button>
+      </div>
+      <div class="vt-address">
+        <input id="v-url" class="input-text" type="text" inputmode="url" placeholder="https://example.com" aria-label="远程地址" autocomplete="off" spellcheck="false">
+        <button id="btn-go" class="btn btn-primary" type="button">打开</button>
+      </div>
+      <div class="vt-group">
+        <label class="vt-label" for="v-quality">清晰度</label>
+        <select id="v-quality" class="input-select" aria-label="投屏清晰度">
+          <option value="45">省流 45</option>
+          <option value="65" selected>标准 65</option>
+          <option value="85">清晰 85</option>
+        </select>
+      </div>
+      <button id="btn-keyboard" class="btn" type="button" title="聚焦隐藏输入框，打开软键盘并向远程页面输入">⌨ 键盘</button>
+    </div>
+  </header>
+
+  <div id="v-takeover-banner" class="takeover-banner" hidden>⏳ 该环境已标记为等待人工接管</div>
+
+  <div id="viewer-stage" class="viewer-stage">
+    <canvas id="screen-canvas" width="1280" height="800" tabindex="0" aria-label="远程页面画面，可点击、滚动和输入"></canvas>
+    <div id="viewer-overlay" class="viewer-overlay">
+      <div class="overlay-card">
+        <div id="overlay-title" class="overlay-title">正在连接…</div>
+        <div id="overlay-detail" class="overlay-detail"></div>
+        <button id="overlay-action" class="btn btn-primary" type="button" hidden>重试</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="viewer-controls">
+    <div class="seg" role="group" aria-label="触控模式切换">
+      <button id="mode-scroll" class="seg-btn active" type="button" aria-pressed="true">滚动模式</button>
+      <button id="mode-touch" class="seg-btn" type="button" aria-pressed="false">触控模式</button>
+    </div>
+    <span id="mode-hint" class="muted">单指滑动滚动页面 · 轻点点击</span>
+  </div>
+
+  <div id="credential-panel" class="credential-panel" hidden>
+    <div class="cred-row">
+      <span class="muted small">账号</span>
+      <input id="cred-user" class="input-text" type="text" readonly aria-label="远程账号">
+    </div>
+    <div class="cred-row">
+      <span class="muted small">密码</span>
+      <input id="cred-pass" class="input-text" type="text" readonly aria-label="远程密码">
+    </div>
+    <button id="btn-cred-close" class="btn btn-ghost btn-sm" type="button">收起</button>
+    <p class="cred-hint">剪贴板不可用时会展示在此处，请长按输入框选择复制。关闭面板即清空。</p>
+  </div>
+
+  <div class="composer">
+    <div class="composer-row">
+      <input id="text-input" class="input-text" type="text" placeholder="输入文字，发送到远程页面…" aria-label="发送文字到远程页面" autocomplete="off" autocapitalize="off" spellcheck="false">
+      <button id="btn-send-text" class="btn btn-primary" type="button">发送</button>
+      <button id="btn-credentials" class="btn" type="button" hidden>🔐 复制账号密码</button>
+    </div>
+    <div class="composer-row composer-keys">
+      <button class="btn btn-sm key-btn" type="button" data-key="Enter">⏎ 回车</button>
+      <button class="btn btn-sm key-btn" type="button" data-key="Backspace">⌫ 退格</button>
+      <button class="btn btn-sm key-btn" type="button" data-key="Escape">Esc</button>
+      <button class="btn btn-sm key-btn" type="button" data-key="Tab">Tab</button>
+      <span class="muted small keys-hint">点击画面后可像本地页面一样操作</span>
+    </div>
+  </div>
+
+  <textarea id="kb-capture" class="kb-capture" aria-hidden="true" tabindex="-1" autocomplete="off" autocapitalize="off" spellcheck="false"></textarea>
+</section>
+
+<script>
+(function () {
+  'use strict';
+
+  /* ------------------------------------------------------------------ *
+   * 常量与状态
+   * ------------------------------------------------------------------ */
+  /* ------------------------------------------------------------------ *
+   * 路径前缀识别：直连 /remote，经中继 /relay/<hostId>/remote
+   * ------------------------------------------------------------------ */
+  var RELAY_MATCH = /^\/relay\/([^\/]+)\/remote(?:\/|$)/.exec(location.pathname);
+  var REMOTE_BASE = RELAY_MATCH ? '/relay/' + RELAY_MATCH[1] + '/remote' : '/remote';
+
+  var API = {
+    login: REMOTE_BASE + '/api/login',
+    logout: REMOTE_BASE + '/api/logout',
+    overview: REMOTE_BASE + '/api/overview',
+    cookieBotStop: REMOTE_BASE + '/api/cookie-bot/stop'
+  };
+  var QUALITY_VALUES = [45, 65, 85];
+  var VIEWER_KEYS = ['Enter', 'Backspace', 'Tab', 'Escape', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'];
+
+  var state = {
+    screen: 'boot',
+    authed: false,
+    overview: null,
+    overviewError: '',
+    busy: null,               // { profileId, action }
+    viewer: null,
+    routeSeq: 0,
+    sessionSeq: 0,
+    quality: 65,
+    mode: 'scroll',
+    loginBusy: false,
+    loginRetryAt: 0,
+    loginTimer: 0,
+    toastTimer: 0
+  };
+
+  var ui = {};
+  var overviewRequest = null;
+
+  var pointerState = { down: false, button: 0, x: 0, y: 0, lastMoveAt: 0 };
+  var touchState = null;
+  var lastTap = { time: 0, x: 0, y: 0 };
+  var hiddenKbComposing = false;
+  var pendingCompositionText = '';
+
+  /* ------------------------------------------------------------------ *
+   * 基础工具（所有不可信字符串只经 textContent / value / title 渲染）
+   * ------------------------------------------------------------------ */
+  function byId(id) { return document.getElementById(id); }
+
+  function make(tag, className, text) {
+    var node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function setText(node, value) {
+    if (node) node.textContent = value === undefined || value === null ? '' : String(value);
+  }
+
+  function safeString(value) {
+    if (typeof value === 'string') return value;
+    if (typeof value === 'number' && isFinite(value)) return String(value);
+    return '';
+  }
+
+  function numOr(value, fallback) {
+    var n = Number(value);
+    return isFinite(n) ? n : fallback;
+  }
+
+  function platformInfo(platform) {
+    var key = safeString(platform).toLowerCase();
+    if (key === 'windows' || key === 'win' || key === 'win32') return { icon: '🪟', label: 'Windows' };
+    if (key === 'macos' || key === 'mac' || key === 'darwin' || key === 'osx') return { icon: '🍎', label: 'macOS' };
+    if (key === 'linux') return { icon: '🐧', label: 'Linux' };
+    return { icon: '💻', label: safeString(platform) || '未知平台' };
+  }
+
+  function modeLabel(mode) {
+    var value = safeString(mode).toLowerCase();
+    if (value === 'agent') return 'CDP';
+    if (value === 'manual') return '手动';
+    return value || '未知';
+  }
+
+  function qualityLabel(quality) {
+    if (quality === 45) return '省流 45';
+    if (quality === 85) return '清晰 85';
+    return '标准 65';
+  }
+
+  function normalizeQuality(value) {
+    var q = numOr(value, 65);
+    return QUALITY_VALUES.indexOf(q) >= 0 ? q : 65;
+  }
+
+  function showToast(message, kind) {
+    var text = safeString(message) || '操作已完成';
+    ui.toast.textContent = text;
+    ui.toast.className = 'toast show' + (kind === 'error' ? ' toast-error' : (kind === 'ok' ? ' toast-ok' : ''));
+    if (state.toastTimer) clearTimeout(state.toastTimer);
+    state.toastTimer = setTimeout(function () {
+      state.toastTimer = 0;
+      ui.toast.className = 'toast';
+    }, 2000);
+  }
+
+  function hideBoot() {
+    if (ui.boot) ui.boot.hidden = true;
+  }
+
+  function showScreen(name) {
+    state.screen = name;
+    ui.loginScreen.hidden = name !== 'login';
+    ui.overviewScreen.hidden = name !== 'overview';
+    ui.viewerScreen.hidden = name !== 'viewer';
+    document.body.classList.toggle('viewer-open', name === 'viewer');
+  }
+
+  /* ------------------------------------------------------------------ *
+   * API 封装
+   * ------------------------------------------------------------------ */
+  function ApiError(message, status, data) {
+    this.name = 'ApiError';
+    this.message = message || '请求失败';
+    this.status = status || 0;
+    this.data = data || null;
+  }
+  ApiError.prototype = Object.create(Error.prototype);
+  ApiError.prototype.constructor = ApiError;
+
+  function apiFetch(path, options) {
+    var opts = options || {};
+    var init = {
+      method: opts.method || 'GET',
+      credentials: 'same-origin',
+      cache: 'no-store',
+      headers: { 'Accept': 'application/json' }
+    };
+    if (opts.body !== undefined) {
+      init.headers['Content-Type'] = 'application/json';
+      init.body = JSON.stringify(opts.body);
+    }
+    return fetch(path, init).then(function (response) {
+      return response.text().then(function (text) {
+        var data = null;
+        if (text) {
+          try { data = JSON.parse(text); } catch (err) { data = null; }
+        }
+        if (!response.ok) {
+          var message = '请求失败（HTTP ' + response.status + '）';
+          if (data && typeof data.error === 'string' && data.error) message = data.error;
+          throw new ApiError(message, response.status, data);
+        }
+        return data && typeof data === 'object' ? data : {};
+      });
+    }, function () {
+      throw new ApiError('网络连接失败，请确认主机在线', 0, null);
+    });
+  }
+
+  function handle401(err) {
+    if (!err || err.status !== 401) return false;
+    state.authed = false;
+    state.overview = null;
+    showLogin('登录已失效，请重新输入访问口令', 'error');
+    return true;
+  }
+
+  /* ------------------------------------------------------------------ *
+   * 登录
+   * ------------------------------------------------------------------ */
+  function secondsLeft() {
+    if (!state.loginRetryAt) return 0;
+    return Math.max(0, Math.ceil((state.loginRetryAt - Date.now()) / 1000));
+  }
+
+  function renderLoginButton() {
+    if (state.loginBusy) {
+      ui.loginBtn.disabled = true;
+      ui.loginBtn.textContent = '登录中…';
+      return;
+    }
+    var left = secondsLeft();
+    if (left > 0) {
+      ui.loginBtn.disabled = true;
+      ui.loginBtn.textContent = '重试（' + left + 's）';
+    } else {
+      ui.loginBtn.disabled = false;
+      ui.loginBtn.textContent = '登录';
+    }
+  }
+
+  function setLoginMessage(message, kind) {
+    if (!message) {
+      ui.loginError.hidden = true;
+      ui.loginError.textContent = '';
+      ui.loginError.className = 'alert alert-error';
+      return;
+    }
+    ui.loginError.hidden = false;
+    ui.loginError.className = 'alert ' + (kind === 'info' ? 'alert-info' : 'alert-error');
+    ui.loginError.textContent = safeString(message);
+  }
+
+  function clearLoginCountdown() {
+    if (state.loginTimer) clearInterval(state.loginTimer);
+    state.loginTimer = 0;
+    state.loginRetryAt = 0;
+  }
+
+  function startLoginCountdown(seconds) {
+    var total = Math.max(1, Math.min(600, Math.round(numOr(seconds, 30))));
+    clearLoginCountdown();
+    state.loginRetryAt = Date.now() + total * 1000;
+    var tick = function () {
+      var left = secondsLeft();
+      if (left <= 0) {
+        if (state.loginTimer) clearInterval(state.loginTimer);
+        state.loginTimer = 0;
+        state.loginRetryAt = 0;
+        renderLoginButton();
+        setLoginMessage('可以重新尝试登录了', 'info');
+        return;
+      }
+      renderLoginButton();
+      setLoginMessage('尝试过于频繁，请 ' + left + ' 秒后重试', 'error');
+    };
+    tick();
+    state.loginTimer = setInterval(tick, 250);
+  }
+
+  function togglePasswordVisibility() {
+    var hidden = ui.loginToken.type === 'password';
+    ui.loginToken.type = hidden ? 'text' : 'password';
+    ui.togglePassword.textContent = hidden ? '🙈 隐藏' : '👁 显示';
+    ui.togglePassword.setAttribute('aria-label', hidden ? '隐藏口令' : '显示口令');
+  }
+
+  function showLogin(message, kind) {
+    state.authed = false;
+    state.sessionSeq += 1;
+    closeViewer();
+    hideBoot();
+    showScreen('login');
+    ui.loginToken.value = '';
+    if (typeof message === 'string' && message) {
+      setLoginMessage(message, kind || 'error');
+    } else if (!state.loginRetryAt) {
+      setLoginMessage('', 'error');
+    }
+    renderLoginButton();
+    window.setTimeout(function () {
+      try { ui.loginToken.focus(); } catch (err) { /* ignore */ }
+    }, 80);
+  }
+
+  function handleLoginSubmit(event) {
+    event.preventDefault();
+    if (state.loginBusy) return;
+    var token = ui.loginToken.value.trim();
+    if (!token) {
+      setLoginMessage('请输入访问口令', 'error');
+      ui.loginToken.focus();
+      return;
+    }
+    if (secondsLeft() > 0) return;
+    state.loginBusy = true;
+    setLoginMessage('', 'error');
+    renderLoginButton();
+    apiFetch(API.login, { method: 'POST', body: { token: token } }).then(function () {
+      clearLoginCountdown();
+      state.authed = true;
+      state.loginBusy = false;
+      state.sessionSeq += 1;
+      ui.loginToken.value = '';
+      renderLoginButton();
+      return route(true);
+    }).catch(function (err) {
+      state.loginBusy = false;
+      renderLoginButton();
+      if (err.status === 429) {
+        var retry = err.data && typeof err.data.retryAfterSeconds !== 'undefined' ? err.data.retryAfterSeconds : 30;
+        startLoginCountdown(retry);
+      } else {
+        setLoginMessage(err.message || '登录失败', 'error');
+        try { ui.loginToken.select(); } catch (e) { /* ignore */ }
+      }
+    });
+  }
+
+  /* ------------------------------------------------------------------ *
+   * 总览数据
+   * ------------------------------------------------------------------ */
+  function normalizeProfile(raw, index) {
+    var p = raw && typeof raw === 'object' ? raw : {};
+    var id = typeof p.id === 'string' && p.id ? p.id : 'profile-' + index;
+    return {
+      id: id,
+      name: safeString(p.name) || '未命名环境',
+      group: safeString(p.group),
+      platform: safeString(p.platform),
+      startUrl: safeString(p.startUrl),
+      running: p.running === true,
+      mode: safeString(p.mode),
+      cdpPort: numOr(p.cdpPort, 0),
+      needsHuman: p.needsHuman === true,
+      proxyLabel: safeString(p.proxyLabel),
+      supported: p.supported !== false
+    };
+  }
+
+  function normalizeOverview(raw) {
+    var source = raw && typeof raw === 'object' ? raw : {};
+    var hostRaw = source.host && typeof source.host === 'object' ? source.host : {};
+    var botRaw = source.cookieBot && typeof source.cookieBot === 'object' ? source.cookieBot : {};
+    var profiles = [];
+    if (Array.isArray(source.profiles)) {
+      profiles = source.profiles.filter(function (p) { return p && typeof p === 'object'; }).map(normalizeProfile);
+    }
+    return {
+      host: {
+        title: safeString(hostRaw.title) || 'Xiya Browser',
+        version: safeString(hostRaw.version),
+        bindHost: safeString(hostRaw.bindHost) || '127.0.0.1',
+        port: numOr(hostRaw.port, 0),
+        online: numOr(hostRaw.online, 0),
+        allowCredentialCopy: hostRaw.allowCredentialCopy === true,
+        accessUrl: safeString(hostRaw.accessUrl)
+      },
+      profiles: profiles,
+      cookieBot: {
+        running: botRaw.running === true,
+        mode: safeString(botRaw.mode),
+        current: safeString(botRaw.current),
+        logs: Array.isArray(botRaw.logs) ? botRaw.logs : []
+      }
+    };
+  }
+
+  function loadOverview(options) {
+    var opts = options || {};
+    if (overviewRequest) return overviewRequest;
+    if (opts.manual) {
+      ui.btnRefresh.disabled = true;
+      ui.btnRefresh.textContent = '刷新中…';
+    }
+    var session = state.sessionSeq;
+    overviewRequest = apiFetch(API.overview).then(function (raw) {
+      if (session !== state.sessionSeq) return false;
+      state.overview = normalizeOverview(raw);
+      state.authed = true;
+      state.overviewError = '';
+      ui.overviewError.hidden = true;
+      renderOverview();
+      hideBoot();
+      if (state.screen !== 'viewer') showScreen('overview');
+      if (opts.manual) showToast('总览已刷新', 'ok');
+      return true;
+    }).catch(function (err) {
+      if (session !== state.sessionSeq) return false;
+      if (err.status === 401) {
+        var hadSession = state.authed;
+        state.authed = false;
+        state.overview = null;
+        showLogin(hadSession ? '登录已失效，请重新输入访问口令' : '', 'error');
+        return false;
+      }
+      state.overviewError = err.message;
+      ui.overviewErrorMsg.textContent = err.message || '未知错误';
+      ui.overviewError.hidden = false;
+      hideBoot();
+      if (state.screen !== 'viewer' && state.screen !== 'login') showScreen('overview');
+      if (opts.manual) showToast(err.message || '刷新失败', 'error');
+      return false;
+    }).then(function (value) {
+      overviewRequest = null;
+      if (opts.manual) {
+        ui.btnRefresh.disabled = false;
+        ui.btnRefresh.textContent = '⟳ 刷新';
+      }
+      return value;
+    });
+    return overviewRequest;
+  }
+
+  function renderOverview() {
+    var data = state.overview;
+    if (!data) return;
+    var host = data.host;
+    var profiles = data.profiles;
+    var online = host.online > 0;
+    var running = profiles.filter(function (p) { return p.running; }).length;
+
+    ui.statOnlineDot.className = 'dot ' + (online ? 'dot-ok' : 'dot-off');
+    ui.statOnline.textContent = online ? '1' : '0';
+    ui.statRunning.textContent = String(running);
+    ui.overviewSubtitle.textContent = host.title + (host.version ? ' v' + host.version : '') + ' · 远程启动与单窗口投屏';
+    ui.footerVersion.textContent = host.title + (host.version ? ' v' + host.version : '');
+    ui.footerListen.textContent = '监听 ' + host.bindHost + ':' + (host.port || '—');
+    ui.footerAccess.textContent = host.accessUrl ? '访问 ' + host.accessUrl : '';
+    ui.footerAccess.title = host.accessUrl || '';
+
+    renderBotAlert(data);
+    buildGroupFilter(profiles);
+    updateCredentialVisibility();
+    renderCards();
+  }
+
+  function renderBotAlert(data) {
+    var box = ui.botAlert;
+    var profiles = data.profiles || [];
+    var needs = profiles.filter(function (p) { return p.needsHuman; });
+    var bot = data.cookieBot || {};
+    var botRunning = bot.running === true;
+    box.replaceChildren();
+    if (!needs.length && !botRunning) {
+      box.hidden = true;
+      return;
+    }
+    box.hidden = false;
+
+    var content = make('div', 'bot-alert-content');
+    if (needs.length) {
+      var line = make('div', 'alert-line');
+      line.appendChild(make('strong', '', '⚠️ ' + needs.length + ' 个环境等待人工接管'));
+      var names = needs.slice(0, 4).map(function (p) { return p.name; }).join('、');
+      if (names) line.appendChild(make('span', 'alert-sub', '（' + names + (needs.length > 4 ? ' 等' : '') + '）'));
+      content.appendChild(line);
+    }
+    if (botRunning) {
+      var botLine = make('div', 'alert-line');
+      var botText = '🤖 Cookie Bot 运行中';
+      if (bot.mode) botText += '（' + bot.mode + '）';
+      botLine.appendChild(make('span', '', botText));
+      if (bot.current) botLine.appendChild(make('span', 'alert-sub', '· 当前环境：' + bot.current));
+      content.appendChild(botLine);
+    }
+    box.appendChild(content);
+
+    if (botRunning) {
+      var stopBtn = make('button', 'btn btn-danger btn-sm', '🛑 停止 Bot');
+      stopBtn.type = 'button';
+      if (state.busy) {
+        stopBtn.disabled = true;
+        if (state.busy.action === 'bot-stop') {
+          stopBtn.textContent = '停止中…';
+        } else {
+          stopBtn.title = '其他操作进行中';
+        }
+      }
+      stopBtn.addEventListener('click', stopCookieBot);
+      box.appendChild(stopBtn);
+    }
+  }
+
+  function stopCookieBot() {
+    if (state.busy) return;
+    if (!window.confirm('确定紧急停止 Cookie Bot？正在执行的任务会被立即中断。')) return;
+    state.busy = { profileId: null, action: 'bot-stop' };
+    if (state.overview) renderBotAlert(state.overview);
+    apiFetch(API.cookieBotStop, { method: 'POST' }).then(function () {
+      showToast('已发送停止 Cookie Bot 指令', 'ok');
+      return loadOverview();
+    }).catch(function (err) {
+      if (!handle401(err)) showToast(err.message || '停止 Bot 失败', 'error');
+    }).then(function () {
+      state.busy = null;
+      if (state.overview) renderBotAlert(state.overview);
+    });
+  }
+
+  function buildGroupFilter(profiles) {
+    var select = ui.filterGroup;
+    var current = select.value;
+    var names = [];
+    profiles.forEach(function (p) {
+      var group = p.group || '默认';
+      if (names.indexOf(group) === -1) names.push(group);
+    });
+    names.sort(function (a, b) { return a.localeCompare(b, 'zh-CN'); });
+    select.replaceChildren();
+    var all = make('option', '', '全部分组');
+    all.value = '';
+    select.appendChild(all);
+    names.forEach(function (group) {
+      var option = make('option', '', group);
+      option.value = group;
+      select.appendChild(option);
+    });
+    select.value = names.indexOf(current) >= 0 ? current : '';
+  }
+
+  function getFilteredProfiles() {
+    if (!state.overview) return [];
+    var group = ui.filterGroup.value;
+    var status = ui.filterStatus.value;
+    var q = ui.filterQ.value.trim().toLowerCase();
+    return state.overview.profiles.filter(function (p) {
+      if (group && (p.group || '默认') !== group) return false;
+      if (status === 'running' && !p.running) return false;
+      if (status === 'needsHuman' && !p.needsHuman) return false;
+      if (!q) return true;
+      var haystack = [p.name, p.group, p.platform, p.startUrl, p.proxyLabel, p.mode].join('\n').toLowerCase();
+      return haystack.indexOf(q) >= 0;
+    });
+  }
+
+  function renderCards() {
+    if (!state.overview) return;
+    var all = state.overview.profiles;
+    var filtered = getFilteredProfiles();
+    ui.profileGrid.replaceChildren();
+    ui.filterSummary.textContent = '共 ' + all.length + ' 个环境 · 显示 ' + filtered.length + ' 个';
+    if (!filtered.length) {
+      var empty;
+      if (!all.length) {
+        empty = emptyState('还没有环境', '请先在桌面端创建环境，再回到此处远程启动。');
+      } else {
+        empty = emptyState('没有匹配的环境', '试试清空关键词，或切换分组与状态筛选。');
+      }
+      ui.profileGrid.appendChild(empty);
+      return;
+    }
+    filtered.forEach(function (profile) {
+      ui.profileGrid.appendChild(renderProfileCard(profile));
+    });
+  }
+
+  function emptyState(title, detail) {
+    var wrap = make('div', 'empty-state');
+    wrap.appendChild(make('div', 'empty-icon', '🗂️'));
+    wrap.appendChild(make('h3', '', title));
+    wrap.appendChild(make('p', '', detail));
+    return wrap;
+  }
+
+  function profileStatusBadge(p) {
+    var cls = 'badge-off';
+    var text = '已停止';
+    if (p.needsHuman) {
+      cls = 'badge-warn';
+      text = '待接管';
+    } else if (p.running) {
+      cls = 'badge-ok';
+      if (p.mode === 'agent') {
+        text = p.cdpPort ? '运行中 · CDP ' + p.cdpPort : '运行中 · CDP';
+      } else {
+        text = '手动运行中';
+      }
+    }
+    var badge = make('span', 'badge ' + cls);
+    badge.appendChild(make('span', 'dot'));
+    badge.appendChild(make('span', '', text));
+    return badge;
+  }
+
+  function renderProfileCard(p) {
+    var card = make('article', 'profile-card');
+
+    var head = make('div', 'profile-head');
+    var titleWrap = make('div', 'profile-title-wrap');
+    var name = make('h3', 'profile-name', p.name);
+    name.title = p.name;
+    titleWrap.appendChild(name);
+
+    var meta = make('p', 'profile-meta');
+    meta.appendChild(make('span', 'chip chip-soft', p.group || '默认'));
+    var platform = platformInfo(p.platform);
+    meta.appendChild(make('span', 'profile-meta-text', platform.icon + ' ' + platform.label));
+    if (p.proxyLabel) meta.appendChild(make('span', 'profile-meta-text', '🌐 ' + p.proxyLabel));
+    titleWrap.appendChild(meta);
+    head.appendChild(titleWrap);
+    head.appendChild(profileStatusBadge(p));
+    card.appendChild(head);
+
+    var urlRow = make('div', 'profile-url');
+    urlRow.appendChild(make('span', 'url-label', '起始页'));
+    var urlText = p.startUrl || '未设置起始页';
+    var urlValue = make('span', 'url-value', urlText);
+    urlValue.title = urlText;
+    urlRow.appendChild(urlValue);
+    card.appendChild(urlRow);
+
+    var info = make('div', 'profile-info');
+    info.appendChild(make('span', '', '模式 ' + modeLabel(p.mode)));
+    info.appendChild(make('span', '', p.cdpPort ? 'CDP 端口 ' + p.cdpPort : 'CDP 未启用'));
+    info.appendChild(make('span', '', p.needsHuman ? '⏳ 等待人工接管' : (p.running ? '● 运行中' : '○ 已停止')));
+    card.appendChild(info);
+
+    var busy = !!state.busy;
+    var thisBusy = state.busy && state.busy.profileId === p.id ? state.busy.action : '';
+    var actions = make('div', 'card-actions');
+
+    var startBtn = make('button', 'btn btn-primary', '启动(CDP)');
+    startBtn.type = 'button';
+    var startDisabled = false;
+    var startTitle = '启动 CDP 模式，之后可远程查看与接管';
+    if (!p.supported) {
+      startDisabled = true;
+      startTitle = '当前环境不支持远程启动（可能未安装 Chrome/Chromium 或平台不受支持）';
+    } else if (p.running) {
+      startDisabled = true;
+      if (p.mode !== 'agent') {
+        startBtn.textContent = '需 CDP 模式';
+        startTitle = '环境正在以手动模式运行，请先在桌面端停止，再以 CDP 模式启动';
+      } else {
+        startBtn.textContent = '已在运行';
+        startTitle = '环境已经在运行';
+      }
+    } else if (busy) {
+      startDisabled = true;
+      if (thisBusy === 'launch') startBtn.textContent = '启动中…';
+      startTitle = '其他操作正在进行';
+    }
+    startBtn.disabled = startDisabled;
+    startBtn.title = startTitle;
+    if (!startDisabled) {
+      startBtn.addEventListener('click', function () { launchProfile(p.id); });
+    }
+    actions.appendChild(startBtn);
+
+    var canView = p.running && p.mode === 'agent';
+    var viewBtn = make('button', 'btn', '远程查看');
+    viewBtn.type = 'button';
+    viewBtn.disabled = !canView;
+    if (canView) {
+      viewBtn.title = '打开单窗口投屏，可点击、滚动并输入文字';
+      viewBtn.addEventListener('click', function () { openProfile(p.id); });
+    } else if (!p.running) {
+      viewBtn.title = '环境未运行，请先启动';
+    } else {
+      viewBtn.title = '手动运行模式不支持远程查看，请以 CDP 模式启动';
+    }
+    actions.appendChild(viewBtn);
+
+    var stopBtn = make('button', 'btn btn-danger', '停止');
+    stopBtn.type = 'button';
+    stopBtn.disabled = !p.running || busy;
+    if (thisBusy === 'close') stopBtn.textContent = '停止中…';
+    else if (!p.running) stopBtn.title = '环境未运行';
+    else if (busy) stopBtn.title = '其他操作正在进行';
+    if (p.running && !busy) {
+      stopBtn.addEventListener('click', function () { closeProfile(p.id); });
+    }
+    actions.appendChild(stopBtn);
+
+    card.appendChild(actions);
+    return card;
+  }
+
+  function findProfile(id) {
+    if (!state.overview) return null;
+    for (var i = 0; i < state.overview.profiles.length; i++) {
+      if (state.overview.profiles[i].id === id) return state.overview.profiles[i];
+    }
+    return null;
+  }
+
+  function openProfile(id) {
+    location.hash = '#/view/' + encodeURIComponent(id);
+  }
+
+  function launchProfile(id) {
+    if (state.busy) return;
+    var profile = findProfile(id);
+    state.busy = { profileId: id, action: 'launch' };
+    renderCards();
+    apiFetch(REMOTE_BASE + '/api/profiles/' + encodeURIComponent(id) + '/launch', { method: 'POST' }).then(function (result) {
+      if (profile) {
+        profile.running = true;
+        profile.mode = safeString(result.mode) || 'agent';
+        var port = numOr(result.cdpPort, 0);
+        if (port > 0) profile.cdpPort = port;
+      }
+      showToast('已启动：' + (profile ? profile.name : id), 'ok');
+      return loadOverview();
+    }).catch(function (err) {
+      if (!handle401(err)) showToast(err.message || '启动失败', 'error');
+    }).then(function () {
+      state.busy = null;
+      if (state.screen === 'overview' && state.overview) renderCards();
+    });
+  }
+
+  function closeProfile(id) {
+    if (state.busy) return;
+    var profile = findProfile(id);
+    state.busy = { profileId: id, action: 'close' };
+    renderCards();
+    apiFetch(REMOTE_BASE + '/api/profiles/' + encodeURIComponent(id) + '/close', { method: 'POST' }).then(function () {
+      if (profile) profile.running = false;
+      showToast('已停止：' + (profile ? profile.name : id), 'ok');
+      return loadOverview();
+    }).catch(function (err) {
+      if (!handle401(err)) showToast(err.message || '停止失败', 'error');
+    }).then(function () {
+      state.busy = null;
+      if (state.screen === 'overview' && state.overview) renderCards();
+    });
+  }
+
+  function retryOverview() {
+    loadOverview({ manual: true }).then(function (ok) {
+      if (ok && /^#\/view\//.test(location.hash)) route(false);
+    });
+  }
+
+  function logout() {
+    if (ui.btnLogout.disabled) return;
+    ui.btnLogout.disabled = true;
+    apiFetch(API.logout, { method: 'POST' }).catch(function (err) {
+      if (err.status !== 401) showToast(err.message || '登出请求失败', 'error');
+    }).then(function () {
+      ui.btnLogout.disabled = false;
+      state.authed = false;
+      state.overview = null;
+      closeViewer();
+      showLogin('已退出登录', 'info');
+    });
+  }
+
+  /* ------------------------------------------------------------------ *
+   * 路由与投屏生命周期
+   * ------------------------------------------------------------------ */
+  function route(force) {
+    if (!force && state.screen === 'login') return;
+    var seq = ++state.routeSeq;
+    var hash = location.hash || '';
+    var match = /^#\/view\/([^/?#]+)/.exec(hash);
+
+    if (match) {
+      var id = match[1];
+      try { id = decodeURIComponent(id); } catch (err) { /* keep raw */ }
+      var ensure = state.overview ? Promise.resolve(true) : loadOverview();
+      ensure.then(function (ok) {
+        if (seq !== state.routeSeq) return null;
+        if (!ok) return null;
+        if (state.screen === 'login') return null;
+        return openViewer(id);
+      });
+      return;
+    }
+
+    if (state.viewer) closeViewer();
+    if (!state.overview) {
+      loadOverview().then(function (ok) {
+        if (seq !== state.routeSeq) return;
+        if (!ok) return;
+        if (state.screen !== 'viewer' && state.screen !== 'login') {
+          showScreen('overview');
+          renderOverview();
+        }
+      });
+      return;
+    }
+    if (state.screen !== 'login') {
+      showScreen('overview');
+      renderOverview();
+      loadOverview();
+    }
+  }
+
+  async function openViewer(id) {
+    if (!state.overview) return;
+    var profile = findProfile(id);
+    if (!profile) {
+      showToast('未找到该环境，可能已被删除', 'error');
+      leaveViewerHash();
+      return;
+    }
+    if (!(profile.running && profile.mode === 'agent')) {
+      showToast('该环境未以 CDP 模式运行，无法远程查看', 'error');
+      leaveViewerHash();
+      return;
+    }
+    if (state.viewer && state.viewer.profileId === id && state.screen === 'viewer') return;
+
+    closeViewer();
+    var view = {
+      profileId: id,
+      profile: profile,
+      targets: [],
+      targetId: '',
+      loadingTargets: false,
+      ws: null,
+      wsSeq: 0,
+      closing: false,
+      quality: normalizeQuality(state.quality),
+      mode: state.mode,
+      deviceWidth: 1280,
+      deviceHeight: 800,
+      latestFrame: null,
+      decoding: false,
+      gotFrame: false,
+      needsHuman: profile.needsHuman === true,
+      busy: '',
+      targetsTimer: 0
+    };
+    state.viewer = view;
+    showScreen('viewer');
+
+    setText(ui.vName, profile.name);
+    setText(ui.vMeta, profileViewerMeta(profile));
+    ui.vUrl.value = profile.startUrl || '';
+    ui.vQuality.value = String(view.quality);
+    ui.credentialPanel.hidden = true;
+    ui.credUser.value = '';
+    ui.credPass.value = '';
+    ui.textInput.value = '';
+    setMode(state.mode);
+    updateCredentialVisibility();
+    updateTakeoverUI();
+    updateConnUI('connecting', '连接中…');
+    refreshViewerButtons();
+    fitCanvas();
+    showViewerOverlay('正在连接投屏…', '正在读取远程标签页', '', null);
+    await loadTargets(false);
+  }
+
+  function closeViewer() {
+    var view = state.viewer;
+    if (!view) return;
+    view.closing = true;
+    view.wsSeq += 1;
+    closeSocket(view);
+    if (view.targetsTimer) clearTimeout(view.targetsTimer);
+    view.targetsTimer = 0;
+    state.viewer = null;
+    if (ui.credentialPanel) {
+      ui.credentialPanel.hidden = true;
+      ui.credUser.value = '';
+      ui.credPass.value = '';
+    }
+    if (ui.textInput) ui.textInput.value = '';
+    if (ui.overlayAction) ui.overlayAction.onclick = null;
+    if (ui.viewerOverlay) ui.viewerOverlay.hidden = true;
+  }
+
+  function leaveViewerHash() {
+    if (location.hash === '#/' || location.hash === '') {
+      closeViewer();
+      showScreen('overview');
+      if (state.overview) renderOverview();
+      return;
+    }
+    location.hash = '#/';
+  }
+
+  function profileViewerMeta(profile) {
+    var parts = [];
+    if (profile.group) parts.push(profile.group);
+    parts.push(platformInfo(profile.platform).label);
+    if (profile.proxyLabel) parts.push(profile.proxyLabel);
+    if (profile.cdpPort) parts.push('CDP ' + profile.cdpPort);
+    return parts.join(' · ');
+  }
+
+  /* ------------------------------------------------------------------ *
+   * 投屏工具栏 / WebSocket
+   * ------------------------------------------------------------------ */
+  function updateConnUI(kind, label) {
+    ui.vConnChip.textContent = label;
+    ui.vConnChip.className = 'chip conn-chip conn-' + kind;
+    ui.vConnChip.dataset.state = kind;
+  }
+
+  function updateTakeoverUI() {
+    var view = state.viewer;
+    if (!view) return;
+    ui.vTakeoverChip.textContent = view.needsHuman ? '待人工接管' : '自动运行';
+    ui.vTakeoverChip.className = 'chip ' + (view.needsHuman ? 'chip-warn' : 'chip-ok');
+    ui.vTakeoverBanner.hidden = !view.needsHuman;
+    ui.btnTakeover.textContent = view.needsHuman ? '解除人工接管' : '标记人工接管';
+    ui.btnTakeover.className = 'btn ' + (view.needsHuman ? 'btn-primary' : 'btn-warn');
+    refreshViewerButtons();
+  }
+
+  function updateCredentialVisibility() {
+    var allowed = !!(state.overview && state.overview.host && state.overview.host.allowCredentialCopy);
+    if (ui.btnCredentials) ui.btnCredentials.hidden = !allowed;
+    if (!allowed && ui.credentialPanel) {
+      ui.credentialPanel.hidden = true;
+      ui.credUser.value = '';
+      ui.credPass.value = '';
+    }
+  }
+
+  function refreshViewerButtons() {
+    var view = state.viewer;
+    var busy = !!(view && view.busy);
+    ui.btnTakeover.disabled = busy;
+    ui.btnGo.disabled = busy;
+    ui.btnPageBack.disabled = busy;
+    ui.btnPageReload.disabled = busy;
+    ui.btnCredentials.disabled = busy;
+    ui.btnBack.disabled = false;
+    ui.vTarget.disabled = busy || !view || view.loadingTargets || !view.targets.length;
+    ui.vQuality.disabled = false;
+  }
+
+  function setMode(mode) {
+    state.mode = mode === 'touch' ? 'touch' : 'scroll';
+    if (state.viewer) state.viewer.mode = state.mode;
+    if (touchState) abortTouch();
+    ui.modeScroll.classList.toggle('active', state.mode === 'scroll');
+    ui.modeTouch.classList.toggle('active', state.mode === 'touch');
+    ui.modeScroll.setAttribute('aria-pressed', String(state.mode === 'scroll'));
+    ui.modeTouch.setAttribute('aria-pressed', String(state.mode === 'touch'));
+    setText(ui.modeHint, state.mode === 'scroll'
+      ? '单指滑动滚动页面 · 轻点点击'
+      : '单指拖动 = 按住鼠标拖拽（滑块验证）');
+  }
+
+  function setTargetOptionsLoading() {
+    ui.vTarget.replaceChildren();
+    var option = make('option', '', '正在读取标签页…');
+    option.value = '';
+    ui.vTarget.appendChild(option);
+    ui.vTarget.disabled = true;
+  }
+
+  function targetLabel(target) {
+    var title = target.title || '未命名页面';
+    var host = '';
+    if (target.url) {
+      try { host = new URL(target.url).host; } catch (err) { host = ''; }
+    }
+    return host ? title + ' — ' + host : title;
+  }
+
+  function renderTargetOptions(view) {
+    ui.vTarget.replaceChildren();
+    if (!view.targets.length) {
+      var empty = make('option', '', '无可控标签页');
+      empty.value = '';
+      ui.vTarget.appendChild(empty);
+      ui.vTarget.disabled = true;
+      return;
+    }
+    view.targets.forEach(function (target) {
+      var option = make('option', '', targetLabel(target));
+      option.value = target.id;
+      ui.vTarget.appendChild(option);
+    });
+    ui.vTarget.disabled = false;
+  }
+
+  function loadTargets(reconnect) {
+    var view = state.viewer;
+    if (!view || view.loadingTargets) return;
+    view.loadingTargets = true;
+    var previous = view.targetId;
+    setTargetOptionsLoading();
+    refreshViewerButtons();
+    apiFetch(REMOTE_BASE + '/api/profiles/' + encodeURIComponent(view.profileId) + '/targets').then(function (data) {
+      if (state.viewer !== view) return;
+      var raw = Array.isArray(data.targets) ? data.targets : [];
+      view.targets = raw.filter(function (t) {
+        return t && typeof t.id === 'string' && t.id;
+      }).map(function (t) {
+        return {
+          id: t.id,
+          title: safeString(t.title) || '未命名页面',
+          url: safeString(t.url)
+        };
+      });
+      renderTargetOptions(view);
+      if (!view.targets.length) {
+        view.targetId = '';
+        closeSocket(view);
+        updateConnUI('off', '无标签页');
+        showViewerOverlay('没有可用的远程标签页', '环境可能仍在启动，或浏览器尚未打开任何页面。', '重新加载标签页', function () { loadTargets(true); });
+        return;
+      }
+      var selected = previous;
+      if (!view.targets.some(function (t) { return t.id === selected; })) selected = view.targets[0].id;
+      view.targetId = selected;
+      ui.vTarget.value = selected;
+      var current = view.targets.find(function (t) { return t.id === selected; });
+      if (current && current.url) ui.vUrl.value = current.url;
+      if (reconnect || !view.ws || previous !== selected) connectScreencast();
+    }).catch(function (err) {
+      if (state.viewer !== view) return;
+      if (handle401(err)) return;
+      updateConnUI('off', '加载失败');
+      showViewerOverlay('标签页加载失败', err.message || '未知错误', '重试', function () { loadTargets(true); });
+    }).then(function () {
+      view.loadingTargets = false;
+      if (state.viewer === view) refreshViewerButtons();
+    });
+  }
+
+  function handleTargetChange() {
+    var view = state.viewer;
+    if (!view) return;
+    var id = ui.vTarget.value;
+    if (!id || id === view.targetId) return;
+    view.targetId = id;
+    var target = view.targets.find(function (t) { return t.id === id; });
+    if (target && target.url) ui.vUrl.value = target.url;
+    connectScreencast();
+  }
+
+  function connectScreencast() {
+    var view = state.viewer;
+    if (!view || !view.targetId) return;
+    closeSocket(view);
+    view.closing = false;
+    view.gotFrame = false;
+    view.latestFrame = null;
+    var seq = ++view.wsSeq;
+    updateConnUI('connecting', '连接中…');
+    showViewerOverlay('正在连接投屏…', '正在建立 WebSocket 通道', '', null);
+
+    var proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    var query = '?targetId=' + encodeURIComponent(view.targetId) +
+      '&quality=' + encodeURIComponent(view.quality) +
+      '&maxWidth=1280';
+    var url = proto + '//' + location.host + REMOTE_BASE + '/ws/screencast/' +
+      encodeURIComponent(view.profileId) + query;
+
+    var socket;
+    try {
+      socket = new WebSocket(url);
+    } catch (err) {
+      updateConnUI('off', '连接失败');
+      showViewerOverlay('无法建立投屏连接', err.message || 'WebSocket 初始化失败', '重试', function () { connectScreencast(); });
+      return;
+    }
+    view.ws = socket;
+
+    socket.onopen = function () {
+      if (state.viewer !== view || view.wsSeq !== seq) return;
+      updateConnUI('waiting', '等待画面…');
+      showViewerOverlay('等待首帧画面…', '投屏通道已连接', '', null);
+    };
+    socket.onmessage = function (event) {
+      if (state.viewer !== view || view.wsSeq !== seq) return;
+      handleSocketMessage(view, event);
+    };
+    socket.onerror = function () {
+      if (state.viewer !== view || view.wsSeq !== seq) return;
+      updateConnUI('off', '连接异常');
+    };
+    socket.onclose = function () {
+      if (state.viewer !== view || view.wsSeq !== seq) return;
+      view.ws = null;
+      if (view.closing) return;
+      updateConnUI('off', '已断开');
+      showViewerOverlay('连接已断开', '投屏通道已关闭。为避免反复重连，请手动重试。', '点击重连', function () { connectScreencast(); });
+    };
+  }
+
+  function closeSocket(view) {
+    if (!view || !view.ws) return;
+    var socket = view.ws;
+    view.ws = null;
+    socket.onopen = null;
+    socket.onmessage = null;
+    socket.onerror = null;
+    socket.onclose = null;
+    try { socket.close(); } catch (err) { /* ignore */ }
+  }
+
+  function handleSocketMessage(view, event) {
+    if (typeof event.data !== 'string') return;
+    var msg;
+    try { msg = JSON.parse(event.data); } catch (err) { return; }
+    if (!msg || typeof msg.type !== 'string') return;
+
+    if (msg.type === 'frame') {
+      if (typeof msg.data !== 'string' || !msg.data) return;
+      var width = Math.floor(numOr(msg.deviceWidth, view.deviceWidth));
+      var height = Math.floor(numOr(msg.deviceHeight, view.deviceHeight));
+      if (width > 0) view.deviceWidth = Math.min(width, 10000);
+      if (height > 0) view.deviceHeight = Math.min(height, 10000);
+      view.latestFrame = { data: msg.data, width: view.deviceWidth, height: view.deviceHeight };
+      if (!view.gotFrame) showViewerOverlay('正在接收画面…', '首帧即将到达', '', null);
+      decodeNextFrame(view);
+    } else if (msg.type === 'ready') {
+      updateConnUI('ready', '已连接');
+    } else if (msg.type === 'error') {
+      updateConnUI('off', '投屏异常');
+      showViewerOverlay('投屏出错', safeString(msg.message) || '未知错误', '重试', function () { connectScreencast(); });
+    } else if (msg.type === 'closed') {
+      updateConnUI('off', '已结束');
+      showViewerOverlay('投屏会话已结束', '服务端已关闭投屏通道。', '点击重连', function () { connectScreencast(); });
+    }
+  }
+
+  function decodeNextFrame(view) {
+    if (view.decoding) return;
+    var frame = view.latestFrame;
+    if (!frame) return;
+    view.latestFrame = null;
+    view.decoding = true;
+    var img = new Image();
+    img.decoding = 'async';
+    img.onload = function () {
+      view.decoding = false;
+      if (state.viewer !== view) return;
+      drawFrame(view, img, frame);
+      if (view.latestFrame) decodeNextFrame(view);
+    };
+    img.onerror = function () {
+      view.decoding = false;
+      if (state.viewer === view && view.latestFrame) decodeNextFrame(view);
+    };
+    img.src = 'data:image/jpeg;base64,' + frame.data;
+  }
+
+  function drawFrame(view, img, frame) {
+    var canvas = ui.canvas;
+    var width = Math.max(1, Math.round(frame.width));
+    var height = Math.max(1, Math.round(frame.height));
+    if (canvas.width !== width || canvas.height !== height) {
+      canvas.width = width;
+      canvas.height = height;
+      view.deviceWidth = width;
+      view.deviceHeight = height;
+      fitCanvas();
+    }
+    var ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    try {
+      ctx.drawImage(img, 0, 0, width, height);
+    } catch (err) {
+      return;
+    }
+    view.gotFrame = true;
+    view.lastFrameAt = Date.now();
+    if (!ui.viewerOverlay.hidden && view.ws && view.ws.readyState === WebSocket.OPEN) {
+      hideViewerOverlay();
+    }
+    if (ui.vConnChip.dataset.state !== 'ready' && view.ws && view.ws.readyState === WebSocket.OPEN) {
+      updateConnUI('ready', '已连接');
+    }
+  }
+
+  function fitCanvas() {
+    var view = state.viewer;
+    if (!view) return;
+    var availW = Math.max(1, ui.stage.clientWidth - 12);
+    var availH = Math.max(1, ui.stage.clientHeight - 12);
+    var dw = Math.max(1, view.deviceWidth);
+    var dh = Math.max(1, view.deviceHeight);
+    var scale = Math.min(availW / dw, availH / dh);
+    var width = Math.max(1, Math.floor(dw * scale));
+    var height = Math.max(1, Math.floor(dh * scale));
+    ui.canvas.style.width = width + 'px';
+    ui.canvas.style.height = height + 'px';
+  }
+
+  function showViewerOverlay(title, detail, actionLabel, actionFn) {
+    setText(ui.overlayTitle, title || '');
+    setText(ui.overlayDetail, detail || '');
+    if (actionLabel) {
+      ui.overlayAction.hidden = false;
+      ui.overlayAction.textContent = actionLabel;
+      ui.overlayAction.onclick = actionFn || null;
+    } else {
+      ui.overlayAction.hidden = true;
+      ui.overlayAction.onclick = null;
+    }
+    ui.viewerOverlay.hidden = false;
+  }
+
+  function hideViewerOverlay() {
+    ui.viewerOverlay.hidden = true;
+    ui.overlayAction.onclick = null;
+  }
+
+  function scheduleTargetsRefresh(view) {
+    if (!view) return;
+    if (view.targetsTimer) clearTimeout(view.targetsTimer);
+    view.targetsTimer = window.setTimeout(function () {
+      view.targetsTimer = 0;
+      if (state.viewer === view) loadTargets(false);
+    }, 1200);
+  }
+
+  /* ------------------------------------------------------------------ *
+   * 投屏操作
+   * ------------------------------------------------------------------ */
+  function toggleTakeover() {
+    var view = state.viewer;
+    if (!view || view.busy) return;
+    var next = !view.needsHuman;
+    view.busy = 'takeover';
+    refreshViewerButtons();
+    apiFetch(REMOTE_BASE + '/api/profiles/' + encodeURIComponent(view.profileId) + '/takeover', {
+      method: 'POST',
+      body: { needsHuman: next }
+    }).then(function (result) {
+      view.needsHuman = result && typeof result.needsHuman === 'boolean' ? result.needsHuman : next;
+      var profile = findProfile(view.profileId);
+      if (profile) profile.needsHuman = view.needsHuman;
+      if (state.viewer === view) updateTakeoverUI();
+      showToast(view.needsHuman ? '已标记为等待人工接管' : '已解除人工接管', 'ok');
+    }).catch(function (err) {
+      if (!handle401(err)) showToast(err.message || '人工接管操作失败', 'error');
+    }).then(function () {
+      view.busy = '';
+      if (state.viewer === view) refreshViewerButtons();
+    });
+  }
+
+  function navigateRemote() {
+    var view = state.viewer;
+    if (!view || view.busy) return;
+    var raw = ui.vUrl.value.trim();
+    if (!raw) {
+      showToast('请输入要打开的地址', 'error');
+      ui.vUrl.focus();
+      return;
+    }
+    var url;
+    try {
+      if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) raw = 'https://' + raw;
+      url = new URL(raw);
+      if (url.protocol !== 'http:' && url.protocol !== 'https:') throw new Error('unsupported');
+    } catch (err) {
+      showToast('请输入有效的 http(s) 地址', 'error');
+      ui.vUrl.focus();
+      return;
+    }
+    view.busy = 'navigate';
+    ui.btnGo.textContent = '打开中…';
+    refreshViewerButtons();
+    apiFetch(REMOTE_BASE + '/api/profiles/' + encodeURIComponent(view.profileId) + '/navigate', {
+      method: 'POST',
+      body: { url: url.href }
+    }).then(function () {
+      ui.vUrl.value = url.href;
+      var target = view.targets.find(function (t) { return t.id === view.targetId; });
+      if (target) target.url = url.href;
+      showToast('已打开：' + url.host, 'ok');
+      scheduleTargetsRefresh(view);
+    }).catch(function (err) {
+      if (!handle401(err)) showToast(err.message || '导航失败', 'error');
+    }).then(function () {
+      view.busy = '';
+      ui.btnGo.textContent = '打开';
+      if (state.viewer === view) refreshViewerButtons();
+    });
+  }
+
+  function pageAction(action, successText) {
+    var view = state.viewer;
+    if (!view || view.busy) return;
+    view.busy = action;
+    refreshViewerButtons();
+    apiFetch(REMOTE_BASE + '/api/profiles/' + encodeURIComponent(view.profileId) + '/' + action, { method: 'POST' }).then(function () {
+      showToast(successText, 'ok');
+      scheduleTargetsRefresh(view);
+    }).catch(function (err) {
+      if (!handle401(err)) showToast(err.message || '页面操作失败', 'error');
+    }).then(function () {
+      view.busy = '';
+      if (state.viewer === view) refreshViewerButtons();
+    });
+  }
+
+  function handleQualityChange() {
+    var view = state.viewer;
+    if (!view) return;
+    var quality = normalizeQuality(ui.vQuality.value);
+    state.quality = quality;
+    view.quality = quality;
+    ui.vQuality.value = String(quality);
+    if (view.ws && view.ws.readyState === WebSocket.OPEN) {
+      var sent = sendRemote({ type: 'quality', quality: quality, maxWidth: 1280 }, false);
+      if (sent) showToast('清晰度已切换为 ' + qualityLabel(quality), 'ok');
+    } else {
+      showToast('将在连接建立后使用 ' + qualityLabel(quality), 'info');
+    }
+  }
+
+  function focusKeyboard() {
+    if (!state.viewer) return;
+    ui.kb.value = '';
+    try {
+      ui.kb.focus({ preventScroll: true });
+    } catch (err) {
+      try { ui.kb.focus(); } catch (err2) { /* ignore */ }
+    }
+    showToast('键盘已就绪，输入将发送到远程页面', 'ok');
+  }
+
+  function sendTypedText() {
+    if (!state.viewer) return;
+    var text = ui.textInput.value;
+    if (!text) {
+      ui.textInput.focus();
+      return;
+    }
+    if (sendRemote({ type: 'text', text: text }, false)) {
+      ui.textInput.value = '';
+      ui.textInput.focus();
+    }
+  }
+
+  function closeCredentialPanel() {
+    ui.credentialPanel.hidden = true;
+    ui.credUser.value = '';
+    ui.credPass.value = '';
+  }
+
+  function copyToClipboard(text) {
+    if (navigator.clipboard && window.isSecureContext) {
+      return navigator.clipboard.writeText(text).catch(function () {
+        return legacyCopy(text);
+      });
+    }
+    return legacyCopy(text);
+  }
+
+  function legacyCopy(text) {
+    return new Promise(function (resolve, reject) {
+      var area = document.createElement('textarea');
+      area.value = text;
+      area.setAttribute('readonly', '');
+      area.style.position = 'fixed';
+      area.style.top = '-1000px';
+      area.style.left = '-1000px';
+      document.body.appendChild(area);
+      area.select();
+      area.setSelectionRange(0, area.value.length);
+      var ok = false;
+      try { ok = document.execCommand('copy'); } catch (err) { ok = false; }
+      area.remove();
+      if (ok) resolve();
+      else reject(new Error('copy failed'));
+    });
+  }
+
+  function copyCredentials() {
+    var view = state.viewer;
+    if (!view || view.busy) return;
+    view.busy = 'credentials';
+    ui.btnCredentials.textContent = '复制中…';
+    refreshViewerButtons();
+    apiFetch(REMOTE_BASE + '/api/profiles/' + encodeURIComponent(view.profileId) + '/credentials').then(function (data) {
+      var username = safeString(data.username);
+      var password = safeString(data.password);
+      ui.credUser.value = username;
+      ui.credPass.value = password;
+      ui.credentialPanel.hidden = false;
+      return copyToClipboard('账号：' + username + '\n密码：' + password).then(function () {
+        showToast('账号密码已复制到剪贴板', 'ok');
+      }, function () {
+        showToast('剪贴板不可用，请长按下方输入框复制', 'error');
+      });
+    }).catch(function (err) {
+      if (err.status === 403) showToast('主机未开启远程复制凭据', 'error');
+      else if (!handle401(err)) showToast(err.message || '读取凭据失败', 'error');
+    }).then(function () {
+      view.busy = '';
+      ui.btnCredentials.textContent = '🔐 复制账号密码';
+      if (state.viewer === view) refreshViewerButtons();
+    });
+  }
+
+  /* ------------------------------------------------------------------ *
+   * 鼠标与触屏
+   * ------------------------------------------------------------------ */
+  function clampCoord(value, max) {
+    if (!isFinite(value)) return 0;
+    return Math.min(Math.max(0, Math.round(value)), Math.max(0, Math.round(max)));
+  }
+
+  function pointFromClient(clientX, clientY) {
+    var view = state.viewer;
+    if (!view) return null;
+    var canvas = ui.canvas;
+    var rect = canvas.getBoundingClientRect();
+    var cw = canvas.clientWidth || rect.width;
+    var ch = canvas.clientHeight || rect.height;
+    if (!cw || !ch || !rect.width || !rect.height) return null;
+    var x = (clientX - rect.left) * (view.deviceWidth / cw);
+    var y = (clientY - rect.top) * (view.deviceHeight / ch);
+    return { x: clampCoord(x, view.deviceWidth), y: clampCoord(y, view.deviceHeight) };
+  }
+
+  function mouseButtonName(button) {
+    if (button === 1) return 'middle';
+    if (button === 2) return 'right';
+    return 'left';
+  }
+
+  function sendMouseUpAt(point) {
+    if (!point) return;
+    sendRemote({ type: 'mouse', action: 'up', x: point.x, y: point.y, button: 'left', clickCount: 1 }, true);
+  }
+
+  function bindCanvasPointer() {
+    ui.canvas.addEventListener('mousedown', function (event) {
+      if (!state.viewer) return;
+      if (event.button === 1) event.preventDefault();
+      var point = pointFromClient(event.clientX, event.clientY);
+      if (!point) return;
+      try { ui.canvas.focus({ preventScroll: true }); } catch (err) { /* ignore */ }
+      pointerState.down = true;
+      pointerState.button = event.button;
+      pointerState.x = point.x;
+      pointerState.y = point.y;
+      var count = event.detail >= 2 ? 2 : 1;
+      sendRemote({
+        type: 'mouse', action: 'down', x: point.x, y: point.y,
+        button: mouseButtonName(event.button), clickCount: count
+      }, true);
+    });
+
+    ui.canvas.addEventListener('mousemove', function (event) {
+      if (!state.viewer || !pointerState.down) return;
+      var now = Date.now();
+      if (now - pointerState.lastMoveAt < 25) return;
+      pointerState.lastMoveAt = now;
+      var point = pointFromClient(event.clientX, event.clientY);
+      if (!point) return;
+      pointerState.x = point.x;
+      pointerState.y = point.y;
+      sendRemote({
+        type: 'mouse', action: 'move', x: point.x, y: point.y,
+        button: mouseButtonName(pointerState.button), clickCount: 1
+      }, true);
+    });
+
+    window.addEventListener('mouseup', function (event) {
+      if (!pointerState.down) return;
+      var point = pointFromClient(event.clientX, event.clientY) || { x: pointerState.x, y: pointerState.y };
+      pointerState.down = false;
+      sendRemote({
+        type: 'mouse', action: 'up', x: point.x, y: point.y,
+        button: mouseButtonName(pointerState.button), clickCount: 1
+      }, true);
+    });
+
+    window.addEventListener('blur', function () {
+      if (!pointerState.down) return;
+      pointerState.down = false;
+      sendRemote({
+        type: 'mouse', action: 'up', x: pointerState.x, y: pointerState.y,
+        button: mouseButtonName(pointerState.button), clickCount: 1
+      }, true);
+    });
+
+    ui.canvas.addEventListener('contextmenu', function (event) { event.preventDefault(); });
+
+    ui.canvas.addEventListener('wheel', function (event) {
+      if (!state.viewer) return;
+      event.preventDefault();
+      var point = pointFromClient(event.clientX, event.clientY);
+      if (!point) return;
+      var factor = event.deltaMode === 1 ? 16 : (event.deltaMode === 2 ? ui.canvas.clientHeight : 1);
+      sendRemote({
+        type: 'wheel', x: point.x, y: point.y,
+        deltaX: event.deltaX * factor, deltaY: event.deltaY * factor
+      }, true);
+    }, { passive: false });
+  }
+
+  function abortTouch() {
+    if (touchState && touchState.pressed) sendMouseUpAt(touchState.point);
+    touchState = null;
+  }
+
+  function bindCanvasTouch() {
+    ui.canvas.addEventListener('touchstart', function (event) {
+      var view = state.viewer;
+      if (!view) return;
+      if (event.touches.length !== 1) {
+        abortTouch();
+        return;
+      }
+      event.preventDefault();
+      var touch = event.touches[0];
+      var point = pointFromClient(touch.clientX, touch.clientY);
+      if (!point) return;
+      touchState = {
+        startX: touch.clientX,
+        startY: touch.clientY,
+        lastX: touch.clientX,
+        lastY: touch.clientY,
+        startTime: Date.now(),
+        point: point,
+        pressed: false,
+        moved: false,
+        mode: view.mode
+      };
+      if (view.mode === 'touch') {
+        sendRemote({
+          type: 'mouse', action: 'down', x: point.x, y: point.y,
+          button: 'left', clickCount: 1
+        }, true);
+        touchState.pressed = true;
+      }
+    }, { passive: false });
+
+    ui.canvas.addEventListener('touchmove', function (event) {
+      var view = state.viewer;
+      if (!view || !touchState) return;
+      if (event.touches.length !== 1) {
+        abortTouch();
+        return;
+      }
+      var touch = event.touches[0];
+      var distance = Math.hypot(touch.clientX - touchState.startX, touch.clientY - touchState.startY);
+      if (distance > 8) touchState.moved = true;
+      if (view.mode !== touchState.mode) {
+        abortTouch();
+        return;
+      }
+      event.preventDefault();
+      var point = pointFromClient(touch.clientX, touch.clientY);
+      if (!point) return;
+      touchState.point = point;
+      if (view.mode === 'touch') {
+        sendRemote({
+          type: 'mouse', action: 'move', x: point.x, y: point.y,
+          button: 'left', clickCount: 1
+        }, true);
+      } else if (touchState.moved) {
+        var cw = ui.canvas.clientWidth || 1;
+        var scale = view.deviceWidth / cw;
+        var dx = (touch.clientX - touchState.lastX) * scale;
+        var dy = (touch.clientY - touchState.lastY) * scale;
+        if (dx || dy) {
+          sendRemote({ type: 'wheel', x: point.x, y: point.y, deltaX: -dx, deltaY: -dy }, true);
+        }
+      }
+      touchState.lastX = touch.clientX;
+      touchState.lastY = touch.clientY;
+    }, { passive: false });
+
+    ui.canvas.addEventListener('touchend', function (event) {
+      if (!touchState) return;
+      event.preventDefault();
+      var view = state.viewer;
+      var changed = event.changedTouches && event.changedTouches[0];
+      var point = changed ? pointFromClient(changed.clientX, changed.clientY) : touchState.point;
+      var duration = Date.now() - touchState.startTime;
+      var isTap = !touchState.moved && duration < 400;
+      if (view) {
+        if (view.mode === 'touch' && touchState.pressed) {
+          sendMouseUpAt(touchState.point);
+        } else if (view.mode === 'scroll' && isTap && point) {
+          var now = Date.now();
+          var isDouble = now - lastTap.time < 320 &&
+            Math.abs(point.x - lastTap.x) < 24 &&
+            Math.abs(point.y - lastTap.y) < 24;
+          var count = isDouble ? 2 : 1;
+          sendRemote({ type: 'mouse', action: 'down', x: point.x, y: point.y, button: 'left', clickCount: count }, true);
+          sendRemote({ type: 'mouse', action: 'up', x: point.x, y: point.y, button: 'left', clickCount: count }, true);
+          lastTap = { time: now, x: point.x, y: point.y };
+        }
+      }
+      touchState = null;
+    }, { passive: false });
+
+    ui.canvas.addEventListener('touchcancel', function () {
+      abortTouch();
+    });
+  }
+
+  /* ------------------------------------------------------------------ *
+   * 键盘与文字输入
+   * ------------------------------------------------------------------ */
+  function normalizeKey(key) {
+    if (!key) return '';
+    if (key === 'Esc') key = 'Escape';
+    return VIEWER_KEYS.indexOf(key) >= 0 ? key : '';
+  }
+
+  function sendRemote(payload, silent) {
+    var view = state.viewer;
+    if (!view || !view.ws || view.ws.readyState !== WebSocket.OPEN) {
+      if (!silent) showToast('投屏连接未就绪，请等待画面加载', 'error');
+      return false;
+    }
+    try {
+      view.ws.send(JSON.stringify(payload));
+      return true;
+    } catch (err) {
+      if (!silent) showToast('指令发送失败', 'error');
+      return false;
+    }
+  }
+
+  function sendKeyToRemote(key) {
+    var normalized = normalizeKey(key);
+    if (!normalized) return false;
+    return sendRemote({ type: 'key', key: normalized }, false);
+  }
+
+  function sendTextToRemote(text) {
+    var value = safeString(text);
+    if (!value) return false;
+    return sendRemote({ type: 'text', text: value }, false);
+  }
+
+  function bindKeyboardCapture() {
+    ui.kb.addEventListener('compositionstart', function () {
+      hiddenKbComposing = true;
+      pendingCompositionText = '';
+    });
+
+    ui.kb.addEventListener('compositionend', function (event) {
+      hiddenKbComposing = false;
+      var text = event.data || ui.kb.value;
+      ui.kb.value = '';
+      pendingCompositionText = text;
+      if (text) sendTextToRemote(text);
+      window.setTimeout(function () {
+        if (pendingCompositionText === text) pendingCompositionText = '';
+      }, 500);
+    });
+
+    ui.kb.addEventListener('input', function () {
+      if (hiddenKbComposing) return;
+      var value = ui.kb.value;
+      if (pendingCompositionText && value === pendingCompositionText) {
+        pendingCompositionText = '';
+        ui.kb.value = '';
+        return;
+      }
+      pendingCompositionText = '';
+      ui.kb.value = '';
+      if (!value) return;
+      if (value === '\n') {
+        sendKeyToRemote('Enter');
+        return;
+      }
+      sendTextToRemote(value);
+    });
+
+    ui.kb.addEventListener('keydown', function (event) {
+      if (hiddenKbComposing || event.isComposing) return;
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
+      var key = normalizeKey(event.key);
+      if (key) {
+        sendKeyToRemote(key);
+        event.preventDefault();
+      }
+    });
+
+    ui.kb.addEventListener('beforeinput', function (event) {
+      if (hiddenKbComposing || event.isComposing) return;
+      if (event.inputType === 'deleteContentBackward') {
+        sendKeyToRemote('Backspace');
+        event.preventDefault();
+      } else if (event.inputType === 'insertLineBreak' || event.inputType === 'insertParagraph') {
+        sendKeyToRemote('Enter');
+        event.preventDefault();
+      }
+    });
+  }
+
+  function isFormTarget(node) {
+    if (!node || !node.tagName) return false;
+    var tag = node.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'BUTTON' || tag === 'A') return true;
+    if (node.isContentEditable) return true;
+    return false;
+  }
+
+  function handleGlobalKeydown(event) {
+    if (state.screen !== 'viewer' || !state.viewer) return;
+    if (event.defaultPrevented) return;
+    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    if (isFormTarget(event.target)) return;
+    var key = normalizeKey(event.key);
+    if (key) {
+      if (sendKeyToRemote(key)) event.preventDefault();
+      return;
+    }
+    if (event.isComposing) return;
+    if (event.key && event.key.length === 1) {
+      if (sendTextToRemote(event.key)) event.preventDefault();
+    }
+  }
+
+  /* ------------------------------------------------------------------ *
+   * 事件绑定与启动
+   * ------------------------------------------------------------------ */
+  function initUI() {
+    ui = {
+      toast: byId('toast'),
+      boot: byId('boot'),
+      loginScreen: byId('screen-login'),
+      overviewScreen: byId('screen-overview'),
+      viewerScreen: byId('screen-viewer'),
+
+      loginForm: byId('login-form'),
+      loginToken: byId('login-token'),
+      togglePassword: byId('btn-toggle-password'),
+      loginError: byId('login-error'),
+      loginBtn: byId('btn-login'),
+
+      overviewSubtitle: byId('overview-subtitle'),
+      statOnlineDot: byId('stat-online-dot'),
+      statOnline: byId('stat-online'),
+      statRunning: byId('stat-running'),
+      btnRefresh: byId('btn-refresh'),
+      btnLogout: byId('btn-logout'),
+      botAlert: byId('bot-alert'),
+      overviewError: byId('overview-error'),
+      overviewErrorMsg: byId('overview-error-msg'),
+      btnRetryOverview: byId('btn-retry-overview'),
+      filterGroup: byId('filter-group'),
+      filterQ: byId('filter-q'),
+      filterStatus: byId('filter-status'),
+      filterSummary: byId('filter-summary'),
+      profileGrid: byId('profile-grid'),
+      footerVersion: byId('footer-version'),
+      footerListen: byId('footer-listen'),
+      footerAccess: byId('footer-access'),
+
+      btnBack: byId('btn-back'),
+      vName: byId('v-profile-name'),
+      vMeta: byId('v-profile-meta'),
+      vTakeoverChip: byId('v-takeover-chip'),
+      vConnChip: byId('v-conn-chip'),
+      vTakeoverBanner: byId('v-takeover-banner'),
+      btnTakeover: byId('btn-takeover'),
+      vTarget: byId('v-target'),
+      btnPageBack: byId('btn-page-back'),
+      btnPageReload: byId('btn-page-reload'),
+      vUrl: byId('v-url'),
+      btnGo: byId('btn-go'),
+      vQuality: byId('v-quality'),
+      btnKeyboard: byId('btn-keyboard'),
+
+      stage: byId('viewer-stage'),
+      canvas: byId('screen-canvas'),
+      viewerOverlay: byId('viewer-overlay'),
+      overlayTitle: byId('overlay-title'),
+      overlayDetail: byId('overlay-detail'),
+      overlayAction: byId('overlay-action'),
+
+      modeScroll: byId('mode-scroll'),
+      modeTouch: byId('mode-touch'),
+      modeHint: byId('mode-hint'),
+
+      credentialPanel: byId('credential-panel'),
+      credUser: byId('cred-user'),
+      credPass: byId('cred-pass'),
+      btnCredClose: byId('btn-cred-close'),
+
+      textInput: byId('text-input'),
+      btnSendText: byId('btn-send-text'),
+      btnCredentials: byId('btn-credentials'),
+      kb: byId('kb-capture')
+    };
+  }
+
+  function handleViewportResize() {
+    if (state.viewer) fitCanvas();
+  }
+
+  function bindEvents() {
+    ui.loginForm.addEventListener('submit', handleLoginSubmit);
+    ui.togglePassword.addEventListener('click', togglePasswordVisibility);
+
+    ui.btnRefresh.addEventListener('click', function () { loadOverview({ manual: true }); });
+    ui.btnLogout.addEventListener('click', logout);
+    ui.btnRetryOverview.addEventListener('click', retryOverview);
+    ui.filterGroup.addEventListener('change', renderCards);
+    ui.filterStatus.addEventListener('change', renderCards);
+    ui.filterQ.addEventListener('input', renderCards);
+
+    ui.btnBack.addEventListener('click', function () {
+      if (location.hash === '' || location.hash === '#/') {
+        closeViewer();
+        showScreen('overview');
+        if (state.overview) renderOverview();
+      } else {
+        location.hash = '#/';
+      }
+    });
+    ui.btnTakeover.addEventListener('click', toggleTakeover);
+    ui.vTarget.addEventListener('change', handleTargetChange);
+    ui.btnPageBack.addEventListener('click', function () { pageAction('back', '已发送页面后退'); });
+    ui.btnPageReload.addEventListener('click', function () { pageAction('reload', '已发送页面刷新'); });
+    ui.btnGo.addEventListener('click', navigateRemote);
+    ui.vUrl.addEventListener('keydown', function (event) {
+      if (event.key === 'Enter' && !event.isComposing) {
+        event.preventDefault();
+        navigateRemote();
+      }
+    });
+    ui.vQuality.addEventListener('change', handleQualityChange);
+    ui.btnKeyboard.addEventListener('click', focusKeyboard);
+
+    ui.modeScroll.addEventListener('click', function () { setMode('scroll'); });
+    ui.modeTouch.addEventListener('click', function () { setMode('touch'); });
+
+    ui.textInput.addEventListener('keydown', function (event) {
+      if (event.key === 'Enter' && !event.isComposing) {
+        event.preventDefault();
+        sendTypedText();
+      }
+    });
+    ui.btnSendText.addEventListener('click', sendTypedText);
+    ui.btnCredentials.addEventListener('click', copyCredentials);
+    ui.btnCredClose.addEventListener('click', closeCredentialPanel);
+
+    Array.prototype.forEach.call(document.querySelectorAll('.key-btn'), function (button) {
+      button.addEventListener('click', function () {
+        var key = button.getAttribute('data-key');
+        if (key) sendKeyToRemote(key);
+      });
+    });
+
+    bindCanvasPointer();
+    bindCanvasTouch();
+    bindKeyboardCapture();
+
+    window.addEventListener('hashchange', function () { route(false); });
+    window.addEventListener('resize', handleViewportResize);
+    if (window.visualViewport) window.visualViewport.addEventListener('resize', handleViewportResize);
+    if (typeof ResizeObserver === 'function') {
+      var observer = new ResizeObserver(handleViewportResize);
+      observer.observe(ui.stage);
+    }
+    window.addEventListener('beforeunload', function () {
+      if (state.viewer) closeSocket(state.viewer);
+    });
+    document.addEventListener('keydown', handleGlobalKeydown);
+  }
+
+  function init() {
+    initUI();
+    bindEvents();
+    setMode(state.mode);
+    updateCredentialVisibility();
+    renderLoginButton();
+    if (!location.hash || location.hash === '#') {
+      try { history.replaceState(null, '', '#/'); } catch (err) { location.hash = '#/'; }
+    }
+    route(false);
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init);
+  } else {
+    init();
+  }
+})();
+</script>
+</body>
+</html>

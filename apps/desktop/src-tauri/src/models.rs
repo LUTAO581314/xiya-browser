@@ -1,0 +1,299 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IpCheckResult {
+    pub ok: bool,
+    pub exit_ip: Option<String>,
+    pub country: Option<String>,
+    pub timezone: Option<String>,
+    pub latency_ms: u64,
+    pub checked_at: String,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyConfig {
+    pub id: String,
+    pub label: String,
+    /// "http" | "socks5"
+    pub proxy_type: String,
+    pub host: String,
+    pub port: u16,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub expected_country: String,
+    pub last_check: Option<IpCheckResult>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyView {
+    pub id: String,
+    pub label: String,
+    pub proxy_type: String,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub has_password: bool,
+    pub expected_country: String,
+    pub last_check: Option<IpCheckResult>,
+}
+
+impl From<&ProxyConfig> for ProxyView {
+    fn from(p: &ProxyConfig) -> Self {
+        Self {
+            id: p.id.clone(),
+            label: p.label.clone(),
+            proxy_type: p.proxy_type.clone(),
+            host: p.host.clone(),
+            port: p.port,
+            username: p.username.clone(),
+            has_password: !p.password.is_empty(),
+            expected_country: p.expected_country.clone(),
+            last_check: p.last_check.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionItem {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    pub path: String,
+    /// "ALL" | "FB" | "TK" | "WA" | "MANUAL"
+    pub scope: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Profile {
+    pub id: String,
+    pub uuid: String,
+    pub name: String,
+    #[serde(default)]
+    pub group: String,
+    #[serde(default)]
+    pub platform: String,
+    pub window_color: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub account_username: String,
+    #[serde(default)]
+    pub account_password: String,
+    #[serde(default)]
+    pub cookies: String,
+    pub seed: u32,
+    /// "windows" | "macos" | "linux"
+    pub os: String,
+    #[serde(default)]
+    pub os_version: String,
+    /// "Chrome" | "Edge"
+    pub brand: String,
+    #[serde(default)]
+    pub brand_version: String,
+    #[serde(default)]
+    pub user_agent: String,
+    pub cpu_cores: u8,
+    pub device_memory: u8,
+    pub lang: String,
+    pub accept_lang: String,
+    pub timezone: String,
+    #[serde(default = "default_true")]
+    pub auto_timezone_by_ip: bool,
+    #[serde(default)]
+    pub auto_lang_by_ip: bool,
+    #[serde(default = "default_geolocation_mode")]
+    pub geolocation_mode: String,
+    #[serde(default)]
+    pub screen_width: u32,
+    #[serde(default)]
+    pub screen_height: u32,
+    #[serde(default = "default_true")]
+    pub hardware_acceleration: bool,
+    pub proxy_id: Option<String>,
+    #[serde(default)]
+    pub extension_ids: Vec<String>,
+    #[serde(default)]
+    pub start_url: String,
+    /// "manual" | "agent"
+    pub default_mode: String,
+    #[serde(default)]
+    pub clear_on_close: bool,
+    #[serde(default)]
+    pub disable_canvas_spoof: bool,
+    #[serde(default)]
+    pub disable_webgl_spoof: bool,
+    #[serde(default)]
+    pub disable_audio_spoof: bool,
+    #[serde(default)]
+    pub disable_client_rects_spoof: bool,
+    #[serde(default)]
+    pub disable_font_spoof: bool,
+    #[serde(default = "default_webrtc_policy")]
+    pub webrtc_policy: String,
+    #[serde(default = "default_dnt")]
+    pub do_not_track: String,
+    #[serde(default = "default_true")]
+    pub port_scan_protection: bool,
+    #[serde(default)]
+    pub disk_encrypted: bool,
+    #[serde(default)]
+    pub totp_secret: Option<String>,
+    #[serde(default)]
+    pub custom_args: String,
+    pub created_at: String,
+    pub last_launch: Option<String>,
+    pub sessions: u32,
+    pub runtime_min: u64,
+    #[serde(default)]
+    pub recent_events: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    /// "darkA" | "lightD"
+    pub theme: String,
+    /// "indigo" | "emerald" | "sky" | "amber"
+    pub accent: String,
+    /// "table" | "card"
+    pub density: String,
+    pub ui_lang: String,
+    pub kernel_version: String,
+    pub sound_captcha_alert: bool,
+    pub sound_mute_auto: bool,
+    pub auto_close_idle: bool,
+    pub auto_check_update: bool,
+    pub auto_start_tray: bool,
+    pub launch_require_proxy: bool,
+    pub launch_single_lock: bool,
+    pub dns_blocklist: bool,
+    pub guard_webrtc: bool,
+    pub local_encryption: bool,
+    pub zero_telemetry: bool,
+    pub ephemeral_default: bool,
+    pub trash_days: u16,
+    pub disable_canvas_spoof: bool,
+    pub debug_log_level: String,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            theme: "darkA".to_string(),
+            accent: "indigo".to_string(),
+            density: "table".to_string(),
+            ui_lang: "zh-CN".to_string(),
+            kernel_version: "148.0.7778.215".to_string(),
+            sound_captcha_alert: true,
+            sound_mute_auto: true,
+            auto_close_idle: true,
+            auto_check_update: true,
+            auto_start_tray: false,
+            launch_require_proxy: false,
+            launch_single_lock: true,
+            dns_blocklist: true,
+            guard_webrtc: true,
+            local_encryption: true,
+            zero_telemetry: true,
+            ephemeral_default: false,
+            trash_days: 30,
+            disable_canvas_spoof: false,
+            debug_log_level: "info".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedState {
+    pub groups: Vec<String>,
+    pub profiles: Vec<Profile>,
+    pub proxies: Vec<ProxyConfig>,
+    pub extensions: Vec<ExtensionItem>,
+    pub settings: AppSettings,
+    #[serde(default)]
+    pub local_api: crate::local_api::Settings,
+    /// M3 团队协作模式配置（默认关闭，单机模式不发任何外部请求）。
+    #[serde(default)]
+    pub team: crate::team_sync::TeamConfig,
+    /// M4 远程监工服务配置（默认关闭，安全优先，由用户主动开启）。
+    #[serde(default)]
+    pub remote_console: crate::remote_console::RemoteConsoleConfig,
+    /// M4 手机 Webhook 告警推送配置（默认关闭）。
+    #[serde(default)]
+    pub webhook: crate::webhook::WebhookConfig,
+    /// M5 经 Team Server 的反向中继配置（默认关闭，桌面端主动外连）。
+    #[serde(default)]
+    pub relay: crate::relay::RelayConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunningSessionView {
+    pub profile_id: String,
+    pub mode: String,
+    pub pid: u32,
+    pub cdp_port: Option<u16>,
+    /// 本机 CDP WebSocket 地址，仅 `agent` 模式就绪后返回。
+    #[serde(default)]
+    pub ws_endpoint: Option<String>,
+    pub bridge_port: Option<u16>,
+    pub started_at: String,
+    pub needs_human: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KernelInfo {
+    pub version: String,
+    pub status: String,
+    pub published_at: String,
+    pub patches_public: bool,
+    pub notes: String,
+    pub installed: bool,
+    pub executable_path: Option<String>,
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppStateResponse {
+    pub groups: Vec<String>,
+    pub profiles: Vec<Profile>,
+    pub proxies: Vec<ProxyView>,
+    pub extensions: Vec<ExtensionItem>,
+    pub settings: AppSettings,
+    pub running_sessions: Vec<RunningSessionView>,
+    pub kernels: Vec<KernelInfo>,
+    pub data_dir: String,
+    pub dpapi_protected: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_geolocation_mode() -> String {
+    "prompt".to_string()
+}
+
+fn default_webrtc_policy() -> String {
+    "disable_non_proxied_udp".to_string()
+}
+
+fn default_dnt() -> String {
+    "default".to_string()
+}

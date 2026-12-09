@@ -1,0 +1,902 @@
+use std::collections::HashMap;
+use std::fs;
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::sync::Arc;
+
+use tokio::sync::Mutex;
+
+use crate::cdp;
+use crate::extensions::resolve_profile_extension_paths;
+use crate::kernel::resolve_kernel_executable;
+use crate::models::{
+    AppSettings, ExtensionItem, IpCheckResult, Profile, ProxyConfig, RunningSessionView,
+};
+use crate::proxy_bridge::{check_proxy_ip, start_proxy_bridge, ProxyBridgeHandle};
+
+pub fn country_to_locale(country_code: &str) -> Option<(&'static str, &'static str)> {
+    match country_code.trim().to_uppercase().as_str() {
+        "US" => Some(("en-US", "en-US,en")),
+        "GB" => Some(("en-GB", "en-GB,en-US,en")),
+        "CA" => Some(("en-CA", "en-CA,en-US,en")),
+        "AU" => Some(("en-AU", "en-AU,en-US,en")),
+        "JP" => Some(("ja-JP", "ja-JP,ja,en-US,en")),
+        "KR" => Some(("ko-KR", "ko-KR,ko,en-US,en")),
+        "VN" => Some(("vi-VN", "vi-VN,vi,en-US,en")),
+        "TH" => Some(("th-TH", "th-TH,th,en-US,en")),
+        "ID" => Some(("id-ID", "id-ID,id,en-US,en")),
+        "MY" => Some(("ms-MY", "ms-MY,ms,en-US,en")),
+        "SG" => Some(("en-SG", "en-SG,en-US,en,zh-CN")),
+        "TW" => Some(("zh-TW", "zh-TW,zh,en-US,en")),
+        "HK" => Some(("zh-HK", "zh-HK,zh,en-US,en")),
+        "CN" => Some(("zh-CN", "zh-CN,zh,en-US,en")),
+        "DE" => Some(("de-DE", "de-DE,de,en-US,en")),
+        "FR" => Some(("fr-FR", "fr-FR,fr,en-US,en")),
+        "ES" => Some(("es-ES", "es-ES,es,en-US,en")),
+        "IT" => Some(("it-IT", "it-IT,it,en-US,en")),
+        "NL" => Some(("nl-NL", "nl-NL,nl,en-US,en")),
+        "BR" => Some(("pt-BR", "pt-BR,pt,en-US,en")),
+        "MX" => Some(("es-MX", "es-MX,es,en-US,en")),
+        "CL" => Some(("es-CL", "es-CL,es,en-US,en")),
+        "PH" => Some(("en-PH", "en-PH,en-US,en")),
+        "IN" => Some(("en-IN", "en-IN,hi-IN,en-US,en")),
+        "RU" => Some(("ru-RU", "ru-RU,ru,en-US,en")),
+        "TR" => Some(("tr-TR", "tr-TR,tr,en-US,en")),
+        "PL" => Some(("pl-PL", "pl-PL,pl,en-US,en")),
+        "UA" => Some(("uk-UA", "uk-UA,uk,en-US,en")),
+        "AE" => Some(("ar-AE", "ar-AE,ar,en-US,en")),
+        "SA" => Some(("ar-SA", "ar-SA,ar,en-US,en")),
+        _ => None,
+    }
+}
+
+pub fn resolve_effective_profile(profile: &Profile, ip_check: Option<&IpCheckResult>) -> Profile {
+    let mut effective = profile.clone();
+    if let Some(chk) = ip_check {
+        if chk.ok {
+            if profile.auto_timezone_by_ip {
+                if let Some(ref tz) = chk.timezone {
+                    if !tz.trim().is_empty() {
+                        effective.timezone = tz.trim().to_string();
+                    }
+                }
+            }
+            if profile.auto_lang_by_ip {
+                if let Some(ref country) = chk.country {
+                    if let Some((lang, accept_lang)) = country_to_locale(country) {
+                        effective.lang = lang.to_string();
+                        effective.accept_lang = accept_lang.to_string();
+                    }
+                }
+            }
+        }
+    }
+    effective
+}
+
+pub fn apply_chromium_preferences(user_data_dir: &Path, profile: &Profile) -> Result<(), String> {
+    let default_dir = user_data_dir.join("Default");
+    fs::create_dir_all(&default_dir)
+        .map_err(|e| format!("创建 Default 配置目录失败: {e}"))?;
+    let prefs_path = default_dir.join("Preferences");
+
+    let mut root = if prefs_path.is_file() {
+        fs::read_to_string(&prefs_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .filter(|v| v.is_object())
+            .unwrap_or_else(|| serde_json::json!({}))
+    } else {
+        serde_json::json!({})
+    };
+
+    let root_obj = root
+        .as_object_mut()
+        .ok_or_else(|| "Chromium Preferences 根节点格式异常".to_string())?;
+
+    // Do Not Track
+    match profile.do_not_track.trim().to_lowercase().as_str() {
+        "on" => {
+            root_obj.insert("enable_do_not_track".to_string(), serde_json::Value::Bool(true));
+        }
+        "off" => {
+            root_obj.insert("enable_do_not_track".to_string(), serde_json::Value::Bool(false));
+        }
+        _ => {}
+    }
+
+    // Geolocation default content setting: 1 = Allow, 2 = Block, 3 = Ask
+    let geo_code: u8 = match profile.geolocation_mode.trim().to_lowercase().as_str() {
+        "allow" => 1,
+        "block" => 2,
+        _ => 3,
+    };
+    let prof_val = root_obj
+        .entry("profile".to_string())
+        .or_insert_with(|| serde_json::json!({}));
+    if !prof_val.is_object() {
+        *prof_val = serde_json::json!({});
+    }
+    if let Some(prof_obj) = prof_val.as_object_mut() {
+        let dcs_val = prof_obj
+            .entry("default_content_setting_values".to_string())
+            .or_insert_with(|| serde_json::json!({}));
+        if !dcs_val.is_object() {
+            *dcs_val = serde_json::json!({});
+        }
+        if let Some(dcs_obj) = dcs_val.as_object_mut() {
+            dcs_obj.insert("geolocation".to_string(), serde_json::json!(geo_code));
+        }
+    }
+
+    // WebRTC policy in Preferences
+    let webrtc_mode = profile.webrtc_policy.trim().to_lowercase();
+    if webrtc_mode == "disable_non_proxied_udp" || webrtc_mode == "proxy_only" {
+        let webrtc_val = root_obj
+            .entry("webrtc".to_string())
+            .or_insert_with(|| serde_json::json!({}));
+        if !webrtc_val.is_object() {
+            *webrtc_val = serde_json::json!({});
+        }
+        if let Some(webrtc_obj) = webrtc_val.as_object_mut() {
+            if webrtc_mode == "proxy_only" {
+                webrtc_obj.insert(
+                    "ip_handling_policy".to_string(),
+                    serde_json::json!("default_public_interface_only"),
+                );
+                webrtc_obj.insert(
+                    "multiple_routes_enabled".to_string(),
+                    serde_json::Value::Bool(false),
+                );
+            } else {
+                webrtc_obj.insert(
+                    "ip_handling_policy".to_string(),
+                    serde_json::json!("disable_non_proxied_udp"),
+                );
+            }
+            webrtc_obj.insert(
+                "nonproxied_udp_enabled".to_string(),
+                serde_json::Value::Bool(false),
+            );
+        }
+    }
+
+    let tmp_path = default_dir.join("Preferences.tmp");
+    let serialized = serde_json::to_string_pretty(&root)
+        .map_err(|e| format!("序列化 Chromium Preferences 失败: {e}"))?;
+    fs::write(&tmp_path, serialized)
+        .map_err(|e| format!("写入 Chromium Preferences.tmp 失败: {e}"))?;
+    if prefs_path.exists() {
+        let _ = fs::remove_file(&prefs_path);
+    }
+    fs::rename(&tmp_path, &prefs_path)
+        .map_err(|e| format!("提交 Chromium Preferences 失败: {e}"))?;
+    Ok(())
+}
+
+pub struct RunningSession {
+    pub profile_id: String,
+    pub mode: String,
+    pub pid: u32,
+    pub cdp_port: Option<u16>,
+    pub ws_endpoint: Option<String>,
+    pub bridge_port: Option<u16>,
+    pub started_at: String,
+    pub needs_human: bool,
+    pub clear_on_close: bool,
+    pub user_data_dir: PathBuf,
+    pub child: Child,
+    pub bridge: Option<ProxyBridgeHandle>,
+}
+
+#[derive(Clone, Default)]
+pub struct SessionManager {
+    pub sessions: Arc<Mutex<HashMap<String, RunningSession>>>,
+}
+
+pub fn allocate_free_port() -> Result<u16, String> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("分配本地动态端口失败: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("获取本地动态端口失败: {e}"))?
+        .port();
+    Ok(port)
+}
+
+fn custom_launch_args(input: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut token = String::new();
+    let mut quote = None;
+    for ch in input.chars() {
+        match quote {
+            Some(open) if ch == open => quote = None,
+            Some(_) => token.push(ch),
+            None if matches!(ch, '\'' | '"') => quote = Some(ch),
+            None if ch.is_whitespace() => {
+                if !token.is_empty() {
+                    args.push(std::mem::take(&mut token));
+                }
+            }
+            None => token.push(ch),
+        }
+    }
+    if !token.is_empty() {
+        args.push(token);
+    }
+    args.retain(|arg| {
+        let switch = arg
+            .strip_prefix("--")
+            .or_else(|| arg.strip_prefix(['-', '/']));
+        let Some(name) = switch.and_then(|s| s.split(['=', ':']).next()) else {
+            return true;
+        };
+        !["user-data-dir", "profile-directory", "fingerprint", "remote-debugging-port", "remote-debugging-pipe", "remote-debugging-address"]
+            .iter()
+            .any(|protected| name.eq_ignore_ascii_case(protected))
+    });
+    args
+}
+
+pub fn build_launch_args(
+    profile: &Profile,
+    settings: &AppSettings,
+    user_data_dir: &Path,
+    bridge_port: Option<u16>,
+    cdp_port: Option<u16>,
+    extension_paths: &[String],
+) -> Vec<String> {
+    let mut args = vec![
+        format!("--user-data-dir={}", user_data_dir.display()),
+        "--no-first-run".to_string(),
+        "--no-default-browser-check".to_string(),
+        format!("--fingerprint={}", profile.seed),
+        format!("--fingerprint-platform={}", profile.os),
+    ];
+
+    if !profile.os_version.trim().is_empty() {
+        args.push(format!(
+            "--fingerprint-platform-version={}",
+            profile.os_version.trim()
+        ));
+    }
+    if !profile.brand.trim().is_empty() {
+        args.push(format!("--fingerprint-brand={}", profile.brand.trim()));
+    }
+    if !profile.brand_version.trim().is_empty() {
+        args.push(format!(
+            "--fingerprint-brand-version={}",
+            profile.brand_version.trim()
+        ));
+    }
+    if !profile.user_agent.trim().is_empty() {
+        args.push(format!("--user-agent={}", profile.user_agent.trim()));
+    }
+    if profile.cpu_cores > 0 {
+        args.push(format!(
+            "--fingerprint-hardware-concurrency={}",
+            profile.cpu_cores
+        ));
+    }
+    if profile.screen_width > 0 && profile.screen_height > 0 {
+        args.push(format!(
+            "--window-size={},{}",
+            profile.screen_width, profile.screen_height
+        ));
+    }
+    if !profile.hardware_acceleration {
+        args.push("--disable-gpu".to_string());
+    }
+    if !profile.lang.trim().is_empty() {
+        args.push(format!("--lang={}", profile.lang.trim()));
+    }
+    if !profile.accept_lang.trim().is_empty() {
+        args.push(format!("--accept-lang={}", profile.accept_lang.trim()));
+    }
+    if !profile.timezone.trim().is_empty() {
+        args.push(format!("--timezone={}", profile.timezone.trim()));
+    }
+
+    match profile.webrtc_policy.trim().to_lowercase().as_str() {
+        "proxy_only" => {
+            args.push("--disable-non-proxied-udp".to_string());
+            args.push("--force-webrtc-ip-handling-policy=default_public_interface_only".to_string());
+        }
+        "default" => {
+            if settings.guard_webrtc {
+                args.push("--disable-non-proxied-udp".to_string());
+            }
+        }
+        _ => {
+            args.push("--disable-non-proxied-udp".to_string());
+            args.push("--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_string());
+        }
+    }
+
+    if profile.port_scan_protection {
+        args.push(
+            "--enable-features=BlockInsecurePrivateNetworkRequests,PrivateNetworkAccessRespectPreflightResults"
+                .to_string(),
+        );
+    }
+
+    if let Some(port) = bridge_port {
+        args.push(format!("--proxy-server=http://127.0.0.1:{port}"));
+    }
+
+    if !extension_paths.is_empty() {
+        args.push(format!("--load-extension={}", extension_paths.join(",")));
+        args.push("--extension-mime-request-handling=always-prompt-for-install".to_string());
+    }
+
+    let mut disabled_spoofs: Vec<&str> = Vec::new();
+    if profile.disable_canvas_spoof || settings.disable_canvas_spoof {
+        disabled_spoofs.push("canvas");
+    }
+    if profile.disable_webgl_spoof {
+        disabled_spoofs.push("gpu");
+    }
+    if profile.disable_audio_spoof {
+        disabled_spoofs.push("audio");
+    }
+    if profile.disable_client_rects_spoof {
+        disabled_spoofs.push("clientrects");
+    }
+    if profile.disable_font_spoof {
+        disabled_spoofs.push("font");
+    }
+    if !disabled_spoofs.is_empty() {
+        args.push(format!("--disable-spoofing={}", disabled_spoofs.join(",")));
+    }
+
+    if let Some(port) = cdp_port {
+        args.push(format!("--remote-debugging-port={port}"));
+        if settings.sound_mute_auto {
+            args.push("--mute-audio".to_string());
+        }
+    }
+
+    args.extend(custom_launch_args(&profile.custom_args));
+
+    if !profile.start_url.trim().is_empty() {
+        args.push("--".to_string());
+        args.push(profile.start_url.trim().to_string());
+    }
+
+    args
+}
+
+pub fn format_cli_preview(
+    kernel_exe: &Path,
+    profile: &Profile,
+    settings: &AppSettings,
+    user_data_dir: &Path,
+    bridge_port: Option<u16>,
+    cdp_port: Option<u16>,
+    extension_paths: &[String],
+) -> String {
+    let args = build_launch_args(
+        profile,
+        settings,
+        user_data_dir,
+        bridge_port,
+        cdp_port,
+        extension_paths,
+    );
+    let mut lines = vec![format!("\"{}\"", kernel_exe.display())];
+    for a in args {
+        if a.contains(' ') || a.contains(',') {
+            lines.push(format!("  \"{a}\""));
+        } else {
+            lines.push(format!("  {a}"));
+        }
+    }
+    lines.join(" \\\n")
+}
+
+pub async fn launch_profile_session(
+    manager: &SessionManager,
+    data_dir: &Path,
+    profile: &Profile,
+    proxy: Option<&ProxyConfig>,
+    all_extensions: &[ExtensionItem],
+    settings: &AppSettings,
+    mode_override: Option<String>,
+    proxy_check: &mut Option<IpCheckResult>,
+) -> Result<(RunningSessionView, Vec<String>), String> {
+    let mode = mode_override.unwrap_or_else(|| profile.default_mode.clone());
+    let mut sessions = manager.sessions.lock().await;
+
+    // Clean out any process that already exited on its own
+    let mut dead_ids = Vec::new();
+    for (id, sess) in sessions.iter_mut() {
+        if let Ok(Some(_)) = sess.child.try_wait() {
+            dead_ids.push(id.clone());
+        }
+    }
+    for id in dead_ids {
+        if let Some(mut sess) = sessions.remove(&id) {
+            if let Some(ref mut br) = sess.bridge {
+                br.stop();
+            }
+        }
+    }
+
+    if settings.launch_single_lock && sessions.contains_key(&profile.id) {
+        return Err(format!("环境「{}」已在运行中，单实例锁禁止重复打开", profile.name));
+    }
+
+    if settings.launch_require_proxy && proxy.is_none() {
+        return Err(format!(
+            "已启用「无有效代理禁止启动」门禁，请先为「{}」绑定代理",
+            profile.name
+        ));
+    }
+
+    // Pre-launch exit IP country verification & IP-based timezone/locale sync
+    let mut resolved_check: Option<IpCheckResult> = None;
+    if let Some(px) = proxy {
+        if !px.expected_country.trim().is_empty() {
+            let check = check_proxy_ip(px).await;
+            *proxy_check = Some(check.clone());
+            if !check.ok {
+                return Err(format!(
+                    "启动前代理出口校验失败: {}",
+                    check.error.unwrap_or_else(|| "代理不可达".to_string())
+                ));
+            }
+            if let Some(ref actual) = check.country {
+                if !actual.eq_ignore_ascii_case(px.expected_country.trim()) {
+                    return Err(format!(
+                        "出口国家不符：期望 {}，实际检测到 {}，已拦截启动防止串号",
+                        px.expected_country, actual
+                    ));
+                }
+            }
+            resolved_check = Some(check);
+        } else if profile.auto_timezone_by_ip || profile.auto_lang_by_ip {
+            let cached_sufficient = px.last_check.as_ref().is_some_and(|lc| {
+                lc.ok
+                    && (!profile.auto_timezone_by_ip
+                        || lc.timezone.as_ref().is_some_and(|t| !t.trim().is_empty()))
+                    && (!profile.auto_lang_by_ip
+                        || lc.country.as_ref().is_some_and(|c| !c.trim().is_empty()))
+            });
+            if cached_sufficient {
+                resolved_check = px.last_check.clone();
+            } else {
+                let check = check_proxy_ip(px).await;
+                *proxy_check = Some(check.clone());
+                if check.ok {
+                    resolved_check = Some(check);
+                }
+            }
+        }
+    }
+
+    let effective_profile = resolve_effective_profile(profile, resolved_check.as_ref());
+    let kernel_exe = resolve_kernel_executable(&settings.kernel_version)?;
+    let user_data_dir = data_dir.join("profiles").join(&profile.id);
+    fs::create_dir_all(&user_data_dir)
+        .map_err(|e| format!("创建环境数据目录失败: {e}"))?;
+    apply_chromium_preferences(&user_data_dir, &effective_profile)?;
+
+    let bridge = match proxy {
+        Some(px) => Some(start_proxy_bridge(px.clone()).await?),
+        None => None,
+    };
+    let bridge_port = bridge.as_ref().map(|b| b.local_port);
+
+    let cdp_port = if mode.eq_ignore_ascii_case("agent") {
+        Some(allocate_free_port()?)
+    } else {
+        None
+    };
+
+    let ext_paths = resolve_profile_extension_paths(
+        &effective_profile.platform,
+        &effective_profile.group,
+        &effective_profile.extension_ids,
+        all_extensions,
+    );
+    let args = build_launch_args(
+        &effective_profile,
+        settings,
+        &user_data_dir,
+        bridge_port,
+        cdp_port,
+        &ext_paths,
+    );
+
+    let child = Command::new(&kernel_exe)
+        .args(&args)
+        .spawn()
+        .map_err(|e| format!("启动浏览器内核失败 ({}): {e}", kernel_exe.display()))?;
+    let pid = child.id();
+    let started_at = chrono::Local::now().to_rfc3339();
+
+    let mut view = RunningSessionView {
+        profile_id: profile.id.clone(),
+        mode: mode.clone(),
+        pid,
+        cdp_port,
+        ws_endpoint: None,
+        bridge_port,
+        started_at: started_at.clone(),
+        needs_human: false,
+    };
+
+    sessions.insert(
+        profile.id.clone(),
+        RunningSession {
+            profile_id: profile.id.clone(),
+            mode,
+            pid,
+            cdp_port,
+            ws_endpoint: None,
+            bridge_port,
+            started_at,
+            needs_human: false,
+            clear_on_close: profile.clear_on_close,
+            user_data_dir,
+            child,
+            bridge,
+        },
+    );
+    // 启动检查与单实例锁已完成：释放会话表，避免 CDP 就绪等待阻塞会话列表/关闭操作。
+    drop(sessions);
+
+    let mut notes: Vec<String> = Vec::new();
+    if let Some(port) = cdp_port {
+        match cdp::wait_cdp_ready(port, cdp::DEFAULT_CDP_TIMEOUT).await {
+            Ok(ws_endpoint) => {
+                view.ws_endpoint = Some(ws_endpoint.clone());
+                {
+                    let mut guard = manager.sessions.lock().await;
+                    if let Some(session) = guard.get_mut(&profile.id) {
+                        session.ws_endpoint = Some(ws_endpoint.clone());
+                    }
+                }
+                if !profile.cookies.trim().is_empty() {
+                    match cdp::parse_cookies_input(&profile.cookies, &profile.start_url) {
+                        Ok(cookies) => {
+                            // 浏览器级 ws 优先 Storage.setCookies，失败自动降级页面级 Network.setCookies。
+                            match cdp::inject_browser_then_page(&ws_endpoint, port, &cookies).await
+                            {
+                                Ok(count) => notes.push(format!("已自动注入 {count} 条 Cookie")),
+                                Err(error) => notes.push(format!("Cookie 自动注入失败：{error}")),
+                            }
+                        }
+                        Err(error) => notes.push(format!("Cookie 自动注入跳过：{error}")),
+                    }
+                }
+            }
+            Err(error) => notes.push(format!("CDP 就绪检测失败，wsEndpoint 不可用：{error}")),
+        }
+    }
+
+    Ok((view, notes))
+}
+
+fn kill_pid_tree(pid: u32) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .output();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .output();
+    }
+}
+
+fn cleanup_profile_on_close(user_data_dir: &Path) {
+    // Clear cookies, history, cache while preserving Extensions and Bookmarks
+    let default_dir = user_data_dir.join("Default");
+    let targets = [
+        default_dir.join("Network").join("Cookies"),
+        default_dir.join("Network").join("Cookies-journal"),
+        default_dir.join("Cookies"),
+        default_dir.join("History"),
+        default_dir.join("History-journal"),
+        default_dir.join("Cache"),
+        default_dir.join("Code Cache"),
+        default_dir.join("GPUCache"),
+    ];
+    for t in targets {
+        if t.is_dir() {
+            let _ = fs::remove_dir_all(&t);
+        } else if t.is_file() {
+            let _ = fs::remove_file(&t);
+        }
+    }
+}
+
+pub async fn close_profile_session(manager: &SessionManager, profile_id: &str) -> Result<bool, String> {
+    let removed = {
+        let mut sessions = manager.sessions.lock().await;
+        sessions.remove(profile_id)
+    };
+
+    if let Some(mut sess) = removed {
+        kill_pid_tree(sess.pid);
+        let _ = sess.child.wait();
+        if let Some(ref mut br) = sess.bridge {
+            br.stop();
+        }
+        if sess.clear_on_close {
+            cleanup_profile_on_close(&sess.user_data_dir);
+        }
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+/// 返回正在运行的 `agent` 会话 CDP 端口；`manual` 会话与已退出进程一律报错。
+pub async fn active_agent_port(manager: &SessionManager, profile_id: &str) -> Result<u16, String> {
+    let mut sessions = manager.sessions.lock().await;
+    let session = sessions
+        .get_mut(profile_id)
+        .ok_or_else(|| "当前环境未在运行".to_string())?;
+    if !session.mode.eq_ignore_ascii_case("agent") {
+        return Err("当前环境未以自动化 CDP 模式运行".to_string());
+    }
+    if !matches!(session.child.try_wait(), Ok(None)) {
+        return Err("当前环境进程已退出".to_string());
+    }
+    session
+        .cdp_port
+        .ok_or_else(|| "当前会话未分配 CDP 端口".to_string())
+}
+
+/// 标记/取消某个运行中会话的人工接管状态，返回是否命中该会话。
+pub async fn mark_session_needs_human(
+    manager: &SessionManager,
+    profile_id: &str,
+    pid: u32,
+    needs_human: bool,
+) -> bool {
+    let mut sessions = manager.sessions.lock().await;
+    match sessions.get_mut(profile_id) {
+        Some(session) if session.pid == pid => {
+            session.needs_human = needs_human;
+            true
+        }
+        _ => false,
+    }
+}
+
+pub async fn list_running_sessions(manager: &SessionManager) -> Vec<RunningSessionView> {
+    let mut sessions = manager.sessions.lock().await;
+    let mut dead_ids = Vec::new();
+    for (id, sess) in sessions.iter_mut() {
+        if let Ok(Some(_)) = sess.child.try_wait() {
+            dead_ids.push(id.clone());
+        }
+    }
+    for id in dead_ids {
+        if let Some(mut sess) = sessions.remove(&id) {
+            if let Some(ref mut br) = sess.bridge {
+                br.stop();
+            }
+            if sess.clear_on_close {
+                cleanup_profile_on_close(&sess.user_data_dir);
+            }
+        }
+    }
+
+    sessions
+        .values()
+        .map(|s| RunningSessionView {
+            profile_id: s.profile_id.clone(),
+            mode: s.mode.clone(),
+            pid: s.pid,
+            cdp_port: s.cdp_port,
+            ws_endpoint: s.ws_endpoint.clone(),
+            bridge_port: s.bridge_port,
+            started_at: s.started_at.clone(),
+            needs_human: s.needs_human,
+        })
+        .collect()
+}
+
+pub fn shutdown_all_sessions_blocking(manager: &SessionManager) {
+    let sessions = std::mem::take(&mut *manager.sessions.blocking_lock());
+    for (_, mut sess) in sessions {
+        kill_pid_tree(sess.pid);
+        let _ = sess.child.wait();
+        if let Some(ref mut br) = sess.bridge {
+            br.stop();
+        }
+        if sess.clear_on_close {
+            cleanup_profile_on_close(&sess.user_data_dir);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_profile() -> Profile {
+        Profile {
+            id: "tk-jp".to_string(),
+            uuid: "80e43090-860f-4487-8525-35a2fb9fa7b0".to_string(),
+            name: "TK-JP".to_string(),
+            group: "TK-日本组".to_string(),
+            platform: "TK".to_string(),
+            window_color: "#EC4899".to_string(),
+            tags: vec![],
+            note: "".to_string(),
+            account_username: String::new(),
+            account_password: String::new(),
+            cookies: String::new(),
+            seed: 100001,
+            os: "windows".to_string(),
+            os_version: "".to_string(),
+            brand: "Chrome".to_string(),
+            brand_version: String::new(),
+            user_agent: String::new(),
+            cpu_cores: 16,
+            device_memory: 32,
+            lang: "ja-JP".to_string(),
+            accept_lang: "ja-JP,ja".to_string(),
+            timezone: "Asia/Tokyo".to_string(),
+            auto_timezone_by_ip: true,
+            auto_lang_by_ip: false,
+            geolocation_mode: "prompt".to_string(),
+            screen_width: 0,
+            screen_height: 0,
+            hardware_acceleration: true,
+            proxy_id: None,
+            extension_ids: vec![],
+            start_url: "https://www.tiktok.com/tiktokstudio".to_string(),
+            default_mode: "manual".to_string(),
+            clear_on_close: false,
+            disable_canvas_spoof: false,
+            disable_webgl_spoof: false,
+            disable_audio_spoof: false,
+            disable_client_rects_spoof: false,
+            disable_font_spoof: false,
+            webrtc_policy: "disable_non_proxied_udp".to_string(),
+            do_not_track: "default".to_string(),
+            port_scan_protection: true,
+            disk_encrypted: false,
+            totp_secret: None,
+            custom_args: "".to_string(),
+            created_at: "2026-12-09T00:00:00Z".to_string(),
+            last_launch: None,
+            sessions: 0,
+            runtime_min: 0,
+            recent_events: vec![],
+        }
+    }
+
+    #[test]
+    fn manual_mode_omits_cdp_while_agent_mode_includes_cdp_and_extensions() {
+        let prof = sample_profile();
+        let mut settings = AppSettings {
+            sound_mute_auto: true,
+            ..AppSettings::default()
+        };
+        let dir = PathBuf::from("C:\\Data\\profiles\\tk-jp");
+        let exts = vec!["C:\\Ext\\cws".to_string(), "C:\\Ext\\imm".to_string()];
+
+        let manual_args = build_launch_args(&prof, &settings, &dir, Some(18101), None, &exts);
+        assert!(manual_args.contains(&"--fingerprint=100001".to_string()));
+        assert!(manual_args.contains(&"--proxy-server=http://127.0.0.1:18101".to_string()));
+        assert!(manual_args.contains(&"--load-extension=C:\\Ext\\cws,C:\\Ext\\imm".to_string()));
+        assert!(manual_args.contains(&"--disable-non-proxied-udp".to_string()));
+        assert!(!manual_args.iter().any(|a| a.starts_with("--remote-debugging-port")));
+        assert!(!manual_args.iter().any(|a| a == "--mute-audio"));
+
+        let agent_args = build_launch_args(&prof, &settings, &dir, Some(18101), Some(19201), &exts);
+        assert!(agent_args.contains(&"--remote-debugging-port=19201".to_string()));
+        assert!(agent_args.iter().any(|a| a == "--mute-audio"));
+        settings.sound_mute_auto = false;
+        let audible_args = build_launch_args(&prof, &settings, &dir, None, Some(19201), &[]);
+        assert!(!audible_args.iter().any(|a| a == "--mute-audio"));
+    }
+
+    #[test]
+    fn custom_args_support_quoted_values_and_keep_profile_identity() {
+        let mut profile = sample_profile();
+        profile.custom_args = r#"--user-agent="Desktop Test" --fingerprint=123 /USER-DATA-DIR="C:\Other Profile" --profile-directory=Default --disable-gpu"#.to_string();
+        let args = build_launch_args(
+            &profile,
+            &AppSettings::default(),
+            Path::new(r"C:\Local Profile"),
+            None,
+            None,
+            &[],
+        );
+        assert!(args.iter().any(|arg| arg == "--user-agent=Desktop Test"));
+        assert!(args.iter().any(|arg| arg == "--disable-gpu"));
+        assert!(!args.iter().any(|arg| arg == "--fingerprint=123"
+            || arg.starts_with("/USER-DATA-DIR")
+            || arg.starts_with("--profile-directory")));
+        assert!(args.iter().any(|arg| arg == r"--user-data-dir=C:\Local Profile"));
+    }
+
+    #[test]
+    fn granular_spoofing_resolution_gpu_webrtc_and_ip_sync_flags() {
+        let mut prof = sample_profile();
+        prof.brand_version = "148.0.7778.215".to_string();
+        prof.user_agent = "CustomUA/1.0".to_string();
+        prof.screen_width = 1920;
+        prof.screen_height = 1080;
+        prof.hardware_acceleration = false;
+        prof.disable_canvas_spoof = true;
+        prof.disable_webgl_spoof = true;
+        prof.disable_audio_spoof = true;
+        prof.disable_client_rects_spoof = true;
+        prof.disable_font_spoof = true;
+        prof.webrtc_policy = "proxy_only".to_string();
+        prof.auto_lang_by_ip = true;
+
+        let check = IpCheckResult {
+            ok: true,
+            exit_ip: Some("1.2.3.4".to_string()),
+            country: Some("VN".to_string()),
+            timezone: Some("Asia/Ho_Chi_Minh".to_string()),
+            latency_ms: 120,
+            checked_at: "2026-12-09T00:00:00Z".to_string(),
+            error: None,
+        };
+        let eff = resolve_effective_profile(&prof, Some(&check));
+        assert_eq!(eff.timezone, "Asia/Ho_Chi_Minh");
+        assert_eq!(eff.lang, "vi-VN");
+        assert_eq!(eff.accept_lang, "vi-VN,vi,en-US,en");
+
+        let args = build_launch_args(&eff, &AppSettings::default(), Path::new("C:\\Data\\p"), None, None, &[]);
+        assert!(args.contains(&"--fingerprint-brand-version=148.0.7778.215".to_string()));
+        assert!(args.contains(&"--user-agent=CustomUA/1.0".to_string()));
+        assert!(args.contains(&"--window-size=1920,1080".to_string()));
+        assert!(args.contains(&"--disable-gpu".to_string()));
+        assert!(args.contains(&"--disable-spoofing=canvas,gpu,audio,clientrects,font".to_string()));
+        assert!(args.contains(&"--force-webrtc-ip-handling-policy=default_public_interface_only".to_string()));
+        assert!(args.iter().any(|a| a.contains("BlockInsecurePrivateNetworkRequests")));
+    }
+
+    #[test]
+    fn preferences_merge_preserves_existing_keys() {
+        let temp_dir = std::env::temp_dir().join(format!("xiya-pref-test-{}", uuid::Uuid::new_v4()));
+        let default_dir = temp_dir.join("Default");
+        fs::create_dir_all(&default_dir).unwrap();
+        let existing_prefs = serde_json::json!({
+            "bookmark_bar": { "show_on_all_tabs": true },
+            "profile": {
+                "name": "Existing User",
+                "default_content_setting_values": { "notifications": 2 }
+            }
+        });
+        fs::write(
+            default_dir.join("Preferences"),
+            serde_json::to_string_pretty(&existing_prefs).unwrap(),
+        )
+        .unwrap();
+
+        let mut prof = sample_profile();
+        prof.do_not_track = "on".to_string();
+        prof.geolocation_mode = "block".to_string();
+        prof.webrtc_policy = "proxy_only".to_string();
+
+        apply_chromium_preferences(&temp_dir, &prof).expect("apply preferences");
+        let saved: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(default_dir.join("Preferences")).unwrap()).unwrap();
+
+        assert_eq!(saved["bookmark_bar"]["show_on_all_tabs"], true);
+        assert_eq!(saved["profile"]["name"], "Existing User");
+        assert_eq!(saved["profile"]["default_content_setting_values"]["notifications"], 2);
+        assert_eq!(saved["profile"]["default_content_setting_values"]["geolocation"], 2);
+        assert_eq!(saved["enable_do_not_track"], true);
+        assert_eq!(saved["webrtc"]["ip_handling_policy"], "default_public_interface_only");
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+}

@@ -1,0 +1,855 @@
+//! M5：经 Team Server 的反向中继客户端。
+//!
+//! 桌面端始终只在本机 `127.0.0.1` 监听远程监工服务（见 `remote_console`）。当用户点开
+//! 「经 Team Server 反向中继」后，本模块会使用团队登录 Token 主动外连 team-server 的
+//! `/api/v1/relay/host` WebSocket，并把服务端转来的 HTTP / WebSocket 请求代理到本机
+//! 远程监工端口。主机的口令、限流与 HttpOnly Cookie 校验仍然发生在主机侧，team-server
+//! 只做双向隧道，不存储、不解析会话内容。
+//!
+//! 连接带心跳与指数退避重连（1s → 60s），所有状态通过 `get_relay_status` 暴露给前端。
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use base64::Engine as _;
+use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tauri::async_runtime::JoinHandle;
+use tauri::{AppHandle, Emitter, Manager};
+use tokio::sync::{mpsc, watch};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+use crate::models::PersistedState;
+use crate::AppContext;
+
+const HEARTBEAT_SECS: u64 = 20;
+const RECONNECT_MIN_MS: u64 = 1_000;
+const RECONNECT_MAX_MS: u64 = 60_000;
+const REQUEST_TIMEOUT_SECS: u64 = 30;
+const MAX_RELAY_BODY: usize = 2 * 1024 * 1024;
+const EVENT_NAME: &str = "relay-state-changed";
+
+type WsStream = tokio_tungstenite::WebSocketStream<
+    tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+>;
+
+// ---------------------------------------------------------------------------
+// 配置与视图
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayConfig {
+    /// 是否启用经 Team Server 的反向中继（默认关闭）。
+    #[serde(default)]
+    pub enabled: bool,
+    /// 主机在团队内的唯一标识，例如 `my-pc`。
+    #[serde(default)]
+    pub host_id: String,
+}
+
+impl RelayConfig {
+    /// 归一化并校验；启用时 hostId 必填。
+    pub fn sanitized(&self) -> Result<RelayConfig, String> {
+        let host_id = self.host_id.trim().to_string();
+        if self.enabled {
+            validate_host_id(&host_id)?;
+        } else if !host_id.is_empty() {
+            validate_host_id(&host_id)?;
+        }
+        Ok(RelayConfig {
+            enabled: self.enabled,
+            host_id,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Status {
+    enabled: bool,
+    host_id: String,
+    running: bool,
+    connected: bool,
+    reconnects: u64,
+    last_error: Option<String>,
+    relay_url: Option<String>,
+}
+
+#[derive(Clone, Default)]
+pub struct Controller {
+    inner: Arc<Mutex<Runtime>>,
+}
+
+#[derive(Default)]
+struct Runtime {
+    shutdown: Option<watch::Sender<bool>>,
+    task: Option<JoinHandle<()>>,
+    running: bool,
+    connected: bool,
+    reconnects: u64,
+    last_error: Option<String>,
+}
+
+impl Controller {
+    pub fn stop(&self) {
+        if let Ok(mut runtime) = self.inner.lock() {
+            runtime.stop();
+        }
+    }
+}
+
+impl Runtime {
+    fn stop(&mut self) {
+        if let Some(tx) = self.shutdown.take() {
+            let _ = tx.send(true);
+        }
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+        self.running = false;
+        self.connected = false;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 纯函数（可单测）
+// ---------------------------------------------------------------------------
+
+/// hostId 只允许字母、数字、`-`、`_`，长度 1–64。
+pub fn validate_host_id(raw: &str) -> Result<String, String> {
+    let host_id = raw.trim();
+    if host_id.is_empty() {
+        return Err("主机标识不能为空".to_string());
+    }
+    if host_id.chars().count() > 64 {
+        return Err("主机标识不能超过 64 个字符".to_string());
+    }
+    if !host_id
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+    {
+        return Err("主机标识只能包含字母、数字、- 和 _".to_string());
+    }
+    Ok(host_id.to_string())
+}
+
+/// 指数退避：1s 起步，翻倍，封顶 60s。
+pub fn next_backoff(current_ms: u64) -> u64 {
+    current_ms.saturating_mul(2).min(RECONNECT_MAX_MS)
+}
+
+/// 由团队服务端地址与主机标识拼出中继访问地址（不带结尾 `/`）。
+pub fn relay_base_url(server_url: &str, host_id: &str) -> Option<String> {
+    let server = server_url.trim().trim_end_matches('/');
+    if server.is_empty() {
+        return None;
+    }
+    let rest = if let Some(rest) = server.strip_prefix("https://") {
+        format!("https://{rest}")
+    } else if let Some(rest) = server.strip_prefix("http://") {
+        format!("http://{rest}")
+    } else {
+        return None;
+    };
+    let host_id = validate_host_id(host_id).ok()?;
+    Some(format!("{rest}/relay/{host_id}/remote"))
+}
+
+/// 仅当中继启用且团队服务端地址可用时返回中继访问地址。
+pub(crate) fn relay_remote_base(state: &PersistedState) -> Option<String> {
+    if !state.relay.enabled {
+        return None;
+    }
+    relay_base_url(&state.team.server_url, &state.relay.host_id)
+}
+
+/// 中继模式下的远程监工告警直达链接。
+pub(crate) fn relay_alert_link(state: &PersistedState, profile_id: &str) -> Option<String> {
+    if profile_id.trim().is_empty() {
+        return None;
+    }
+    let base = relay_remote_base(state)?;
+    Some(format!("{base}#/view/{profile_id}"))
+}
+
+fn ws_host_endpoint(server_url: &str, host_id: &str) -> Result<String, String> {
+    let server = server_url.trim().trim_end_matches('/');
+    let rest = if let Some(rest) = server.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = server.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else {
+        return Err("团队服务端地址必须以 http:// 或 https:// 开头".to_string());
+    };
+    let host_id = validate_host_id(host_id)?;
+    Ok(format!(
+        "{rest}/api/v1/relay/host?hostId={host_id}"
+    ))
+}
+
+/// 本机远程监工服务的实际可达地址（含实际绑定 IP 与端口）。
+fn local_target(app: &AppHandle) -> Option<String> {
+    let ctx = app.try_state::<AppContext>()?;
+    ctx.remote_console.local_target()
+}
+
+// ---------------------------------------------------------------------------
+// 状态维护
+// ---------------------------------------------------------------------------
+
+fn lock_runtime(rt: &Arc<Mutex<Runtime>>) -> std::sync::MutexGuard<'_, Runtime> {
+    rt.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn set_connected(rt: &Arc<Mutex<Runtime>>, connected: bool) {
+    let mut runtime = lock_runtime(rt);
+    runtime.connected = connected;
+    if connected {
+        runtime.last_error = None;
+    }
+}
+
+fn set_error(rt: &Arc<Mutex<Runtime>>, error: impl Into<String>) {
+    lock_runtime(rt).last_error = Some(error.into());
+}
+
+fn bump_reconnects(rt: &Arc<Mutex<Runtime>>) {
+    let mut runtime = lock_runtime(rt);
+    runtime.reconnects = runtime.reconnects.saturating_add(1);
+}
+
+pub fn build_status(app: &AppHandle) -> Result<Status, String> {
+    let ctx = app.state::<AppContext>();
+    let (config, server_url) = ctx.read(|state| {
+        Ok((
+            state.relay.clone(),
+            state.team.server_url.clone(),
+        ))
+    })?;
+    let (running, connected, reconnects, last_error) = {
+        let runtime = lock_runtime(&ctx.relay.inner);
+        (
+            runtime.running,
+            runtime.connected,
+            runtime.reconnects,
+            runtime.last_error.clone(),
+        )
+    };
+    // 即使尚未启用，也先给出预览地址：只要团队服务端地址与 hostId 合法，
+    // 用户就能在打开开关前确认手机将要打开的链接。
+    let relay_url = relay_base_url(&server_url, &config.host_id);
+    Ok(Status {
+        enabled: config.enabled,
+        host_id: config.host_id,
+        running,
+        connected,
+        reconnects,
+        last_error,
+        relay_url,
+    })
+}
+
+/// 按持久化配置启动/停止中继客户端。
+pub fn restart(app: &AppHandle) {
+    let ctx = match app.try_state::<AppContext>() {
+        Some(ctx) => ctx,
+        None => return,
+    };
+    let controller = ctx.relay.clone();
+    {
+        let mut runtime = lock_runtime(&controller.inner);
+        runtime.stop();
+    }
+    let config = match ctx.read(|state| Ok(state.relay.clone())) {
+        Ok(config) => config,
+        Err(_) => return,
+    };
+    if !config.enabled || config.host_id.trim().is_empty() {
+        // 关闭/未配置时也要通知前端，否则登出后状态不会刷新。
+        let _ = app.emit(EVENT_NAME, ());
+        return;
+    }
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let runtime = controller.inner.clone();
+    let handle = tauri::async_runtime::spawn(run_loop(app.clone(), runtime.clone(), shutdown_rx));
+    {
+        let mut runtime = lock_runtime(&controller.inner);
+        runtime.shutdown = Some(shutdown_tx);
+        runtime.task = Some(handle);
+        runtime.running = true;
+        runtime.connected = false;
+        runtime.last_error = None;
+    }
+    let _ = app.emit(EVENT_NAME, ());
+}
+
+pub async fn start_if_enabled(app: AppHandle) {
+    let enabled = app
+        .try_state::<AppContext>()
+        .and_then(|ctx| ctx.read(|state| Ok(state.relay.enabled)).ok())
+        .unwrap_or(false);
+    if enabled {
+        restart(&app);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 连接循环
+// ---------------------------------------------------------------------------
+
+async fn sleep_or_stop(ms: u64, shutdown: &mut watch::Receiver<bool>) -> bool {
+    let sleep = tokio::time::sleep(std::time::Duration::from_millis(ms));
+    tokio::pin!(sleep);
+    tokio::select! {
+        _ = sleep => false,
+        changed = shutdown.changed() => changed.is_ok() && *shutdown.borrow(),
+    }
+}
+
+async fn run_loop(
+    app: AppHandle,
+    runtime: Arc<Mutex<Runtime>>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut delay = RECONNECT_MIN_MS;
+    loop {
+        if *shutdown.borrow() {
+            break;
+        }
+        let snapshot = match app.try_state::<AppContext>() {
+            Some(ctx) => ctx.read(|state| {
+                Ok((
+                    state.relay.enabled,
+                    state.relay.host_id.clone(),
+                    state.team.server_url.clone(),
+                    state.team.session_token.clone(),
+                ))
+            }),
+            None => break,
+        };
+        let Ok((enabled, host_id, server_url, token)) = snapshot else {
+            break;
+        };
+        if !enabled || host_id.trim().is_empty() {
+            break;
+        }
+        if server_url.trim().is_empty() || token.trim().is_empty() {
+            set_error(&runtime, "尚未连接团队服务端，或登录已失效");
+            let _ = app.emit(EVENT_NAME, ());
+            if sleep_or_stop(delay, &mut shutdown).await {
+                break;
+            }
+            delay = next_backoff(delay);
+            continue;
+        }
+        let endpoint = match ws_host_endpoint(&server_url, &host_id) {
+            Ok(endpoint) => endpoint,
+            Err(error) => {
+                set_error(&runtime, error);
+                let _ = app.emit(EVENT_NAME, ());
+                if sleep_or_stop(delay, &mut shutdown).await {
+                    break;
+                }
+                delay = next_backoff(delay);
+                continue;
+            }
+        };
+        match connect_host(&endpoint, &token).await {
+            Ok(stream) => {
+                delay = RECONNECT_MIN_MS;
+                set_connected(&runtime, true);
+                let _ = app.emit(EVENT_NAME, ());
+                serve(app.clone(), runtime.clone(), stream, shutdown.clone(), host_id.clone())
+                    .await;
+                set_connected(&runtime, false);
+                let _ = app.emit(EVENT_NAME, ());
+            }
+            Err(error) => {
+                set_error(&runtime, format!("连接团队服务端失败：{error}"));
+                bump_reconnects(&runtime);
+                let _ = app.emit(EVENT_NAME, ());
+            }
+        }
+        if sleep_or_stop(delay, &mut shutdown).await {
+            break;
+        }
+        delay = next_backoff(delay);
+    }
+    let mut runtime = lock_runtime(&runtime);
+    runtime.running = false;
+    runtime.connected = false;
+    drop(runtime);
+    let _ = app.emit(EVENT_NAME, ());
+}
+
+async fn connect_host(endpoint: &str, token: &str) -> Result<WsStream, String> {
+    let mut request = endpoint
+        .into_client_request()
+        .map_err(|error| format!("构造中继握手失败：{error}"))?;
+    let header = HeaderValue::from_str(&format!("Bearer {token}"))
+        .map_err(|_| "团队登录令牌格式无效".to_string())?;
+    request.headers_mut().insert("authorization", header);
+    let (stream, _response) = tokio_tungstenite::connect_async(request)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(stream)
+}
+
+async fn serve(
+    app: AppHandle,
+    runtime: Arc<Mutex<Runtime>>,
+    stream: WsStream,
+    mut shutdown: watch::Receiver<bool>,
+    host_id: String,
+) {
+    let (mut sink, mut incoming) = stream.split();
+    let _ = sink
+        .send(WsMessage::Text(
+            json!({ "type": "hello", "hostId": host_id }).to_string(),
+        ))
+        .await;
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
+    let mut ws_channels: HashMap<u64, mpsc::UnboundedSender<Value>> = HashMap::new();
+    let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(HEARTBEAT_SECS));
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+            Some(frame) = out_rx.recv() => {
+                let text = frame.to_string();
+                if sink.send(WsMessage::Text(text)).await.is_err() {
+                    break;
+                }
+            }
+            message = incoming.next() => {
+                match message {
+                    Some(Ok(WsMessage::Text(text))) => {
+                        handle_host_frame(&app, &runtime, &out_tx, &mut ws_channels, &text).await;
+                    }
+                    Some(Ok(WsMessage::Ping(payload))) => {
+                        let _ = sink.send(WsMessage::Pong(payload)).await;
+                    }
+                    Some(Ok(WsMessage::Close(_))) | None => break,
+                    Some(Ok(_)) => {}
+                    Some(Err(error)) => {
+                        set_error(&runtime, format!("中继连接断开：{error}"));
+                        break;
+                    }
+                }
+            }
+            _ = heartbeat.tick() => {
+                let _ = out_tx.send(json!({ "type": "ping" }));
+            }
+        }
+    }
+    for (_, sender) in ws_channels.drain() {
+        let _ = sender.send(json!({ "type": "ws_close" }));
+    }
+}
+
+async fn handle_host_frame(
+    app: &AppHandle,
+    runtime: &Arc<Mutex<Runtime>>,
+    out_tx: &mpsc::UnboundedSender<Value>,
+    ws_channels: &mut HashMap<u64, mpsc::UnboundedSender<Value>>,
+    text: &str,
+) {
+    let value: Value = match serde_json::from_str(text) {
+        Ok(value) => value,
+        Err(error) => {
+            set_error(runtime, format!("中继帧解析失败：{error}"));
+            return;
+        }
+    };
+    match value.get("type").and_then(Value::as_str) {
+        Some("ping") => {
+            let _ = out_tx.send(json!({ "type": "pong" }));
+        }
+        Some("pong") => {}
+        Some("req") => {
+            let app = app.clone();
+            let sender = out_tx.clone();
+            tauri::async_runtime::spawn(async move {
+                let response = proxy_http(&app, &value).await;
+                let _ = sender.send(response);
+            });
+        }
+        Some("ws_open") => {
+            let Some(id) = value.get("id").and_then(Value::as_u64) else {
+                return;
+            };
+            // 回收已经断开的本机 WS 通道，避免长期运行后通道表无限增长。
+            ws_channels.retain(|_, tx| !tx.is_closed());
+            let (tx, rx) = mpsc::unbounded_channel();
+            ws_channels.insert(id, tx);
+            let app = app.clone();
+            let out = out_tx.clone();
+            tauri::async_runtime::spawn(async move {
+                open_local_ws(app, id, value, rx, out).await;
+            });
+        }
+        Some("ws_frame") => {
+            if let Some(id) = value.get("id").and_then(Value::as_u64) {
+                if let Some(sender) = ws_channels.get(&id) {
+                    let _ = sender.send(value);
+                }
+            }
+        }
+        Some("ws_close") => {
+            if let Some(id) = value.get("id").and_then(Value::as_u64) {
+                if let Some(sender) = ws_channels.remove(&id) {
+                    let _ = sender.send(value);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HTTP / WebSocket 代理
+// ---------------------------------------------------------------------------
+
+fn forwarded_request_header(name: &str) -> bool {
+    matches!(
+        name,
+        "cookie"
+            | "authorization"
+            | "content-type"
+            | "accept"
+            | "accept-language"
+            | "origin"
+            | "referer"
+            | "user-agent"
+            | "cache-control"
+            | "x-requested-with"
+    )
+}
+
+fn forwarded_response_header(name: &str) -> bool {
+    matches!(
+        name,
+        "content-type"
+            | "location"
+            | "cache-control"
+            | "pragma"
+            | "expires"
+            | "content-disposition"
+    )
+}
+
+fn error_response(id: u64, status: u16, message: &str) -> Value {
+    let body = json!({ "error": message }).to_string();
+    json!({
+        "type": "resp",
+        "id": id,
+        "status": status,
+        "headers": { "content-type": "application/json" },
+        "body": base64::engine::general_purpose::STANDARD.encode(body.as_bytes()),
+    })
+}
+
+async fn proxy_http(app: &AppHandle, frame: &Value) -> Value {
+    let id = frame.get("id").and_then(Value::as_u64).unwrap_or(0);
+    let method = frame
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or("GET");
+    let path = frame.get("path").and_then(Value::as_str).unwrap_or("");
+    if !path.starts_with("/remote") {
+        return error_response(id, 400, "非法的中继路径");
+    }
+    let Some(target) = local_target(app) else {
+        return error_response(id, 503, "远程监工服务未开启");
+    };
+    let body = frame
+        .get("body")
+        .and_then(Value::as_str)
+        .map(|raw| base64::engine::general_purpose::STANDARD.decode(raw))
+        .transpose()
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    if body.len() > MAX_RELAY_BODY {
+        return error_response(id, 413, "中继请求体超过限制");
+    }
+    let client = match reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(REQUEST_TIMEOUT_SECS))
+        .build()
+    {
+        Ok(client) => client,
+        Err(error) => return error_response(id, 502, &format!("本地中继客户端创建失败：{error}")),
+    };
+    let method = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET);
+    let mut request = client.request(method, format!("http://{target}{path}"));
+    if let Some(headers) = frame.get("headers").and_then(Value::as_object) {
+        for (name, value) in headers {
+            if !forwarded_request_header(name) {
+                continue;
+            }
+            if let Some(value) = value.as_str() {
+                if let Ok(value) = HeaderValue::from_str(value) {
+                    request = request.header(name.as_str(), value);
+                }
+            }
+        }
+    }
+    if !body.is_empty() {
+        request = request.body(body);
+    }
+    match request.send().await {
+        Ok(response) => {
+            let status = response.status().as_u16();
+            let mut headers = serde_json::Map::new();
+            for (name, value) in response.headers() {
+                let name = name.as_str().to_ascii_lowercase();
+                if forwarded_response_header(&name) {
+                    if let Ok(value) = value.to_str() {
+                        headers.insert(name, Value::String(value.to_string()));
+                    }
+                }
+            }
+            let mut set_cookie: Vec<String> = Vec::new();
+            for value in response.headers().get_all(reqwest::header::SET_COOKIE) {
+                if let Ok(value) = value.to_str() {
+                    set_cookie.push(value.to_string());
+                }
+            }
+            let body = response.bytes().await.unwrap_or_default();
+            let mut frame = json!({
+                "type": "resp",
+                "id": id,
+                "status": status,
+                "headers": Value::Object(headers),
+                "body": base64::engine::general_purpose::STANDARD.encode(&body),
+            });
+            if !set_cookie.is_empty() {
+                frame["setCookie"] = json!(set_cookie);
+            }
+            frame
+        }
+        Err(error) => error_response(id, 502, &format!("访问本机远程监工失败：{error}")),
+    }
+}
+
+async fn open_local_ws(
+    app: AppHandle,
+    id: u64,
+    frame: Value,
+    mut inbound: mpsc::UnboundedReceiver<Value>,
+    out: mpsc::UnboundedSender<Value>,
+) {
+    let path = frame
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !path.starts_with("/remote") {
+        let _ = out.send(json!({ "type": "ws_open_result", "id": id, "ok": false }));
+        return;
+    }
+    let Some(target) = local_target(&app) else {
+        let _ = out.send(json!({ "type": "ws_open_result", "id": id, "ok": false }));
+        return;
+    };
+    let endpoint = format!("ws://{target}{path}");
+    let mut request = match endpoint.into_client_request() {
+        Ok(request) => request,
+        Err(_) => {
+            let _ = out.send(json!({ "type": "ws_open_result", "id": id, "ok": false }));
+            return;
+        }
+    };
+    if let Some(cookie) = frame
+        .get("headers")
+        .and_then(Value::as_object)
+        .and_then(|headers| headers.get("cookie"))
+        .and_then(Value::as_str)
+    {
+        if let Ok(value) = HeaderValue::from_str(cookie) {
+            request.headers_mut().insert("cookie", value);
+        }
+    }
+    if let Some(authorization) = frame
+        .get("headers")
+        .and_then(Value::as_object)
+        .and_then(|headers| headers.get("authorization"))
+        .and_then(Value::as_str)
+    {
+        if let Ok(value) = HeaderValue::from_str(authorization) {
+            request.headers_mut().insert("authorization", value);
+        }
+    }
+    match tokio_tungstenite::connect_async(request).await {
+        Ok((stream, _response)) => {
+            let _ = out.send(json!({ "type": "ws_open_result", "id": id, "ok": true }));
+            let (mut sink, mut incoming) = stream.split();
+            loop {
+                tokio::select! {
+                    command = inbound.recv() => {
+                        match command {
+                            Some(command) => {
+                                match command.get("type").and_then(Value::as_str) {
+                                    Some("ws_frame") => {
+                                        let text = command.get("text").and_then(Value::as_str).unwrap_or("");
+                                        if sink.send(WsMessage::Text(text.to_string())).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Some("ws_close") => {
+                                        let _ = sink.send(WsMessage::Close(None)).await;
+                                        break;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            None => break,
+                        }
+                    }
+                    message = incoming.next() => {
+                        match message {
+                            Some(Ok(WsMessage::Text(text))) => {
+                                let _ = out.send(json!({ "type": "ws_frame", "id": id, "text": text }));
+                            }
+                            Some(Ok(WsMessage::Close(_))) | None => {
+                                let _ = out.send(json!({ "type": "ws_close", "id": id }));
+                                break;
+                            }
+                            Some(Err(_)) => {
+                                let _ = out.send(json!({ "type": "ws_close", "id": id }));
+                                break;
+                            }
+                            Some(Ok(_)) => {}
+                        }
+                    }
+                }
+            }
+        }
+        Err(error) => {
+            let _ = out.send(json!({
+                "type": "ws_open_result",
+                "id": id,
+                "ok": false,
+                "error": error.to_string(),
+            }));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tauri 命令
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn get_relay_status(app: AppHandle) -> Result<Status, String> {
+    build_status(&app)
+}
+
+#[tauri::command]
+pub async fn save_relay_config(app: AppHandle, config: RelayConfig) -> Result<Status, String> {
+    let config = config.sanitized()?;
+    let ctx = app.state::<AppContext>();
+    if config.enabled {
+        let (server_url, token, remote_enabled) = ctx.read(|state| {
+            Ok((
+                state.team.server_url.clone(),
+                state.team.session_token.clone(),
+                state.remote_console.enabled,
+            ))
+        })?;
+        if server_url.trim().is_empty() || token.trim().is_empty() {
+            return Err("请先在「团队管理」连接团队服务端，再启用反向中继".to_string());
+        }
+        if !remote_enabled {
+            return Err("请先启用「远程监工服务」，反向中继才能转发访问".to_string());
+        }
+    }
+    ctx.change(|state| {
+        state.relay = config.clone();
+        Ok(())
+    })?;
+    restart(&app);
+    build_status(&app)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_id_accepts_common_names() {
+        assert_eq!(validate_host_id("my-pc").unwrap(), "my-pc");
+        assert_eq!(validate_host_id(" office_01 ").unwrap(), "office_01");
+        assert!(validate_host_id("a").is_ok());
+    }
+
+    #[test]
+    fn host_id_rejects_invalid_values() {
+        assert!(validate_host_id("").is_err());
+        assert!(validate_host_id("   ").is_err());
+        assert!(validate_host_id("my pc").is_err());
+        assert!(validate_host_id("my/pc").is_err());
+        assert!(validate_host_id(&"a".repeat(65)).is_err());
+        assert!(validate_host_id("电脑").is_err());
+    }
+
+    #[test]
+    fn relay_base_url_keeps_scheme_and_trims_slash() {
+        assert_eq!(
+            relay_base_url("https://team.example.com/", "my-pc").unwrap(),
+            "https://team.example.com/relay/my-pc/remote"
+        );
+        assert_eq!(
+            relay_base_url("http://192.168.1.10:8099", "office-01").unwrap(),
+            "http://192.168.1.10:8099/relay/office-01/remote"
+        );
+        assert!(relay_base_url("ftp://team.example.com", "my-pc").is_none());
+        assert!(relay_base_url("", "my-pc").is_none());
+        assert!(relay_base_url("https://team.example.com", "bad id").is_none());
+    }
+
+    #[test]
+    fn ws_endpoint_switches_scheme() {
+        assert_eq!(
+            ws_host_endpoint("https://team.example.com/", "my-pc").unwrap(),
+            "wss://team.example.com/api/v1/relay/host?hostId=my-pc"
+        );
+        assert_eq!(
+            ws_host_endpoint("http://127.0.0.1:8099", "my-pc").unwrap(),
+            "ws://127.0.0.1:8099/api/v1/relay/host?hostId=my-pc"
+        );
+        assert!(ws_host_endpoint("team.example.com", "my-pc").is_err());
+    }
+
+    #[test]
+    fn backoff_doubles_and_caps() {
+        assert_eq!(next_backoff(1_000), 2_000);
+        assert_eq!(next_backoff(32_000), 60_000);
+        assert_eq!(next_backoff(60_000), 60_000);
+    }
+
+    #[test]
+    fn relay_alert_link_only_when_enabled() {
+        let mut state = PersistedState::default();
+        state.team.server_url = "https://team.example.com".to_string();
+        state.relay = RelayConfig {
+            enabled: true,
+            host_id: "my-pc".to_string(),
+        };
+        assert_eq!(
+            relay_alert_link(&state, "p1").unwrap(),
+            "https://team.example.com/relay/my-pc/remote#/view/p1"
+        );
+        state.relay.enabled = false;
+        assert!(relay_alert_link(&state, "p1").is_none());
+    }
+}

@@ -1,0 +1,12 @@
+{
+  "bundle": {
+    "targets": ["msi"],
+    "useLocalToolsDir": true,
+    "resources": {
+      "../../../kernel/manifest.json": "kernel/manifest.json",
+      "../../../kernel/148.0.7778.215/ungoogled-chromium_148.0.7778.215-1.1_windows_x64": "kernel/148.0.7778.215/ungoogled-chromium_148.0.7778.215-1.1_windows_x64",
+      "../../../LICENSE": "LICENSE",
+      "../../../THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md"
+    }
+  }
+}

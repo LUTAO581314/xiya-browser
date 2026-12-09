@@ -1,0 +1,37 @@
+# Xiya Browser Team Server —— 一键自托管部署
+# 用法：
+#   cd deploy && cp .env.example .env && docker compose up -d --build
+# 数据（SQLite + 密文快照）持久化在 Docker 命名卷 xiya-team-data，务必定期备份；
+# 服务端不持有团队 Vault Key。
+services:
+  team-server:
+    build:
+      context: ../apps/team-server
+      dockerfile: Dockerfile
+    image: xiya/team-server:latest
+    container_name: xiya-team-server
+    restart: unless-stopped
+    ports:
+      - "${XIYA_TEAM_PORT:-18900}:18900"
+    environment:
+      XIYA_TEAM_BIND: "0.0.0.0:18900"
+      XIYA_TEAM_DATA_DIR: "/data"
+      XIYA_LOCK_TTL_SECS: "${XIYA_LOCK_TTL_SECS:-90}"
+      XIYA_MAX_SNAPSHOT_MB: "${XIYA_MAX_SNAPSHOT_MB:-50}"
+      RUST_LOG: "info"
+    volumes:
+      # 使用 Docker 命名卷：容器内以非 root 用户 xiya (uid 10001) 运行，命名卷首次挂载时
+      # 会继承镜像内 /data 的所有者，开箱即用、无需手工改权限。
+      # 如需改用宿主机目录（例如 - ./data:/data），在 Linux 上必须先执行：
+      #   mkdir -p ./data && sudo chown -R 10001:10001 ./data
+      - team-data:/data
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:18900/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+volumes:
+  team-data:
+    name: xiya-team-data

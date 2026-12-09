@@ -1,0 +1,39 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  background-color: var(--bg-window, #0b0d12);
+  color: var(--text, #f1f5f9);
+  font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+}
+
+.xiya-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--card-radius);
+  backdrop-filter: var(--blur);
+}
+
+.xiya-subtle {
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.xiya-btn {
+  border-radius: var(--btn-radius);
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}

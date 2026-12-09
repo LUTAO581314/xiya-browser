@@ -1,0 +1,1396 @@
+pub mod cdp;
+pub mod cookie_bot;
+pub mod extensions;
+mod folder_picker;
+pub mod kernel;
+pub mod launcher;
+pub mod local_api;
+pub mod models;
+pub mod proxy_bridge;
+pub mod relay;
+pub mod remote_console;
+mod session_tabs;
+pub mod storage;
+pub mod team_sync;
+pub mod webhook;
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use serde::Deserialize;
+use tauri::{Emitter, Manager, RunEvent, State};
+
+use crate::extensions::{
+    inspect_extension_dir, resolve_profile_extension_paths, scan_data_extensions,
+};
+use crate::kernel::{list_kernels as kernel_list, resolve_kernel_executable, resolve_kernel_root};
+use crate::launcher::{
+    close_profile_session, format_cli_preview, launch_profile_session, list_running_sessions,
+    resolve_effective_profile, shutdown_all_sessions_blocking, SessionManager,
+};
+use crate::models::{
+    AppSettings, AppStateResponse, ExtensionItem, IpCheckResult, KernelInfo, PersistedState,
+    Profile, ProxyConfig, ProxyView, RunningSessionView,
+};
+use crate::proxy_bridge::check_proxy_ip;
+use crate::storage::{load_state, resolve_data_dir, save_state};
+
+/// 桌面端全局状态。所有字段都通过 `Arc`/`SessionManager` 共享，`Clone` 只复制句柄，
+/// 远程监工服务与投屏任务可以各自持有，不复制任何持久化数据。
+#[derive(Clone)]
+pub struct AppContext {
+    pub data_dir: PathBuf,
+    persisted: Arc<Mutex<Result<PersistedState, String>>>,
+    pub sessions: SessionManager,
+    profile_lifecycle: Arc<tokio::sync::Mutex<()>>,
+    local_api: local_api::Controller,
+    pub(crate) remote_console: remote_console::Controller,
+    pub(crate) relay: relay::Controller,
+    pub(crate) team: Arc<team_sync::TeamRuntime>,
+}
+
+impl AppContext {
+    pub(crate) fn lock_state(
+        &self,
+    ) -> Result<MutexGuard<'_, Result<PersistedState, String>>, String> {
+        self.persisted.lock().map_err(|_| "状态锁异常".to_string())
+    }
+
+    pub(crate) fn read<T>(
+        &self,
+        read: impl FnOnce(&PersistedState) -> Result<T, String>,
+    ) -> Result<T, String> {
+        read(self.lock_state()?.as_ref().map_err(String::clone)?)
+    }
+
+    pub(crate) fn change<T>(
+        &self,
+        change: impl FnOnce(&mut PersistedState) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut guard = self.lock_state()?;
+        let mut next = guard.as_ref().map_err(String::clone)?.clone();
+        let output = change(&mut next)?;
+        save_state(&self.data_dir, &next)?;
+        *guard = Ok(next);
+        Ok(output)
+    }
+}
+
+fn local_timestamp() -> String {
+    chrono::Local::now().format("%Y-%m-%d %H:%M").to_string()
+}
+
+fn fresh_profile_seed(profiles: &[Profile]) -> Result<u32, String> {
+    let used: std::collections::HashSet<u32> = profiles.iter().map(|p| p.seed).collect();
+    let start = (uuid::Uuid::new_v4().as_u128() % 900_000) as u32;
+    (0..900_000)
+        .map(|offset| 100_000 + (start + offset) % 900_000)
+        .find(|seed| !used.contains(seed))
+        .ok_or_else(|| "可用环境种子已用完".to_string())
+}
+
+#[tauri::command]
+async fn get_app_state(ctx: State<'_, AppContext>) -> Result<AppStateResponse, String> {
+    let running_sessions = list_running_sessions(&ctx.sessions).await;
+    let mut guard = ctx.lock_state()?;
+    let mut next = guard.as_ref().map_err(String::clone)?.clone();
+    let before = next.extensions.len();
+    scan_data_extensions(&ctx.data_dir, &mut next.extensions);
+    if next.extensions.len() != before {
+        save_state(&ctx.data_dir, &next)?;
+        *guard = Ok(next.clone());
+    }
+    let dpapi_protected = crate::storage::uses_dpapi();
+    for profile in &mut next.profiles {
+        profile.disk_encrypted = dpapi_protected;
+    }
+    next.settings.local_encryption = dpapi_protected;
+    Ok(AppStateResponse {
+        groups: next.groups,
+        profiles: next.profiles,
+        proxies: next.proxies.iter().map(ProxyView::from).collect(),
+        extensions: next.extensions,
+        settings: next.settings,
+        running_sessions,
+        kernels: kernel_list(),
+        data_dir: ctx.data_dir.to_string_lossy().into_owned(),
+        dpapi_protected,
+    })
+}
+
+#[tauri::command]
+async fn save_settings(
+    ctx: State<'_, AppContext>,
+    mut settings: AppSettings,
+) -> Result<AppSettings, String> {
+    settings.local_encryption = crate::storage::uses_dpapi();
+    ctx.change(|state| {
+        state.settings = settings.clone();
+        Ok(settings)
+    })
+}
+
+#[tauri::command]
+async fn create_group(ctx: State<'_, AppContext>, name: String) -> Result<Vec<String>, String> {
+    let trimmed = name.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("分组名称不能为空".to_string());
+    }
+    ctx.change(|state| {
+        if !state.groups.contains(&trimmed) {
+            state.groups.push(trimmed);
+        }
+        Ok(state.groups.clone())
+    })
+}
+
+#[tauri::command]
+async fn delete_group(ctx: State<'_, AppContext>, name: String) -> Result<Vec<String>, String> {
+    ctx.change(|state| {
+        state.groups.retain(|g| g != &name);
+        for profile in &mut state.profiles {
+            if profile.group == name {
+                profile.group.clear();
+            }
+        }
+        Ok(state.groups.clone())
+    })
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateProfileInput {
+    pub name: String,
+    pub group: Option<String>,
+    pub platform: Option<String>,
+    pub window_color: Option<String>,
+    pub tags: Option<Vec<String>>,
+    pub note: Option<String>,
+    pub account_username: Option<String>,
+    pub account_password: Option<String>,
+    pub cookies: Option<String>,
+    pub totp_secret: Option<String>,
+    pub seed: Option<u32>,
+    pub os: Option<String>,
+    pub os_version: Option<String>,
+    pub brand: Option<String>,
+    pub brand_version: Option<String>,
+    pub user_agent: Option<String>,
+    pub cpu_cores: Option<u8>,
+    pub device_memory: Option<u8>,
+    pub lang: Option<String>,
+    pub accept_lang: Option<String>,
+    pub timezone: Option<String>,
+    pub auto_timezone_by_ip: Option<bool>,
+    pub auto_lang_by_ip: Option<bool>,
+    pub geolocation_mode: Option<String>,
+    pub screen_width: Option<u32>,
+    pub screen_height: Option<u32>,
+    pub hardware_acceleration: Option<bool>,
+    pub proxy_id: Option<String>,
+    pub extension_ids: Option<Vec<String>>,
+    pub start_url: Option<String>,
+    pub default_mode: Option<String>,
+    pub clear_on_close: Option<bool>,
+    pub disable_canvas_spoof: Option<bool>,
+    pub disable_webgl_spoof: Option<bool>,
+    pub disable_audio_spoof: Option<bool>,
+    pub disable_client_rects_spoof: Option<bool>,
+    pub disable_font_spoof: Option<bool>,
+    pub webrtc_policy: Option<String>,
+    pub do_not_track: Option<String>,
+    pub port_scan_protection: Option<bool>,
+}
+
+#[tauri::command]
+async fn create_profile(
+    ctx: State<'_, AppContext>,
+    input: CreateProfileInput,
+) -> Result<Profile, String> {
+    create_profile_in(&ctx, input)
+}
+
+fn create_profile_in(ctx: &AppContext, input: CreateProfileInput) -> Result<Profile, String> {
+    let name = input.name.trim().to_string();
+    if name.is_empty() {
+        return Err("环境名称不能为空".to_string());
+    }
+    let id = format!("prof-{}", &uuid::Uuid::new_v4().to_string()[..8]);
+    let uuid = uuid::Uuid::new_v4().to_string();
+    let now = local_timestamp();
+    let lang = input
+        .lang
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "en-US".to_string());
+    let accept_lang = input
+        .accept_lang
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("{},en", lang.split('-').next().unwrap_or("en")));
+
+    let group = input.group.unwrap_or_default().trim().to_string();
+    let platform = input.platform.unwrap_or_default().trim().to_string();
+    let window_color = input
+        .window_color
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "#4F46E5".to_string());
+
+    ctx.change(|state| {
+        if !group.is_empty() && !state.groups.contains(&group) {
+            state.groups.push(group.clone());
+        }
+        let seed = match input.seed {
+            Some(seed) => seed,
+            None => fresh_profile_seed(&state.profiles)?,
+        };
+        let profile = Profile {
+            id,
+            uuid,
+            name,
+            group,
+            platform,
+            window_color,
+            tags: input.tags.unwrap_or_default(),
+            note: input.note.unwrap_or_default(),
+            account_username: input
+                .account_username
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
+            account_password: input.account_password.unwrap_or_default(),
+            cookies: input.cookies.unwrap_or_default().trim().to_string(),
+            seed,
+            os: input.os.unwrap_or_else(|| "windows".to_string()),
+            os_version: input.os_version.unwrap_or_default().trim().to_string(),
+            brand: input.brand.unwrap_or_else(|| "Chrome".to_string()),
+            brand_version: input.brand_version.unwrap_or_default().trim().to_string(),
+            user_agent: input.user_agent.unwrap_or_default().trim().to_string(),
+            cpu_cores: input.cpu_cores.unwrap_or(8),
+            device_memory: input.device_memory.unwrap_or(16),
+            lang,
+            accept_lang,
+            timezone: input
+                .timezone
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "America/New_York".to_string()),
+            auto_timezone_by_ip: input.auto_timezone_by_ip.unwrap_or(true),
+            auto_lang_by_ip: input.auto_lang_by_ip.unwrap_or(false),
+            geolocation_mode: input
+                .geolocation_mode
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "prompt".to_string()),
+            screen_width: input.screen_width.unwrap_or(0),
+            screen_height: input.screen_height.unwrap_or(0),
+            hardware_acceleration: input.hardware_acceleration.unwrap_or(true),
+            proxy_id: input.proxy_id,
+            extension_ids: input.extension_ids.unwrap_or_default(),
+            start_url: input.start_url.unwrap_or_default(),
+            default_mode: input.default_mode.unwrap_or_else(|| "manual".to_string()),
+            clear_on_close: input
+                .clear_on_close
+                .unwrap_or(state.settings.ephemeral_default),
+            disable_canvas_spoof: input.disable_canvas_spoof.unwrap_or(false),
+            disable_webgl_spoof: input.disable_webgl_spoof.unwrap_or(false),
+            disable_audio_spoof: input.disable_audio_spoof.unwrap_or(false),
+            disable_client_rects_spoof: input.disable_client_rects_spoof.unwrap_or(false),
+            disable_font_spoof: input.disable_font_spoof.unwrap_or(false),
+            webrtc_policy: input
+                .webrtc_policy
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "disable_non_proxied_udp".to_string()),
+            do_not_track: input
+                .do_not_track
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "default".to_string()),
+            port_scan_protection: input.port_scan_protection.unwrap_or(true),
+            disk_encrypted: crate::storage::uses_dpapi(),
+            totp_secret: input.totp_secret.filter(|s| !s.trim().is_empty()),
+            custom_args: String::new(),
+            created_at: now.clone(),
+            last_launch: None,
+            sessions: 0,
+            runtime_min: 0,
+            recent_events: vec![format!("{now} 创建环境档案")],
+        };
+
+        state.profiles.insert(0, profile.clone());
+        Ok(profile)
+    })
+}
+
+#[tauri::command]
+async fn update_profile(
+    ctx: State<'_, AppContext>,
+    profile_id: String,
+    updates: serde_json::Map<String, serde_json::Value>,
+) -> Result<Profile, String> {
+    update_profile_in(&ctx, profile_id, updates)
+}
+
+fn update_profile_in(
+    ctx: &AppContext,
+    profile_id: String,
+    updates: serde_json::Map<String, serde_json::Value>,
+) -> Result<Profile, String> {
+    ctx.change(|state| {
+        let slot = state
+            .profiles
+            .iter_mut()
+            .find(|p| p.id == profile_id)
+            .ok_or_else(|| format!("找不到环境: {profile_id}"))?;
+        let mut value = serde_json::to_value(&*slot).map_err(|_| "读取环境字段失败".to_string())?;
+        let fields = value
+            .as_object_mut()
+            .expect("Profile serializes as an object");
+        for (key, value) in updates {
+            if fields.contains_key(&key)
+                && !matches!(
+                    key.as_str(),
+                    "id" | "uuid"
+                        | "createdAt"
+                        | "lastLaunch"
+                        | "sessions"
+                        | "runtimeMin"
+                        | "recentEvents"
+                        | "diskEncrypted"
+                )
+            {
+                fields.insert(key, value);
+            }
+        }
+        let mut updated: Profile =
+            serde_json::from_value(value).map_err(|_| "环境字段格式无效".to_string())?;
+        updated.name = updated.name.trim().to_string();
+        if updated.name.is_empty() {
+            return Err("环境名称不能为空".to_string());
+        }
+        if updated.proxy_id != slot.proxy_id
+            && updated
+                .proxy_id
+                .as_ref()
+                .is_some_and(|id| !state.proxies.iter().any(|proxy| &proxy.id == id))
+        {
+            return Err("所选代理已删除，请重新选择".to_string());
+        }
+        updated.disk_encrypted = crate::storage::uses_dpapi();
+        *slot = updated.clone();
+        Ok(updated)
+    })
+}
+
+fn clone_profile_config(profiles: &[Profile], profile_id: &str) -> Result<Profile, String> {
+    let mut profile = profiles
+        .iter()
+        .find(|p| p.id == profile_id)
+        .cloned()
+        .ok_or_else(|| format!("找不到环境: {profile_id}"))?;
+    profile.uuid = uuid::Uuid::new_v4().to_string();
+    profile.id = format!("prof-{}", profile.uuid);
+    let base_name = format!("{} - 副本", profile.name);
+    let mut name = base_name.clone();
+    let mut copy_number = 2;
+    while profiles.iter().any(|p| p.name == name) {
+        name = format!("{base_name} {copy_number}");
+        copy_number += 1;
+    }
+    profile.name = name;
+    profile.seed = fresh_profile_seed(profiles)?;
+    profile.cookies.clear();
+    profile.disk_encrypted = crate::storage::uses_dpapi();
+    profile.created_at = local_timestamp();
+    profile.last_launch = None;
+    profile.sessions = 0;
+    profile.runtime_min = 0;
+    profile.recent_events = vec![format!("{} 克隆环境配置", profile.created_at)];
+    Ok(profile)
+}
+
+#[tauri::command]
+async fn clone_profile(ctx: State<'_, AppContext>, profile_id: String) -> Result<Profile, String> {
+    ctx.change(|state| {
+        let profile = clone_profile_config(&state.profiles, &profile_id)?;
+        state.profiles.insert(0, profile.clone());
+        Ok(profile)
+    })
+}
+
+#[tauri::command]
+async fn delete_profile(ctx: State<'_, AppContext>, profile_id: String) -> Result<(), String> {
+    delete_profiles(ctx, vec![profile_id]).await
+}
+
+fn valid_profile_id(id: &str) -> bool {
+    id.starts_with("prof-") && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+}
+
+fn checked_profile_dir(dir: &std::path::Path) -> Result<bool, String> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(metadata) => {
+            let resolved = dir
+                .canonicalize()
+                .map_err(|e| format!("无法确认环境目录位置: {e}"))?;
+            if resolved != dir || !metadata.is_dir() || metadata.is_symlink() {
+                return Err(format!("环境目录指向其他位置：{}", dir.display()));
+            }
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("读取环境目录失败：{}：{e}", dir.display())),
+    }
+}
+
+fn restore_profile_dirs(staged: &[(PathBuf, PathBuf)]) -> Result<(), String> {
+    let errors: Vec<_> = staged
+        .iter()
+        .filter_map(|(original, temporary)| {
+            std::fs::rename(temporary, original)
+                .err()
+                .map(|error| format!("环境数据保留在 {}：{error}", temporary.display()))
+        })
+        .collect();
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("；"))
+    }
+}
+
+fn recover_pending_profile_dirs(
+    data_dir: &std::path::Path,
+    state: &PersistedState,
+) -> Result<(), String> {
+    let root = data_dir
+        .join("profiles")
+        .canonicalize()
+        .map_err(|e| format!("无法确认环境目录位置：{e}"))?;
+    for profile in state
+        .profiles
+        .iter()
+        .filter(|profile| valid_profile_id(&profile.id))
+    {
+        let temporary = root.join(format!(".deleting-{}", profile.id));
+        if checked_profile_dir(&temporary)? {
+            let original = root.join(&profile.id);
+            if checked_profile_dir(&original)? {
+                return Err(format!(
+                    "环境目录恢复冲突，已保留目录：{}",
+                    temporary.display()
+                ));
+            }
+            restore_profile_dirs(&[(original, temporary)])?;
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn delete_profiles(
+    ctx: State<'_, AppContext>,
+    profile_ids: Vec<String>,
+) -> Result<(), String> {
+    delete_profiles_in(&ctx, profile_ids).await
+}
+
+async fn delete_profiles_in(ctx: &AppContext, profile_ids: Vec<String>) -> Result<(), String> {
+    let ids: std::collections::BTreeSet<_> = profile_ids.into_iter().collect();
+    if ids.is_empty() || ids.iter().any(|id| !valid_profile_id(id)) {
+        return Err("环境 ID 无效，无法安全删除目录".to_string());
+    }
+    let _lifecycle = ctx.profile_lifecycle.lock().await;
+    ctx.read(|state| {
+        for id in &ids {
+            if !state.profiles.iter().any(|profile| &profile.id == id) {
+                return Err(format!("找不到环境：{id}"));
+            }
+        }
+        Ok(())
+    })?;
+    let root = ctx
+        .data_dir
+        .join("profiles")
+        .canonicalize()
+        .map_err(|e| format!("无法确认环境目录位置：{e}"))?;
+    let mut directories = Vec::new();
+    for id in &ids {
+        let original = root.join(id);
+        let temporary = root.join(format!(".deleting-{id}"));
+        if checked_profile_dir(&temporary)? {
+            return Err(format!(
+                "环境已有待恢复数据，请重新启动应用：{}",
+                temporary.display()
+            ));
+        }
+        if checked_profile_dir(&original)? {
+            directories.push((original, temporary));
+        }
+    }
+    for id in &ids {
+        close_profile_session(&ctx.sessions, id).await?;
+    }
+    let mut staged = Vec::new();
+    let committed = (|| {
+        for (original, temporary) in directories {
+            std::fs::rename(&original, &temporary)
+                .map_err(|e| format!("无法移除环境数据目录 {}：{e}", original.display()))?;
+            staged.push((original, temporary));
+        }
+        ctx.change(|state| {
+            state.profiles.retain(|p| !ids.contains(&p.id));
+            Ok(())
+        })
+    })();
+    if let Err(error) = committed {
+        return match restore_profile_dirs(&staged) {
+            Ok(()) => Err(error),
+            Err(restore_error) => Err(format!("{error}。恢复目录失败：{restore_error}")),
+        };
+    }
+
+    let cleanup_errors: Vec<_> = staged
+        .iter()
+        .filter_map(|(_, temporary)| {
+            let cleanup = |dir: &std::path::Path| -> Result<(), String> {
+                if checked_profile_dir(dir)? {
+                    std::fs::remove_dir_all(dir).map_err(|e| format!("{}：{e}", dir.display()))?;
+                }
+                Ok(())
+            };
+            cleanup(temporary).err()
+        })
+        .collect();
+    if cleanup_errors.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "环境档案已移除，有 {} 个数据目录清理失败：{}",
+            cleanup_errors.len(),
+            cleanup_errors.join("；")
+        ))
+    }
+}
+
+#[tauri::command]
+async fn launch_profile(
+    ctx: State<'_, AppContext>,
+    profile_id: String,
+    mode: Option<String>,
+) -> Result<RunningSessionView, String> {
+    launch_profile_in(&ctx, profile_id, mode).await
+}
+
+pub(crate) async fn launch_profile_in(
+    ctx: &AppContext,
+    profile_id: String,
+    mode: Option<String>,
+) -> Result<RunningSessionView, String> {
+    if let Some(mode) = &mode {
+        if !mode.eq_ignore_ascii_case("manual") && !mode.eq_ignore_ascii_case("agent") {
+            return Err("启动模式仅支持 manual 或 agent".to_string());
+        }
+    }
+    let _lifecycle = ctx.profile_lifecycle.lock().await;
+    let (profile, proxy, extensions, settings) = ctx.read(|state| {
+        let prof = state
+            .profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .cloned()
+            .ok_or_else(|| format!("找不到环境: {profile_id}"))?;
+        let px = prof
+            .proxy_id
+            .as_ref()
+            .and_then(|pid| state.proxies.iter().find(|x| &x.id == pid).cloned());
+        Ok((prof, px, state.extensions.clone(), state.settings.clone()))
+    })?;
+
+    let mut proxy_check = None;
+    let team_lease = team_sync::prepare_launch(ctx, &profile).await?;
+    let launch = launch_profile_session(
+        &ctx.sessions,
+        &ctx.data_dir,
+        &profile,
+        proxy.as_ref(),
+        &extensions,
+        &settings,
+        mode,
+        &mut proxy_check,
+    )
+    .await;
+
+    if launch.is_err() {
+        if team_lease.is_some() {
+            team_sync::abort_launch(ctx, &profile.id).await;
+        }
+    } else if let Some(lease) = &team_lease {
+        team_sync::spawn_heartbeat_for(ctx, &profile.id, &lease.lease_id);
+    }
+
+    if launch.is_ok() || proxy_check.is_some() {
+        let saved = ctx.change(|state| {
+            if let (Some(proxy), Some(check)) = (&proxy, proxy_check) {
+                update_cached_check(&mut state.proxies, proxy, check);
+            }
+            if let Ok((view, notes)) = &launch {
+                if let Some(p) = state.profiles.iter_mut().find(|p| p.id == profile_id) {
+                    let now = local_timestamp();
+                    p.last_launch = Some(now.clone());
+                    p.sessions += 1;
+                    p.recent_events.insert(
+                        0,
+                        format!(
+                            "{now} 启动（{}模式 · PID {}{}）",
+                            view.mode,
+                            view.pid,
+                            view.cdp_port
+                                .map(|c| format!(" · CDP :{c}"))
+                                .unwrap_or_default()
+                        ),
+                    );
+                    for note in notes {
+                        p.recent_events.insert(0, format!("{now} {note}"));
+                    }
+                    p.recent_events.truncate(20);
+                }
+            }
+            Ok(())
+        });
+        if let Err(error) = saved {
+            return Err(match &launch {
+                Ok(_) => format!("环境已启动，保存启动记录失败：{error}"),
+                Err(launch_error) => format!("{launch_error}。保存代理测活结果失败：{error}"),
+            });
+        }
+    }
+
+    launch.map(|(view, _)| view)
+}
+
+#[tauri::command]
+async fn close_profile(ctx: State<'_, AppContext>, profile_id: String) -> Result<bool, String> {
+    close_profile_in(&ctx, profile_id).await
+}
+
+pub(crate) async fn close_profile_in(ctx: &AppContext, profile_id: String) -> Result<bool, String> {
+    let _lifecycle = ctx.profile_lifecycle.lock().await;
+    let team_profile = ctx.read(|state| {
+        state
+            .profiles
+            .iter()
+            .find(|profile| profile.id == profile_id)
+            .cloned()
+            .ok_or_else(|| format!("找不到环境: {profile_id}"))
+    });
+    let closed = close_profile_session(&ctx.sessions, &profile_id).await?;
+    if closed {
+        ctx.change(|state| {
+            if let Some(p) = state.profiles.iter_mut().find(|p| p.id == profile_id) {
+                let now = local_timestamp();
+                p.recent_events
+                    .insert(0, format!("{now} 已关闭并释放进程与代理桥"));
+                p.recent_events.truncate(20);
+            }
+            Ok(())
+        })
+        .map_err(|error| format!("环境已关闭，保存关闭记录失败：{error}"))?;
+        if let Ok(profile) = team_profile {
+            team_sync::finalize_close(ctx, &profile).await;
+        }
+    }
+    Ok(closed)
+}
+
+#[tauri::command]
+async fn list_running(ctx: State<'_, AppContext>) -> Result<Vec<RunningSessionView>, String> {
+    Ok(list_running_sessions(&ctx.sessions).await)
+}
+
+#[tauri::command]
+async fn list_session_tabs(
+    ctx: State<'_, AppContext>,
+    profile_id: String,
+    pid: u32,
+) -> Result<Vec<session_tabs::TabSummary>, String> {
+    session_tabs::list(&ctx.sessions, &profile_id, pid).await
+}
+
+#[tauri::command]
+async fn set_session_takeover(
+    app: tauri::AppHandle,
+    ctx: State<'_, AppContext>,
+    profile_id: String,
+    pid: u32,
+    needs_human: bool,
+) -> Result<(), String> {
+    set_session_takeover_in(&app, &ctx, &profile_id, pid, needs_human).await
+}
+
+/// 切换运行中 CDP 会话的人工接管状态；远程监工台与桌面端共用，标记告警时触发 Webhook。
+pub(crate) async fn set_session_takeover_in(
+    app: &tauri::AppHandle,
+    ctx: &AppContext,
+    profile_id: &str,
+    pid: u32,
+    needs_human: bool,
+) -> Result<(), String> {
+    let mut sessions = ctx.sessions.sessions.lock().await;
+    let session = sessions
+        .get_mut(profile_id)
+        .filter(|s| s.pid == pid && s.cdp_port.is_some())
+        .ok_or_else(|| "会话已结束或已重新启动".to_string())?;
+    if !matches!(session.child.try_wait(), Ok(None)) {
+        return Err("会话已结束".to_string());
+    }
+    session.needs_human = needs_human;
+    drop(sessions);
+    record_profile_event(
+        ctx,
+        profile_id,
+        if needs_human {
+            "已标记为待人工接管".to_string()
+        } else {
+            "已解除人工接管".to_string()
+        },
+    );
+    let _ = app.emit("local-api-state-changed", ());
+    if needs_human {
+        let alert = ctx
+            .read(|state| {
+                if !state.webhook.enabled {
+                    return Ok(None);
+                }
+                let name = state
+                    .profiles
+                    .iter()
+                    .find(|profile| profile.id == profile_id)
+                    .map(|profile| profile.name.clone())
+                    .unwrap_or_else(|| profile_id.to_string());
+                let link = remote_console::alert_link(state, profile_id);
+                Ok(Some((name, link, state.webhook.clone())))
+            })
+            .ok()
+            .flatten();
+        if let Some((name, link, _config)) = alert {
+            let handle = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = webhook::send_alert(
+                    &handle,
+                    "需要人工接管",
+                    &format!("环境「{name}」被标记为需要人工接管，请尽快登录远程监工台处理。"),
+                    &link,
+                )
+                .await;
+            });
+        }
+    }
+    Ok(())
+}
+
+fn record_profile_event(ctx: &AppContext, profile_id: &str, message: String) {
+    let _ = ctx.change(|state| {
+        if let Some(profile) = state.profiles.iter_mut().find(|p| p.id == profile_id) {
+            profile
+                .recent_events
+                .insert(0, format!("{} {message}", local_timestamp()));
+            profile.recent_events.truncate(20);
+        }
+        Ok(())
+    });
+}
+
+/// 向运行中的 `agent` 会话注入 Cookie；未显式传入时使用档案已存 Cookie 与起始网址。
+pub(crate) async fn inject_profile_cookies_in(
+    ctx: &AppContext,
+    profile_id: &str,
+    cookies: Option<&str>,
+    url: Option<&str>,
+) -> Result<usize, String> {
+    let _lifecycle = ctx.profile_lifecycle.lock().await;
+    let (raw, default_url) = ctx.read(|state| {
+        let profile = state
+            .profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .ok_or_else(|| format!("找不到环境: {profile_id}"))?;
+        let raw = cookies
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| profile.cookies.clone());
+        if raw.trim().is_empty() {
+            return Err("该环境尚未保存 Cookie，请先粘贴 Cookie 后再注入".to_string());
+        }
+        let default_url = url
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| profile.start_url.clone());
+        Ok((raw, default_url))
+    })?;
+    let port = launcher::active_agent_port(&ctx.sessions, profile_id).await?;
+    let count = cdp::inject_cookies_text(port, &raw, &default_url).await?;
+    record_profile_event(
+        ctx,
+        profile_id,
+        format!("已向运行中窗口注入 {count} 条 Cookie"),
+    );
+    Ok(count)
+}
+
+/// 导出运行中 `agent` 会话的 Cookie；`save=true` 时同步写回档案并持久化。
+pub(crate) async fn export_profile_cookies_in(
+    ctx: &AppContext,
+    profile_id: &str,
+    save: bool,
+) -> Result<serde_json::Value, String> {
+    let _lifecycle = ctx.profile_lifecycle.lock().await;
+    team_sync::ensure_cookie_export_allowed(ctx)?;
+    ctx.read(|state| {
+        state
+            .profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .map(|_| ())
+            .ok_or_else(|| format!("找不到环境: {profile_id}"))
+    })?;
+    let port = launcher::active_agent_port(&ctx.sessions, profile_id).await?;
+    let json_text = cdp::export_cookies(port).await?;
+    let count = cdp::count_exported_cookies(&json_text);
+    let parsed: serde_json::Value =
+        serde_json::from_str(&json_text).unwrap_or_else(|_| serde_json::Value::Array(Vec::new()));
+    let mut saved = false;
+    if save {
+        let text = json_text.clone();
+        ctx.change(|state| {
+            let profile = state
+                .profiles
+                .iter_mut()
+                .find(|p| p.id == profile_id)
+                .ok_or_else(|| format!("找不到环境: {profile_id}"))?;
+            profile.cookies = text;
+            Ok(())
+        })?;
+        saved = true;
+        record_profile_event(
+            ctx,
+            profile_id,
+            format!("已从运行中窗口导出并保存 {count} 条 Cookie"),
+        );
+    }
+    Ok(serde_json::json!({
+        "profileId": profile_id,
+        "count": count,
+        "cookiesJson": json_text,
+        "cookies": parsed,
+        "saved": saved,
+    }))
+}
+
+#[tauri::command]
+async fn inject_profile_cookies(
+    ctx: State<'_, AppContext>,
+    profile_id: String,
+    cookies: Option<String>,
+    url: Option<String>,
+) -> Result<usize, String> {
+    inject_profile_cookies_in(&ctx, &profile_id, cookies.as_deref(), url.as_deref()).await
+}
+
+#[tauri::command]
+async fn export_profile_cookies(
+    ctx: State<'_, AppContext>,
+    profile_id: String,
+    save: bool,
+) -> Result<serde_json::Value, String> {
+    export_profile_cookies_in(&ctx, &profile_id, save).await
+}
+
+#[tauri::command]
+async fn get_profile_cli_preview(
+    ctx: State<'_, AppContext>,
+    profile_id: String,
+) -> Result<String, String> {
+    ctx.read(|guard| {
+        let prof = guard
+            .profiles
+            .iter()
+            .find(|p| p.id == profile_id)
+            .ok_or_else(|| format!("找不到环境: {profile_id}"))?;
+        let exe = resolve_kernel_executable(&guard.settings.kernel_version).unwrap_or_else(|_| {
+            resolve_kernel_root()
+                .join(&guard.settings.kernel_version)
+                .join("chrome.exe")
+        });
+        let last_check = prof
+            .proxy_id
+            .as_ref()
+            .and_then(|pid| guard.proxies.iter().find(|x| &x.id == pid))
+            .and_then(|px| px.last_check.as_ref());
+        let effective_prof = resolve_effective_profile(prof, last_check);
+        let user_data_dir = ctx.data_dir.join("profiles").join(&effective_prof.id);
+        let ext_paths = resolve_profile_extension_paths(
+            &effective_prof.platform,
+            &effective_prof.group,
+            &effective_prof.extension_ids,
+            &guard.extensions,
+        );
+        let bridge_hint = effective_prof.proxy_id.as_ref().map(|_| 18100);
+        let cdp_hint = if effective_prof.default_mode == "agent" {
+            Some(19200)
+        } else {
+            None
+        };
+        Ok(format_cli_preview(
+            &exe,
+            &effective_prof,
+            &guard.settings,
+            &user_data_dir,
+            bridge_hint,
+            cdp_hint,
+            &ext_paths,
+        ))
+    })
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateProxyInput {
+    pub label: String,
+    pub proxy_type: String,
+    pub host: String,
+    pub port: u16,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub expected_country: Option<String>,
+}
+
+#[tauri::command]
+async fn create_proxy(
+    ctx: State<'_, AppContext>,
+    input: CreateProxyInput,
+) -> Result<ProxyView, String> {
+    team_sync::ensure_proxy_manage_allowed(&ctx)?;
+    let proxy = proxy_from_input(format!("px-{}", uuid::Uuid::new_v4()), input, None)?;
+    ctx.change(|state| {
+        let view = ProxyView::from(&proxy);
+        state.proxies.push(proxy);
+        Ok(view)
+    })
+}
+
+fn proxy_from_input(
+    id: String,
+    input: CreateProxyInput,
+    previous: Option<&ProxyConfig>,
+) -> Result<ProxyConfig, String> {
+    let host = input.host.trim();
+    if host.is_empty() || input.port == 0 {
+        return Err("代理主机和端口不能为空".to_string());
+    }
+    if host
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || "/\\@?#".contains(c))
+    {
+        return Err("代理主机只需填写域名或 IP 地址".to_string());
+    }
+    let proxy_type = input.proxy_type.to_ascii_lowercase();
+    if !matches!(proxy_type.as_str(), "http" | "socks5") {
+        return Err("代理协议须为 HTTP 或 SOCKS5".to_string());
+    }
+    let country = input
+        .expected_country
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_uppercase();
+    if !country.is_empty()
+        && (country.len() != 2 || !country.bytes().all(|c| c.is_ascii_alphabetic()))
+    {
+        return Err("期望国家请填写两位字母代码".to_string());
+    }
+    let mut proxy = ProxyConfig {
+        id,
+        label: if input.label.trim().is_empty() {
+            format!("{} {host}", proxy_type.to_ascii_uppercase())
+        } else {
+            input.label.trim().to_string()
+        },
+        proxy_type,
+        host: host.to_string(),
+        port: input.port,
+        username: input.username.unwrap_or_default().trim().to_string(),
+        password: input.password.unwrap_or_else(|| {
+            previous
+                .map(|proxy| proxy.password.clone())
+                .unwrap_or_default()
+        }),
+        expected_country: country,
+        last_check: None,
+    };
+    if let Some(old) = previous.filter(|old| same_probe_target(old, &proxy)) {
+        proxy.last_check = old.last_check.clone();
+    }
+    Ok(proxy)
+}
+
+fn same_probe_target(a: &ProxyConfig, b: &ProxyConfig) -> bool {
+    a.id == b.id
+        && a.proxy_type == b.proxy_type
+        && a.host == b.host
+        && a.port == b.port
+        && a.username == b.username
+        && a.password == b.password
+        && a.expected_country == b.expected_country
+}
+
+fn update_cached_check(
+    proxies: &mut [ProxyConfig],
+    tested: &ProxyConfig,
+    result: IpCheckResult,
+) -> bool {
+    let Some(current) = proxies
+        .iter_mut()
+        .find(|proxy| same_probe_target(proxy, tested))
+    else {
+        return false;
+    };
+    let started =
+        |check: &IpCheckResult| chrono::DateTime::parse_from_rfc3339(&check.checked_at).ok();
+    if current
+        .last_check
+        .as_ref()
+        .is_none_or(|check| started(check) <= started(&result))
+    {
+        current.last_check = Some(result);
+    }
+    true
+}
+
+#[tauri::command]
+async fn update_proxy(
+    ctx: State<'_, AppContext>,
+    proxy_id: String,
+    input: CreateProxyInput,
+) -> Result<ProxyView, String> {
+    team_sync::ensure_proxy_manage_allowed(&ctx)?;
+    ctx.change(|state| {
+        let slot = state
+            .proxies
+            .iter_mut()
+            .find(|p| p.id == proxy_id)
+            .ok_or_else(|| format!("找不到代理: {proxy_id}"))?;
+        *slot = proxy_from_input(proxy_id, input, Some(slot))?;
+        Ok(ProxyView::from(&*slot))
+    })
+}
+
+#[tauri::command]
+async fn delete_proxy(ctx: State<'_, AppContext>, proxy_id: String) -> Result<(), String> {
+    team_sync::ensure_proxy_manage_allowed(&ctx)?;
+    ctx.change(|state| {
+        state.proxies.retain(|p| p.id != proxy_id);
+        for profile in &mut state.profiles {
+            if profile.proxy_id.as_deref() == Some(&proxy_id) {
+                profile.proxy_id = None;
+            }
+        }
+        Ok(())
+    })
+}
+
+#[tauri::command]
+async fn test_proxy(ctx: State<'_, AppContext>, proxy_id: String) -> Result<IpCheckResult, String> {
+    test_proxy_in(&ctx, proxy_id).await
+}
+
+async fn test_proxy_in(ctx: &AppContext, proxy_id: String) -> Result<IpCheckResult, String> {
+    let proxy = ctx.read(|state| {
+        state
+            .proxies
+            .iter()
+            .find(|p| p.id == proxy_id)
+            .cloned()
+            .ok_or_else(|| format!("找不到代理: {proxy_id}"))
+    })?;
+
+    let result = check_proxy_ip(&proxy).await;
+
+    ctx.change(|state| {
+        if !update_cached_check(&mut state.proxies, &proxy, result.clone()) {
+            return Err("代理配置已变更，请重新测活".to_string());
+        }
+        Ok(result)
+    })
+}
+
+#[tauri::command]
+async fn list_extensions(ctx: State<'_, AppContext>) -> Result<Vec<ExtensionItem>, String> {
+    ctx.change(|state| {
+        scan_data_extensions(&ctx.data_dir, &mut state.extensions);
+        Ok(state.extensions.clone())
+    })
+}
+
+#[tauri::command]
+async fn import_extension_dir(
+    ctx: State<'_, AppContext>,
+    dir_path: String,
+    scope: Option<String>,
+) -> Result<ExtensionItem, String> {
+    let trimmed = dir_path.trim().trim_matches('"').to_string();
+    let path = PathBuf::from(&trimmed);
+    let (name, version, description) = inspect_extension_dir(&path)?;
+    let item = ExtensionItem {
+        id: format!("ext-{}", &uuid::Uuid::new_v4().to_string()[..8]),
+        name,
+        version,
+        description,
+        path: trimmed,
+        scope: scope.unwrap_or_else(|| "ALL".to_string()),
+        enabled: true,
+    };
+    ctx.change(|state| {
+        state.extensions.push(item.clone());
+        Ok(item)
+    })
+}
+
+#[tauri::command]
+async fn update_extension_scope(
+    ctx: State<'_, AppContext>,
+    ext_id: String,
+    scope: String,
+    enabled: bool,
+) -> Result<ExtensionItem, String> {
+    ctx.change(|state| {
+        let ext = state
+            .extensions
+            .iter_mut()
+            .find(|e| e.id == ext_id)
+            .ok_or_else(|| format!("找不到扩展: {ext_id}"))?;
+        ext.scope = scope;
+        ext.enabled = enabled;
+        Ok(ext.clone())
+    })
+}
+
+#[tauri::command]
+async fn delete_extension(ctx: State<'_, AppContext>, ext_id: String) -> Result<(), String> {
+    ctx.change(|state| {
+        state.extensions.retain(|e| e.id != ext_id);
+        for profile in &mut state.profiles {
+            profile.extension_ids.retain(|id| id != &ext_id);
+        }
+        Ok(())
+    })
+}
+
+#[tauri::command]
+async fn list_kernels() -> Result<Vec<KernelInfo>, String> {
+    Ok(kernel_list())
+}
+
+#[tauri::command]
+async fn open_data_dir(ctx: State<'_, AppContext>) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(&ctx.data_dir)
+            .spawn()
+            .map_err(|e| format!("打开目录失败: {e}"))?;
+    }
+    Ok(())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let data_dir = resolve_data_dir();
+    let persisted = load_state(&data_dir)
+        .and_then(|state| {
+            recover_pending_profile_dirs(&data_dir, &state)?;
+            Ok(state)
+        })
+        .map_err(|error| format!("读取本地数据失败：{error}"));
+    let context = AppContext {
+        data_dir,
+        persisted: Arc::new(Mutex::new(persisted)),
+        sessions: SessionManager::default(),
+        profile_lifecycle: Arc::new(tokio::sync::Mutex::new(())),
+        local_api: local_api::Controller::default(),
+        remote_console: remote_console::Controller::default(),
+        relay: relay::Controller::default(),
+        team: Arc::new(team_sync::TeamRuntime::default()),
+    };
+
+    let app = tauri::Builder::default()
+        .manage(context)
+        .manage(cookie_bot::CookieBotManager::default())
+        .setup(|app| {
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move { local_api::start(&handle) });
+            let remote_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                remote_console::start_if_enabled(remote_handle).await
+            });
+            let relay_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move { relay::start_if_enabled(relay_handle).await });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_app_state,
+            save_settings,
+            create_group,
+            delete_group,
+            create_profile,
+            update_profile,
+            clone_profile,
+            delete_profile,
+            delete_profiles,
+            launch_profile,
+            close_profile,
+            list_running,
+            list_session_tabs,
+            get_profile_cli_preview,
+            create_proxy,
+            update_proxy,
+            delete_proxy,
+            test_proxy,
+            list_extensions,
+            folder_picker::choose_extension_folder,
+            import_extension_dir,
+            update_extension_scope,
+            delete_extension,
+            list_kernels,
+            open_data_dir,
+            local_api::get_local_api,
+            local_api::configure_local_api,
+            local_api::rotate_local_api_token,
+            local_api::check_local_api,
+            set_session_takeover,
+            inject_profile_cookies,
+            export_profile_cookies,
+            cookie_bot::start_cookie_bot,
+            cookie_bot::get_cookie_bot_status,
+            cookie_bot::stop_cookie_bot,
+            team_sync::get_team_status,
+            team_sync::team_bootstrap,
+            team_sync::team_login,
+            team_sync::team_logout,
+            team_sync::team_generate_vault_key,
+            team_sync::team_set_vault_key,
+            team_sync::team_sync_pull,
+            team_sync::team_push_profile,
+            team_sync::team_list_members,
+            team_sync::team_create_member,
+            team_sync::team_update_member,
+            team_sync::team_list_locks,
+            team_sync::team_force_unlock,
+            team_sync::team_list_audit_logs,
+            remote_console::get_remote_console,
+            remote_console::save_remote_console,
+            remote_console::rotate_remote_console_token,
+            remote_console::list_network_addresses,
+            remote_console::get_webhook_config,
+            remote_console::save_webhook_config,
+            remote_console::test_webhook,
+            relay::get_relay_status,
+            relay::save_relay_config,
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building Xiya Browser tauri application");
+
+    app.run(|app_handle, event| {
+        if let RunEvent::Exit = event {
+            let ctx = app_handle.state::<AppContext>();
+            ctx.local_api.stop();
+            ctx.remote_console.stop();
+            ctx.relay.stop();
+            let auto_close = ctx
+                .read(|state| Ok(state.settings.auto_close_idle))
+                .unwrap_or(true);
+            if auto_close {
+                shutdown_all_sessions_blocking(&ctx.sessions);
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn proxy_input(label: &str, host: &str, password: Option<&str>) -> CreateProxyInput {
+        CreateProxyInput {
+            label: label.into(),
+            proxy_type: "http".into(),
+            host: host.into(),
+            port: 8080,
+            username: Some("operator".into()),
+            password: password.map(String::from),
+            expected_country: Some("JP".into()),
+        }
+    }
+
+    fn check_at(checked_at: &str) -> IpCheckResult {
+        IpCheckResult {
+            ok: true,
+            exit_ip: Some("192.0.2.1".into()),
+            country: Some("JP".into()),
+            timezone: Some("Asia/Tokyo".into()),
+            latency_ms: 10,
+            checked_at: checked_at.into(),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn proxy_relabel_retains_password_and_cache_while_endpoint_edit_invalidates_cache() {
+        let mut original = proxy_from_input(
+            "px-test".into(),
+            proxy_input("原节点", "example.test", Some("test-only")),
+            None,
+        )
+        .unwrap();
+        original.last_check = Some(check_at("2026-12-09T06:01:00Z"));
+        let relabeled = proxy_from_input(
+            original.id.clone(),
+            proxy_input("新名称", "example.test", None),
+            Some(&original),
+        )
+        .unwrap();
+        assert_eq!(relabeled.password, original.password);
+        assert!(relabeled.last_check.is_some());
+
+        let edited = proxy_from_input(
+            original.id.clone(),
+            proxy_input("新名称", "new.example.test", Some("")),
+            Some(&relabeled),
+        )
+        .unwrap();
+        assert!(edited.password.is_empty());
+        assert!(edited.last_check.is_none());
+        let mut proxies = [edited];
+        assert!(!update_cached_check(
+            &mut proxies,
+            &original,
+            check_at("2026-12-09T06:02:00Z")
+        ));
+        assert!(proxies[0].last_check.is_none());
+    }
+
+    #[test]
+    fn late_older_probe_leaves_newer_cached_result_intact() {
+        let tested = proxy_from_input(
+            "px-test".into(),
+            proxy_input("节点", "example.test", None),
+            None,
+        )
+        .unwrap();
+        let mut proxies = [tested.clone()];
+        let newest = "2026-12-09T06:01:00Z";
+        assert!(update_cached_check(&mut proxies, &tested, check_at(newest)));
+        assert!(update_cached_check(
+            &mut proxies,
+            &tested,
+            check_at("2026-12-09T06:00:59Z")
+        ));
+        assert_eq!(proxies[0].last_check.as_ref().unwrap().checked_at, newest);
+    }
+}

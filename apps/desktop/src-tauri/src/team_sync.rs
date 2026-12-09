@@ -1,0 +1,2072 @@
+//! M3 团队协作客户端：Team Server REST 调用、端到端加密（AES-256-GCM）、
+//! 会话白名单打包（tar.gz）、独占锁获取/心跳/释放与启动/关闭自动联动。
+//!
+//! 设计约束：
+//! - 单机模式（`team.enabled == false`）不发起任何外部请求；
+//! - Vault Key 仅保存在本机 DPAPI 加密的 state.json 中，永远不上传；
+//! - 快照、元数据均以密文信封传输，服务端零明文。
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::{Aes256Gcm, Nonce};
+use base64::Engine as _;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+
+use crate::models::Profile;
+use crate::AppContext;
+
+// ---------------------------------------------------------------------------
+// 配置与持久化结构
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub server_url: String,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub user_id: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub allowed_groups: Vec<String>,
+    #[serde(default)]
+    pub session_token: String,
+    #[serde(default)]
+    pub vault_key_base64: String,
+    #[serde(default)]
+    pub device_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Health {
+    pub version: String,
+    pub bootstrapped: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamUser {
+    pub id: String,
+    pub username: String,
+    pub role: String,
+    #[serde(default)]
+    pub allowed_groups: Vec<String>,
+    #[serde(default)]
+    pub disabled: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Lease {
+    pub lease_id: String,
+    pub profile_id: String,
+    pub holder_user_id: String,
+    pub holder_username: String,
+    pub device_name: String,
+    pub acquired_at: String,
+    pub expires_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileMeta {
+    pub profile_id: String,
+    pub group: String,
+    pub revision: u64,
+    #[serde(default)]
+    pub encrypted_metadata: String,
+    pub snapshot_revision: u64,
+    pub snapshot_size: u64,
+    pub updated_at: String,
+    pub updated_by: String,
+    #[serde(default)]
+    pub active_lock: Option<Lease>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditLog {
+    pub id: i64,
+    pub action: String,
+    pub actor_id: String,
+    pub actor_username: String,
+    pub target_id: String,
+    pub detail: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamStatus {
+    pub enabled: bool,
+    pub logged_in: bool,
+    pub server_url: String,
+    pub username: String,
+    pub user_id: String,
+    pub role: String,
+    pub allowed_groups: Vec<String>,
+    pub device_name: String,
+    pub vault_key_set: bool,
+    pub health: Option<Health>,
+    pub locks: Vec<Lease>,
+    pub profiles: Vec<ProfileMeta>,
+    pub events: Vec<String>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AuthResponse {
+    token: String,
+    user: TeamUser,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProfilesResponse {
+    profiles: Vec<ProfileMeta>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LocksResponse {
+    locks: Vec<Lease>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MembersResponse {
+    members: Vec<TeamUser>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AuditLogsResponse {
+    logs: Vec<AuditLogWire>,
+}
+
+/// 服务端审计记录里的 actor / target / detail 可为 `null`，这里做一次归一化，
+/// 保证前端拿到的一直是字符串。
+#[derive(Debug, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct AuditLogWire {
+    id: i64,
+    action: String,
+    #[serde(default)]
+    actor_id: Option<String>,
+    #[serde(default)]
+    actor_username: Option<String>,
+    #[serde(default)]
+    target_id: Option<String>,
+    #[serde(default)]
+    detail: Option<String>,
+    created_at: String,
+}
+
+impl From<AuditLogWire> for AuditLog {
+    fn from(wire: AuditLogWire) -> Self {
+        AuditLog {
+            id: wire.id,
+            action: wire.action,
+            actor_id: wire.actor_id.unwrap_or_default(),
+            actor_username: wire.actor_username.unwrap_or_default(),
+            target_id: wire.target_id.unwrap_or_default(),
+            detail: wire.detail.unwrap_or_default(),
+            created_at: wire.created_at,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct Envelope {
+    pub nonce: String,
+    pub ciphertext: String,
+    pub aad: String,
+    pub sha256: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiErrorBody {
+    code: String,
+    message: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ApiError {
+    error: ApiErrorBody,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateMemberInput {
+    pub username: String,
+    pub password: String,
+    pub role: String,
+    #[serde(default)]
+    pub allowed_groups: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateMemberInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_groups: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// 运行时缓存（不落盘）
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RuntimeSnapshot {
+    pub health: Option<Health>,
+    pub locks: Vec<Lease>,
+    pub profiles: Vec<ProfileMeta>,
+    pub events: Vec<String>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct RuntimeInner {
+    health: Option<Health>,
+    locks: Vec<Lease>,
+    profiles: Vec<ProfileMeta>,
+    events: Vec<String>,
+    last_error: Option<String>,
+    /// profileId -> 本机持有的 leaseId（用于心跳与关闭后释放）。
+    leases: HashMap<String, String>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct TeamRuntime {
+    inner: Mutex<RuntimeInner>,
+}
+
+impl TeamRuntime {
+    pub(crate) fn push_event(&self, message: impl Into<String>) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.events.insert(
+                0,
+                format!("{} {}", chrono::Local::now().format("%m-%d %H:%M"), message.into()),
+            );
+            inner.events.truncate(40);
+        }
+    }
+
+    fn set_health(&self, health: Option<Health>) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.health = health;
+            inner.last_error = None;
+        }
+    }
+
+    fn set_error(&self, message: impl Into<String>) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.last_error = Some(message.into());
+        }
+    }
+
+    fn set_sync(&self, profiles: Vec<ProfileMeta>, locks: Vec<Lease>) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.profiles = profiles;
+            inner.locks = locks;
+        }
+    }
+
+    fn upsert_profile(&self, meta: ProfileMeta) {
+        if let Ok(mut inner) = self.inner.lock() {
+            if let Some(existing) = inner.profiles.iter_mut().find(|m| m.profile_id == meta.profile_id) {
+                *existing = meta;
+            } else {
+                inner.profiles.push(meta);
+            }
+        }
+    }
+
+    fn set_locks(&self, locks: Vec<Lease>) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.locks = locks;
+        }
+    }
+
+    fn remember_lease(&self, profile_id: &str, lease_id: &str) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.leases.insert(profile_id.to_string(), lease_id.to_string());
+        }
+    }
+
+    pub(crate) fn forget_lease(&self, profile_id: &str) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.leases.remove(profile_id);
+        }
+    }
+
+    pub(crate) fn lease_for(&self, profile_id: &str) -> Option<String> {
+        self.inner.lock().ok().and_then(|inner| inner.leases.get(profile_id).cloned())
+    }
+
+    fn snapshot(&self) -> RuntimeSnapshot {
+        match self.inner.lock() {
+            Ok(inner) => RuntimeSnapshot {
+                health: inner.health.clone(),
+                locks: inner.locks.clone(),
+                profiles: inner.profiles.clone(),
+                events: inner.events.clone(),
+                last_error: inner.last_error.clone(),
+            },
+            Err(_) => RuntimeSnapshot::default(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 基础工具：HTTP / 配置 / 响应解析
+// ---------------------------------------------------------------------------
+
+const DEFAULT_TIMEOUT_SECS: u64 = 20;
+const SNAPSHOT_TIMEOUT_SECS: u64 = 120;
+const HEARTBEAT_INTERVAL_SECS: u64 = 30;
+
+fn http(timeout: u64) -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(timeout))
+        .build()
+        .unwrap_or_default()
+}
+
+fn base_url(server_url: &str) -> String {
+    server_url.trim().trim_end_matches('/').to_string()
+}
+
+fn normalize_server_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("请填写 Team Server 地址".to_string());
+    }
+    let with_scheme = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    };
+    Ok(with_scheme.trim_end_matches('/').to_string())
+}
+
+fn config(ctx: &AppContext) -> Result<TeamConfig, String> {
+    ctx.read(|state| Ok(state.team.clone()))
+}
+
+fn save_config(ctx: &AppContext, cfg: TeamConfig) -> Result<(), String> {
+    ctx.change(|state| {
+        state.team = cfg;
+        Ok(())
+    })
+}
+
+fn default_device_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .ok()
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| "xiya-device".to_string())
+}
+
+fn require_login(cfg: &TeamConfig) -> Result<(), String> {
+    if !cfg.enabled {
+        return Err("当前为单机模式，请先在「团队管理 → 连接与同步」登录 Team Server".to_string());
+    }
+    if cfg.session_token.trim().is_empty() || cfg.server_url.trim().is_empty() {
+        return Err("尚未登录 Team Server".to_string());
+    }
+    Ok(())
+}
+
+fn extract_error(text: &str) -> Option<String> {
+    serde_json::from_str::<ApiError>(text)
+        .ok()
+        .map(|error| {
+            let code = error.error.code.trim();
+            if code.is_empty() {
+                error.error.message
+            } else {
+                format!("{}（{}）", error.error.message, code)
+            }
+        })
+        .filter(|message| !message.trim().is_empty())
+}
+
+async fn ensure_ok(resp: reqwest::Response) -> Result<(), String> {
+    let status = resp.status();
+    if status.is_success() {
+        return Ok(());
+    }
+    let text = resp.text().await.unwrap_or_default();
+    if let Some(message) = extract_error(&text) {
+        return Err(message);
+    }
+    let snippet: String = text.chars().take(300).collect();
+    Err(if snippet.trim().is_empty() {
+        format!("Team Server 返回 HTTP {}", status.as_u16())
+    } else {
+        format!("Team Server 返回 HTTP {}：{snippet}", status.as_u16())
+    })
+}
+
+async fn decode<T: DeserializeOwned>(resp: reqwest::Response) -> Result<T, String> {
+    let status = resp.status();
+    let text = resp
+        .text()
+        .await
+        .map_err(|error| format!("读取 Team Server 响应失败：{error}"))?;
+    if !status.is_success() {
+        if let Some(message) = extract_error(&text) {
+            return Err(message);
+        }
+        let snippet: String = text.chars().take(300).collect();
+        return Err(format!("Team Server 返回 HTTP {}：{snippet}", status.as_u16()));
+    }
+    serde_json::from_str(&text).map_err(|error| format!("解析 Team Server 响应失败：{error}"))
+}
+
+fn auth_header(cfg: &TeamConfig) -> String {
+    format!("Bearer {}", cfg.session_token.trim())
+}
+
+async fn probe_health(server_url: &str) -> Result<Health, String> {
+    let resp = http(3)
+        .get(format!("{}/health", base_url(server_url)))
+        .send()
+        .await
+        .map_err(|error| format!("{error}"))?;
+    decode(resp).await
+}
+
+async fn fetch_profiles(client: &reqwest::Client, cfg: &TeamConfig) -> Result<Vec<ProfileMeta>, String> {
+    let resp = client
+        .get(format!("{}/api/v1/sync/profiles", base_url(&cfg.server_url)))
+        .header("authorization", auth_header(cfg))
+        .send()
+        .await
+        .map_err(|error| format!("连接 Team Server 失败：{error}"))?;
+    let response: ProfilesResponse = decode(resp).await?;
+    Ok(response.profiles)
+}
+
+async fn fetch_locks(client: &reqwest::Client, cfg: &TeamConfig) -> Result<Vec<Lease>, String> {
+    let resp = client
+        .get(format!("{}/api/v1/locks", base_url(&cfg.server_url)))
+        .header("authorization", auth_header(cfg))
+        .send()
+        .await
+        .map_err(|error| format!("连接 Team Server 失败：{error}"))?;
+    let response: LocksResponse = decode(resp).await?;
+    Ok(response.locks)
+}
+
+async fn fetch_members(client: &reqwest::Client, cfg: &TeamConfig) -> Result<Vec<TeamUser>, String> {
+    let resp = client
+        .get(format!("{}/api/v1/members", base_url(&cfg.server_url)))
+        .header("authorization", auth_header(cfg))
+        .send()
+        .await
+        .map_err(|error| format!("连接 Team Server 失败：{error}"))?;
+    let response: MembersResponse = decode(resp).await?;
+    Ok(response.members)
+}
+
+async fn acquire_lock(
+    client: &reqwest::Client,
+    cfg: &TeamConfig,
+    profile_id: &str,
+    device_name: &str,
+) -> Result<Lease, String> {
+    let resp = client
+        .post(format!("{}/api/v1/profiles/{profile_id}/lock", base_url(&cfg.server_url)))
+        .header("authorization", auth_header(cfg))
+        .json(&json!({ "deviceName": device_name }))
+        .send()
+        .await
+        .map_err(|error| format!("申请团队独占锁失败：{error}"))?;
+    decode(resp).await
+}
+
+async fn release_lock(
+    client: &reqwest::Client,
+    cfg: &TeamConfig,
+    profile_id: &str,
+    lease_id: &str,
+    force: bool,
+) -> Result<(), String> {
+    let mut request = client
+        .delete(format!("{}/api/v1/profiles/{profile_id}/lock", base_url(&cfg.server_url)))
+        .header("authorization", auth_header(cfg));
+    if !lease_id.is_empty() {
+        request = request.json(&json!({ "leaseId": lease_id }));
+    }
+    if force {
+        request = request.query(&[("force", "true")]);
+    }
+    ensure_ok(request.send().await.map_err(|error| format!("释放团队独占锁失败：{error}"))?).await
+}
+
+async fn download_snapshot(
+    client: &reqwest::Client,
+    cfg: &TeamConfig,
+    profile_id: &str,
+    revision: u64,
+) -> Result<(u64, Option<String>, Vec<u8>), String> {
+    let resp = client
+        .get(format!(
+            "{}/api/v1/sync/profiles/{profile_id}/snapshot",
+            base_url(&cfg.server_url)
+        ))
+        .header("authorization", auth_header(cfg))
+        .send()
+        .await
+        .map_err(|error| format!("下载团队快照失败：{error}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let text = resp.text().await.unwrap_or_default();
+        return Err(extract_error(&text).unwrap_or_else(|| format!("下载团队快照失败：HTTP {}", status.as_u16())));
+    }
+    let header_revision = resp
+        .headers()
+        .get("x-snapshot-revision")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(revision);
+    let header_sha = resp
+        .headers()
+        .get("x-snapshot-sha256")
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.to_ascii_lowercase());
+    let body = resp
+        .bytes()
+        .await
+        .map_err(|error| format!("读取团队快照失败：{error}"))?;
+    Ok((header_revision, header_sha, body.to_vec()))
+}
+
+// ---------------------------------------------------------------------------
+// 端到端加密（AES-256-GCM）
+// ---------------------------------------------------------------------------
+
+pub(crate) fn generate_vault_key() -> String {
+    let mut bytes = [0u8; 32];
+    let first = uuid::Uuid::new_v4();
+    let second = uuid::Uuid::new_v4();
+    bytes[..16].copy_from_slice(first.as_bytes());
+    bytes[16..].copy_from_slice(second.as_bytes());
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+fn decode_key(raw: &str) -> Result<[u8; 32], String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("尚未配置 Team Vault Key，请先生成或导入密钥".to_string());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(trimmed)
+        .map_err(|_| "Team Vault Key 不是合法的 Base64 字符串".to_string())?;
+    if bytes.len() != 32 {
+        return Err(format!("Team Vault Key 必须是 32 字节，当前为 {} 字节", bytes.len()));
+    }
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&bytes);
+    Ok(key)
+}
+
+fn snapshot_aad(profile_id: &str, revision: u64) -> String {
+    format!("xiya-team:snapshot:{profile_id}:{revision}")
+}
+
+fn metadata_aad(profile_id: &str, revision: u64) -> String {
+    format!("xiya-team:meta:{profile_id}:{revision}")
+}
+
+pub(crate) fn encrypt_payload(key: &[u8; 32], aad: &str, plaintext: &[u8]) -> Result<Envelope, String> {
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| "初始化 AES-256-GCM 失败".to_string())?;
+    let nonce_uuid = uuid::Uuid::new_v4();
+    let mut nonce_bytes = [0u8; 12];
+    nonce_bytes.copy_from_slice(&nonce_uuid.as_bytes()[..12]);
+    let ciphertext = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce_bytes),
+            aes_gcm::aead::Payload {
+                msg: plaintext,
+                aad: aad.as_bytes(),
+            },
+        )
+        .map_err(|_| "加密载荷失败".to_string())?;
+    Ok(Envelope {
+        nonce: base64::engine::general_purpose::STANDARD.encode(nonce_bytes),
+        ciphertext: base64::engine::general_purpose::STANDARD.encode(&ciphertext),
+        aad: aad.to_string(),
+        sha256: hex::encode(Sha256::digest(&ciphertext)),
+    })
+}
+
+pub(crate) fn decrypt_payload(key: &[u8; 32], expected_aad: &str, envelope: &Envelope) -> Result<Vec<u8>, String> {
+    if envelope.aad != expected_aad {
+        return Err("快照 AAD 与预期不一致，已拒绝解密（可能是旧版本或密文被替换）".to_string());
+    }
+    let ciphertext = base64::engine::general_purpose::STANDARD
+        .decode(&envelope.ciphertext)
+        .map_err(|_| "密文不是合法的 Base64".to_string())?;
+    let digest = hex::encode(Sha256::digest(&ciphertext));
+    if !envelope.sha256.trim().is_empty() && !digest.eq_ignore_ascii_case(envelope.sha256.trim()) {
+        return Err("密文完整性校验失败（SHA-256 不一致）".to_string());
+    }
+    let nonce_bytes = base64::engine::general_purpose::STANDARD
+        .decode(&envelope.nonce)
+        .map_err(|_| "Nonce 不是合法的 Base64".to_string())?;
+    if nonce_bytes.len() != 12 {
+        return Err("Nonce 长度必须为 12 字节".to_string());
+    }
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| "初始化 AES-256-GCM 失败".to_string())?;
+    cipher
+        .decrypt(
+            Nonce::from_slice(&nonce_bytes),
+            aes_gcm::aead::Payload {
+                msg: &ciphertext,
+                aad: expected_aad.as_bytes(),
+            },
+        )
+        .map_err(|_| "解密失败：密钥不匹配或密文被篡改".to_string())
+}
+
+// ---------------------------------------------------------------------------
+// 会话白名单打包（tar.gz）
+// ---------------------------------------------------------------------------
+
+/// 会话快照白名单：只同步登录态必要路径，绝不打包浏览器缓存。
+pub(crate) const SESSION_WHITELIST: &[&str] = &[
+    "Default/Network/Cookies",
+    "Default/Cookies",
+    "Default/Local Storage/leveldb",
+    "Default/Session Storage",
+    "Default/IndexedDB",
+    "Default/Preferences",
+];
+
+const EXCLUDED_DIRS: &[&str] = &[
+    "Cache",
+    "Code Cache",
+    "GPUCache",
+    "ShaderCache",
+    "GrShaderCache",
+    "Service Worker",
+    "CacheStorage",
+    "blob_storage",
+];
+
+const MAX_ENTRIES: usize = 50_000;
+const MAX_TOTAL_UNPACKED: u64 = 1024 * 1024 * 1024; // 1 GiB
+const MAX_SINGLE_FILE: u64 = 256 * 1024 * 1024; // 256 MiB
+
+fn excluded_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    EXCLUDED_DIRS.iter().any(|dir| dir.eq_ignore_ascii_case(name))
+        || lower.ends_with(".lock")
+        || matches!(
+            name,
+            "LOCK" | "SingletonLock" | "SingletonCookie" | "SingletonSocket" | "SingletonPending"
+        )
+}
+
+pub(crate) fn allowed_session_path(relative: &str) -> bool {
+    if relative
+        .split('/')
+        .any(|part| part.is_empty() || part == "." || part == "..")
+    {
+        return false;
+    }
+    SESSION_WHITELIST
+        .iter()
+        .any(|prefix| relative == *prefix || relative.starts_with(&format!("{prefix}/")))
+}
+
+fn collect_files(
+    root: &Path,
+    relative_prefix: &str,
+    out: &mut Vec<PathBuf>,
+    relative_out: &mut Vec<String>,
+) -> Result<(), String> {
+    let directory = root.join(relative_prefix);
+    let metadata = match fs::symlink_metadata(&directory) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("读取会话目录失败：{error}")),
+    };
+    if metadata.is_file() {
+        out.push(directory);
+        relative_out.push(relative_prefix.replace('\\', "/"));
+        return Ok(());
+    }
+    if !metadata.is_dir() {
+        return Ok(());
+    }
+    let mut entries: Vec<_> = fs::read_dir(&directory)
+        .map_err(|error| format!("读取会话目录失败：{error}"))?
+        .filter_map(Result::ok)
+        .collect();
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if excluded_name(&name) {
+            continue;
+        }
+        let relative = format!("{relative_prefix}/{}", name.replace('\\', "/"));
+        collect_files(root, &relative, out, relative_out)?;
+    }
+    Ok(())
+}
+
+/// 打包白名单内的会话文件，返回 (tar.gz 字节, 打包的相对路径列表)。
+pub(crate) fn pack_session(user_data_dir: &Path) -> Result<(Vec<u8>, Vec<String>), String> {
+    if !user_data_dir.is_dir() {
+        return Err("本地会话目录不存在".to_string());
+    }
+    let mut files: Vec<(PathBuf, String)> = Vec::new();
+    for prefix in SESSION_WHITELIST {
+        let mut full_paths = Vec::new();
+        let mut relative_paths = Vec::new();
+        collect_files(user_data_dir, prefix, &mut full_paths, &mut relative_paths)?;
+        files.extend(full_paths.into_iter().zip(relative_paths));
+    }
+    files.sort_by(|a, b| a.1.cmp(&b.1));
+    let encoder = GzEncoder::new(Vec::new(), Compression::default());
+    let mut builder = tar::Builder::new(encoder);
+    for (full, relative) in &files {
+        let mut file = fs::File::open(full).map_err(|error| format!("读取会话文件失败：{error}"))?;
+        builder
+            .append_file(relative, &mut file)
+            .map_err(|error| format!("写入快照失败：{error}"))?;
+    }
+    let encoder = builder.into_inner().map_err(|error| format!("生成快照失败：{error}"))?;
+    let bytes = encoder.finish().map_err(|error| format!("压缩快照失败：{error}"))?;
+    Ok((bytes, files.into_iter().map(|(_, relative)| relative).collect()))
+}
+
+fn invalid_relative_path(relative: &str) -> bool {
+    if relative.is_empty() || relative.starts_with('/') || relative.contains('\0') || relative.contains('\\') {
+        return true;
+    }
+    if relative.len() >= 2 {
+        let bytes = relative.as_bytes();
+        if bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+            return true;
+        }
+    }
+    relative
+        .split('/')
+        .any(|part| part.is_empty() || part == "." || part == "..")
+}
+
+/// 严格校验并解压快照到用户数据目录，返回写入的文件列表。
+/// 防御：绝对路径、`..` 穿越、Windows 盘符、符号链接、非白名单路径、超大体积。
+pub(crate) fn unpack_session(user_data_dir: &Path, bytes: &[u8]) -> Result<Vec<String>, String> {
+    let decoder = GzDecoder::new(bytes);
+    let mut archive = tar::Archive::new(decoder);
+    archive.set_ignore_zeros(true);
+    let mut written = Vec::new();
+    let mut total: u64 = 0;
+    let entries = archive
+        .entries()
+        .map_err(|error| format!("解析快照失败：{error}"))?;
+    for (index, entry) in entries.enumerate() {
+        if index >= MAX_ENTRIES {
+            return Err("快照条目数量超出上限，已拒绝解压".to_string());
+        }
+        let mut entry = entry.map_err(|error| format!("解析快照条目失败：{error}"))?;
+        let path = entry
+            .path()
+            .map_err(|error| format!("快照条目路径非法：{error}"))?
+            .to_string_lossy()
+            .replace('\\', "/");
+        if invalid_relative_path(&path) {
+            return Err(format!("快照包含非法路径，已拒绝解压：{path}"));
+        }
+        if !allowed_session_path(&path) {
+            return Err(format!("快照包含白名单之外的路径，已拒绝解压：{path}"));
+        }
+        let entry_type = entry.header().entry_type();
+        if entry_type.is_dir() {
+            fs::create_dir_all(user_data_dir.join(&path))
+                .map_err(|error| format!("创建快照目录失败：{error}"))?;
+            continue;
+        }
+        if !entry_type.is_file() {
+            return Err(format!("快照包含不允许的条目类型（符号链接等），已拒绝解压：{path}"));
+        }
+        let size = entry.size();
+        if size > MAX_SINGLE_FILE {
+            return Err(format!("快照单文件超出上限：{path}"));
+        }
+        total = total.saturating_add(size);
+        if total > MAX_TOTAL_UNPACKED {
+            return Err("快照解压总体积超出上限，已拒绝解压".to_string());
+        }
+        let target = user_data_dir.join(&path);
+        if !target.starts_with(user_data_dir) {
+            return Err(format!("快照路径逃逸出目标目录：{path}"));
+        }
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|error| format!("创建快照目录失败：{error}"))?;
+        }
+        let mut buffer = Vec::with_capacity(size.min(4 * 1024 * 1024) as usize);
+        entry
+            .by_ref()
+            .take(size.saturating_add(1))
+            .read_to_end(&mut buffer)
+            .map_err(|error| format!("读取快照条目失败：{error}"))?;
+        if buffer.len() as u64 != size {
+            return Err(format!("快照条目长度不一致：{path}"));
+        }
+        fs::write(&target, &buffer).map_err(|error| format!("写入会话文件失败：{error}"))?;
+        written.push(path);
+    }
+    Ok(written)
+}
+
+// ---------------------------------------------------------------------------
+// 命令：状态 / 认证 / 密钥 / 同步目录
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub(crate) async fn get_team_status(ctx: tauri::State<'_, AppContext>) -> Result<TeamStatus, String> {
+    let mut cfg = config(&ctx)?;
+    if cfg.device_name.trim().is_empty() {
+        cfg.device_name = default_device_name();
+        let _ = save_config(&ctx, cfg.clone());
+    }
+    let server_url = cfg.server_url.trim().to_string();
+    if !server_url.is_empty() {
+        match probe_health(&server_url).await {
+            Ok(health) => ctx.team.set_health(Some(health)),
+            Err(error) => ctx.team.set_error(format!("Team Server 不可达：{error}")),
+        }
+    }
+    Ok(build_status(&ctx, &cfg))
+}
+
+fn build_status(ctx: &AppContext, cfg: &TeamConfig) -> TeamStatus {
+    let snapshot = ctx.team.snapshot();
+    TeamStatus {
+        enabled: cfg.enabled,
+        logged_in: cfg.enabled && !cfg.session_token.trim().is_empty(),
+        server_url: cfg.server_url.clone(),
+        username: cfg.username.clone(),
+        user_id: cfg.user_id.clone(),
+        role: cfg.role.clone(),
+        allowed_groups: cfg.allowed_groups.clone(),
+        device_name: cfg.device_name.clone(),
+        vault_key_set: !cfg.vault_key_base64.trim().is_empty(),
+        health: snapshot.health,
+        locks: snapshot.locks,
+        profiles: snapshot.profiles,
+        events: snapshot.events,
+        last_error: snapshot.last_error,
+    }
+}
+
+fn apply_auth(ctx: &AppContext, server_url: String, username: String, auth: AuthResponse) -> Result<(), String> {
+    let mut cfg = config(ctx)?;
+    cfg.enabled = true;
+    cfg.server_url = server_url;
+    cfg.username = username;
+    cfg.user_id = auth.user.id;
+    cfg.role = auth.user.role;
+    cfg.allowed_groups = auth.user.allowed_groups;
+    cfg.session_token = auth.token;
+    if cfg.device_name.trim().is_empty() {
+        cfg.device_name = default_device_name();
+    }
+    save_config(ctx, cfg)
+}
+
+#[tauri::command]
+pub(crate) async fn team_bootstrap(
+    app: tauri::AppHandle,
+    ctx: tauri::State<'_, AppContext>,
+    server_url: String,
+    username: String,
+    password: String,
+) -> Result<TeamStatus, String> {
+    let server_url = normalize_server_url(&server_url)?;
+    let username = username.trim().to_string();
+    if username.is_empty() || password.is_empty() {
+        return Err("用户名与密码不能为空".to_string());
+    }
+    let resp = http(DEFAULT_TIMEOUT_SECS)
+        .post(format!("{server_url}/api/v1/auth/bootstrap"))
+        .json(&json!({ "username": username.clone(), "password": password }))
+        .send()
+        .await
+        .map_err(|error| format!("连接 Team Server 失败：{error}"))?;
+    let auth: AuthResponse = decode(resp).await?;
+    apply_auth(&ctx, server_url, username, auth)?;
+    ctx.team.push_event("已完成 Team Server 首次初始化，当前为 owner");
+    // 登录态变化后立刻同步反向中继：登录成功即开始外连。
+    crate::relay::restart(&app);
+    Ok(build_status(&ctx, &config(&ctx)?))
+}
+
+#[tauri::command]
+pub(crate) async fn team_login(
+    app: tauri::AppHandle,
+    ctx: tauri::State<'_, AppContext>,
+    server_url: String,
+    username: String,
+    password: String,
+) -> Result<TeamStatus, String> {
+    let server_url = normalize_server_url(&server_url)?;
+    let username = username.trim().to_string();
+    let resp = http(DEFAULT_TIMEOUT_SECS)
+        .post(format!("{server_url}/api/v1/auth/login"))
+        .json(&json!({ "username": username.clone(), "password": password }))
+        .send()
+        .await
+        .map_err(|error| format!("连接 Team Server 失败：{error}"))?;
+    let auth: AuthResponse = decode(resp).await?;
+    apply_auth(&ctx, server_url, username, auth)?;
+    ctx.team.push_event("已登录 Team Server");
+    // 登录态变化后立刻同步反向中继：登录成功即开始外连。
+    crate::relay::restart(&app);
+    Ok(build_status(&ctx, &config(&ctx)?))
+}
+
+#[tauri::command]
+pub(crate) async fn team_logout(
+    app: tauri::AppHandle,
+    ctx: tauri::State<'_, AppContext>,
+) -> Result<TeamStatus, String> {
+    let mut cfg = config(&ctx)?;
+    if cfg.enabled && !cfg.session_token.trim().is_empty() && !cfg.server_url.trim().is_empty() {
+        let _ = http(DEFAULT_TIMEOUT_SECS)
+            .post(format!("{}/api/v1/auth/logout", base_url(&cfg.server_url)))
+            .header("authorization", auth_header(&cfg))
+            .send()
+            .await;
+    }
+    cfg.enabled = false;
+    cfg.session_token.clear();
+    cfg.username.clear();
+    cfg.user_id.clear();
+    cfg.role.clear();
+    cfg.allowed_groups.clear();
+    save_config(&ctx, cfg)?;
+    ctx.team.push_event("已退出团队模式，回到单机模式");
+    // 登出后立即断开反向中继，避免使用失效 Token 继续重连。
+    crate::relay::restart(&app);
+    Ok(build_status(&ctx, &config(&ctx)?))
+}
+
+#[tauri::command]
+pub(crate) async fn team_generate_vault_key(ctx: tauri::State<'_, AppContext>) -> Result<String, String> {
+    let mut cfg = config(&ctx)?;
+    let key = generate_vault_key();
+    cfg.vault_key_base64 = key.clone();
+    save_config(&ctx, cfg)?;
+    ctx.team.push_event("已生成新的 Team Vault Key（仅保存在本机）");
+    Ok(key)
+}
+
+#[tauri::command]
+pub(crate) async fn team_set_vault_key(
+    ctx: tauri::State<'_, AppContext>,
+    vault_key: String,
+) -> Result<TeamStatus, String> {
+    let trimmed = vault_key.trim().to_string();
+    decode_key(&trimmed)?;
+    let mut cfg = config(&ctx)?;
+    cfg.vault_key_base64 = trimmed;
+    save_config(&ctx, cfg)?;
+    ctx.team.push_event("已导入 Team Vault Key");
+    Ok(build_status(&ctx, &config(&ctx)?))
+}
+
+#[tauri::command]
+pub(crate) async fn team_sync_pull(ctx: tauri::State<'_, AppContext>) -> Result<TeamStatus, String> {
+    let cfg = config(&ctx)?;
+    require_login(&cfg)?;
+    let client = http(DEFAULT_TIMEOUT_SECS);
+    let (profiles, locks) = tokio::join!(fetch_profiles(&client, &cfg), fetch_locks(&client, &cfg));
+    let profiles = profiles?;
+    let locks = locks?;
+    ctx.team.set_sync(profiles.clone(), locks.clone());
+    let merged = merge_remote_metadata(&ctx, &cfg, &profiles);
+    ctx.team.push_event(format!(
+        "同步完成：{} 个团队环境（其中 {merged} 个配置已解密合并到本机），{} 个活跃独占锁",
+        profiles.len(),
+        locks.len()
+    ));
+    Ok(build_status(&ctx, &config(&ctx)?))
+}
+
+/// 合并单条远端环境配置：同 id 覆盖，否则新增；非空分组写入本机分组列表。
+fn merge_profile_into(profiles: &mut Vec<Profile>, groups: &mut Vec<String>, profile: Profile) {
+    let group = profile.group.trim().to_string();
+    if let Some(existing) = profiles.iter_mut().find(|item| item.id == profile.id) {
+        *existing = profile;
+    } else {
+        profiles.push(profile);
+    }
+    if !group.is_empty() && !groups.iter().any(|item| item == &group) {
+        groups.push(group);
+        groups.sort();
+    }
+}
+
+/// 用 Vault Key 解密团队目录中的环境配置并合并到本机状态。
+/// 返回成功合并的条数；无密钥或单条解密失败只记录事件，不中断列表刷新。
+fn merge_remote_metadata(
+    ctx: &AppContext,
+    cfg: &TeamConfig,
+    profiles: &[ProfileMeta],
+) -> usize {
+    if profiles.iter().all(|meta| meta.encrypted_metadata.trim().is_empty()) {
+        return 0;
+    }
+    let key = match decode_key(&cfg.vault_key_base64) {
+        Ok(key) => key,
+        Err(_) => {
+            ctx.team.push_event(format!(
+                "已拉取 {} 个团队环境，但本机尚未导入 Team Vault Key，导入后即可解密并合并环境配置",
+                profiles.len()
+            ));
+            return 0;
+        }
+    };
+    let mut merged = 0usize;
+    let mut failed = 0usize;
+    for meta in profiles {
+        if meta.encrypted_metadata.trim().is_empty() {
+            continue;
+        }
+        let envelope: Envelope = match serde_json::from_str(&meta.encrypted_metadata) {
+            Ok(envelope) => envelope,
+            Err(error) => {
+                failed += 1;
+                ctx.team.push_event(format!(
+                    "环境 {} 的加密元数据无法解析：{error}",
+                    meta.profile_id
+                ));
+                continue;
+            }
+        };
+        let plain = match decrypt_payload(
+            &key,
+            &metadata_aad(&meta.profile_id, meta.revision),
+            &envelope,
+        ) {
+            Ok(plain) => plain,
+            Err(error) => {
+                failed += 1;
+                ctx.team.push_event(format!(
+                    "环境 {} 的配置解密失败（可能 Vault Key 不一致）：{error}",
+                    meta.profile_id
+                ));
+                continue;
+            }
+        };
+        let mut profile: Profile = match serde_json::from_slice(&plain) {
+            Ok(profile) => profile,
+            Err(error) => {
+                failed += 1;
+                ctx.team.push_event(format!(
+                    "环境 {} 的配置不是合法 Profile：{error}",
+                    meta.profile_id
+                ));
+                continue;
+            }
+        };
+        profile.id = meta.profile_id.clone();
+        if profile.group.trim().is_empty() {
+            profile.group = meta.group.clone();
+        }
+        let name = profile.name.clone();
+        match ctx.change(move |state| {
+            merge_profile_into(&mut state.profiles, &mut state.groups, profile);
+            Ok(())
+        }) {
+            Ok(()) => {
+                merged += 1;
+                ctx.team.push_event(format!("已从云端解密并合并环境「{name}」"));
+            }
+            Err(error) => {
+                failed += 1;
+                ctx.team.push_event(format!("合并环境 {} 失败：{error}", meta.profile_id));
+            }
+        }
+    }
+    if failed > 0 {
+        ctx.team.push_event(format!("{failed} 个团队环境配置同步失败，详见上方日志"));
+    }
+    merged
+}
+
+// ---------------------------------------------------------------------------
+// 命令：成员 / 独占锁 / 审计日志
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub(crate) async fn team_list_members(ctx: tauri::State<'_, AppContext>) -> Result<Vec<TeamUser>, String> {
+    let cfg = config(&ctx)?;
+    require_login(&cfg)?;
+    fetch_members(&http(DEFAULT_TIMEOUT_SECS), &cfg).await
+}
+
+#[tauri::command]
+pub(crate) async fn team_create_member(
+    ctx: tauri::State<'_, AppContext>,
+    input: CreateMemberInput,
+) -> Result<Vec<TeamUser>, String> {
+    let cfg = config(&ctx)?;
+    require_login(&cfg)?;
+    let client = http(DEFAULT_TIMEOUT_SECS);
+    let resp = client
+        .post(format!("{}/api/v1/members", base_url(&cfg.server_url)))
+        .header("authorization", auth_header(&cfg))
+        .json(&json!({
+            "username": input.username,
+            "password": input.password,
+            "role": input.role,
+            "allowedGroups": input.allowed_groups,
+        }))
+        .send()
+        .await
+        .map_err(|error| format!("连接 Team Server 失败：{error}"))?;
+    ensure_ok(resp).await?;
+    ctx.team.push_event(format!("已创建成员「{}」", input.username));
+    fetch_members(&client, &cfg).await
+}
+
+#[tauri::command]
+pub(crate) async fn team_update_member(
+    ctx: tauri::State<'_, AppContext>,
+    member_id: String,
+    input: UpdateMemberInput,
+) -> Result<Vec<TeamUser>, String> {
+    let cfg = config(&ctx)?;
+    require_login(&cfg)?;
+    let client = http(DEFAULT_TIMEOUT_SECS);
+    let resp = client
+        .patch(format!("{}/api/v1/members/{member_id}", base_url(&cfg.server_url)))
+        .header("authorization", auth_header(&cfg))
+        .json(&input)
+        .send()
+        .await
+        .map_err(|error| format!("连接 Team Server 失败：{error}"))?;
+    ensure_ok(resp).await?;
+    ctx.team.push_event("已更新成员权限");
+    fetch_members(&client, &cfg).await
+}
+
+#[tauri::command]
+pub(crate) async fn team_list_locks(ctx: tauri::State<'_, AppContext>) -> Result<Vec<Lease>, String> {
+    let cfg = config(&ctx)?;
+    require_login(&cfg)?;
+    let locks = fetch_locks(&http(DEFAULT_TIMEOUT_SECS), &cfg).await?;
+    ctx.team.set_locks(locks.clone());
+    Ok(locks)
+}
+
+#[tauri::command]
+pub(crate) async fn team_force_unlock(
+    ctx: tauri::State<'_, AppContext>,
+    profile_id: String,
+) -> Result<Vec<Lease>, String> {
+    let cfg = config(&ctx)?;
+    require_login(&cfg)?;
+    if cfg.role != "owner" && cfg.role != "admin" {
+        return Err("只有 owner / admin 可以强制解锁".to_string());
+    }
+    let client = http(DEFAULT_TIMEOUT_SECS);
+    release_lock(&client, &cfg, &profile_id, "", true).await?;
+    ctx.team.push_event(format!("已强制解锁环境 {profile_id}"));
+    let locks = fetch_locks(&client, &cfg).await?;
+    ctx.team.set_locks(locks.clone());
+    Ok(locks)
+}
+
+#[tauri::command]
+pub(crate) async fn team_list_audit_logs(
+    ctx: tauri::State<'_, AppContext>,
+    action: Option<String>,
+    target_id: Option<String>,
+    limit: Option<u32>,
+) -> Result<Vec<AuditLog>, String> {
+    let cfg = config(&ctx)?;
+    require_login(&cfg)?;
+    let mut request = http(DEFAULT_TIMEOUT_SECS)
+        .get(format!("{}/api/v1/audit-logs", base_url(&cfg.server_url)))
+        .header("authorization", auth_header(&cfg));
+    if let Some(action) = action.filter(|value| !value.trim().is_empty()) {
+        request = request.query(&[("action", action.trim().to_string())]);
+    }
+    if let Some(target_id) = target_id.filter(|value| !value.trim().is_empty()) {
+        request = request.query(&[("targetId", target_id.trim().to_string())]);
+    }
+    request = request.query(&[("limit", limit.unwrap_or(100).min(200).to_string())]);
+    let resp = request
+        .send()
+        .await
+        .map_err(|error| format!("连接 Team Server 失败：{error}"))?;
+    let response: AuditLogsResponse = decode(resp).await?;
+    Ok(response.logs.into_iter().map(AuditLog::from).collect())
+}
+
+// ---------------------------------------------------------------------------
+// 命令：快照推送
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+pub(crate) async fn team_push_profile(
+    ctx: tauri::State<'_, AppContext>,
+    profile_id: String,
+) -> Result<String, String> {
+    let cfg = config(&ctx)?;
+    require_login(&cfg)?;
+    push_profile_snapshot(&ctx, &cfg, &profile_id).await
+}
+
+/// 把完整 `Profile` 配置（指纹、语言/时区、启动参数、标签、备注等）序列化后加密，
+/// 作为团队环境元数据上传；服务端只看到密文。
+fn profile_metadata_envelope(
+    key: &[u8; 32],
+    profile: &Profile,
+    revision: u64,
+) -> Result<String, String> {
+    let plaintext =
+        serde_json::to_vec(profile).map_err(|error| format!("序列化环境配置失败：{error}"))?;
+    let envelope = encrypt_payload(key, &metadata_aad(&profile.id, revision), &plaintext)?;
+    serde_json::to_string(&envelope).map_err(|error| format!("序列化加密元数据失败：{error}"))
+}
+
+/// owner/admin 登记或更新团队环境元数据，并刷新本地团队目录缓存。
+async fn register_profile_metadata(
+    ctx: &AppContext,
+    client: &reqwest::Client,
+    cfg: &TeamConfig,
+    key: &[u8; 32],
+    profile: &Profile,
+    known: Option<&ProfileMeta>,
+) -> Result<ProfileMeta, String> {
+    let revision = known.map(|meta| meta.revision).unwrap_or(0) + 1;
+    let group = known
+        .map(|meta| meta.group.clone())
+        .unwrap_or_else(|| profile.group.clone());
+    let meta_body = profile_metadata_envelope(key, profile, revision)?;
+    let resp = client
+        .put(format!(
+            "{}/api/v1/sync/profiles/{}",
+            base_url(&cfg.server_url),
+            profile.id
+        ))
+        .header("authorization", auth_header(cfg))
+        .json(&json!({
+            "expectedRevision": revision.saturating_sub(1),
+            "group": group,
+            "encryptedMetadata": meta_body,
+        }))
+        .send()
+        .await
+        .map_err(|error| format!("登记环境元数据失败：{error}"))?;
+    ensure_ok(resp).await?;
+    let meta = ProfileMeta {
+        profile_id: profile.id.clone(),
+        group,
+        revision,
+        encrypted_metadata: String::new(),
+        snapshot_revision: known.map(|meta| meta.snapshot_revision).unwrap_or(0),
+        snapshot_size: known.map(|meta| meta.snapshot_size).unwrap_or(0),
+        updated_at: chrono::Local::now().to_rfc3339(),
+        updated_by: cfg.username.clone(),
+        active_lock: None,
+    };
+    ctx.team.upsert_profile(meta.clone());
+    ctx.team.push_event(format!(
+        "已加密登记环境「{}」完整配置（revision {}）",
+        profile.name, revision
+    ));
+    Ok(meta)
+}
+
+async fn push_profile_snapshot(ctx: &AppContext, cfg: &TeamConfig, profile_id: &str) -> Result<String, String> {
+    if cfg.role == "viewer" {
+        return Err("当前团队角色为 viewer，禁止上传会话快照".to_string());
+    }
+    let key = decode_key(&cfg.vault_key_base64)?;
+    let profile = ctx.read(|state| {
+        state
+            .profiles
+            .iter()
+            .find(|profile| profile.id == profile_id)
+            .cloned()
+            .ok_or_else(|| format!("找不到环境: {profile_id}"))
+    })?;
+    let client = http(SNAPSHOT_TIMEOUT_SECS);
+    let known = ctx
+        .team
+        .snapshot()
+        .profiles
+        .into_iter()
+        .find(|meta| meta.profile_id == profile_id);
+    let can_register = can_register_profile(&cfg.role);
+    if !can_register && known.is_none() {
+        return Err("仅 owner/admin 可首次登记团队环境".to_string());
+    }
+    // owner/admin 上传完整环境配置；operator 跳过元数据 upsert，只对云端已登记环境持锁上传快照。
+    let mut meta = if can_register {
+        register_profile_metadata(ctx, &client, cfg, &key, &profile, known.as_ref()).await?
+    } else {
+        known
+            .clone()
+            .ok_or_else(|| "仅 owner/admin 可首次登记团队环境".to_string())?
+    };
+    let session_dir = ctx.data_dir.join("profiles").join(&profile.id);
+    if !session_dir.is_dir() {
+        if can_register {
+            return Ok(format!(
+                "已将环境「{}」的完整配置加密登记到团队目录（本地尚未启动，启动一次后再次推送即可上传登录态快照）",
+                profile.name
+            ));
+        }
+        return Err("本地会话目录不存在，请先启动一次该环境".to_string());
+    }
+    let lease = match ctx.team.lease_for(profile_id) {
+        Some(lease_id) => lease_id,
+        None => {
+            let lease = acquire_lock(&client, cfg, profile_id, &cfg.device_name).await?;
+            ctx.team.remember_lease(profile_id, &lease.lease_id);
+            lease.lease_id
+        }
+    };
+    let next_revision = meta.snapshot_revision + 1;
+    let (payload, files) = pack_session(&session_dir)?;
+    let envelope = encrypt_payload(&key, &snapshot_aad(profile_id, next_revision), &payload)?;
+    let envelope_bytes =
+        serde_json::to_vec(&envelope).map_err(|error| format!("序列化加密快照失败：{error}"))?;
+    let resp = client
+        .put(format!(
+            "{}/api/v1/sync/profiles/{profile_id}/snapshot",
+            base_url(&cfg.server_url)
+        ))
+        .header("authorization", auth_header(cfg))
+        .query(&[
+            ("expectedRevision", next_revision.saturating_sub(1).to_string()),
+            ("leaseId", lease.clone()),
+        ])
+        .header("content-type", "application/octet-stream")
+        .body(envelope_bytes)
+        .send()
+        .await
+        .map_err(|error| format!("上传团队快照失败：{error}"))?;
+    ensure_ok(resp).await?;
+    meta.snapshot_revision = next_revision;
+    meta.snapshot_size = payload.len() as u64;
+    ctx.team.upsert_profile(meta);
+    ctx.team.push_event(format!(
+        "已加密上传环境「{}」快照（{} 个文件，{} KiB，revision {}）",
+        profile.name,
+        files.len(),
+        payload.len() / 1024,
+        next_revision
+    ));
+    let _ = release_lock(&client, cfg, profile_id, &lease, false).await;
+    ctx.team.forget_lease(profile_id);
+    Ok(format!(
+        "已推送环境「{}」会话快照：{} 个文件，{} KiB，revision {}",
+        profile.name,
+        files.len(),
+        payload.len() / 1024,
+        next_revision
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// 启动前 / 关闭后的自动联动
+// ---------------------------------------------------------------------------
+
+/// 启动前：申请独占锁、必要时下载并解密团队快照覆盖本地会话目录。
+/// 返回 `Some(lease)` 表示需要心跳与关闭后上传；`None` 表示本机环境或单机模式。
+pub(crate) async fn prepare_launch(
+    ctx: &AppContext,
+    profile: &Profile,
+) -> Result<Option<Lease>, String> {
+    let cfg = config(ctx)?;
+    if !cfg.enabled || cfg.session_token.trim().is_empty() {
+        return Ok(None);
+    }
+    if cfg.role == "viewer" {
+        return Err("当前团队角色为 viewer，仅可查看，禁止启动环境".to_string());
+    }
+    let client = http(DEFAULT_TIMEOUT_SECS);
+    let profiles = match fetch_profiles(&client, &cfg).await {
+        Ok(profiles) => {
+            ctx.team.set_sync(profiles.clone(), ctx.team.snapshot().locks);
+            profiles
+        }
+        Err(error) => {
+            ctx.team.push_event(format!("拉取团队环境目录失败：{error}"));
+            Vec::new()
+        }
+    };
+    let Some(meta) = profiles.into_iter().find(|meta| meta.profile_id == profile.id) else {
+        // 未登记到团队目录的环境按本机环境处理，不申请锁、不同步快照。
+        return Ok(None);
+    };
+    let lease = acquire_lock(&client, &cfg, &profile.id, &cfg.device_name).await?;
+    ctx.team.remember_lease(&profile.id, &lease.lease_id);
+    ctx.team.push_event(format!(
+        "已获取「{}」独占锁（设备 {}，到期 {}）",
+        profile.name, lease.device_name, lease.expires_at
+    ));
+
+    if meta.snapshot_revision > 0 && !cfg.vault_key_base64.trim().is_empty() {
+        match download_and_apply_snapshot(ctx, &client, &cfg, &meta).await {
+            Ok(files) => ctx
+                .team
+                .push_event(format!("已下载并应用团队快照：{} 个会话文件", files)),
+            Err(error) => ctx
+                .team
+                .push_event(format!("下载团队快照失败，按本机会话启动：{error}")),
+        }
+    }
+    spill_team_events(ctx, &profile.id);
+    Ok(Some(lease))
+}
+
+async fn download_and_apply_snapshot(
+    ctx: &AppContext,
+    client: &reqwest::Client,
+    cfg: &TeamConfig,
+    meta: &ProfileMeta,
+) -> Result<usize, String> {
+    let key = decode_key(&cfg.vault_key_base64)?;
+    let (revision, expected_sha, body) =
+        download_snapshot(client, cfg, &meta.profile_id, meta.snapshot_revision).await?;
+    if let Some(expected) = expected_sha {
+        let actual = hex::encode(Sha256::digest(&body));
+        if actual != expected {
+            return Err("快照 SHA-256 校验失败，已拒绝写入本地".to_string());
+        }
+    }
+    let envelope: Envelope =
+        serde_json::from_slice(&body).map_err(|error| format!("快照信封格式错误：{error}"))?;
+    let aad = snapshot_aad(&meta.profile_id, revision);
+    let plaintext = decrypt_payload(&key, &aad, &envelope)?;
+    let session_dir = ctx.data_dir.join("profiles").join(&meta.profile_id);
+    fs::create_dir_all(&session_dir).map_err(|error| format!("创建会话目录失败：{error}"))?;
+    let files = unpack_session(&session_dir, &plaintext)?;
+    Ok(files.len())
+}
+
+/// 关闭后：加密上传新快照并释放独占锁（仅当本机持有锁时执行）。
+pub(crate) async fn finalize_close(ctx: &AppContext, profile: &Profile) {
+    let Some(lease_id) = ctx.team.lease_for(&profile.id) else {
+        return;
+    };
+    let cfg = match config(ctx) {
+        Ok(cfg) => cfg,
+        Err(error) => {
+            ctx.team.push_event(format!("读取团队配置失败：{error}"));
+            ctx.team.forget_lease(&profile.id);
+            return;
+        }
+    };
+    if !cfg.enabled || cfg.session_token.trim().is_empty() {
+        ctx.team.forget_lease(&profile.id);
+        return;
+    }
+    let client = http(SNAPSHOT_TIMEOUT_SECS);
+    if cfg.role != "viewer" {
+        match push_profile_snapshot_with_lease(ctx, &client, &cfg, profile, &lease_id).await {
+            Ok(message) => ctx.team.push_event(message),
+            Err(error) => ctx.team.push_event(format!(
+                "关闭后上传团队快照失败，已释放独占锁：{error}"
+            )),
+        }
+    }
+    if let Err(error) = release_lock(&client, &cfg, &profile.id, &lease_id, false).await {
+        ctx.team.push_event(format!("释放独占锁失败：{error}"));
+    } else {
+        ctx.team.push_event(format!("已释放「{}」独占锁", profile.name));
+    }
+    ctx.team.forget_lease(&profile.id);
+    spill_team_events(ctx, &profile.id);
+}
+
+async fn push_profile_snapshot_with_lease(
+    ctx: &AppContext,
+    client: &reqwest::Client,
+    cfg: &TeamConfig,
+    profile: &Profile,
+    lease_id: &str,
+) -> Result<String, String> {
+    let key = decode_key(&cfg.vault_key_base64)?;
+    let session_dir = ctx.data_dir.join("profiles").join(&profile.id);
+    if !session_dir.is_dir() {
+        return Err("本地会话目录不存在".to_string());
+    }
+    let known = ctx
+        .team
+        .snapshot()
+        .profiles
+        .into_iter()
+        .find(|meta| meta.profile_id == profile.id);
+    let next_revision = known.as_ref().map(|meta| meta.snapshot_revision).unwrap_or(0) + 1;
+    let (payload, files) = pack_session(&session_dir)?;
+    if files.is_empty() {
+        return Ok("本机没有可同步的会话文件，跳过团队快照上传".to_string());
+    }
+    let envelope = encrypt_payload(&key, &snapshot_aad(&profile.id, next_revision), &payload)?;
+    let envelope_bytes =
+        serde_json::to_vec(&envelope).map_err(|error| format!("序列化加密快照失败：{error}"))?;
+    let resp = client
+        .put(format!(
+            "{}/api/v1/sync/profiles/{}/snapshot",
+            base_url(&cfg.server_url),
+            profile.id
+        ))
+        .header("authorization", auth_header(cfg))
+        .query(&[
+            ("expectedRevision", next_revision.saturating_sub(1).to_string()),
+            ("leaseId", lease_id.to_string()),
+        ])
+        .header("content-type", "application/octet-stream")
+        .body(envelope_bytes)
+        .send()
+        .await
+        .map_err(|error| format!("上传团队快照失败：{error}"))?;
+    ensure_ok(resp).await?;
+    ctx.team.upsert_profile(ProfileMeta {
+        profile_id: profile.id.clone(),
+        group: known.as_ref().map(|meta| meta.group.clone()).unwrap_or_else(|| profile.group.clone()),
+        revision: known.as_ref().map(|meta| meta.revision).unwrap_or(0),
+        encrypted_metadata: String::new(),
+        snapshot_revision: next_revision,
+        snapshot_size: payload.len() as u64,
+        updated_at: chrono::Local::now().to_rfc3339(),
+        updated_by: cfg.username.clone(),
+        active_lock: None,
+    });
+    Ok(format!(
+        "已加密上传环境「{}」快照（{} 个文件，{} KiB，revision {}）",
+        profile.name,
+        files.len(),
+        payload.len() / 1024,
+        next_revision
+    ))
+}
+
+/// 启动失败或用户取消时快速释放已申请的锁。
+pub(crate) async fn abort_launch(ctx: &AppContext, profile_id: &str) {
+    let Some(lease_id) = ctx.team.lease_for(profile_id) else {
+        return;
+    };
+    if let Ok(cfg) = config(ctx) {
+        if cfg.enabled {
+            let _ = release_lock(&http(DEFAULT_TIMEOUT_SECS), &cfg, profile_id, &lease_id, false).await;
+        }
+    }
+    ctx.team.forget_lease(profile_id);
+}
+
+/// 心跳续租：每 30 秒一次，锁被管理员强制释放时停止并记录事件。
+pub(crate) fn spawn_heartbeat(
+    runtime: Arc<TeamRuntime>,
+    cfg: TeamConfig,
+    profile_id: String,
+    lease_id: String,
+) {
+    tauri::async_runtime::spawn(async move {
+        let client = http(DEFAULT_TIMEOUT_SECS);
+        loop {
+            tokio::time::sleep(Duration::from_secs(HEARTBEAT_INTERVAL_SECS)).await;
+            if runtime.lease_for(&profile_id).as_deref() != Some(lease_id.as_str()) {
+                break;
+            }
+            let result = client
+                .post(format!(
+                    "{}/api/v1/profiles/{profile_id}/lock/heartbeat",
+                    base_url(&cfg.server_url)
+                ))
+                .header("authorization", format!("Bearer {}", cfg.session_token.trim()))
+                .json(&json!({ "leaseId": lease_id }))
+                .send()
+                .await;
+            match result {
+                Ok(resp) if resp.status().is_success() => {}
+                Ok(resp) => {
+                    let status = resp.status().as_u16();
+                    let text = resp.text().await.unwrap_or_default();
+                    let message = extract_error(&text).unwrap_or_else(|| format!("HTTP {status}"));
+                    runtime.push_event(format!(
+                        "环境 {profile_id} 的独占锁心跳失败：{message}（锁可能已被管理员强制释放或已过期）"
+                    ));
+                    runtime.forget_lease(&profile_id);
+                    break;
+                }
+                Err(error) => {
+                    runtime.push_event(format!("环境 {profile_id} 的独占锁心跳网络异常：{error}"));
+                    runtime.forget_lease(&profile_id);
+                    break;
+                }
+            }
+        }
+    });
+}
+
+/// 为该环境已持有的锁启动心跳续租协程。
+pub(crate) fn spawn_heartbeat_for(ctx: &AppContext, profile_id: &str, lease_id: &str) {
+    let Ok(cfg) = config(ctx) else {
+        return;
+    };
+    if !cfg.enabled {
+        return;
+    }
+    spawn_heartbeat(
+        ctx.team.clone(),
+        cfg,
+        profile_id.to_string(),
+        lease_id.to_string(),
+    );
+}
+
+/// 是否允许登记/更新团队环境元数据：仅 owner / admin。
+fn can_register_profile(role: &str) -> bool {
+    matches!(role, "owner" | "admin")
+}
+
+/// 是否禁止导出 Cookie：operator 与 viewer 同样受限。
+fn cookie_export_denied(role: &str) -> bool {
+    matches!(role, "operator" | "viewer")
+}
+
+/// 是否禁止管理/修改代理配置：operator 与 viewer 同样受限。
+fn proxy_manage_denied(role: &str) -> bool {
+    matches!(role, "operator" | "viewer")
+}
+
+/// 团队模式下限制 operator 与 viewer 导出 Cookie（代理管理同样受限）。
+pub(crate) fn ensure_cookie_export_allowed(ctx: &AppContext) -> Result<(), String> {
+    let cfg = config(ctx)?;
+    if cfg.enabled && cookie_export_denied(&cfg.role) {
+        return Err(format!("当前团队角色为 {}，禁止导出 Cookie", cfg.role));
+    }
+    Ok(())
+}
+
+/// 团队模式下限制 operator 与 viewer 修改代理配置。
+pub(crate) fn ensure_proxy_manage_allowed(ctx: &AppContext) -> Result<(), String> {
+    let cfg = config(ctx)?;
+    if cfg.enabled && proxy_manage_denied(&cfg.role) {
+        return Err(format!("当前团队角色为 {}，禁止管理或修改代理配置", cfg.role));
+    }
+    Ok(())
+}
+
+/// operator / viewer 是否应隐藏代理密码明文（前端统一按此口径脱敏）。
+#[allow(dead_code)]
+pub(crate) fn proxy_password_hidden(ctx: &AppContext) -> bool {
+    matches!(config(ctx), Ok(cfg) if cfg.enabled && proxy_manage_denied(&cfg.role))
+}
+
+/// 把团队事件副本写回各环境的 recent_events，方便在环境详情「活动」页看到团队操作。
+fn spill_team_events(ctx: &AppContext, profile_id: &str) {
+    let events = ctx.team.snapshot().events;
+    if events.is_empty() {
+        return;
+    }
+    let preview: Vec<String> = events.into_iter().take(3).collect();
+    let _ = ctx.change(|state| {
+        if let Some(profile) = state.profiles.iter_mut().find(|profile| profile.id == profile_id) {
+            for message in preview.iter().rev() {
+                profile.recent_events.insert(0, message.clone());
+            }
+            profile.recent_events.truncate(20);
+        }
+        Ok(())
+    });
+}
+
+// ---------------------------------------------------------------------------
+// 测试
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "xiya-team-sync-{tag}-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn test_key() -> [u8; 32] {
+        let mut key = [0u8; 32];
+        for (index, byte) in key.iter_mut().enumerate() {
+            *byte = index as u8;
+        }
+        key
+    }
+
+    fn raw_tar_gz(name: &[u8], data: &[u8]) -> Vec<u8> {
+        let mut header = tar::Header::new_gnu();
+        {
+            let old = header.as_old_mut();
+            let len = name.len().min(old.name.len());
+            old.name[..len].copy_from_slice(&name[..len]);
+        }
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_mtime(0);
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_cksum();
+        let encoder = GzEncoder::new(Vec::new(), Compression::default());
+        let mut builder = tar::Builder::new(encoder);
+        builder.append(&header, data).expect("append raw entry");
+        builder.into_inner().expect("builder inner").finish().expect("finish gzip")
+    }
+
+    #[test]
+    fn vault_key_is_32_bytes_base64() {
+        let key = generate_vault_key();
+        let decoded = base64::engine::general_purpose::STANDARD.decode(key).expect("base64");
+        assert_eq!(decoded.len(), 32);
+        assert!(decode_key(&generate_vault_key()).is_ok());
+        assert!(decode_key("not-base64!!").is_err());
+        assert!(decode_key("AAAA").is_err());
+    }
+
+    #[test]
+    fn crypto_roundtrip_and_envelope_serialization() {
+        let key = test_key();
+        let aad = snapshot_aad("profile-1", 1);
+        let envelope = encrypt_payload(&key, &aad, "会话快照".as_bytes()).expect("encrypt");
+        let json = serde_json::to_string(&envelope).expect("serialize envelope");
+        let parsed: Envelope = serde_json::from_str(&json).expect("parse envelope");
+        let plain = decrypt_payload(&key, &aad, &parsed).expect("decrypt");
+        assert_eq!(String::from_utf8(plain).unwrap(), "会话快照");
+        assert_eq!(parsed.aad, aad);
+    }
+
+    #[test]
+    fn crypto_rejects_tampered_ciphertext() {
+        let key = test_key();
+        let aad = snapshot_aad("profile-1", 1);
+        let mut envelope = encrypt_payload(&key, &aad, b"payload").expect("encrypt");
+        let mut bytes = base64::engine::general_purpose::STANDARD
+            .decode(&envelope.ciphertext)
+            .expect("decode");
+        bytes[0] ^= 0xFF;
+        envelope.ciphertext = base64::engine::general_purpose::STANDARD.encode(bytes);
+        assert!(decrypt_payload(&key, &aad, &envelope).is_err());
+    }
+
+    #[test]
+    fn crypto_rejects_wrong_aad_and_wrong_key() {
+        let key = test_key();
+        let envelope = encrypt_payload(&key, &snapshot_aad("profile-1", 1), b"payload").expect("encrypt");
+        assert!(decrypt_payload(&key, &snapshot_aad("profile-1", 2), &envelope).is_err());
+        assert!(decrypt_payload(&key, &snapshot_aad("profile-2", 1), &envelope).is_err());
+        let mut other = test_key();
+        other[0] ^= 0xFF;
+        assert!(decrypt_payload(&other, &snapshot_aad("profile-1", 1), &envelope).is_err());
+    }
+
+    #[test]
+    fn whitelist_accepts_only_session_paths() {
+        assert!(allowed_session_path("Default/Cookies"));
+        assert!(allowed_session_path("Default/Network/Cookies"));
+        assert!(allowed_session_path("Default/Local Storage/leveldb/000001.ldb"));
+        assert!(!allowed_session_path("Default/Cache/data_0"));
+        assert!(!allowed_session_path("Default/Code Cache/js/abc"));
+        assert!(!allowed_session_path("Default/Network/Cookies/../../evil"));
+    }
+
+    #[test]
+    fn pack_session_excludes_cache_and_lock_files() {
+        let source = temp_dir("pack-src");
+        fs::create_dir_all(source.join("Default/Local Storage/leveldb")).unwrap();
+        fs::create_dir_all(source.join("Default/Cache")).unwrap();
+        fs::create_dir_all(source.join("Default/Code Cache")).unwrap();
+        fs::create_dir_all(source.join("Default/Network")).unwrap();
+        fs::write(source.join("Default/Cookies"), b"cookie-db").unwrap();
+        fs::write(source.join("Default/Network/Cookies"), b"network-cookie-db").unwrap();
+        fs::write(source.join("Default/Local Storage/leveldb/000001.ldb"), b"ldb").unwrap();
+        fs::write(source.join("Default/Local Storage/leveldb/LOCK"), b"lock").unwrap();
+        fs::write(source.join("Default/Cache/data_0"), b"cache").unwrap();
+        fs::write(source.join("Default/Code Cache/js.bin"), b"code-cache").unwrap();
+
+        let (bytes, files) = pack_session(&source).expect("pack");
+        assert!(files.iter().any(|file| file == "Default/Cookies"));
+        assert!(files.iter().any(|file| file == "Default/Local Storage/leveldb/000001.ldb"));
+        assert!(!files.iter().any(|file| file.contains("Cache")));
+        assert!(!files.iter().any(|file| file.contains("LOCK")));
+
+        let target = temp_dir("pack-dst");
+        let written = unpack_session(&target, &bytes).expect("unpack");
+        assert!(target.join("Default/Cookies").is_file());
+        assert!(target.join("Default/Local Storage/leveldb/000001.ldb").is_file());
+        assert!(!target.join("Default/Cache/data_0").exists());
+        assert_eq!(written.len(), files.len());
+        let _ = fs::remove_dir_all(source);
+        let _ = fs::remove_dir_all(target);
+    }
+
+    #[test]
+    fn unpack_rejects_parent_traversal() {
+        let target = temp_dir("traversal");
+        let archive = raw_tar_gz(b"../evil.txt", b"evil");
+        let error = unpack_session(&target, &archive).expect_err("must reject traversal");
+        assert!(error.contains("非法路径") || error.contains("白名单"), "unexpected error: {error}");
+        assert!(!target.parent().unwrap().join("evil.txt").exists());
+        let _ = fs::remove_dir_all(target);
+    }
+
+    #[test]
+    fn unpack_rejects_absolute_path() {
+        let target = temp_dir("absolute");
+        for name in [b"/etc/evil.txt".as_slice(), b"C:/evil.txt".as_slice()] {
+            let archive = raw_tar_gz(name, b"evil");
+            assert!(unpack_session(&target, &archive).is_err(), "must reject {name:?}");
+        }
+        let _ = fs::remove_dir_all(target);
+    }
+
+    #[test]
+    fn unpack_rejects_entries_outside_whitelist() {
+        let target = temp_dir("outside");
+        let archive = raw_tar_gz(b"Default/Cache/data_0", b"cache");
+        let error = unpack_session(&target, &archive).expect_err("must reject cache path");
+        assert!(error.contains("白名单"), "unexpected error: {error}");
+        assert!(!target.join("Default/Cache/data_0").exists());
+        let _ = fs::remove_dir_all(target);
+    }
+
+    #[test]
+    fn server_url_normalization() {
+        assert_eq!(normalize_server_url("127.0.0.1:18900").unwrap(), "http://127.0.0.1:18900");
+        assert_eq!(normalize_server_url("http://team.local:18900/").unwrap(), "http://team.local:18900");
+        assert!(normalize_server_url("  ").is_err());
+    }
+
+    #[test]
+    fn server_list_wrappers_deserialize() {
+        let profiles: ProfilesResponse = serde_json::from_str(
+            r#"{"profiles":[{"profileId":"p1","group":"g","revision":1,"snapshotRevision":0,"snapshotSize":0,"updatedAt":"2026-01-01T00:00:00Z","updatedBy":"u1"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(profiles.profiles.len(), 1);
+        assert_eq!(profiles.profiles[0].profile_id, "p1");
+
+        let locks: LocksResponse = serde_json::from_str(r#"{"locks":[]}"#).unwrap();
+        assert!(locks.locks.is_empty());
+
+        let members: MembersResponse = serde_json::from_str(
+            r#"{"members":[{"id":"u1","username":"alice","role":"owner","allowedGroups":["*"],"disabled":false,"createdAt":"2026-01-01T00:00:00Z"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(members.members[0].username, "alice");
+        assert_eq!(members.members[0].allowed_groups, vec!["*".to_string()]);
+
+        let logs: AuditLogsResponse = serde_json::from_str(
+            r#"{"logs":[{"id":1,"action":"login","actorId":"u1","actorUsername":"alice","targetId":null,"detail":"","createdAt":"2026-01-01T00:00:00Z"},{"id":2,"action":"lock_force_released","actorId":null,"actorUsername":null,"targetId":null,"detail":null,"createdAt":"2026-01-01T00:00:01Z"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(logs.logs.len(), 2);
+        let first = AuditLog::from(logs.logs[0].clone());
+        assert_eq!(first.action, "login");
+        assert_eq!(first.actor_username, "alice");
+        assert_eq!(first.target_id, "");
+        let second = AuditLog::from(logs.logs[1].clone());
+        assert_eq!(second.actor_id, "");
+        assert_eq!(second.detail, "");
+    }
+
+    fn test_profile(id: &str) -> Profile {
+        Profile {
+            id: id.to_string(),
+            uuid: format!("uuid-{id}"),
+            name: format!("环境 {id}"),
+            group: "team-a".to_string(),
+            platform: "Windows".to_string(),
+            window_color: "#6366f1".to_string(),
+            tags: vec!["tk".to_string(), "us".to_string()],
+            note: "海外账号备注".to_string(),
+            account_username: "user@example.com".to_string(),
+            account_password: "secret".to_string(),
+            cookies: "c1=v1".to_string(),
+            seed: 123456,
+            os: "windows".to_string(),
+            os_version: "11".to_string(),
+            brand: "Chrome".to_string(),
+            brand_version: "148.0.7778.215".to_string(),
+            user_agent: "Mozilla/5.0".to_string(),
+            cpu_cores: 8,
+            device_memory: 16,
+            lang: "en-US".to_string(),
+            accept_lang: "en-US,en".to_string(),
+            timezone: "America/New_York".to_string(),
+            auto_timezone_by_ip: false,
+            auto_lang_by_ip: false,
+            geolocation_mode: "prompt".to_string(),
+            screen_width: 1920,
+            screen_height: 1080,
+            hardware_acceleration: true,
+            proxy_id: Some("proxy-1".to_string()),
+            extension_ids: vec![],
+            start_url: "https://www.wikipedia.org".to_string(),
+            default_mode: "agent".to_string(),
+            clear_on_close: false,
+            disable_canvas_spoof: false,
+            disable_webgl_spoof: false,
+            disable_audio_spoof: false,
+            disable_client_rects_spoof: false,
+            disable_font_spoof: false,
+            webrtc_policy: "public".to_string(),
+            do_not_track: "1".to_string(),
+            port_scan_protection: true,
+            disk_encrypted: false,
+            totp_secret: Some("JBSWY3DPEHPK3PXP".to_string()),
+            custom_args: "--lang=en-US".to_string(),
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            last_launch: None,
+            sessions: 0,
+            runtime_min: 0,
+            recent_events: vec![],
+        }
+    }
+
+    #[test]
+    fn full_profile_metadata_roundtrip() {
+        let key = test_key();
+        let profile = test_profile("p-full");
+        let body = profile_metadata_envelope(&key, &profile, 3).expect("encrypt metadata");
+        let envelope: Envelope = serde_json::from_str(&body).expect("parse envelope");
+        let plain = decrypt_payload(&key, &metadata_aad("p-full", 3), &envelope).expect("decrypt");
+        let decoded: Profile = serde_json::from_slice(&plain).expect("parse profile");
+        assert_eq!(decoded.id, "p-full");
+        assert_eq!(decoded.start_url, "https://www.wikipedia.org");
+        assert_eq!(decoded.timezone, "America/New_York");
+        assert_eq!(decoded.default_mode, "agent");
+        assert_eq!(decoded.seed, 123456);
+        assert_eq!(decoded.tags, vec!["tk".to_string(), "us".to_string()]);
+        assert_eq!(decoded.cookies, "c1=v1");
+        assert_eq!(decoded.totp_secret.as_deref(), Some("JBSWY3DPEHPK3PXP"));
+        assert!(
+            decrypt_payload(&key, &metadata_aad("p-full", 4), &envelope).is_err(),
+            "revision 不一致时必须解密失败"
+        );
+    }
+
+    #[test]
+    fn merge_remote_profile_updates_local_state_and_groups() {
+        let mut profiles: Vec<Profile> = Vec::new();
+        let mut groups: Vec<String> = vec!["default".to_string()];
+        merge_profile_into(&mut profiles, &mut groups, test_profile("p1"));
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].id, "p1");
+        assert!(groups.iter().any(|group| group == "team-a"));
+        assert!(groups.iter().any(|group| group == "default"));
+
+        let mut updated = test_profile("p1");
+        updated.name = "改名后的环境".to_string();
+        merge_profile_into(&mut profiles, &mut groups, updated);
+        assert_eq!(profiles.len(), 1, "同 id 应覆盖而不是重复新增");
+        assert_eq!(profiles[0].name, "改名后的环境");
+
+        let mut second = test_profile("p2");
+        second.group = "team-b".to_string();
+        merge_profile_into(&mut profiles, &mut groups, second);
+        assert_eq!(profiles.len(), 2);
+        assert_eq!(groups.iter().filter(|group| *group == "team-a").count(), 1);
+        assert!(groups.iter().any(|group| group == "team-b"));
+    }
+
+    #[test]
+    fn pull_payload_meets_local_merge_path() {
+        // 模拟 `GET /api/v1/sync/profiles` 的真实响应：元数据字段是桌面端上传的密文信封。
+        let key = test_key();
+        let mut remote = test_profile("remote-1");
+        remote.name = "云端环境".to_string();
+        remote.group = "team-cloud".to_string();
+        let body = profile_metadata_envelope(&key, &remote, 5).expect("encrypt metadata");
+        let payload = format!(
+            r#"{{"profiles":[{{"profileId":"remote-1","group":"team-cloud","revision":5,"encryptedMetadata":{},"snapshotRevision":2,"snapshotSize":1024,"updatedAt":"2026-01-01T00:00:00Z","updatedBy":"owner1"}}]}}"#,
+            serde_json::to_string(&body).unwrap()
+        );
+        let response: ProfilesResponse = serde_json::from_str(&payload).expect("parse pull payload");
+        assert_eq!(response.profiles.len(), 1);
+        let meta = &response.profiles[0];
+        let envelope: Envelope =
+            serde_json::from_str(&meta.encrypted_metadata).expect("parse envelope");
+        let plain = decrypt_payload(&key, &metadata_aad(&meta.profile_id, meta.revision), &envelope)
+            .expect("decrypt");
+        let mut profile: Profile = serde_json::from_slice(&plain).expect("parse profile");
+        profile.id = meta.profile_id.clone();
+
+        let mut state = crate::models::PersistedState {
+            groups: vec!["default".to_string()],
+            profiles: Vec::new(),
+            proxies: Vec::new(),
+            extensions: Vec::new(),
+            settings: crate::models::AppSettings::default(),
+            local_api: Default::default(),
+            team: TeamConfig::default(),
+            remote_console: Default::default(),
+            webhook: Default::default(),
+            relay: Default::default(),
+        };
+        merge_profile_into(&mut state.profiles, &mut state.groups, profile);
+        assert_eq!(state.profiles.len(), 1);
+        assert_eq!(state.profiles[0].id, "remote-1");
+        assert_eq!(state.profiles[0].name, "云端环境");
+        assert!(state.groups.iter().any(|group| group == "team-cloud"));
+    }
+
+    #[test]
+    fn role_permissions_match_team_rules() {
+        assert!(can_register_profile("owner"));
+        assert!(can_register_profile("admin"));
+        assert!(!can_register_profile("operator"));
+        assert!(!can_register_profile("viewer"));
+
+        assert!(cookie_export_denied("operator"));
+        assert!(cookie_export_denied("viewer"));
+        assert!(!cookie_export_denied("admin"));
+        assert!(!cookie_export_denied("owner"));
+
+        assert!(proxy_manage_denied("operator"));
+        assert!(proxy_manage_denied("viewer"));
+        assert!(!proxy_manage_denied("admin"));
+        assert!(!proxy_manage_denied("owner"));
+    }
+}

@@ -1,0 +1,932 @@
+import { useEffect, useState } from 'react';
+import { listen } from '@tauri-apps/api/event';
+import { api } from '../api';
+import type {
+  LocalApiStatus,
+  NetworkAddress,
+  Profile,
+  RelayConfig,
+  RelayStatus,
+  RemoteConsoleConfig,
+  RemoteConsoleStatus,
+  RunningSessionView,
+  SessionTabSummary,
+  TeamStatus,
+  WebhookConfig,
+  WebhookProvider
+} from '../types';
+
+interface Props {
+  profiles: Profile[];
+  runningSessions: RunningSessionView[];
+  soundAlert: boolean;
+  onCloseProfile: (id: string) => Promise<void>;
+  onTakeoverChange: (session: RunningSessionView, needsHuman: boolean) => void;
+}
+
+const button = 'xiya-btn border border-[var(--border)] bg-[var(--bg-subtle)] px-3 py-1.5 disabled:opacity-50';
+const field = 'xiya-subtle w-full px-2 py-1.5';
+const selectField = 'xiya-subtle w-full cursor-pointer px-2 py-1.5';
+
+const restEndpoints = [
+  ['GET', '/health', '检查服务状态，无需 Token'],
+  ['GET / POST', '/api/v1/profiles', '读取脱敏环境列表或创建环境'],
+  ['PATCH / DELETE', '/api/v1/profiles/:id', '编辑环境资料或永久删除环境'],
+  ['POST', '/api/v1/profiles/:id/launch', '以人工或自动化 CDP 模式启动环境'],
+  ['POST', '/api/v1/profiles/:id/close', '关闭环境并释放代理桥'],
+  ['POST', '/api/v1/profiles/:id/cookies/inject', '向运行中的 CDP 会话注入 Cookie'],
+  ['GET', '/api/v1/profiles/:id/cookies/export', '导出运行中窗口 Cookie，?save=true 写回档案'],
+  ['GET', '/api/v1/sessions', '读取活动会话、wsEndpoint 及接管状态'],
+  ['GET', '/api/v1/proxies', '读取脱敏代理列表'],
+  ['POST', '/api/v1/proxies/:id/test', '检测已配置代理的连通性']
+];
+
+function SessionTabs({ profileId, pid }: { profileId: string; pid: number }) {
+  const [open, setOpen] = useState(false);
+  const [tabs, setTabs] = useState<SessionTabSummary[] | null>(null);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    if (!open) return;
+    let active = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    async function refresh() {
+      try {
+        const next = await api.listSessionTabs(profileId, pid);
+        if (active) { setTabs(next); setError(''); }
+      } catch (failure) {
+        if (active) { setTabs(null); setError(String(failure)); }
+      } finally {
+        if (active) timer = setTimeout(refresh, 3000);
+      }
+    }
+    void refresh();
+    return () => { active = false; clearTimeout(timer); };
+  }, [open, profileId, pid]);
+
+  return (
+    <details className="w-full border-t border-[var(--border)] pt-2" onToggle={(event) => {
+      const expanded = event.currentTarget.open;
+      setOpen(expanded);
+      if (!expanded) { setTabs(null); setError(''); }
+    }}>
+      <summary className="cursor-pointer text-xs text-[var(--muted)]">标签页概览</summary>
+      {error && <p role="status" className="pt-2 text-xs text-[var(--danger)]">{error}</p>}
+      {!error && tabs === null && <p className="pt-2 text-xs text-[var(--muted)]">正在读取标签页…</p>}
+      {tabs?.length === 0 && <p className="pt-2 text-xs text-[var(--muted)]">暂无网页标签页。</p>}
+      {tabs && tabs.length > 0 && <ul className="max-h-56 space-y-1 overflow-y-auto pt-2 text-xs">
+        {tabs.map((item, index) => (
+          <li key={index} className="flex flex-wrap gap-x-3 gap-y-1 break-all">
+            <span>{item.title || '无标题'}</span>
+            <span className="text-[var(--muted)]">{item.origin}</span>
+          </li>
+        ))}
+      </ul>}
+    </details>
+  );
+}
+
+async function playAlert(context: AudioContext) {
+  await context.resume();
+  const oscillator = context.createOscillator();
+  const volume = context.createGain();
+  const start = context.currentTime;
+  oscillator.frequency.setValueAtTime(520, start);
+  oscillator.frequency.setValueAtTime(660, start + 0.13);
+  volume.gain.setValueAtTime(0, start);
+  volume.gain.linearRampToValueAtTime(0.15, start + 0.04);
+  volume.gain.linearRampToValueAtTime(0, start + 0.28);
+  oscillator.connect(volume).connect(context.destination);
+  oscillator.onended = () => { void context.close(); };
+  oscillator.start(start);
+  oscillator.stop(start + 0.29);
+}
+
+export function ApiView({ profiles, runningSessions, soundAlert, onCloseProfile, onTakeoverChange }: Props) {
+  const [tab, setTab] = useState<'api' | 'sessions' | 'remote'>('api');
+  const [status, setStatus] = useState<LocalApiStatus | null>(null);
+  const [enabled, setEnabled] = useState(false);
+  const [port, setPort] = useState('0');
+  const [reveal, setReveal] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [feedback, setFeedback] = useState('');
+  const [error, setError] = useState('');
+
+  function sync(next: LocalApiStatus) {
+    setStatus(next);
+    setEnabled(next.apiEnabled);
+    setPort(String(next.apiPort));
+  }
+
+  useEffect(() => {
+    if (!api.isTauri()) return;
+    let active = true;
+    api.localApiStatus().then((next) => {
+      if (active) sync(next);
+    }).catch((failure: unknown) => { if (active) setError(String(failure)); });
+    return () => { active = false; };
+  }, []);
+
+  async function perform(action: () => Promise<void>) {
+    setBusy(true);
+    setError('');
+    setFeedback('');
+    try { await action(); }
+    catch (failure) { setError(String(failure)); }
+    finally { setBusy(false); }
+  }
+
+  async function copy(value: string, message: string) {
+    await perform(async () => {
+      await navigator.clipboard.writeText(value);
+      setFeedback(message);
+    });
+  }
+
+  async function toggleTakeover(session: RunningSessionView) {
+    const needsHuman = !session.needsHuman;
+    const audio = needsHuman && soundAlert && typeof AudioContext !== 'undefined' ? new AudioContext() : null;
+    try {
+      await api.setSessionTakeover(session, needsHuman);
+      onTakeoverChange(session, needsHuman);
+      if (audio) await playAlert(audio).catch(() => audio.close());
+    } catch (failure) {
+      if (audio) void audio.close();
+      throw failure;
+    }
+  }
+
+  const address = status?.address;
+  const mcpConfig = address ? JSON.stringify({
+    mcpServers: { xiya: { url: `${address}/mcp`, headers: { Authorization: 'Bearer <在此粘贴本地 Token>' } } }
+  }, null, 2) : '';
+  const cdpExample = address ? `// 1) 以自动化 CDP 模式启动环境，拿 wsEndpoint
+const response = await fetch('${address}/api/v1/profiles/<profileId>/launch', {
+  method: 'POST',
+  headers: {
+    'Content-Type': 'application/json',
+    Authorization: 'Bearer <在此粘贴本地 Token>'
+  },
+  body: JSON.stringify({ mode: 'agent' })
+});
+const session = await response.json();
+const wsEndpoint = session.data.wsEndpoint;
+
+// 2) Playwright / Patchright 直接连接（connectOverCDP）
+const browser = await chromium.connectOverCDP(wsEndpoint);
+const context = browser.contexts()[0];
+const page = context.pages()[0] ?? await context.newPage();
+await page.goto('https://example.com');
+console.log(await page.title());` : '';
+
+  return (
+    <div className="space-y-3 text-sm">
+      <nav aria-label="API 管理" className="flex flex-wrap gap-2">
+        <button type="button" aria-pressed={tab === 'api'} className={button} onClick={() => setTab('api')}>本地 API 与 MCP</button>
+        <button type="button" aria-pressed={tab === 'sessions'} className={button} onClick={() => setTab('sessions')}>会话与人工接管</button>
+        <button type="button" aria-pressed={tab === 'remote'} className={button} onClick={() => setTab('remote')}>远程监工</button>
+      </nav>
+      {(feedback || error) && <p className="break-words" role={error ? 'alert' : 'status'} style={{ color: error ? 'var(--danger)' : 'var(--success)' }}>{error || feedback}</p>}
+      {tab === 'api' && (
+        <>
+          <section className="xiya-card space-y-3 p-4">
+            <div role="status" className="flex flex-wrap gap-3">
+              <strong>{address ? '运行中' : '已停止'}</strong>
+              {address && <code>{address}</code>}
+            </div>
+            {status?.error && <p role="alert" className="text-[var(--danger)]">{status.error}</p>}
+            {!api.isTauri() && <p className="text-[var(--muted)]">请在 Windows 桌面端配置本地 API。</p>}
+            <form className="flex flex-wrap items-end gap-3" onSubmit={(event) => {
+              event.preventDefault();
+              void perform(async () => sync(await api.configureLocalApi(enabled, Number(port))));
+            }}>
+              <label className="flex items-center gap-2 py-2">
+                <input type="checkbox" checked={enabled} disabled={busy || !status} onChange={(event) => setEnabled(event.target.checked)} /> 启用本地 API
+              </label>
+              <label className="grid gap-1">
+                <span className="text-xs text-[var(--muted)]">端口（0 为自动分配）</span>
+                <input type="number" className="xiya-subtle w-40 px-2 py-1.5" min={0} max={65535} required value={port} disabled={busy || !status} onChange={(event) => setPort(event.target.value)} />
+              </label>
+              <button type="submit" className={button} disabled={busy || !status}>应用设置</button>
+              <button type="button" className={button} disabled={busy || !address} onClick={() => void perform(async () => {
+                const { latencyMs, response } = await api.checkLocalApi();
+                setFeedback(`自检通过 · ${latencyMs} ms · v${response.data.version} · 内核 ${response.data.kernelVersion} · ${response.data.runningSessions} 个会话`);
+              })}>测试本地 API</button>
+            </form>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[var(--muted)]">Bearer Token</span>
+              <code className="break-all" aria-label="Bearer Token">{reveal ? status?.apiToken : status?.apiToken ? '••••••••••••••••' : '—'}</code>
+              <button type="button" className={button} disabled={!status?.apiToken} onClick={() => setReveal(!reveal)}>{reveal ? '隐藏' : '显示'}</button>
+              <button type="button" className={button} disabled={busy || !status?.apiToken} onClick={() => void copy(status?.apiToken ?? '', '已复制 Token')}>复制 Token</button>
+              <button type="button" className={button} disabled={busy || !status} onClick={() => void perform(async () => {
+                sync(await api.rotateLocalApiToken());
+                setReveal(false);
+                setFeedback('Token 已重置，请更新客户端配置。');
+              })}>重置 Token</button>
+            </div>
+          </section>
+          {address && (
+            <section className="xiya-card space-y-2 p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <strong>MCP Streamable HTTP</strong>
+                <button type="button" className={button} disabled={busy} onClick={() => void copy(mcpConfig, '已复制 MCP 配置')}>复制配置</button>
+              </div>
+              <pre className="xiya-subtle overflow-x-auto p-3 text-xs">{mcpConfig}</pre>
+            </section>
+          )}
+          {address && (
+            <section className="xiya-card space-y-2 p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <strong>Playwright / Patchright CDP 连接示例</strong>
+                <button type="button" className={button} disabled={busy} onClick={() => void copy(cdpExample, '已复制 CDP 连接示例')}>复制示例</button>
+              </div>
+              <p className="text-xs text-[var(--muted)]">先用 <code>/launch</code> 以 <code>agent</code> 模式启动环境，再通过 <code>wsEndpoint</code> 连接浏览器。</p>
+              <pre className="xiya-subtle overflow-x-auto p-3 text-xs">{cdpExample}</pre>
+            </section>
+          )}
+          <section className="xiya-card space-y-2 p-4">
+            <h2 className="font-semibold">REST 端点速查</h2>
+            <p className="text-xs text-[var(--muted)]">管理请求需发送 <code>Authorization: Bearer &lt;Token&gt;</code>。</p>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead><tr className="text-[var(--muted)]"><th scope="col" className="py-1.5 pr-4">方法</th><th scope="col" className="pr-4">端点</th><th scope="col">用途</th></tr></thead>
+                <tbody>{restEndpoints.map(([method, endpoint, purpose]) => (
+                  <tr key={endpoint} className="border-t border-[var(--border)]">
+                    <td className="whitespace-nowrap py-1.5 pr-4">{method}</td>
+                    <td className="whitespace-nowrap pr-4"><code>{endpoint}</code></td>
+                    <td>{purpose}</td>
+                  </tr>
+                ))}</tbody>
+              </table>
+            </div>
+          </section>
+        </>
+      )}
+      {tab === 'sessions' && (
+        <section className="space-y-2" aria-label="活动会话">
+          {runningSessions.length === 0 && <p className="xiya-card p-4 text-[var(--muted)]">暂无运行中的环境。</p>}
+          {runningSessions.map((session) => (
+            <div key={`${session.profileId}:${session.pid}`} className="xiya-card flex flex-wrap items-center justify-between gap-3 p-3">
+              <div>
+                <strong>{profiles.find((profile) => profile.id === session.profileId)?.name ?? session.profileId}</strong>
+                <div className="text-xs text-[var(--muted)]">PID {session.pid}{session.cdpPort ? ` · CDP :${session.cdpPort}` : ''} · {session.needsHuman ? '等待人工接管' : session.cdpPort ? '自动化运行中' : '人工模式'}</div>
+              </div>
+              <div className="flex gap-2">
+                {session.cdpPort && <button type="button" className={button} disabled={busy} onClick={() => void perform(() => toggleTakeover(session))}>{session.needsHuman ? '解除人工接管' : '标记人工接管'}</button>}
+                <button type="button" className={button} disabled={busy} onClick={() => void perform(() => onCloseProfile(session.profileId))}>关闭会话</button>
+              </div>
+              {session.wsEndpoint && (
+                <div className="basis-full flex flex-wrap items-center gap-2 border-t border-[var(--border)] pt-2 text-xs">
+                  <span className="text-[var(--muted)]">wsEndpoint</span>
+                  <code className="break-all">{session.wsEndpoint}</code>
+                  <button type="button" className={button} disabled={busy} onClick={() => void copy(session.wsEndpoint ?? '', '已复制 wsEndpoint')}>复制</button>
+                </div>
+              )}
+              {session.cdpPort && <SessionTabs profileId={session.profileId} pid={session.pid} />}
+            </div>
+          ))}
+        </section>
+      )}
+      {tab === 'remote' && <RemoteMonitoringPanel />}
+    </div>
+  );
+}
+
+// ---- M4 远程监工子页 ----
+
+interface PanelNotice {
+  tone: 'ok' | 'error';
+  text: string;
+}
+
+type NoticeSetter = (notice: PanelNotice | null) => void;
+
+/** 监听地址下拉框中「自定义…」选项的哨兵值，不会发送给后端。 */
+const BIND_CUSTOM = '__custom__';
+
+/** 中继主机标识：1-64 位字母 / 数字 / - / _。 */
+const RELAY_HOST_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+
+const WEBHOOK_PROVIDERS: { value: WebhookProvider; label: string }[] = [
+  { value: 'feishu', label: '飞书' },
+  { value: 'wecom', label: '企业微信' },
+  { value: 'telegram', label: 'Telegram' },
+  { value: 'bark', label: 'Bark' },
+  { value: 'custom', label: '自定义' }
+];
+
+const WEBHOOK_PLACEHOLDERS: Record<string, string> = {
+  feishu: 'https://open.feishu.cn/open-apis/bot/v2/hook/xxxxxxxx',
+  wecom: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=xxxxxxxx',
+  telegram: 'https://api.telegram.org/bot<TOKEN>/sendMessage',
+  bark: 'https://api.day.app/<KEY>',
+  custom: 'https://example.com/webhook'
+};
+
+function PanelMessage({ notice }: { notice: PanelNotice | null }) {
+  if (!notice) return null;
+  return (
+    <p
+      role={notice.tone === 'error' ? 'alert' : 'status'}
+      className="break-words text-xs"
+      style={{ color: notice.tone === 'error' ? 'var(--danger)' : 'var(--success)' }}
+    >
+      {notice.text}
+    </p>
+  );
+}
+
+/** get_relay_status 失败时用这只读状态兜底，避免影响同页其他卡片。 */
+function relayFailureStatus(failure: unknown): RelayStatus {
+  return {
+    enabled: false,
+    hostId: '',
+    running: false,
+    connected: false,
+    reconnects: 0,
+    lastError: String(failure),
+    relayUrl: null
+  };
+}
+
+function RemoteMonitoringPanel() {
+  const [busy, setBusy] = useState(false);
+
+  const [status, setStatus] = useState<RemoteConsoleStatus | null>(null);
+  const [enabled, setEnabled] = useState(false);
+  const [bindHost, setBindHost] = useState('127.0.0.1');
+  const [portText, setPortText] = useState('18950');
+  const [customBind, setCustomBind] = useState(false);
+  const [publicBaseUrl, setPublicBaseUrl] = useState('');
+  const [allowCredentialCopy, setAllowCredentialCopy] = useState(false);
+  const [revealToken, setRevealToken] = useState(false);
+  const [networkAddresses, setNetworkAddresses] = useState<NetworkAddress[]>([]);
+  const [consoleNotice, setConsoleNotice] = useState<PanelNotice | null>(null);
+
+  const [relay, setRelay] = useState<RelayStatus | null>(null);
+  const [relayEnabled, setRelayEnabled] = useState(false);
+  const [relayHostId, setRelayHostId] = useState('');
+  const [relayNotice, setRelayNotice] = useState<PanelNotice | null>(null);
+  const [team, setTeam] = useState<TeamStatus | null>(null);
+
+  const [webhook, setWebhook] = useState<WebhookConfig | null>(null);
+  const [webhookNotice, setWebhookNotice] = useState<PanelNotice | null>(null);
+
+  function syncConsole(next: RemoteConsoleStatus) {
+    setStatus(next);
+    setEnabled(next.enabled);
+    setBindHost(next.bindHost);
+    setPortText(String(next.port));
+    setCustomBind(false);
+    setPublicBaseUrl(next.publicBaseUrl);
+    setAllowCredentialCopy(next.allowCredentialCopy);
+    setNetworkAddresses(next.networkAddresses);
+  }
+
+  function syncRelay(next: RelayStatus) {
+    setRelay(next);
+    setRelayEnabled(next.enabled);
+    setRelayHostId(next.hostId);
+  }
+
+  useEffect(() => {
+    let active = true;
+    setBusy(true);
+    Promise.all([
+      api.getRemoteConsole(),
+      api.getWebhookConfig(),
+      api.getRelayStatus().catch(relayFailureStatus),
+      api.getTeamStatus().catch(() => null)
+    ])
+      .then(([nextStatus, nextWebhook, nextRelay, nextTeam]) => {
+        if (!active) return;
+        syncConsole(nextStatus);
+        setWebhook(nextWebhook);
+        syncRelay(nextRelay);
+        setTeam(nextTeam);
+      })
+      .catch((failure: unknown) => {
+        if (active) setConsoleNotice({ tone: 'error', text: String(failure) });
+      })
+      .finally(() => {
+        if (active) setBusy(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // 后端中继状态变化（连接成功/断开/重连、团队登录态联动）时实时刷新。
+  useEffect(() => {
+    if (!api.isTauri()) return;
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    void listen('relay-state-changed', () => {
+      if (disposed) return;
+      void api
+        .getRelayStatus()
+        .then((next) => {
+          if (!disposed) syncRelay(next);
+        })
+        .catch(() => {
+          // 中继状态读取失败时保持既有展示，由下次操作或轮询恢复。
+        });
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+        return;
+      }
+      unlisten = fn;
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  async function run(action: () => Promise<void>, setNotice: NoticeSetter): Promise<void> {
+    setBusy(true);
+    setNotice(null);
+    try {
+      await action();
+    } catch (failure) {
+      setNotice({ tone: 'error', text: String(failure) });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function copy(value: string, message: string, setNotice: NoticeSetter = setConsoleNotice): Promise<void> {
+    await run(async () => {
+      await navigator.clipboard.writeText(value);
+      setNotice({ tone: 'ok', text: message });
+    }, setNotice);
+  }
+
+  const token = status?.accessToken ?? '';
+  const accessUrl = status?.accessUrl ?? null;
+  const running = status?.running ?? false;
+  const online = status?.online ?? 0;
+  const consoleError = status?.error ?? '';
+
+  const port = Number(portText.trim());
+  const portValid = /^\d+$/.test(portText.trim()) && port >= 1024 && port <= 65535;
+  const lanAddresses = networkAddresses.filter((item) => item.address !== '127.0.0.1');
+  const bindListed = bindHost === '127.0.0.1'
+    || bindHost === '0.0.0.0'
+    || lanAddresses.some((item) => item.address === bindHost);
+  const bindValue = customBind || !bindListed ? BIND_CUSTOM : bindHost;
+
+  const provider = webhook ? webhook.provider : 'feishu';
+  const knownProvider = WEBHOOK_PROVIDERS.find((item) => item.value === provider)?.value ?? 'custom';
+
+  const relayUrl = relay?.relayUrl ?? null;
+  const relayReconnects = relay?.reconnects ?? 0;
+  const teamConnected = Boolean(team?.enabled && team.loggedIn);
+  const relayHostIdTrimmed = relayHostId.trim();
+  const relayHostIdValid = RELAY_HOST_ID_PATTERN.test(relayHostIdTrimmed);
+  // 未连接团队时禁止改动；未启用时要求 hostId 合法即可开启（地址是预览生成的）。
+  // 已启用时始终允许关闭，避免团队断线或服务端地址缺失导致开关锁死。
+  const relayLocked = !teamConnected || (!relayEnabled && !relayHostIdValid);
+  const relayStateText = relay?.connected ? '已连接' : relay?.running ? '重连中' : '未启用';
+  const relayStateColor = relay?.connected
+    ? 'var(--success)'
+    : relay?.running ? 'var(--warning)' : 'var(--muted)';
+
+  async function refreshNetworkAddresses(): Promise<void> {
+    await run(async () => {
+      setNetworkAddresses(await api.listNetworkAddresses());
+      setConsoleNotice({ tone: 'ok', text: '已刷新本机地址列表' });
+    }, setConsoleNotice);
+  }
+
+  async function saveConsole(): Promise<void> {
+    const host = bindHost.trim();
+    if (!host) {
+      setConsoleNotice({ tone: 'error', text: '请填写监听地址。' });
+      return;
+    }
+    if (!portValid) {
+      setConsoleNotice({ tone: 'error', text: '端口需为 1024-65535 之间的整数。' });
+      return;
+    }
+    const config: RemoteConsoleConfig = {
+      enabled,
+      bindHost: host,
+      port,
+      accessToken: token,
+      publicBaseUrl: publicBaseUrl.trim(),
+      allowCredentialCopy
+    };
+    await run(async () => {
+      const next = await api.saveRemoteConsole(config);
+      syncConsole(next);
+      if (next.enabled && next.accessUrl) {
+        setConsoleNotice({ tone: 'ok', text: `已启动，可在手机打开 ${next.accessUrl}` });
+      } else if (next.enabled) {
+        setConsoleNotice({ tone: 'ok', text: '远程监工已保存，服务监听后将生成访问地址。' });
+      } else {
+        setConsoleNotice({ tone: 'ok', text: '远程监工已保存' });
+      }
+    }, setConsoleNotice);
+  }
+
+  async function rotateToken(): Promise<void> {
+    const confirmed = window.confirm('重置访问口令后，所有已登录的远程会话将立即失效，需要重新输入新口令。确定继续？');
+    if (!confirmed) return;
+    await run(async () => {
+      syncConsole(await api.rotateRemoteConsoleToken());
+      setRevealToken(false);
+      setConsoleNotice({ tone: 'ok', text: '访问口令已重置，旧会话全部失效' });
+    }, setConsoleNotice);
+  }
+
+  function patchWebhook(patch: Partial<WebhookConfig>): void {
+    setWebhook((current) => (current ? { ...current, ...patch } : current));
+    setWebhookNotice(null);
+  }
+
+  async function saveWebhook(): Promise<void> {
+    if (!webhook) return;
+    const draft: WebhookConfig = {
+      enabled: webhook.enabled,
+      provider: webhook.provider,
+      url: webhook.url.trim(),
+      chatId: webhook.chatId.trim(),
+      secret: webhook.secret.trim()
+    };
+    if (draft.enabled && !draft.url) {
+      setWebhookNotice({ tone: 'error', text: '启用推送前请先填写 Webhook 地址。' });
+      return;
+    }
+    await run(async () => {
+      const next = await api.saveWebhookConfig(draft);
+      setWebhook(next);
+      setWebhookNotice({ tone: 'ok', text: '推送配置已保存' });
+    }, setWebhookNotice);
+  }
+
+  async function testWebhook(): Promise<void> {
+    setBusy(true);
+    setWebhookNotice(null);
+    try {
+      const result = await api.testWebhook();
+      setWebhookNotice({ tone: 'ok', text: result || '测试推送已发送。' });
+    } catch (failure) {
+      setWebhookNotice({ tone: 'error', text: `发送失败：${String(failure)}。请先保存配置后再测试。` });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function saveRelay(nextEnabled: boolean, rawHostId: string, successText: string): Promise<void> {
+    const hostId = rawHostId.trim();
+    if (!hostId) {
+      setRelayNotice({ tone: 'error', text: '请填写主机标识（hostId），仅支持字母、数字、-、_，1-64 位。' });
+      return;
+    }
+    if (!RELAY_HOST_ID_PATTERN.test(hostId)) {
+      setRelayNotice({ tone: 'error', text: '主机标识仅支持字母、数字、-、_，长度 1-64 位。' });
+      return;
+    }
+    await run(async () => {
+      const config: RelayConfig = { enabled: nextEnabled, hostId };
+      const next = await api.saveRelayConfig(config);
+      syncRelay(next);
+      setRelayNotice(next.lastError
+        ? { tone: 'error', text: next.lastError }
+        : { tone: 'ok', text: successText });
+    }, setRelayNotice);
+  }
+
+  function handleRelayToggle(nextEnabled: boolean): void {
+    if (!relay || relayLocked) return;
+    void saveRelay(
+      nextEnabled,
+      relayHostId,
+      nextEnabled ? '已启用反向中继，正在连接 team-server…' : '已停用反向中继'
+    );
+  }
+
+  function handleRelayHostIdBlur(): void {
+    if (!relay) return;
+    const hostId = relayHostId.trim();
+    if (hostId === relay.hostId) {
+      setRelayHostId(relay.hostId);
+      return;
+    }
+    if (!hostId) {
+      setRelayHostId(relay.hostId);
+      setRelayNotice({ tone: 'error', text: '请填写主机标识（hostId）。' });
+      return;
+    }
+    if (!RELAY_HOST_ID_PATTERN.test(hostId)) {
+      setRelayNotice({ tone: 'error', text: '主机标识仅支持字母、数字、-、_，长度 1-64 位。' });
+      return;
+    }
+    void saveRelay(relayEnabled, hostId, '主机标识已保存');
+  }
+
+  function handleRelaySave(): void {
+    if (!relay) return;
+    void saveRelay(relayEnabled, relayHostId, '中继配置已保存');
+  }
+
+  return (
+    <div className="space-y-3" aria-busy={busy}>
+      <section className="xiya-card space-y-3 p-4" aria-label="远程监工服务">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="font-semibold">远程监工服务</h2>
+          <span role="status" className="flex flex-wrap items-center gap-2 text-xs">
+            <strong style={{ color: running ? 'var(--success)' : 'var(--muted)' }}>{running ? '运行中' : '未运行'}</strong>
+            <span className="text-[var(--muted)]">在线连接 {online}</span>
+          </span>
+        </div>
+        {consoleError && <p role="alert" className="text-xs text-[var(--danger)]">启动失败：{consoleError}</p>}
+        {!status && <p className="text-xs text-[var(--muted)]">正在读取远程监工配置…</p>}
+        <label className="flex items-start justify-between gap-3 cursor-pointer">
+          <span className="grid gap-0.5">
+            <span className="font-medium">启用远程监工服务</span>
+            <span className="text-xs text-[var(--muted)]">开启后可在 Tailscale/局域网内用手机浏览器访问。</span>
+          </span>
+          <input
+            type="checkbox"
+            checked={enabled}
+            disabled={busy || !status}
+            onChange={(event) => setEnabled(event.currentTarget.checked)}
+            style={{ accentColor: 'var(--accent)' }}
+          />
+        </label>
+        <div className="grid gap-2.5 sm:grid-cols-2">
+          <div className="grid gap-1">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs text-[var(--muted)]">监听地址</span>
+              <button type="button" className="text-xs text-[var(--accent)] disabled:opacity-50" disabled={busy} onClick={() => void refreshNetworkAddresses()}>刷新本机地址</button>
+            </div>
+            <select
+              aria-label="监听地址"
+              className={selectField}
+              value={bindValue}
+              disabled={busy || !status}
+              onChange={(event) => {
+                const value = event.currentTarget.value;
+                if (value === BIND_CUSTOM) {
+                  setCustomBind(true);
+                  return;
+                }
+                setCustomBind(false);
+                setBindHost(value);
+              }}
+            >
+              <option value="127.0.0.1" style={{ background: 'var(--bg-surface)', color: 'var(--text)' }}>仅本机 127.0.0.1</option>
+              {lanAddresses.map((item) => (
+                <option key={item.address} value={item.address} style={{ background: 'var(--bg-surface)', color: 'var(--text)' }}>
+                  {item.label || item.address}
+                </option>
+              ))}
+              <option value="0.0.0.0" style={{ background: 'var(--bg-surface)', color: 'var(--text)' }}>所有网卡 0.0.0.0（谨慎）</option>
+              <option value={BIND_CUSTOM} style={{ background: 'var(--bg-surface)', color: 'var(--text)' }}>自定义…</option>
+            </select>
+          </div>
+          <label className="grid gap-1">
+            <span className="text-xs text-[var(--muted)]">端口（1024-65535）</span>
+            <input
+              type="number"
+              className={field}
+              min={1024}
+              max={65535}
+              step={1}
+              value={portText}
+              disabled={busy || !status}
+              onChange={(event) => setPortText(event.currentTarget.value)}
+            />
+            {!portValid && <span className="text-xs text-[var(--danger)]">端口需在 1024-65535 之间</span>}
+          </label>
+          {bindValue === BIND_CUSTOM && (
+            <label className="grid gap-1 sm:col-span-2">
+              <span className="text-xs text-[var(--muted)]">自定义监听地址（本机 IPv4）</span>
+              <input
+                type="text"
+                className={field}
+                value={bindHost}
+                placeholder="例如 192.168.1.104"
+                disabled={busy || !status}
+                onChange={(event) => setBindHost(event.currentTarget.value)}
+              />
+            </label>
+          )}
+          <label className="grid gap-1 sm:col-span-2">
+            <span className="text-xs text-[var(--muted)]">访问前缀（选填，如 http://100.64.0.12:18950，留空则按监听地址自动生成）</span>
+            <input
+              type="text"
+              className={field}
+              value={publicBaseUrl}
+              placeholder="http://100.64.0.12:18950"
+              disabled={busy || !status}
+              onChange={(event) => setPublicBaseUrl(event.currentTarget.value)}
+            />
+          </label>
+        </div>
+        {bindHost === '0.0.0.0' && (
+          <p role="alert" className="xiya-subtle px-3 py-2 text-xs" style={{ color: 'var(--warning)', borderColor: 'var(--warning)' }}>
+            仅建议在 Tailscale/ZeroTier 私有内网或受防火墙保护的局域网下使用，切勿直接映射公网。
+          </p>
+        )}
+        <div className="flex flex-wrap items-center gap-2 border-t border-[var(--border)] pt-3">
+          <span className="text-xs text-[var(--muted)]">访问口令</span>
+          <code className="break-all" aria-label="远程访问口令">{revealToken ? token || '—' : token ? '••••••••••••••••' : '—'}</code>
+          <button type="button" className={button} disabled={!token} onClick={() => setRevealToken(!revealToken)}>{revealToken ? '隐藏' : '显示'}</button>
+          <button type="button" className={button} disabled={busy || !token} onClick={() => void copy(token, '已复制访问口令')}>复制口令</button>
+          <button type="button" className={button} disabled={busy || !status} onClick={() => void rotateToken()}>重置口令</button>
+        </div>
+        <p className="text-xs text-[var(--muted)]">口令由后端首次自动生成，重置后所有已登录的远程会话立即失效。</p>
+        <label className="flex items-start justify-between gap-3 border-t border-[var(--border)] pt-3 cursor-pointer">
+          <span className="grid gap-0.5">
+            <span className="font-medium">允许远程复制凭据</span>
+            <span className="text-xs text-[var(--muted)]">开启后远程端可读取该环境的账号密码，仅供本人设备使用。</span>
+          </span>
+          <input
+            type="checkbox"
+            checked={allowCredentialCopy}
+            disabled={busy || !status}
+            onChange={(event) => setAllowCredentialCopy(event.currentTarget.checked)}
+            style={{ accentColor: 'var(--accent)' }}
+          />
+        </label>
+        <div className="flex flex-wrap items-center gap-2 border-t border-[var(--border)] pt-3">
+          <span className="text-xs text-[var(--muted)]">访问地址</span>
+          {accessUrl ? (
+            <>
+              <code className="break-all">{accessUrl}</code>
+              <button type="button" className={button} disabled={busy} onClick={() => void copy(accessUrl, '已复制访问地址')}>复制地址</button>
+            </>
+          ) : (
+            <span className="text-xs text-[var(--muted)]">{enabled ? '保存并等待服务监听后生成' : '未启用'}</span>
+          )}
+        </div>
+        <PanelMessage notice={consoleNotice} />
+        <div className="flex flex-wrap items-center gap-2">
+          <button type="button" className={button} disabled={busy || !status} onClick={() => void saveConsole()}>保存并应用</button>
+          {!api.isTauri() && <span className="text-xs text-[var(--muted)]">请在 Windows 桌面端配置远程监工。</span>}
+        </div>
+      </section>
+
+      <section className="xiya-card space-y-3 p-4" aria-label="经 Team Server 反向中继">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="font-semibold">经 Team Server 反向中继</h2>
+          <span role="status" className="flex flex-wrap items-center gap-2 text-xs">
+            <strong style={{ color: relayStateColor }}>{relayStateText}</strong>
+            <span className="text-[var(--muted)]">累计重连 {relayReconnects} 次</span>
+          </span>
+        </div>
+        <p className="text-xs text-[var(--muted)]">
+          主机主动外连 team-server，公网零暴露；需先在「团队管理」连接服务端（同一账号 Token）。
+        </p>
+        {!teamConnected && (
+          <p role="status" className="text-xs text-[var(--muted)]">请先在团队管理中连接服务端</p>
+        )}
+        {!relay && <p className="text-xs text-[var(--muted)]">正在读取反向中继配置…</p>}
+        {relay && (
+          <>
+            <label className="flex items-start justify-between gap-3 cursor-pointer">
+              <span className="grid gap-0.5">
+                <span className="font-medium">启用反向中继</span>
+                <span className="text-xs text-[var(--muted)]">开启后由本机主动连接 team-server，无需公网端口映射。</span>
+              </span>
+              <input
+                type="checkbox"
+                checked={relayEnabled}
+                disabled={busy || relayLocked}
+                onChange={(event) => handleRelayToggle(event.currentTarget.checked)}
+                style={{ accentColor: 'var(--accent)' }}
+              />
+            </label>
+            <label className="grid gap-1">
+              <span className="text-xs text-[var(--muted)]">主机标识（hostId）</span>
+              <input
+                type="text"
+                className={field}
+                value={relayHostId}
+                placeholder="my-pc"
+                maxLength={64}
+                disabled={busy}
+                onChange={(event) => {
+                  setRelayHostId(event.currentTarget.value);
+                  setRelayNotice(null);
+                }}
+                onBlur={handleRelayHostIdBlur}
+              />
+              <span className="text-xs text-[var(--muted)]">同一台主机在团队内的唯一标识，仅支持字母、数字、-、_（1-64 位）。</span>
+              {relayHostIdTrimmed !== '' && !relayHostIdValid && (
+                <span className="text-xs text-[var(--danger)]">格式不正确：仅支持字母、数字、-、_，长度 1-64 位</span>
+              )}
+            </label>
+            <div className="flex flex-wrap items-center gap-2 border-t border-[var(--border)] pt-3">
+              <span className="text-xs text-[var(--muted)]">中继访问地址</span>
+              {relayUrl ? (
+                <>
+                  <code className="break-all">{relayUrl}</code>
+                  <button type="button" className={button} disabled={busy} onClick={() => void copy(relayUrl, '已复制中继访问地址', setRelayNotice)}>复制地址</button>
+                </>
+              ) : (
+                <span className="text-xs text-[var(--muted)]">{relayEnabled ? '等待团队服务端地址…' : '填写合法主机标识后显示预览地址'}</span>
+              )}
+            </div>
+            {relayUrl && <p className="text-xs text-[var(--muted)]">地址已是 /relay/&lt;hostId&gt;/remote，无需再拼接 /remote；手机或笔记本直接打开即可，无需安装 App。</p>}
+            {relay.lastError && (
+              <p role="alert" className="break-words text-xs" style={{ color: 'var(--danger)' }}>最近错误：{relay.lastError}</p>
+            )}
+            <PanelMessage notice={relayNotice} />
+            <div className="flex flex-wrap items-center gap-2">
+              <button type="button" className={button} disabled={busy || !relayHostIdValid} onClick={() => void handleRelaySave()}>保存中继配置</button>
+              <span className="text-xs text-[var(--muted)]">修改主机标识后失焦或保存即会提交，并自动连接/断开中继。</span>
+            </div>
+          </>
+        )}
+      </section>
+
+      <section className="xiya-card space-y-3 p-4" aria-label="手机告警推送">
+        <h2 className="font-semibold">手机告警推送（Webhook）</h2>
+        {!webhook && <p className="text-xs text-[var(--muted)]">正在读取推送配置…</p>}
+        {webhook && (
+          <>
+            <label className="flex items-start justify-between gap-3 cursor-pointer">
+              <span className="grid gap-0.5">
+                <span className="font-medium">启用手机告警推送</span>
+                <span className="text-xs text-[var(--muted)]">巡检命中验证码/登录关键词、或标记人工接管时，自动推送环境名、原因、时间与远程监工链接。</span>
+              </span>
+              <input
+                type="checkbox"
+                checked={webhook.enabled}
+                disabled={busy}
+                onChange={(event) => patchWebhook({ enabled: event.currentTarget.checked })}
+                style={{ accentColor: 'var(--accent)' }}
+              />
+            </label>
+            <div className="grid gap-2.5 sm:grid-cols-2">
+              <label className="grid gap-1">
+                <span className="text-xs text-[var(--muted)]">推送渠道</span>
+                <select
+                  aria-label="推送渠道"
+                  className={selectField}
+                  value={knownProvider}
+                  disabled={busy}
+                  onChange={(event) => patchWebhook({ provider: event.currentTarget.value })}
+                >
+                  {WEBHOOK_PROVIDERS.map((item) => (
+                    <option key={item.value} value={item.value} style={{ background: 'var(--bg-surface)', color: 'var(--text)' }}>{item.label}</option>
+                  ))}
+                </select>
+              </label>
+              {knownProvider === 'telegram' && (
+                <label className="grid gap-1">
+                  <span className="text-xs text-[var(--muted)]">Chat ID</span>
+                  <input
+                    type="text"
+                    className={field}
+                    value={webhook.chatId}
+                    placeholder="例如 123456789"
+                    disabled={busy}
+                    onChange={(event) => patchWebhook({ chatId: event.currentTarget.value })}
+                  />
+                </label>
+              )}
+              {(knownProvider === 'feishu' || knownProvider === 'custom') && (
+                <label className="grid gap-1">
+                  <span className="text-xs text-[var(--muted)]">{knownProvider === 'feishu' ? '飞书签名密钥' : '自定义请求头 X-Xiya-Secret'}</span>
+                  <input
+                    type="password"
+                    className={field}
+                    value={webhook.secret}
+                    autoComplete="off"
+                    placeholder={knownProvider === 'feishu' ? '飞书机器人签名密钥' : '自定义 Webhook 校验密钥'}
+                    disabled={busy}
+                    onChange={(event) => patchWebhook({ secret: event.currentTarget.value })}
+                  />
+                </label>
+              )}
+              <label className="grid gap-1 sm:col-span-2">
+                <span className="text-xs text-[var(--muted)]">Webhook 地址</span>
+                <input
+                  type="url"
+                  className={field}
+                  value={webhook.url}
+                  placeholder={WEBHOOK_PLACEHOLDERS[knownProvider]}
+                  disabled={busy}
+                  onChange={(event) => patchWebhook({ url: event.currentTarget.value })}
+                />
+              </label>
+            </div>
+            <PanelMessage notice={webhookNotice} />
+            <div className="flex flex-wrap items-center gap-2">
+              <button type="button" className={button} disabled={busy} onClick={() => void saveWebhook()}>保存配置</button>
+              <button type="button" className={button} disabled={busy} onClick={() => void testWebhook()}>发送测试推送</button>
+              <span className="text-xs text-[var(--muted)]">测试使用已保存的配置，请先保存后再测试。</span>
+            </div>
+            {!api.isTauri() && <p className="text-xs text-[var(--muted)]">请在 Windows 桌面端配置手机告警推送。</p>}
+          </>
+        )}
+      </section>
+    </div>
+  );
+}

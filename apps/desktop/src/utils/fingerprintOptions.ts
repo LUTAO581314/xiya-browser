@@ -1,0 +1,233 @@
+import type { IpCheckResult, ProxyView } from '../types';
+
+export const BRAND_OPTIONS = ['Chrome', 'Edge', 'Opera', 'Vivaldi'] as const;
+
+export const OS_OPTIONS: Array<{ value: string; label: string; versionPlaceholder: string }> = [
+  { value: 'windows', label: 'Windows', versionPlaceholder: '如 11 / 10.0.0（留空自动）' },
+  { value: 'macos', label: 'macOS', versionPlaceholder: '如 15.2.0（留空自动）' },
+  { value: 'linux', label: 'Linux', versionPlaceholder: '留空自动' }
+];
+
+export const CPU_CORE_OPTIONS: Array<{ value: number; label: string }> = [
+  { value: 0, label: '跟随种子自动' },
+  { value: 2, label: '2 核' },
+  { value: 4, label: '4 核' },
+  { value: 6, label: '6 核' },
+  { value: 8, label: '8 核' },
+  { value: 12, label: '12 核' },
+  { value: 16, label: '16 核' }
+];
+
+export const RESOLUTION_PRESETS: Array<{ label: string; width: number; height: number }> = [
+  { label: '默认窗口尺寸', width: 0, height: 0 },
+  { label: '1920 × 1080 (FHD)', width: 1920, height: 1080 },
+  { label: '1440 × 900', width: 1440, height: 900 },
+  { label: '1366 × 768', width: 1366, height: 768 },
+  { label: '1280 × 800', width: 1280, height: 800 },
+  { label: '2560 × 1440 (2K)', width: 2560, height: 1440 }
+];
+
+export const WEBRTC_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: 'disable_non_proxied_udp', label: '防泄露（禁用非代理 UDP）' },
+  { value: 'proxy_only', label: '仅代理严格模式' },
+  { value: 'default', label: '跟随全局 / 默认' }
+];
+
+export const GEO_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: 'prompt', label: '询问' },
+  { value: 'block', label: '禁止' },
+  { value: 'allow', label: '允许' }
+];
+
+export const DNT_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: 'default', label: '默认' },
+  { value: 'on', label: '开启' },
+  { value: 'off', label: '关闭' }
+];
+
+export type SpoofDisableField =
+  | 'disableCanvasSpoof'
+  | 'disableWebglSpoof'
+  | 'disableAudioSpoof'
+  | 'disableClientRectsSpoof'
+  | 'disableFontSpoof';
+
+export const SPOOF_MODULES: Array<{ key: SpoofDisableField; label: string; cliToken: string }> = [
+  { key: 'disableCanvasSpoof', label: 'Canvas 指纹', cliToken: 'canvas' },
+  { key: 'disableWebglSpoof', label: 'WebGL 图像与元数据', cliToken: 'gpu' },
+  { key: 'disableAudioSpoof', label: 'AudioContext 音频', cliToken: 'audio' },
+  { key: 'disableClientRectsSpoof', label: 'ClientRects 矩形', cliToken: 'clientrects' },
+  { key: 'disableFontSpoof', label: '系统字体枚举', cliToken: 'font' }
+];
+
+export const COUNTRY_LOCALE_MAP: Record<
+  string,
+  { lang: string; acceptLang: string; fallbackTimezone: string }
+> = {
+  US: { lang: 'en-US', acceptLang: 'en-US,en', fallbackTimezone: 'America/New_York' },
+  GB: { lang: 'en-GB', acceptLang: 'en-GB,en-US,en', fallbackTimezone: 'Europe/London' },
+  CA: { lang: 'en-CA', acceptLang: 'en-CA,en-US,en', fallbackTimezone: 'America/Toronto' },
+  AU: { lang: 'en-AU', acceptLang: 'en-AU,en-US,en', fallbackTimezone: 'Australia/Sydney' },
+  JP: { lang: 'ja-JP', acceptLang: 'ja-JP,ja,en-US,en', fallbackTimezone: 'Asia/Tokyo' },
+  KR: { lang: 'ko-KR', acceptLang: 'ko-KR,ko,en-US,en', fallbackTimezone: 'Asia/Seoul' },
+  VN: { lang: 'vi-VN', acceptLang: 'vi-VN,vi,en-US,en', fallbackTimezone: 'Asia/Ho_Chi_Minh' },
+  TH: { lang: 'th-TH', acceptLang: 'th-TH,th,en-US,en', fallbackTimezone: 'Asia/Bangkok' },
+  ID: { lang: 'id-ID', acceptLang: 'id-ID,id,en-US,en', fallbackTimezone: 'Asia/Jakarta' },
+  MY: { lang: 'ms-MY', acceptLang: 'ms-MY,ms,en-US,en', fallbackTimezone: 'Asia/Kuala_Lumpur' },
+  SG: { lang: 'en-SG', acceptLang: 'en-SG,en-US,en,zh-CN', fallbackTimezone: 'Asia/Singapore' },
+  TW: { lang: 'zh-TW', acceptLang: 'zh-TW,zh,en-US,en', fallbackTimezone: 'Asia/Taipei' },
+  HK: { lang: 'zh-HK', acceptLang: 'zh-HK,zh,en-US,en', fallbackTimezone: 'Asia/Hong_Kong' },
+  CN: { lang: 'zh-CN', acceptLang: 'zh-CN,zh,en-US,en', fallbackTimezone: 'Asia/Shanghai' },
+  DE: { lang: 'de-DE', acceptLang: 'de-DE,de,en-US,en', fallbackTimezone: 'Europe/Berlin' },
+  FR: { lang: 'fr-FR', acceptLang: 'fr-FR,fr,en-US,en', fallbackTimezone: 'Europe/Paris' },
+  ES: { lang: 'es-ES', acceptLang: 'es-ES,es,en-US,en', fallbackTimezone: 'Europe/Madrid' },
+  IT: { lang: 'it-IT', acceptLang: 'it-IT,it,en-US,en', fallbackTimezone: 'Europe/Rome' },
+  NL: { lang: 'nl-NL', acceptLang: 'nl-NL,nl,en-US,en', fallbackTimezone: 'Europe/Amsterdam' },
+  BR: { lang: 'pt-BR', acceptLang: 'pt-BR,pt,en-US,en', fallbackTimezone: 'America/Sao_Paulo' },
+  MX: { lang: 'es-MX', acceptLang: 'es-MX,es,en-US,en', fallbackTimezone: 'America/Mexico_City' },
+  CL: { lang: 'es-CL', acceptLang: 'es-CL,es,en-US,en', fallbackTimezone: 'America/Santiago' },
+  PH: { lang: 'en-PH', acceptLang: 'en-PH,en-US,en', fallbackTimezone: 'Asia/Manila' },
+  IN: { lang: 'en-IN', acceptLang: 'en-IN,hi-IN,en-US,en', fallbackTimezone: 'Asia/Kolkata' },
+  RU: { lang: 'ru-RU', acceptLang: 'ru-RU,ru,en-US,en', fallbackTimezone: 'Europe/Moscow' },
+  TR: { lang: 'tr-TR', acceptLang: 'tr-TR,tr,en-US,en', fallbackTimezone: 'Europe/Istanbul' },
+  PL: { lang: 'pl-PL', acceptLang: 'pl-PL,pl,en-US,en', fallbackTimezone: 'Europe/Warsaw' },
+  UA: { lang: 'uk-UA', acceptLang: 'uk-UA,uk,en-US,en', fallbackTimezone: 'Europe/Kyiv' },
+  AE: { lang: 'ar-AE', acceptLang: 'ar-AE,ar,en-US,en', fallbackTimezone: 'Asia/Dubai' },
+  SA: { lang: 'ar-SA', acceptLang: 'ar-SA,ar,en-US,en', fallbackTimezone: 'Asia/Riyadh' }
+};
+
+export interface GeneratedFingerprint {
+  seed: number;
+  os: string;
+  osVersion: string;
+  brand: string;
+  brandVersion: string;
+  userAgent: string;
+  cpuCores: number;
+  screenWidth: number;
+  screenHeight: number;
+  lang: string;
+  acceptLang: string;
+  timezone: string;
+  autoTimezoneByIp: boolean;
+  autoLangByIp: boolean;
+  geolocationMode: string;
+  hardwareAcceleration: boolean;
+  webrtcPolicy: string;
+  doNotTrack: string;
+  portScanProtection: boolean;
+  disableCanvasSpoof: boolean;
+  disableWebglSpoof: boolean;
+  disableAudioSpoof: boolean;
+  disableClientRectsSpoof: boolean;
+  disableFontSpoof: boolean;
+}
+
+function pickRandom<T>(items: readonly T[]): T {
+  return items[Math.floor(Math.random() * items.length)];
+}
+
+export function generateFingerprintFromIp(ipInfo?: {
+  exitIp?: string | null;
+  country?: string | null;
+  timezone?: string | null;
+  expectedCountry?: string | null;
+}): GeneratedFingerprint {
+  const seed = Math.floor(100000 + Math.random() * 899999);
+  const isMac = Math.random() < 0.25;
+
+  const os = isMac ? 'macos' : 'windows';
+  const osVersion = isMac
+    ? pickRandom(['14.6.1', '15.2.0', '15.3.1'])
+    : pickRandom(['', '10.0.0', '11']);
+  const brand = isMac ? 'Chrome' : Math.random() < 0.8 ? 'Chrome' : 'Edge';
+  const res = isMac
+    ? pickRandom([
+        { width: 1440, height: 900 },
+        { width: 1920, height: 1080 },
+        { width: 2560, height: 1440 }
+      ])
+    : pickRandom([
+        { width: 1920, height: 1080 },
+        { width: 1366, height: 768 },
+        { width: 1440, height: 900 },
+        { width: 2560, height: 1440 }
+      ]);
+
+  const cpuCores = pickRandom([4, 8, 8, 12, 16]);
+  const country = (ipInfo?.country || ipInfo?.expectedCountry || '').trim().toUpperCase();
+  const locale = country ? COUNTRY_LOCALE_MAP[country] : undefined;
+
+  const lang = locale?.lang || 'en-US';
+  const acceptLang = locale?.acceptLang || 'en-US,en';
+  const timezone =
+    ipInfo?.timezone?.trim() || locale?.fallbackTimezone || 'America/New_York';
+
+  return {
+    seed,
+    os,
+    osVersion,
+    brand,
+    brandVersion: '',
+    userAgent: '',
+    cpuCores,
+    screenWidth: res.width,
+    screenHeight: res.height,
+    lang,
+    acceptLang,
+    timezone,
+    autoTimezoneByIp: true,
+    autoLangByIp: Boolean(country),
+    geolocationMode: 'prompt',
+    hardwareAcceleration: true,
+    webrtcPolicy: 'disable_non_proxied_udp',
+    doNotTrack: 'default',
+    portScanProtection: true,
+    disableCanvasSpoof: false,
+    disableWebglSpoof: false,
+    disableAudioSpoof: false,
+    disableClientRectsSpoof: false,
+    disableFontSpoof: false
+  };
+}
+
+export async function generateFingerprintForProxy(
+  proxy: ProxyView | null,
+  onTestProxy?: (id: string) => Promise<IpCheckResult | null>
+): Promise<{
+  fp: GeneratedFingerprint;
+  sourceLabel: string;
+}> {
+  if (!proxy) {
+    const fp = generateFingerprintFromIp();
+    return {
+      fp,
+      sourceLabel: '未绑定代理 · 已按主流真实设备随机生成'
+    };
+  }
+
+  let check = proxy.lastCheck ?? null;
+  const needsLiveCheck =
+    !check || !check.ok || (!check.country?.trim() && !check.timezone?.trim());
+
+  if (needsLiveCheck && onTestProxy) {
+    const fresh = await onTestProxy(proxy.id);
+    if (fresh) check = fresh;
+  }
+
+  const fp = generateFingerprintFromIp({
+    exitIp: check?.ok ? check.exitIp : null,
+    country: check?.ok ? check.country : null,
+    timezone: check?.ok ? check.timezone : null,
+    expectedCountry: proxy.expectedCountry
+  });
+
+  const ipLabel =
+    check?.ok && check.exitIp
+      ? `代理 ${check.exitIp} (${check.country || '?'} · ${fp.timezone})`
+      : proxy.expectedCountry
+        ? `期望国家 ${proxy.expectedCountry} (${fp.timezone})`
+        : `节点 ${proxy.label}（未获取到出口地理，已随机生成）`;
+
+  return { fp, sourceLabel: ipLabel };
+}
