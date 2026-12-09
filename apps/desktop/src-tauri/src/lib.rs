@@ -292,7 +292,7 @@ fn create_profile_in(ctx: &AppContext, input: CreateProfileInput) -> Result<Prof
             disable_webgl_spoof: input.disable_webgl_spoof.unwrap_or(false),
             disable_audio_spoof: input.disable_audio_spoof.unwrap_or(false),
             disable_client_rects_spoof: input.disable_client_rects_spoof.unwrap_or(false),
-            disable_font_spoof: input.disable_font_spoof.unwrap_or(false),
+            disable_font_spoof: input.disable_font_spoof.unwrap_or(true),
             webrtc_policy: input
                 .webrtc_policy
                 .filter(|s| !s.trim().is_empty())
@@ -1270,6 +1270,7 @@ pub fn run() {
             cookie_bot::get_cookie_bot_status,
             cookie_bot::stop_cookie_bot,
             team_sync::get_team_status,
+            team_sync::team_probe_server,
             team_sync::team_bootstrap,
             team_sync::team_login,
             team_sync::team_logout,

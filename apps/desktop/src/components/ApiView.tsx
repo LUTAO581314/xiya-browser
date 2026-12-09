@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { api } from '../api';
 import type {
@@ -368,11 +368,16 @@ function RemoteMonitoringPanel() {
   const [relayHostId, setRelayHostId] = useState('');
   const [relayNotice, setRelayNotice] = useState<PanelNotice | null>(null);
   const [team, setTeam] = useState<TeamStatus | null>(null);
+  // hostId 输入框是否处于「用户编辑中」：编辑中时后台状态推送不覆盖输入值。
+  const relayHostIdDirty = useRef(false);
+  const relayReadVersion = useRef(0);
+  const consoleRevision = useRef(0);
 
   const [webhook, setWebhook] = useState<WebhookConfig | null>(null);
   const [webhookNotice, setWebhookNotice] = useState<PanelNotice | null>(null);
 
   function syncConsole(next: RemoteConsoleStatus) {
+    consoleRevision.current += 1;
     setStatus(next);
     setEnabled(next.enabled);
     setBindHost(next.bindHost);
@@ -384,9 +389,45 @@ function RemoteMonitoringPanel() {
   }
 
   function syncRelay(next: RelayStatus) {
+    relayReadVersion.current += 1;
     setRelay(next);
     setRelayEnabled(next.enabled);
     setRelayHostId(next.hostId);
+    relayHostIdDirty.current = false;
+  }
+
+  /** 后台推送/轮询只同步运行态，不覆盖用户正在编辑的 hostId。 */
+  function syncRelayRuntime(next: RelayStatus) {
+    const editing = relayHostIdDirty.current;
+    setRelay((current) => current ? {
+      ...current,
+      hostId: editing ? current.hostId : next.hostId,
+      running: next.running,
+      connected: next.connected,
+      reconnects: next.reconnects,
+      lastError: next.lastError,
+      relayUrl: next.relayUrl
+    } : next);
+    if (!editing) setRelayHostId(next.hostId);
+  }
+
+  async function refreshRelayRuntime(active: () => boolean = () => true) {
+    const version = ++relayReadVersion.current;
+    try {
+      const next = await api.getRelayStatus();
+      if (active() && version === relayReadVersion.current) syncRelayRuntime(next);
+    } catch {
+      // 下一次中继状态事件或保存会重试。
+    }
+  }
+
+  /** 轮询只刷新运行态字段，避免覆盖用户未保存的表单编辑。 */
+  function syncConsoleRuntime(next: RemoteConsoleStatus) {
+    setStatus((current) =>
+      current
+        ? { ...current, running: next.running, online: next.online, accessUrl: next.accessUrl, error: next.error }
+        : current
+    );
   }
 
   useEffect(() => {
@@ -422,25 +463,39 @@ function RemoteMonitoringPanel() {
     let disposed = false;
     let unlisten: (() => void) | null = null;
     void listen('relay-state-changed', () => {
-      if (disposed) return;
-      void api
-        .getRelayStatus()
-        .then((next) => {
-          if (!disposed) syncRelay(next);
-        })
-        .catch(() => {
-          // 中继状态读取失败时保持既有展示，由下次操作或轮询恢复。
-        });
+      if (!disposed) void refreshRelayRuntime(() => !disposed);
     }).then((fn) => {
       if (disposed) {
         fn();
         return;
       }
       unlisten = fn;
-    });
+    }).catch(() => {});
     return () => {
       disposed = true;
       unlisten?.();
+    };
+  }, []);
+
+  // 停留在「远程监工」子页时每 5 秒刷新一次在线连接数等运行态（卸载时清理）。
+  useEffect(() => {
+    if (!api.isTauri()) return;
+    let disposed = false;
+    async function refresh() {
+      const revision = consoleRevision.current;
+      try {
+        const next = await api.getRemoteConsole();
+        if (!disposed && revision === consoleRevision.current) syncConsoleRuntime(next);
+      } catch {
+        // 保留上次运行态，等待下次轮询。
+      } finally {
+        if (!disposed) timer = setTimeout(refresh, 5_000);
+      }
+    }
+    let timer = setTimeout(refresh, 5_000);
+    return () => {
+      disposed = true;
+      clearTimeout(timer);
     };
   }, []);
 
@@ -521,6 +576,8 @@ function RemoteMonitoringPanel() {
     await run(async () => {
       const next = await api.saveRemoteConsole(config);
       syncConsole(next);
+      // 监工服务启停会影响反向中继的可转发状态，保存后立即同步一次。
+      await refreshRelayRuntime();
       if (next.enabled && next.accessUrl) {
         setConsoleNotice({ tone: 'ok', text: `已启动，可在手机打开 ${next.accessUrl}` });
       } else if (next.enabled) {
@@ -612,10 +669,12 @@ function RemoteMonitoringPanel() {
     if (!relay) return;
     const hostId = relayHostId.trim();
     if (hostId === relay.hostId) {
+      relayHostIdDirty.current = false;
       setRelayHostId(relay.hostId);
       return;
     }
     if (!hostId) {
+      relayHostIdDirty.current = false;
       setRelayHostId(relay.hostId);
       setRelayNotice({ tone: 'error', text: '请填写主机标识（hostId）。' });
       return;
@@ -785,6 +844,11 @@ function RemoteMonitoringPanel() {
         {!teamConnected && (
           <p role="status" className="text-xs text-[var(--muted)]">请先在团队管理中连接服务端</p>
         )}
+        {!running && (
+          <p role="status" className="text-xs" style={{ color: 'var(--warning)' }}>
+            请先在上方启用并保存远程监工服务
+          </p>
+        )}
         {!relay && <p className="text-xs text-[var(--muted)]">正在读取反向中继配置…</p>}
         {relay && (
           <>
@@ -811,6 +875,7 @@ function RemoteMonitoringPanel() {
                 maxLength={64}
                 disabled={busy}
                 onChange={(event) => {
+                  relayHostIdDirty.current = event.currentTarget.value !== relay.hostId;
                   setRelayHostId(event.currentTarget.value);
                   setRelayNotice(null);
                 }}

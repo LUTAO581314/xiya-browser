@@ -60,6 +60,7 @@ export default function App() {
   const dialog = useRef<HTMLDialogElement>(null);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const refreshVersion = useRef(0);
+  const teamRefreshVersion = useRef(0);
   const profileUpdates = useRef(new Map<string, Promise<void>>());
 
   const notify = useCallback((msg: string, kind: 'ok' | 'err' = 'ok') => {
@@ -99,13 +100,19 @@ export default function App() {
   }, [refresh]);
 
   const refreshTeam = useCallback(async () => {
+    const version = ++teamRefreshVersion.current;
     try {
       const status = await api.getTeamStatus();
-      setTeamStatus(status);
+      if (version === teamRefreshVersion.current) setTeamStatus(status);
     } catch {
       // 团队服务不可达时保持上次状态，由团队页面展示错误
     }
   }, []);
+
+  // 团队同步（拉取 / 登录 / 退出）后同时刷新团队状态与环境列表，避免列表残缺需要重启。
+  const refreshTeamAndData = useCallback(async () => {
+    await Promise.allSettled([refreshTeam(), refresh()]);
+  }, [refreshTeam, refresh]);
 
   useEffect(() => {
     void refreshTeam();
@@ -580,7 +587,7 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'team' && <TeamView status={teamStatus} onRefresh={refreshTeam} />}
+          {activeTab === 'team' && <TeamView status={teamStatus} onRefresh={refreshTeamAndData} />}
 
           {activeTab === 'settings' && (
             <SettingsView

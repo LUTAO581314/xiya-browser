@@ -1,7 +1,7 @@
 # Xiya Browser（希雅浏览器）
 
 <p>
-  <img src="https://img.shields.io/badge/version-v0.1.0-4f8cff?style=flat-square" alt="Version v0.1.0" />
+  <img src="https://img.shields.io/badge/version-v0.1.1-4f8cff?style=flat-square" alt="Version v0.1.1" />
   <img src="https://img.shields.io/badge/license-AGPL--3.0-22c55e?style=flat-square" alt="License AGPL-3.0" />
   <img src="https://img.shields.io/badge/platform-Windows%20x64-0078d4?style=flat-square" alt="Platform Windows x64" />
   <img src="https://img.shields.io/badge/stack-Tauri%202%20%2B%20Rust%20%2B%20React-f59e0b?style=flat-square" alt="Tech Stack" />
@@ -36,8 +36,8 @@ flowchart LR
 
 前往 [GitHub Releases 最新版本](https://github.com/LUTAO581314/xiya-browser/releases/latest) 下载开箱即用安装包：
 
-- **`Xiya-Browser-0.1.0-windows-x64.msi`**：Windows x64 一体化桌面安装包，已内置 `FingerprintChromium 148.0.7778.215` 内核与许可证声明，安装后可从开始菜单直接启动。
-- **`xiya-team-server-0.1.0-windows-x64.exe`**：Windows x64 独立服务端单二进制程序，用于在本机或团队服务器上启用 M3 端到端加密同步与 M5 反向中继（Linux/VPS 推荐配合 Docker Compose 部署）。
+- **`Xiya-Browser-0.1.1-windows-x64.msi`**：Windows x64 一体化桌面安装包，已内置 `FingerprintChromium 148.0.7778.215` 内核与许可证声明，安装后可从开始菜单直接启动。
+- **`xiya-team-server-0.1.1-windows-x64.exe`**：Windows x64 独立服务端单二进制程序，用于在本机或团队服务器上启用 M3 端到端加密同步与 M5 反向中继（Linux/VPS 推荐配合 Docker Compose 部署）。
 - **`SHA256SUMS.txt`**：发行包 SHA-256 校验文件，安装前可用 `Get-FileHash -Algorithm SHA256` 核对完整性。
 
 ## 核心特性

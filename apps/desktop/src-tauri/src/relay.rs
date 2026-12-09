@@ -10,14 +10,16 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use base64::Engine as _;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::async_runtime::JoinHandle;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{mpsc, watch};
+use tokio::time::{sleep_until, timeout_at, Instant};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -26,6 +28,8 @@ use crate::models::PersistedState;
 use crate::AppContext;
 
 const HEARTBEAT_SECS: u64 = 20;
+/// 超过该时长没有收到任何入站帧（文本 / Ping / Pong）就判定链路假死并重连。
+const IDLE_TIMEOUT_SECS: u64 = 90;
 const RECONNECT_MIN_MS: u64 = 1_000;
 const RECONNECT_MAX_MS: u64 = 60_000;
 const REQUEST_TIMEOUT_SECS: u64 = 30;
@@ -316,6 +320,7 @@ async fn run_loop(
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut delay = RECONNECT_MIN_MS;
+    let mut has_attempted_connection = false;
     loop {
         if *shutdown.borrow() {
             break;
@@ -358,6 +363,10 @@ async fn run_loop(
                 continue;
             }
         };
+        if has_attempted_connection {
+            bump_reconnects(&runtime);
+        }
+        has_attempted_connection = true;
         match connect_host(&endpoint, &token).await {
             Ok(stream) => {
                 delay = RECONNECT_MIN_MS;
@@ -370,7 +379,6 @@ async fn run_loop(
             }
             Err(error) => {
                 set_error(&runtime, format!("连接团队服务端失败：{error}"));
-                bump_reconnects(&runtime);
                 let _ = app.emit(EVENT_NAME, ());
             }
         }
@@ -399,6 +407,28 @@ async fn connect_host(endpoint: &str, token: &str) -> Result<WsStream, String> {
     Ok(stream)
 }
 
+fn idle_deadline(last_seen: Instant) -> Instant {
+    last_seen + Duration::from_secs(IDLE_TIMEOUT_SECS)
+}
+
+fn idle_error() -> String {
+    format!("中继连接 {IDLE_TIMEOUT_SECS} 秒无入站数据，正在重连")
+}
+
+async fn send_before_idle<S>(
+    sink: &mut S,
+    message: WsMessage,
+    deadline: Instant,
+) -> Result<(), String>
+where
+    S: Sink<WsMessage, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    timeout_at(deadline, sink.send(message))
+        .await
+        .map_err(|_| idle_error())?
+        .map_err(|error| format!("写入中继连接失败：{error}"))
+}
+
 async fn serve(
     app: AppHandle,
     runtime: Arc<Mutex<Runtime>>,
@@ -407,36 +437,46 @@ async fn serve(
     host_id: String,
 ) {
     let (mut sink, mut incoming) = stream.split();
-    let _ = sink
-        .send(WsMessage::Text(
-            json!({ "type": "hello", "hostId": host_id }).to_string(),
-        ))
-        .await;
+    let mut last_seen = Instant::now();
+    let hello = WsMessage::Text(json!({ "type": "hello", "hostId": host_id }).to_string());
+    if let Err(error) = send_before_idle(&mut sink, hello, idle_deadline(last_seen)).await {
+        set_error(&runtime, error);
+        return;
+    }
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
     let mut ws_channels: HashMap<u64, mpsc::UnboundedSender<Value>> = HashMap::new();
-    let mut heartbeat = tokio::time::interval(std::time::Duration::from_secs(HEARTBEAT_SECS));
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(HEARTBEAT_SECS));
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
-            biased;
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
                     break;
                 }
             }
+            _ = sleep_until(idle_deadline(last_seen)) => {
+                set_error(&runtime, idle_error());
+                break;
+            }
             Some(frame) = out_rx.recv() => {
-                let text = frame.to_string();
-                if sink.send(WsMessage::Text(text)).await.is_err() {
+                if let Err(error) = send_before_idle(&mut sink, WsMessage::Text(frame.to_string()), idle_deadline(last_seen)).await {
+                    set_error(&runtime, error);
                     break;
                 }
             }
             message = incoming.next() => {
+                if matches!(&message, Some(Ok(_))) {
+                    last_seen = Instant::now();
+                }
                 match message {
                     Some(Ok(WsMessage::Text(text))) => {
                         handle_host_frame(&app, &runtime, &out_tx, &mut ws_channels, &text).await;
                     }
                     Some(Ok(WsMessage::Ping(payload))) => {
-                        let _ = sink.send(WsMessage::Pong(payload)).await;
+                        if let Err(error) = send_before_idle(&mut sink, WsMessage::Pong(payload), idle_deadline(last_seen)).await {
+                            set_error(&runtime, error);
+                            break;
+                        }
                     }
                     Some(Ok(WsMessage::Close(_))) | None => break,
                     Some(Ok(_)) => {}
@@ -851,5 +891,31 @@ mod tests {
         );
         state.relay.enabled = false;
         assert!(relay_alert_link(&state, "p1").is_none());
+    }
+
+    #[test]
+    fn idle_deadline_is_ninety_seconds_after_latest_inbound_frame() {
+        let connected_at = Instant::now();
+        assert_eq!(
+            idle_deadline(connected_at),
+            connected_at + Duration::from_secs(90)
+        );
+        let last_frame = connected_at + Duration::from_secs(25);
+        assert_eq!(
+            idle_deadline(last_frame),
+            connected_at + Duration::from_secs(115)
+        );
+    }
+
+    #[tokio::test]
+    async fn stalled_write_cannot_outlive_idle_deadline() {
+        let blocked = futures_util::sink::unfold((), |(), _: WsMessage| {
+            std::future::pending::<Result<(), tokio_tungstenite::tungstenite::Error>>()
+        });
+        let mut blocked = std::pin::pin!(blocked);
+        let error = send_before_idle(&mut blocked, WsMessage::Ping(Vec::new()), Instant::now())
+            .await
+            .unwrap_err();
+        assert_eq!(error, idle_error());
     }
 }

@@ -283,6 +283,7 @@ impl TeamRuntime {
 
     fn set_error(&self, message: impl Into<String>) {
         if let Ok(mut inner) = self.inner.lock() {
+            inner.health = None;
             inner.last_error = Some(message.into());
         }
     }
@@ -338,6 +339,17 @@ impl TeamRuntime {
             Err(_) => RuntimeSnapshot::default(),
         }
     }
+
+    /// 退出登录时清空运行时缓存，避免切换服务器后残留旧健康状态 / 锁 / 目录。
+    pub(crate) fn reset(&self) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.health = None;
+            inner.locks.clear();
+            inner.profiles.clear();
+            inner.last_error = None;
+            inner.leases.clear();
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -348,12 +360,73 @@ const DEFAULT_TIMEOUT_SECS: u64 = 20;
 const SNAPSHOT_TIMEOUT_SECS: u64 = 120;
 const HEARTBEAT_INTERVAL_SECS: u64 = 30;
 
-fn http(timeout: u64) -> reqwest::Client {
-    reqwest::Client::builder()
-        .no_proxy()
+/// 按目标地址决定是否走系统代理：本机 / 内网 / Tailscale（100.64/10）直连，
+/// 公网域名默认允许系统代理；`XIYA_TEAM_PROXY=1/0` 可强制覆盖。
+fn http(server_url: &str, timeout: u64) -> Result<reqwest::Client, String> {
+    let override_value = std::env::var("XIYA_TEAM_PROXY").ok();
+    let direct = bypasses_proxy_with(server_url, override_value.as_deref());
+    let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout))
-        .build()
-        .unwrap_or_default()
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 10 {
+                attempt.error("Team Server 重定向次数过多")
+            } else if bypasses_proxy_with(attempt.url().as_str(), override_value.as_deref()) != direct {
+                attempt.error("Team Server 重定向变更了代理路由，请填写最终服务地址")
+            } else {
+                attempt.follow()
+            }
+        }));
+    if direct {
+        builder = builder.no_proxy();
+    }
+    builder.build().map_err(|error| format!("创建 Team Server HTTP 客户端失败：{error}"))
+}
+
+fn bypasses_proxy_with(url: &str, override_value: Option<&str>) -> bool {
+    match override_value.map(|value| value.trim().to_ascii_lowercase()).as_deref() {
+        Some("1") | Some("true") | Some("yes") | Some("on") => false,
+        Some("0") | Some("false") | Some("no") | Some("off") => true,
+        _ => should_bypass_proxy(url),
+    }
+}
+
+/// 判定某个 URL 是否属于应绕开系统代理的地址（localhost / 回环 / RFC1918 /
+/// Tailscale CGNAT / 链路本地 IPv6）。
+fn should_bypass_proxy(url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let domain = host.trim_end_matches('.');
+    if domain == "localhost" || domain.ends_with(".localhost") {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => is_local_ipv4(ip),
+        Ok(std::net::IpAddr::V6(ip)) => {
+            let segments = ip.segments();
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.to_ipv4_mapped().is_some_and(is_local_ipv4)
+                // fc00::/7 唯一本地地址
+                || (segments[0] & 0xFE00) == 0xFC00
+                // fe80::/10 链路本地地址
+                || (segments[0] & 0xFFC0) == 0xFE80
+        }
+        Err(_) => false,
+    }
+}
+
+fn is_local_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        // Tailscale / CGNAT：100.64.0.0/10
+        || matches!(ip.octets(), [100, 64..=127, _, _])
 }
 
 fn base_url(server_url: &str) -> String {
@@ -365,12 +438,19 @@ fn normalize_server_url(raw: &str) -> Result<String, String> {
     if trimmed.is_empty() {
         return Err("请填写 Team Server 地址".to_string());
     }
-    let with_scheme = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+    let with_scheme = if trimmed.contains("://") {
         trimmed.to_string()
     } else {
         format!("http://{trimmed}")
     };
-    Ok(with_scheme.trim_end_matches('/').to_string())
+    let url = reqwest::Url::parse(&with_scheme).map_err(|_| "Team Server 地址格式无效".to_string())?;
+    if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
+        return Err("Team Server 地址须使用 HTTP 或 HTTPS，并包含主机名或 IP".to_string());
+    }
+    if !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some() {
+        return Err("Team Server 地址不能包含账号、密码、查询参数或片段".to_string());
+    }
+    Ok(base_url(url.as_str()))
 }
 
 fn config(ctx: &AppContext) -> Result<TeamConfig, String> {
@@ -399,6 +479,23 @@ fn require_login(cfg: &TeamConfig) -> Result<(), String> {
         return Err("尚未登录 Team Server".to_string());
     }
     Ok(())
+}
+
+fn same_team_session(current: &TeamConfig, expected: &TeamConfig) -> bool {
+    current.enabled
+        && expected.enabled
+        && !current.session_token.trim().is_empty()
+        && current.session_token == expected.session_token
+        && current.server_url == expected.server_url
+}
+
+fn with_current_team_session<T>(ctx: &AppContext, expected: &TeamConfig, update: impl FnOnce() -> T) -> Result<T, String> {
+    ctx.read(|state| {
+        if !same_team_session(&state.team, expected) {
+            return Err("团队登录状态已变化，请重试".to_string());
+        }
+        Ok(update())
+    })
 }
 
 fn extract_error(text: &str) -> Option<String> {
@@ -453,7 +550,7 @@ fn auth_header(cfg: &TeamConfig) -> String {
 }
 
 async fn probe_health(server_url: &str) -> Result<Health, String> {
-    let resp = http(3)
+    let resp = http(server_url, 3)?
         .get(format!("{}/health", base_url(server_url)))
         .send()
         .await
@@ -858,16 +955,31 @@ pub(crate) async fn get_team_status(ctx: tauri::State<'_, AppContext>) -> Result
     let mut cfg = config(&ctx)?;
     if cfg.device_name.trim().is_empty() {
         cfg.device_name = default_device_name();
-        let _ = save_config(&ctx, cfg.clone());
+        let _ = ctx.change(|state| {
+            if state.team.device_name.trim().is_empty() {
+                state.team.device_name = cfg.device_name.clone();
+            }
+            Ok(())
+        });
     }
-    let server_url = cfg.server_url.trim().to_string();
-    if !server_url.is_empty() {
-        match probe_health(&server_url).await {
+    if require_login(&cfg).is_ok() {
+        let result = probe_health(cfg.server_url.trim()).await;
+        let _ = with_current_team_session(&ctx, &cfg, || match result {
             Ok(health) => ctx.team.set_health(Some(health)),
             Err(error) => ctx.team.set_error(format!("Team Server 不可达：{error}")),
-        }
+        });
     }
-    Ok(build_status(&ctx, &cfg))
+    ctx.read(|state| Ok(build_status(&ctx, &state.team)))
+}
+
+/// 探测用户输入框中的 Team Server 地址，仅返回健康信息，不强制写入持久化配置。
+#[tauri::command]
+pub(crate) async fn team_probe_server(
+    _ctx: tauri::State<'_, AppContext>,
+    server_url: String,
+) -> Result<Health, String> {
+    let url = normalize_server_url(&server_url)?;
+    probe_health(&url).await
 }
 
 fn build_status(ctx: &AppContext, cfg: &TeamConfig) -> TeamStatus {
@@ -891,18 +1003,22 @@ fn build_status(ctx: &AppContext, cfg: &TeamConfig) -> TeamStatus {
 }
 
 fn apply_auth(ctx: &AppContext, server_url: String, username: String, auth: AuthResponse) -> Result<(), String> {
-    let mut cfg = config(ctx)?;
-    cfg.enabled = true;
-    cfg.server_url = server_url;
-    cfg.username = username;
-    cfg.user_id = auth.user.id;
-    cfg.role = auth.user.role;
-    cfg.allowed_groups = auth.user.allowed_groups;
-    cfg.session_token = auth.token;
-    if cfg.device_name.trim().is_empty() {
-        cfg.device_name = default_device_name();
-    }
-    save_config(ctx, cfg)
+    ctx.change(|state| {
+        let cfg = &mut state.team;
+        cfg.enabled = true;
+        cfg.server_url = server_url;
+        cfg.username = username;
+        cfg.user_id = auth.user.id;
+        cfg.role = auth.user.role;
+        cfg.allowed_groups = auth.user.allowed_groups;
+        cfg.session_token = auth.token;
+        if cfg.device_name.trim().is_empty() {
+            cfg.device_name = default_device_name();
+        }
+        Ok(())
+    })?;
+    ctx.team.reset();
+    Ok(())
 }
 
 #[tauri::command]
@@ -918,7 +1034,7 @@ pub(crate) async fn team_bootstrap(
     if username.is_empty() || password.is_empty() {
         return Err("用户名与密码不能为空".to_string());
     }
-    let resp = http(DEFAULT_TIMEOUT_SECS)
+    let resp = http(&server_url, DEFAULT_TIMEOUT_SECS)?
         .post(format!("{server_url}/api/v1/auth/bootstrap"))
         .json(&json!({ "username": username.clone(), "password": password }))
         .send()
@@ -942,7 +1058,7 @@ pub(crate) async fn team_login(
 ) -> Result<TeamStatus, String> {
     let server_url = normalize_server_url(&server_url)?;
     let username = username.trim().to_string();
-    let resp = http(DEFAULT_TIMEOUT_SECS)
+    let resp = http(&server_url, DEFAULT_TIMEOUT_SECS)?
         .post(format!("{server_url}/api/v1/auth/login"))
         .json(&json!({ "username": username.clone(), "password": password }))
         .send()
@@ -961,24 +1077,30 @@ pub(crate) async fn team_logout(
     app: tauri::AppHandle,
     ctx: tauri::State<'_, AppContext>,
 ) -> Result<TeamStatus, String> {
-    let mut cfg = config(&ctx)?;
-    if cfg.enabled && !cfg.session_token.trim().is_empty() && !cfg.server_url.trim().is_empty() {
-        let _ = http(DEFAULT_TIMEOUT_SECS)
-            .post(format!("{}/api/v1/auth/logout", base_url(&cfg.server_url)))
-            .header("authorization", auth_header(&cfg))
-            .send()
-            .await;
-    }
-    cfg.enabled = false;
-    cfg.session_token.clear();
-    cfg.username.clear();
-    cfg.user_id.clear();
-    cfg.role.clear();
-    cfg.allowed_groups.clear();
-    save_config(&ctx, cfg)?;
+    let previous = ctx.change(|state| {
+        let cfg = &mut state.team;
+        let previous = cfg.clone();
+        cfg.enabled = false;
+        cfg.session_token.clear();
+        cfg.username.clear();
+        cfg.user_id.clear();
+        cfg.role.clear();
+        cfg.allowed_groups.clear();
+        Ok(previous)
+    })?;
+    ctx.team.reset();
     ctx.team.push_event("已退出团队模式，回到单机模式");
     // 登出后立即断开反向中继，避免使用失效 Token 继续重连。
     crate::relay::restart(&app);
+    if require_login(&previous).is_ok() {
+        if let Ok(client) = http(&previous.server_url, 3) {
+            let _ = client
+                .post(format!("{}/api/v1/auth/logout", base_url(&previous.server_url)))
+                .header("authorization", auth_header(&previous))
+                .send()
+                .await;
+        }
+    }
     Ok(build_status(&ctx, &config(&ctx)?))
 }
 
@@ -1010,11 +1132,11 @@ pub(crate) async fn team_set_vault_key(
 pub(crate) async fn team_sync_pull(ctx: tauri::State<'_, AppContext>) -> Result<TeamStatus, String> {
     let cfg = config(&ctx)?;
     require_login(&cfg)?;
-    let client = http(DEFAULT_TIMEOUT_SECS);
+    let client = http(&cfg.server_url, DEFAULT_TIMEOUT_SECS)?;
     let (profiles, locks) = tokio::join!(fetch_profiles(&client, &cfg), fetch_locks(&client, &cfg));
     let profiles = profiles?;
     let locks = locks?;
-    ctx.team.set_sync(profiles.clone(), locks.clone());
+    with_current_team_session(&ctx, &cfg, || ctx.team.set_sync(profiles.clone(), locks.clone()))?;
     let merged = merge_remote_metadata(&ctx, &cfg, &profiles);
     ctx.team.push_event(format!(
         "同步完成：{} 个团队环境（其中 {merged} 个配置已解密合并到本机），{} 个活跃独占锁",
@@ -1107,6 +1229,9 @@ fn merge_remote_metadata(
         }
         let name = profile.name.clone();
         match ctx.change(move |state| {
+            if !same_team_session(&state.team, cfg) {
+                return Err("团队登录状态已变化，请重试".to_string());
+            }
             merge_profile_into(&mut state.profiles, &mut state.groups, profile);
             Ok(())
         }) {
@@ -1134,7 +1259,7 @@ fn merge_remote_metadata(
 pub(crate) async fn team_list_members(ctx: tauri::State<'_, AppContext>) -> Result<Vec<TeamUser>, String> {
     let cfg = config(&ctx)?;
     require_login(&cfg)?;
-    fetch_members(&http(DEFAULT_TIMEOUT_SECS), &cfg).await
+    fetch_members(&http(&cfg.server_url, DEFAULT_TIMEOUT_SECS)?, &cfg).await
 }
 
 #[tauri::command]
@@ -1144,7 +1269,7 @@ pub(crate) async fn team_create_member(
 ) -> Result<Vec<TeamUser>, String> {
     let cfg = config(&ctx)?;
     require_login(&cfg)?;
-    let client = http(DEFAULT_TIMEOUT_SECS);
+    let client = http(&cfg.server_url, DEFAULT_TIMEOUT_SECS)?;
     let resp = client
         .post(format!("{}/api/v1/members", base_url(&cfg.server_url)))
         .header("authorization", auth_header(&cfg))
@@ -1170,7 +1295,7 @@ pub(crate) async fn team_update_member(
 ) -> Result<Vec<TeamUser>, String> {
     let cfg = config(&ctx)?;
     require_login(&cfg)?;
-    let client = http(DEFAULT_TIMEOUT_SECS);
+    let client = http(&cfg.server_url, DEFAULT_TIMEOUT_SECS)?;
     let resp = client
         .patch(format!("{}/api/v1/members/{member_id}", base_url(&cfg.server_url)))
         .header("authorization", auth_header(&cfg))
@@ -1187,8 +1312,8 @@ pub(crate) async fn team_update_member(
 pub(crate) async fn team_list_locks(ctx: tauri::State<'_, AppContext>) -> Result<Vec<Lease>, String> {
     let cfg = config(&ctx)?;
     require_login(&cfg)?;
-    let locks = fetch_locks(&http(DEFAULT_TIMEOUT_SECS), &cfg).await?;
-    ctx.team.set_locks(locks.clone());
+    let locks = fetch_locks(&http(&cfg.server_url, DEFAULT_TIMEOUT_SECS)?, &cfg).await?;
+    with_current_team_session(&ctx, &cfg, || ctx.team.set_locks(locks.clone()))?;
     Ok(locks)
 }
 
@@ -1202,11 +1327,11 @@ pub(crate) async fn team_force_unlock(
     if cfg.role != "owner" && cfg.role != "admin" {
         return Err("只有 owner / admin 可以强制解锁".to_string());
     }
-    let client = http(DEFAULT_TIMEOUT_SECS);
+    let client = http(&cfg.server_url, DEFAULT_TIMEOUT_SECS)?;
     release_lock(&client, &cfg, &profile_id, "", true).await?;
     ctx.team.push_event(format!("已强制解锁环境 {profile_id}"));
     let locks = fetch_locks(&client, &cfg).await?;
-    ctx.team.set_locks(locks.clone());
+    with_current_team_session(&ctx, &cfg, || ctx.team.set_locks(locks.clone()))?;
     Ok(locks)
 }
 
@@ -1219,7 +1344,7 @@ pub(crate) async fn team_list_audit_logs(
 ) -> Result<Vec<AuditLog>, String> {
     let cfg = config(&ctx)?;
     require_login(&cfg)?;
-    let mut request = http(DEFAULT_TIMEOUT_SECS)
+    let mut request = http(&cfg.server_url, DEFAULT_TIMEOUT_SECS)?
         .get(format!("{}/api/v1/audit-logs", base_url(&cfg.server_url)))
         .header("authorization", auth_header(&cfg));
     if let Some(action) = action.filter(|value| !value.trim().is_empty()) {
@@ -1305,7 +1430,7 @@ async fn register_profile_metadata(
         updated_by: cfg.username.clone(),
         active_lock: None,
     };
-    ctx.team.upsert_profile(meta.clone());
+    with_current_team_session(ctx, cfg, || ctx.team.upsert_profile(meta.clone()))?;
     ctx.team.push_event(format!(
         "已加密登记环境「{}」完整配置（revision {}）",
         profile.name, revision
@@ -1326,7 +1451,7 @@ async fn push_profile_snapshot(ctx: &AppContext, cfg: &TeamConfig, profile_id: &
             .cloned()
             .ok_or_else(|| format!("找不到环境: {profile_id}"))
     })?;
-    let client = http(SNAPSHOT_TIMEOUT_SECS);
+    let client = http(&cfg.server_url, SNAPSHOT_TIMEOUT_SECS)?;
     let known = ctx
         .team
         .snapshot()
@@ -1386,7 +1511,7 @@ async fn push_profile_snapshot(ctx: &AppContext, cfg: &TeamConfig, profile_id: &
     ensure_ok(resp).await?;
     meta.snapshot_revision = next_revision;
     meta.snapshot_size = payload.len() as u64;
-    ctx.team.upsert_profile(meta);
+    let _ = with_current_team_session(ctx, cfg, || ctx.team.upsert_profile(meta));
     ctx.team.push_event(format!(
         "已加密上传环境「{}」快照（{} 个文件，{} KiB，revision {}）",
         profile.name,
@@ -1422,10 +1547,12 @@ pub(crate) async fn prepare_launch(
     if cfg.role == "viewer" {
         return Err("当前团队角色为 viewer，仅可查看，禁止启动环境".to_string());
     }
-    let client = http(DEFAULT_TIMEOUT_SECS);
+    let client = http(&cfg.server_url, DEFAULT_TIMEOUT_SECS)?;
     let profiles = match fetch_profiles(&client, &cfg).await {
         Ok(profiles) => {
-            ctx.team.set_sync(profiles.clone(), ctx.team.snapshot().locks);
+            with_current_team_session(ctx, &cfg, || {
+                ctx.team.set_sync(profiles.clone(), ctx.team.snapshot().locks);
+            })?;
             profiles
         }
         Err(error) => {
@@ -1500,7 +1627,14 @@ pub(crate) async fn finalize_close(ctx: &AppContext, profile: &Profile) {
         ctx.team.forget_lease(&profile.id);
         return;
     }
-    let client = http(SNAPSHOT_TIMEOUT_SECS);
+    let client = match http(&cfg.server_url, SNAPSHOT_TIMEOUT_SECS) {
+        Ok(client) => client,
+        Err(error) => {
+            ctx.team.push_event(error);
+            ctx.team.forget_lease(&profile.id);
+            return;
+        }
+    };
     if cfg.role != "viewer" {
         match push_profile_snapshot_with_lease(ctx, &client, &cfg, profile, &lease_id).await {
             Ok(message) => ctx.team.push_event(message),
@@ -1561,7 +1695,7 @@ async fn push_profile_snapshot_with_lease(
         .await
         .map_err(|error| format!("上传团队快照失败：{error}"))?;
     ensure_ok(resp).await?;
-    ctx.team.upsert_profile(ProfileMeta {
+    let meta = ProfileMeta {
         profile_id: profile.id.clone(),
         group: known.as_ref().map(|meta| meta.group.clone()).unwrap_or_else(|| profile.group.clone()),
         revision: known.as_ref().map(|meta| meta.revision).unwrap_or(0),
@@ -1571,7 +1705,8 @@ async fn push_profile_snapshot_with_lease(
         updated_at: chrono::Local::now().to_rfc3339(),
         updated_by: cfg.username.clone(),
         active_lock: None,
-    });
+    };
+    let _ = with_current_team_session(ctx, cfg, || ctx.team.upsert_profile(meta));
     Ok(format!(
         "已加密上传环境「{}」快照（{} 个文件，{} KiB，revision {}）",
         profile.name,
@@ -1588,7 +1723,9 @@ pub(crate) async fn abort_launch(ctx: &AppContext, profile_id: &str) {
     };
     if let Ok(cfg) = config(ctx) {
         if cfg.enabled {
-            let _ = release_lock(&http(DEFAULT_TIMEOUT_SECS), &cfg, profile_id, &lease_id, false).await;
+            if let Ok(client) = http(&cfg.server_url, DEFAULT_TIMEOUT_SECS) {
+                let _ = release_lock(&client, &cfg, profile_id, &lease_id, false).await;
+            }
         }
     }
     ctx.team.forget_lease(profile_id);
@@ -1602,7 +1739,13 @@ pub(crate) fn spawn_heartbeat(
     lease_id: String,
 ) {
     tauri::async_runtime::spawn(async move {
-        let client = http(DEFAULT_TIMEOUT_SECS);
+        let client = match http(&cfg.server_url, DEFAULT_TIMEOUT_SECS) {
+            Ok(client) => client,
+            Err(error) => {
+                runtime.push_event(error);
+                return;
+            }
+        };
         loop {
             tokio::time::sleep(Duration::from_secs(HEARTBEAT_INTERVAL_SECS)).await;
             if runtime.lease_for(&profile_id).as_deref() != Some(lease_id.as_str()) {
@@ -1875,7 +2018,11 @@ mod tests {
     fn server_url_normalization() {
         assert_eq!(normalize_server_url("127.0.0.1:18900").unwrap(), "http://127.0.0.1:18900");
         assert_eq!(normalize_server_url("http://team.local:18900/").unwrap(), "http://team.local:18900");
-        assert!(normalize_server_url("  ").is_err());
+        assert_eq!(normalize_server_url(" HTTPS://Team.Example.com/team/ ").unwrap(), "https://team.example.com/team");
+        assert_eq!(normalize_server_url("[::1]:18900").unwrap(), "http://[::1]:18900");
+        for invalid in ["  ", "https://", "ftp://team.example.com", "http://team server:18900", "http://user:pass@team.example.com", "https://team.example.com/team?q=1", "https://team.example.com/#fragment"] {
+            assert!(normalize_server_url(invalid).is_err(), "accepted {invalid}");
+        }
     }
 
     #[test]
@@ -2068,5 +2215,70 @@ mod tests {
         assert!(proxy_manage_denied("viewer"));
         assert!(!proxy_manage_denied("admin"));
         assert!(!proxy_manage_denied("owner"));
+    }
+
+    #[test]
+    fn local_and_tailscale_targets_bypass_system_proxy() {
+        for url in [
+            "http://localhost:18900",
+            "http://LOCALHOST.:18900",
+            "http://127.0.0.1:18900/health",
+            "http://192.168.1.104:18900",
+            "http://10.0.0.5:18900",
+            "http://172.16.3.4:18900",
+            "http://169.254.10.20:18900",
+            "http://100.64.0.7:18900",
+            "http://100.127.255.254:18900",
+            "http://[::1]:18900",
+            "http://[::ffff:192.168.1.10]:18900",
+            "http://[fd7a:115c:a1e0::1]:18900",
+            "http://[fe80::1]:18900",
+        ] {
+            assert!(should_bypass_proxy(url), "expected direct connection for {url}");
+        }
+    }
+
+    #[test]
+    fn public_domains_keep_system_proxy_and_env_can_override() {
+        for url in [
+            "https://team.example.com",
+            "http://203.0.113.9:18900",
+            "http://100.63.255.255:18900",
+            "http://100.128.0.1:18900",
+            "http://172.32.0.1:18900",
+            "http://localhost.example.com:18900",
+            "http://127.0.0.1:not-a-port",
+        ] {
+            assert!(!should_bypass_proxy(url), "expected proxied connection for {url}");
+        }
+
+        assert!(!bypasses_proxy_with("http://127.0.0.1:18900", Some("1")));
+        assert!(!bypasses_proxy_with("http://127.0.0.1:18900", Some(" TRUE ")));
+        assert!(bypasses_proxy_with("https://team.example.com", Some("0")));
+        assert!(bypasses_proxy_with("https://team.example.com", Some("no")));
+        // 无法识别的取值不强行覆盖，回退到按目标地址自动判断（公网域名走系统代理）。
+        assert!(!bypasses_proxy_with("https://team.example.com", Some("unknown")));
+        assert!(bypasses_proxy_with("http://192.168.1.10:18900", Some("unknown")));
+        assert!(!bypasses_proxy_with("https://team.example.com", None));
+    }
+
+    #[test]
+    fn logout_reset_clears_runtime_caches() {
+        let runtime = TeamRuntime::default();
+        {
+            let mut inner = runtime.inner.lock().unwrap();
+            inner.health = Some(Health { version: "0.1.0".to_string(), bootstrapped: true });
+            inner.locks.push(Lease::default());
+            inner.profiles.push(ProfileMeta::default());
+            inner.last_error = Some("旧错误".to_string());
+            inner.leases.insert("p1".to_string(), "old-lease".to_string());
+        }
+        runtime.reset();
+        let snapshot = runtime.snapshot();
+        assert!(snapshot.health.is_none());
+        assert!(snapshot.locks.is_empty());
+        assert!(snapshot.profiles.is_empty());
+        assert!(snapshot.last_error.is_none());
+        assert!(runtime.lease_for("p1").is_none());
     }
 }

@@ -32,6 +32,8 @@ interface Message {
   text: string;
 }
 
+type ServerProbe = { url: string; health: TeamHealth } | { url: string; error: string };
+
 const TABS: { id: TabId; label: string; icon: LucideIcon }[] = [
   { id: 'connection', label: '连接与同步', icon: Plug },
   { id: 'members', label: '成员与权限', icon: Users },
@@ -136,7 +138,7 @@ export function TeamView({ status, onRefresh }: Props) {
 
   // 连接与同步
   const [serverUrl, setServerUrl] = useState(status?.serverUrl ?? '');
-  const [probe, setProbe] = useState<{ health: TeamHealth | null; at: number } | null>(null);
+  const [probe, setProbe] = useState<ServerProbe | null>(null);
   const [authModeOverride, setAuthModeOverride] = useState<AuthMode | null>(null);
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
@@ -175,12 +177,17 @@ export function TeamView({ status, onRefresh }: Props) {
   const connected = Boolean(status?.enabled && status.loggedIn);
   const connectedRole = connected && status ? roleMeta(status.role) : null;
   const manager = isManager(status);
-  const health = probe ? probe.health : status?.health ?? null;
-  const healthKnown = probe !== null || Boolean(status?.health);
-  const authMode: AuthMode = healthKnown
-    ? health && !health.bootstrapped
-      ? 'bootstrap'
-      : 'login'
+  // 只有已保存地址与输入框一致时，才把顶层的健康状态当作本次探测结果；
+  // 用户刚改了地址（probe 被清空）时不要让旧状态锁定认证模式。
+  const savedHealth =
+    status?.health && serverUrl.trim() === (status.serverUrl ?? '').trim() ? status.health : null;
+  const currentProbe = probe?.url === serverUrl.trim() ? probe : null;
+  const health = currentProbe ? ('health' in currentProbe ? currentProbe.health : null) : savedHealth;
+  const healthKnown = health !== null;
+  const authMode: AuthMode = health
+    ? health.bootstrapped
+      ? 'login'
+      : 'bootstrap'
     : authModeOverride ?? 'login';
   const locks = localLocks ?? status?.locks ?? [];
 
@@ -241,22 +248,19 @@ export function TeamView({ status, onRefresh }: Props) {
   }
 
   async function probeServer(): Promise<void> {
-    if (!serverUrl.trim()) {
+    const url = serverUrl.trim();
+    if (!url) {
       setMessage({ tone: 'error', text: '请先填写 Team Server 地址。' });
       return;
     }
     await run(async () => {
-      const next = await api.getTeamStatus();
-      setProbe({ health: next.health, at: Date.now() });
-      setAuthModeOverride(null);
-      await onRefresh();
-      if (next.health) {
-        setMessage({
-          tone: 'ok',
-          text: `服务可用 · v${next.health.version} · ${next.health.bootstrapped ? '已完成初始化' : '等待初始化首个 Owner'}`
-        });
-      } else {
-        setMessage({ tone: 'error', text: '无法连接 Team Server，请确认服务已启动且地址填写正确。' });
+      try {
+        // 直接探测输入框里的地址（不依赖已保存的团队配置）。
+        const next = await api.teamProbeServer(url);
+        setProbe({ url, health: next });
+        setAuthModeOverride(null);
+      } catch (failure) {
+        setProbe({ url, error: String(failure) });
       }
     });
   }
@@ -277,6 +281,10 @@ export function TeamView({ status, onRefresh }: Props) {
       setMessage({ tone: 'error', text: '请填写密码。' });
       return;
     }
+    if (authMode === 'bootstrap' && [...password].length < 8) {
+      setMessage({ tone: 'error', text: '初始密码至少需要 8 位字符。' });
+      return;
+    }
     if (authMode === 'bootstrap' && password !== confirm) {
       setMessage({ tone: 'error', text: '两次输入的密码不一致。' });
       return;
@@ -290,7 +298,7 @@ export function TeamView({ status, onRefresh }: Props) {
       setServerUrl(next.serverUrl || url);
       setPassword('');
       setConfirm('');
-      setProbe(next.health ? { health: next.health, at: Date.now() } : null);
+      setProbe(next.health ? { url: next.serverUrl || url, health: next.health } : null);
       setAuthModeOverride(null);
       await onRefresh();
       setMessage({
@@ -387,6 +395,10 @@ export function TeamView({ status, onRefresh }: Props) {
     }
     if (!newPassword) {
       setMessage({ tone: 'error', text: '请填写新成员的初始密码。' });
+      return;
+    }
+    if ([...newPassword].length < 8) {
+      setMessage({ tone: 'error', text: '成员的初始密码至少需要 8 位字符。' });
       return;
     }
     let groups: string[];
@@ -589,7 +601,7 @@ export function TeamView({ status, onRefresh }: Props) {
                   className={field}
                   value={serverUrl}
                   disabled={busy || connected}
-                  placeholder="http://127.0.0.1:8787"
+                  placeholder="http://127.0.0.1:18900"
                   onChange={(event) => {
                     setServerUrl(event.currentTarget.value);
                     setProbe(null);
@@ -603,14 +615,12 @@ export function TeamView({ status, onRefresh }: Props) {
               </button>
             </div>
 
-            {healthKnown ? (
-              health ? (
-                <p className="text-xs" style={{ color: 'var(--success)' }}>
-                  服务可用 · 版本 {health.version} · {health.bootstrapped ? '已完成初始化' : '尚未初始化，需创建首个 Owner'}
-                </p>
-              ) : (
-                <p className="text-xs text-[var(--danger)]">服务不可达：请确认 Team Server 已启动且地址填写正确。</p>
-              )
+            {health ? (
+              <p className="text-xs" style={{ color: 'var(--success)' }}>
+                服务可用 · 版本 {health.version} · {health.bootstrapped ? '已完成初始化' : '尚未初始化，需创建首个 Owner'}
+              </p>
+            ) : currentProbe && 'error' in currentProbe ? (
+              <p role="alert" className="text-xs text-[var(--danger)]">{currentProbe.error}</p>
             ) : (
               <p className="text-xs text-[var(--muted)]">
                 尚未检测服务。连接前请先点击「检测服务」确认版本与初始化状态。
@@ -644,6 +654,7 @@ export function TeamView({ status, onRefresh }: Props) {
                       className={field}
                       value={password}
                       autoComplete={authMode === 'bootstrap' ? 'new-password' : 'current-password'}
+                      placeholder={authMode === 'bootstrap' ? '至少 8 位密码' : '密码'}
                       disabled={busy}
                       required
                       onChange={(event) => setPassword(event.currentTarget.value)}
@@ -868,6 +879,7 @@ export function TeamView({ status, onRefresh }: Props) {
                     className={field}
                     value={newPassword}
                     autoComplete="new-password"
+                    placeholder="至少 8 位密码"
                     disabled={busy}
                     required
                     onChange={(event) => setNewPassword(event.currentTarget.value)}

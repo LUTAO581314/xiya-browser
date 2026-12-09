@@ -96,6 +96,7 @@ export interface AppSettings {
   soundCaptchaAlert: boolean;
   soundMuteAuto: boolean;
   autoCloseIdle: boolean;
+  defaultStartUrl: string;
   autoCheckUpdate: boolean;
   autoStartTray: boolean;
   launchRequireProxy: boolean;

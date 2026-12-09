@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { FolderOpen } from 'lucide-react';
 import { ACCENTS } from '../theme';
 import type { AccentId, AppSettings, KernelInfo } from '../types';
@@ -22,6 +22,57 @@ interface Props {
   dpapiProtected: boolean;
   onUpdateSettings: (next: AppSettings) => Promise<void>;
   onOpenDataDir: () => Promise<void>;
+}
+
+function DefaultStartPage({ value, onSave }: { value: string; onSave: (url: string) => void }) {
+  const [draft, setDraft] = useState(value);
+  const [error, setError] = useState('');
+
+  useEffect(() => { setDraft(value); }, [value]);
+
+  function save(input: string) {
+    const url = input.trim();
+    if (url && (!/^https?:\/\//i.test(url) || !URL.canParse(url))) {
+      setError('请输入完整的 HTTP 或 HTTPS 网址，或将启动页留空。');
+      return;
+    }
+    setDraft(url);
+    setError('');
+    if (url !== value) onSave(url);
+  }
+
+  const inputClass = 'xiya-subtle min-w-0 grow px-2.5 py-1.5';
+  const buttonClass = 'xiya-btn border border-[var(--border)] bg-[var(--bg-subtle)] px-2.5 py-1.5 disabled:opacity-50';
+
+  return (
+    <form className="space-y-2 border-t border-[var(--border)] pt-3" onSubmit={(event) => {
+      event.preventDefault();
+      save(draft);
+    }}>
+      <label htmlFor="default-start-page" className="font-medium">全局默认启动页</label>
+      <p className="text-[var(--muted)]">环境未设置启动页时使用此网址。清空后打开空白页。</p>
+      <div className="flex flex-wrap gap-2">
+        <input
+          id="default-start-page"
+          className={inputClass}
+          inputMode="url"
+          value={draft}
+          placeholder="https://pingip.co/"
+          aria-invalid={Boolean(error)}
+          aria-describedby={error ? 'default-start-page-error' : undefined}
+          onChange={(event) => { setDraft(event.currentTarget.value); setError(''); }}
+        />
+        <button type="submit" className={buttonClass} disabled={draft.trim() === value}>保存启动页</button>
+      </div>
+      {error && <p id="default-start-page-error" role="alert" className="text-[var(--danger)]">{error}</p>}
+      <div className="flex flex-wrap gap-2">
+        {['https://pingip.co/', 'https://cleanip.io/', 'https://browserleaks.com/'].map((url) => (
+          <button type="button" className={buttonClass} key={url} onClick={() => save(url)}>{new URL(url).hostname}</button>
+        ))}
+        <button type="button" className={buttonClass} onClick={() => save('')}>清空（空白页）</button>
+      </div>
+    </form>
+  );
 }
 
 export function SettingsView({ settings, kernels, dataDir, dpapiProtected, onUpdateSettings, onOpenDataDir }: Props) {
@@ -278,6 +329,7 @@ export function SettingsView({ settings, kernels, dataDir, dpapiProtected, onUpd
             <span>开机静默启动并最小化到托盘 · 待接入</span>
             <input type="checkbox" disabled />
           </label>
+          <DefaultStartPage value={settings.defaultStartUrl} onSave={(defaultStartUrl) => patch({ defaultStartUrl })} />
         </div>
       )}
 

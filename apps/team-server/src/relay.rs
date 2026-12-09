@@ -275,7 +275,20 @@ async fn host_connection(
                                     break;
                                 }
                                 match serde_json::from_str::<Value>(&text) {
-                                    Ok(frame) => handle_host_frame(&pending, &frame),
+                                    Ok(frame) => {
+                                        if let Some(reply) = handle_host_frame(&pending, &frame) {
+                                            if sink
+                                                .send(Message::Text(reply.to_string()))
+                                                .await
+                                                .is_err()
+                                            {
+                                                eprintln!(
+                                                    "[relay] failed to reply pong hostId={host_id}"
+                                                );
+                                                break;
+                                            }
+                                        }
+                                    }
                                     Err(error) => {
                                         eprintln!("[relay] invalid host frame json: {error}")
                                     }
@@ -333,7 +346,8 @@ fn close_pending(pending: &Mutex<HashMap<u64, Pending>>) {
 }
 
 /// Dispatch one JSON frame received from the host to the waiting caller.
-fn handle_host_frame(pending: &Mutex<HashMap<u64, Pending>>, frame: &Value) {
+/// Returns a frame to send back to the host (currently only `pong`).
+fn handle_host_frame(pending: &Mutex<HashMap<u64, Pending>>, frame: &Value) -> Option<Value> {
     let kind = frame.get("type").and_then(Value::as_str).unwrap_or_default();
     match kind {
         "hello" => {
@@ -342,18 +356,23 @@ fn handle_host_frame(pending: &Mutex<HashMap<u64, Pending>>, frame: &Value) {
                 .and_then(Value::as_str)
                 .unwrap_or("<unknown>");
             eprintln!("[relay] hello from host hostId={host}");
-            return;
+            return None;
+        }
+        "ping" => {
+            // Host heartbeat: answer immediately so the tunnel liveness
+            // contract is symmetric and no "unknown frame" log is emitted.
+            return Some(json!({ "type": "pong" }));
         }
         "pong" => {
             // Liveness is tracked by the caller on every inbound frame.
-            return;
+            return None;
         }
         _ => {}
     }
 
     let Some(id) = frame.get("id").and_then(Value::as_u64) else {
         eprintln!("[relay] host frame without id type={kind}");
-        return;
+        return None;
     };
 
     match kind {
@@ -412,6 +431,7 @@ fn handle_host_frame(pending: &Mutex<HashMap<u64, Pending>>, frame: &Value) {
         }
         other => eprintln!("[relay] unknown host frame type={other}"),
     }
+    None
 }
 
 impl HostResponse {
@@ -522,7 +542,7 @@ pub(crate) async fn relay_http(
     }
 
     match tokio::time::timeout(RELAY_TIMEOUT, rx).await {
-        Ok(Ok(response)) => http_response(response, &host_id),
+        Ok(Ok(response)) => http_response(response, &host_id, forwarded_proto_is_https(&headers)),
         Ok(Err(_)) => {
             eprintln!("[relay] host connection closed during request hostId={host_id}");
             relay_error(StatusCode::BAD_GATEWAY, "relay_host_disconnected")
@@ -539,7 +559,7 @@ pub(crate) async fn relay_http(
 }
 
 /// Turn a host response into an axum response, rewriting `Set-Cookie` paths.
-fn http_response(response: HostResponse, host_id: &str) -> Response {
+fn http_response(response: HostResponse, host_id: &str, secure: bool) -> Response {
     let status = StatusCode::from_u16(response.status).unwrap_or(StatusCode::BAD_GATEWAY);
     let mut builder = Response::builder().status(status);
 
@@ -558,7 +578,7 @@ fn http_response(response: HostResponse, host_id: &str) -> Response {
     }
 
     for cookie in &response.set_cookie {
-        let rewritten = rewrite_set_cookie_path(cookie, host_id);
+        let rewritten = rewrite_set_cookie_path(cookie, host_id, secure);
         match rewritten.parse::<HeaderValue>() {
             Ok(header_value) => builder = builder.header(header::SET_COOKIE, header_value),
             Err(error) => eprintln!("[relay] dropping invalid Set-Cookie: {error}"),
@@ -802,25 +822,46 @@ fn decode_body(encoded: &str) -> Result<Vec<u8>, String> {
 /// Rewrite the cookie `Path=/remote` (the host-side mount point) so it also
 /// applies to the public `/relay/<host_id>/remote` mount point. All other
 /// Path attributes are left untouched.
-fn rewrite_set_cookie_path(cookie: &str, host_id: &str) -> String {
+///
+/// When the public request arrived over HTTPS (`X-Forwarded-Proto: https`) the
+/// cookie is marked `Secure` unless it already carries that attribute.
+fn rewrite_set_cookie_path(cookie: &str, host_id: &str, secure: bool) -> String {
+    let mut parts = cookie.split(';').map(str::trim);
+    let Some(cookie_pair) = parts.next().filter(|part| !part.is_empty()) else {
+        return cookie.to_string();
+    };
     let replacement = format!("Path=/relay/{host_id}/remote");
-    let mut attributes = Vec::new();
-    for attribute in cookie.split(';') {
-        let trimmed = attribute.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        match path_attribute_value(trimmed) {
+    let mut attributes = vec![cookie_pair.to_string()];
+    for attribute in parts.filter(|attribute| !attribute.is_empty()) {
+        match path_attribute_value(attribute) {
             Some(value) if value.eq_ignore_ascii_case("/remote") => {
                 attributes.push(replacement.clone());
             }
-            _ => attributes.push(trimmed.to_string()),
+            _ => attributes.push(attribute.to_string()),
         }
     }
-    if attributes.is_empty() {
-        return cookie.to_string();
+    if secure
+        && !attributes
+            .iter()
+            .skip(1)
+            .any(|attribute| {
+                let name = attribute.split_once('=').map_or(attribute.as_str(), |(name, _)| name);
+                name.trim().eq_ignore_ascii_case("secure")
+            })
+    {
+        attributes.push("Secure".to_string());
     }
     attributes.join("; ")
+}
+
+/// `X-Forwarded-Proto` may hold a comma separated list; the first entry wins.
+fn forwarded_proto_is_https(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(',').next())
+        .map(|value| value.trim().eq_ignore_ascii_case("https"))
+        .unwrap_or(false)
 }
 
 /// Extract the value of a `Path=` cookie attribute, tolerating quotes.
@@ -877,6 +918,7 @@ mod tests {
         let rewritten = rewrite_set_cookie_path(
             "xiya=abc; Path=/remote; HttpOnly; SameSite=Strict",
             "my-pc",
+            false,
         );
         assert!(
             rewritten.contains("Path=/relay/my-pc/remote"),
@@ -891,7 +933,7 @@ mod tests {
         assert!(rewritten.contains("SameSite=Strict"));
 
         // Case-insensitive attribute name and optional quotes.
-        let quoted = rewrite_set_cookie_path("s=1; path=\"/remote\"; Secure", "pc_1");
+        let quoted = rewrite_set_cookie_path("s=1; path=\"/remote\"; Secure", "pc_1", false);
         assert!(
             quoted.contains("Path=/relay/pc_1/remote"),
             "unexpected cookie: {quoted}"
@@ -900,11 +942,15 @@ mod tests {
 
         // Other paths stay untouched.
         assert_eq!(
-            rewrite_set_cookie_path("a=b; Path=/other; HttpOnly", "my-pc"),
+            rewrite_set_cookie_path("Path=/remote; HttpOnly", "my-pc", false),
+            "Path=/remote; HttpOnly"
+        );
+        assert_eq!(
+            rewrite_set_cookie_path("a=b; Path=/other; HttpOnly", "my-pc", false),
             "a=b; Path=/other; HttpOnly"
         );
         assert_eq!(
-            rewrite_set_cookie_path("a=b; Path=/remote/; HttpOnly", "my-pc"),
+            rewrite_set_cookie_path("a=b; Path=/remote/; HttpOnly", "my-pc", false),
             "a=b; Path=/remote/; HttpOnly"
         );
 
@@ -914,11 +960,50 @@ mod tests {
             "b=2; Path=/remote; SameSite=Lax",
         ];
         for cookie in cookies {
-            let rewritten = rewrite_set_cookie_path(cookie, "host-1");
+            let rewritten = rewrite_set_cookie_path(cookie, "host-1", false);
             assert!(rewritten.contains("Path=/relay/host-1/remote"));
         }
 
-        assert_eq!(rewrite_set_cookie_path("", "my-pc"), "");
+        assert_eq!(rewrite_set_cookie_path("", "my-pc", false), "");
+    }
+
+    #[test]
+    fn https_relay_marks_cookies_secure() {
+        // HTTPS 下 session cookie 缺少 Secure 时追加，Path 仍然改写。
+        let cookie = rewrite_set_cookie_path("s=1; Path=/remote; HttpOnly", "pc", true);
+        assert!(cookie.contains("Path=/relay/pc/remote"), "cookie: {cookie}");
+        assert!(cookie.ends_with("Secure"), "cookie: {cookie}");
+
+        // 已带 Secure（任意大小写）时不重复追加。
+        assert_eq!(
+            rewrite_set_cookie_path("s=1; Path=/remote; sEcUrE", "pc", true),
+            "s=1; Path=/relay/pc/remote; sEcUrE"
+        );
+        assert_eq!(
+            rewrite_set_cookie_path("s=1; Secure=", "pc", true),
+            "s=1; Secure="
+        );
+        assert_eq!(
+            rewrite_set_cookie_path("Secure=1; HttpOnly", "pc", true),
+            "Secure=1; HttpOnly; Secure"
+        );
+
+        // HTTP（secure=false）不追加。
+        let plain = rewrite_set_cookie_path("s=1; Path=/remote; HttpOnly", "pc", false);
+        assert!(!plain.to_ascii_lowercase().contains("secure"), "cookie: {plain}");
+
+        // X-Forwarded-Proto 解析：取逗号分隔首段、大小写不敏感。
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("HTTPS"));
+        assert!(forwarded_proto_is_https(&headers));
+        headers.insert(
+            "x-forwarded-proto",
+            HeaderValue::from_static("HtTpS , http"),
+        );
+        assert!(forwarded_proto_is_https(&headers));
+        headers.insert("x-forwarded-proto", HeaderValue::from_static("http, https"));
+        assert!(!forwarded_proto_is_https(&headers));
+        assert!(!forwarded_proto_is_https(&HeaderMap::new()));
     }
 
     #[test]
@@ -993,7 +1078,7 @@ mod tests {
             "setCookie": ["s=1; Path=/remote"],
             "body": encode_body(br#"{"ok":true}"#),
         });
-        handle_host_frame(&pending, &frame);
+        let _ = handle_host_frame(&pending, &frame);
 
         assert!(pending.lock().expect("lock").is_empty());
         let response = rx.try_recv().expect("pending request was filled");
@@ -1006,8 +1091,18 @@ mod tests {
         );
 
         // Unknown ids are ignored without panicking.
-        handle_host_frame(&pending, &json!({"type": "resp", "id": 999, "status": 200}));
-        handle_host_frame(&pending, &json!({"type": "ws_close", "id": 999}));
+        let _ = handle_host_frame(&pending, &json!({"type": "resp", "id": 999, "status": 200}));
+        let _ = handle_host_frame(&pending, &json!({"type": "ws_close", "id": 999}));
+    }
+
+    #[test]
+    fn host_ping_gets_pong_reply() {
+        let pending = Mutex::new(HashMap::new());
+        let reply = handle_host_frame(&pending, &json!({"type": "ping"}));
+        assert_eq!(reply.expect("ping must be answered")["type"], "pong");
+
+        // A pong from the host is liveness-only and produces no reply.
+        assert!(handle_host_frame(&pending, &json!({"type": "pong"})).is_none());
     }
 
     #[test]
@@ -1016,13 +1111,13 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         pending.lock().expect("lock").insert(3, Pending::Ws(tx));
 
-        handle_host_frame(
+        let _ = handle_host_frame(
             &pending,
             &json!({"type": "ws_frame", "id": 3, "text": "hello"}),
         );
         assert_eq!(rx.try_recv().expect("frame")["text"], "hello");
 
-        handle_host_frame(&pending, &json!({"type": "ws_close", "id": 3}));
+        let _ = handle_host_frame(&pending, &json!({"type": "ws_close", "id": 3}));
         assert!(pending.lock().expect("lock").get(&3).is_none());
         assert_eq!(rx.try_recv().expect("close frame")["type"], "ws_close");
         assert!(rx.try_recv().is_err());
@@ -1078,6 +1173,20 @@ mod tests {
             .await
             .expect("connect host tunnel");
 
+        host_socket
+            .send(HostMessage::Text(json!({"type": "ping"}).to_string()))
+            .await
+            .expect("send application heartbeat");
+        let heartbeat = tokio::time::timeout(Duration::from_secs(3), host_socket.next())
+            .await
+            .expect("reply before the heartbeat deadline")
+            .expect("reply frame")
+            .expect("receive heartbeat reply");
+        assert_eq!(
+            serde_json::from_str::<Value>(heartbeat.to_text().expect("text reply")).unwrap(),
+            json!({"type": "pong"})
+        );
+
         // Answer the relayed request from the host side.
         let responder = tokio::spawn(async move {
             loop {
@@ -1115,9 +1224,10 @@ mod tests {
             }
         });
 
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder().no_proxy().build().expect("http client");
         let response = client
             .get(format!("http://{addr}/relay/my-pc/remote/api/overview"))
+            .header("x-forwarded-proto", "HTTPS, http")
             .send()
             .await
             .expect("relay request");
@@ -1134,6 +1244,7 @@ mod tests {
             cookies.contains("Path=/relay/my-pc/remote"),
             "Set-Cookie path was not rewritten: {cookies}"
         );
+        assert!(cookies.ends_with("; Secure"), "Set-Cookie is not secure: {cookies}");
 
         let body = response.text().await.expect("response body");
         assert_eq!(body, r#"{"ok":true}"#);

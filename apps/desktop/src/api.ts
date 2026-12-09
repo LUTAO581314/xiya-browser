@@ -24,6 +24,7 @@ import type {
   SessionTabSummary,
   TeamAuditLog,
   TeamAuditQuery,
+  TeamHealth,
   TeamLease,
   TeamStatus,
   TeamUser,
@@ -56,6 +57,7 @@ const fallbackState: AppStateResponse = {
     soundCaptchaAlert: true,
     soundMuteAuto: true,
     autoCloseIdle: true,
+    defaultStartUrl: 'https://pingip.co/',
     autoCheckUpdate: true,
     autoStartTray: false,
     launchRequireProxy: false,
@@ -216,7 +218,7 @@ export const api = {
         disableWebglSpoof: Boolean(input.disableWebglSpoof),
         disableAudioSpoof: Boolean(input.disableAudioSpoof),
         disableClientRectsSpoof: Boolean(input.disableClientRectsSpoof),
-        disableFontSpoof: Boolean(input.disableFontSpoof),
+        disableFontSpoof: input.disableFontSpoof ?? true,
         webrtcPolicy: input.webrtcPolicy || 'disable_non_proxied_udp',
         doNotTrack: input.doNotTrack || 'default',
         portScanProtection: input.portScanProtection ?? true,
@@ -440,6 +442,14 @@ export const api = {
 
   async teamBootstrap(serverUrl: string, username: string, password: string): Promise<TeamStatus> {
     return invoke<TeamStatus>('team_bootstrap', { serverUrl, username, password });
+  },
+
+  /** 检测输入框中的 Team Server 地址（不写入持久化配置）。 */
+  async teamProbeServer(serverUrl: string): Promise<TeamHealth> {
+    if (!isTauriRuntime()) {
+      throw new Error('浏览器预览模式不会连接 Team Server，请使用 Tauri 桌面端。');
+    }
+    return invoke<TeamHealth>('team_probe_server', { serverUrl });
   },
 
   async teamLogin(serverUrl: string, username: string, password: string): Promise<TeamStatus> {

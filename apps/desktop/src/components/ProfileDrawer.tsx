@@ -14,7 +14,8 @@ import {
   RESOLUTION_PRESETS,
   SPOOF_MODULES,
   WEBRTC_OPTIONS,
-  generateFingerprintForProxy
+  generateFingerprintForProxy,
+  isWindowsDesktop
 } from '../utils/fingerprintOptions';
 
 type DrawerTab = 'overview' | 'fingerprint' | 'network' | 'startup' | 'data' | 'security' | 'activity';
@@ -805,6 +806,9 @@ export function ProfileDrawer({
                     </option>
                   ))}
                 </select>
+                {isWindowsDesktop() && fp.os !== 'windows' && (
+                  <span className="block text-[var(--muted)]">在 Windows 上选择其他平台可能缺少对应字体。</span>
+                )}
               </label>
               <label className="space-y-0.5 block">
                 <span className="text-[var(--muted)]">系统版本（选填）</span>
@@ -1114,7 +1118,7 @@ export function ProfileDrawer({
             <input
               type="text"
               {...autosaveProps('startUrl')}
-              placeholder="https://..."
+              placeholder="留空则使用全局默认启动页（如 https://pingip.co/）"
               className="w-full bg-transparent font-mono focus-visible:outline-[var(--accent)]"
             />
           </label>

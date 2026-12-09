@@ -175,6 +175,8 @@ pub struct AppSettings {
     pub sound_captcha_alert: bool,
     pub sound_mute_auto: bool,
     pub auto_close_idle: bool,
+    #[serde(default = "default_start_url")]
+    pub default_start_url: String,
     pub auto_check_update: bool,
     pub auto_start_tray: bool,
     pub launch_require_proxy: bool,
@@ -200,6 +202,7 @@ impl Default for AppSettings {
             sound_captcha_alert: true,
             sound_mute_auto: true,
             auto_close_idle: true,
+            default_start_url: default_start_url(),
             auto_check_update: true,
             auto_start_tray: false,
             launch_require_proxy: false,
@@ -284,6 +287,10 @@ pub struct AppStateResponse {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_start_url() -> String {
+    "https://pingip.co/".to_string()
 }
 
 fn default_geolocation_mode() -> String {

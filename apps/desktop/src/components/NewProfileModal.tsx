@@ -12,6 +12,7 @@ import {
   SPOOF_MODULES,
   WEBRTC_OPTIONS,
   generateFingerprintForProxy,
+  isWindowsDesktop,
   type SpoofDisableField
 } from '../utils/fingerprintOptions';
 
@@ -71,7 +72,7 @@ export function NewProfileModal({ groups, defaultGroup, proxies, onClose, onCrea
     disableWebglSpoof: false,
     disableAudioSpoof: false,
     disableClientRectsSpoof: false,
-    disableFontSpoof: false
+    disableFontSpoof: true
   });
 
   const [startUrl, setStartUrl] = useState('');
@@ -299,6 +300,9 @@ export function NewProfileModal({ groups, defaultGroup, proxies, onClose, onCrea
                   ))}
                 </select>
               </div>
+              {isWindowsDesktop() && os !== 'windows' && (
+                <span className="block text-[var(--muted)]">在 Windows 上选择其他平台可能缺少对应字体。</span>
+              )}
             </label>
 
             <label className="space-y-1 block">
@@ -451,7 +455,7 @@ export function NewProfileModal({ groups, defaultGroup, proxies, onClose, onCrea
               <input
                 value={startUrl}
                 onChange={(e) => setStartUrl(e.target.value)}
-                placeholder="https://...（留空则打开空白页）"
+                placeholder="留空则使用全局默认启动页（如 https://pingip.co/）"
                 className="w-full px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] font-mono outline-none"
               />
             </label>
@@ -583,7 +587,12 @@ export function NewProfileModal({ groups, defaultGroup, proxies, onClose, onCrea
                           key={m.key}
                           className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded border border-[var(--border)] bg-[var(--bg-surface)] cursor-pointer"
                         >
-                          <span>{m.label}</span>
+                          <span>
+                            {m.label}
+                            {m.key === 'disableFontSpoof' && (
+                              <span className="block text-[var(--muted)]">默认关闭伪装，避免 Windows 上中文网页出现方框乱码。</span>
+                            )}
+                          </span>
                           <span className="inline-flex items-center gap-1.5">
                             <span style={{ color: spoofEnabled ? 'var(--success)' : 'var(--warning)' }}>
                               {spoofEnabled ? '噪音伪装' : '真实(已关)'}

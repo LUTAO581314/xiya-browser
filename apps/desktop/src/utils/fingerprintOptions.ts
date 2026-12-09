@@ -1,3 +1,4 @@
+import { api } from '../api';
 import type { IpCheckResult, ProxyView } from '../types';
 
 export const BRAND_OPTIONS = ['Chrome', 'Edge', 'Opera', 'Vivaldi'] as const;
@@ -127,6 +128,10 @@ function pickRandom<T>(items: readonly T[]): T {
   return items[Math.floor(Math.random() * items.length)];
 }
 
+export function isWindowsDesktop(): boolean {
+  return api.isTauri() && /\bWindows\b/i.test(window.navigator.userAgent);
+}
+
 export function generateFingerprintFromIp(ipInfo?: {
   exitIp?: string | null;
   country?: string | null;
@@ -134,7 +139,7 @@ export function generateFingerprintFromIp(ipInfo?: {
   expectedCountry?: string | null;
 }): GeneratedFingerprint {
   const seed = Math.floor(100000 + Math.random() * 899999);
-  const isMac = Math.random() < 0.25;
+  const isMac = !isWindowsDesktop() && Math.random() < 0.25;
 
   const os = isMac ? 'macos' : 'windows';
   const osVersion = isMac
@@ -187,7 +192,7 @@ export function generateFingerprintFromIp(ipInfo?: {
     disableWebglSpoof: false,
     disableAudioSpoof: false,
     disableClientRectsSpoof: false,
-    disableFontSpoof: false
+    disableFontSpoof: true
   };
 }
 

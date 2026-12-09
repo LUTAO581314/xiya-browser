@@ -359,9 +359,17 @@ pub fn build_launch_args(
 
     args.extend(custom_launch_args(&profile.custom_args));
 
-    if !profile.start_url.trim().is_empty() {
+    let profile_url = profile.start_url.trim();
+    let start_url = if profile_url.is_empty() {
+        settings.default_start_url.trim()
+    } else {
+        profile_url
+    };
+    if start_url.split_once("://").is_some_and(|(scheme, _)| {
+        scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+    }) && reqwest::Url::parse(start_url).is_ok_and(|url| url.has_host()) {
         args.push("--".to_string());
-        args.push(profile.start_url.trim().to_string());
+        args.push(start_url.to_string());
     }
 
     args
@@ -861,6 +869,37 @@ mod tests {
         assert!(args.contains(&"--disable-spoofing=canvas,gpu,audio,clientrects,font".to_string()));
         assert!(args.contains(&"--force-webrtc-ip-handling-policy=default_public_interface_only".to_string()));
         assert!(args.iter().any(|a| a.contains("BlockInsecurePrivateNetworkRequests")));
+    }
+
+    #[test]
+    fn startup_page_prefers_profile_then_global_and_validates_scheme() {
+        let cases = [
+            (" https://profile.example.test/start ", "https://global.example.test/", Some("https://profile.example.test/start")),
+            ("  ", " http://global.example.test/ ", Some("http://global.example.test/")),
+            ("", "  ", None),
+            ("file:///profile.html", "https://global.example.test/", None),
+            ("", "https://", None),
+            ("", "javascript:alert(1)", None),
+        ];
+        for (profile_url, default_url, expected) in cases {
+            let mut profile = sample_profile();
+            profile.start_url = profile_url.into();
+            let settings = AppSettings { default_start_url: default_url.into(), ..Default::default() };
+            let args = build_launch_args(&profile, &settings, Path::new("data"), None, None, &[]);
+            let positional = args.iter().position(|arg| arg == "--").map(|index| &args[index + 1..]);
+            match expected {
+                Some(expected) => assert_eq!(positional.unwrap(), [expected]),
+                None => assert!(positional.is_none(), "invalid or empty URL was forwarded: {args:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn startup_page_defaults_when_loading_older_settings() {
+        let mut stored = serde_json::to_value(AppSettings::default()).unwrap();
+        stored.as_object_mut().unwrap().remove("defaultStartUrl");
+        let settings: AppSettings = serde_json::from_value(stored).unwrap();
+        assert_eq!(settings.default_start_url, "https://pingip.co/");
     }
 
     #[test]
