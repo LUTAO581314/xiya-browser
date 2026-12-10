@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core';
+import { Channel, invoke } from '@tauri-apps/api/core';
 import { version as packageVersion } from '../package.json';
 import type {
   AppSettings,
@@ -26,6 +26,11 @@ import type {
   SessionTabSummary,
   TeamAuditLog,
   TeamAuditQuery,
+  TeamBatchResult,
+  TeamBatchRow,
+  TeamBatchSelection,
+  TeamDevice,
+  TeamDeviceStatus,
   TeamHealth,
   TeamLease,
   TeamResourceKind,
@@ -33,6 +38,7 @@ import type {
   TeamResourceSyncResult,
   TeamStatus,
   TeamUser,
+  UpdateDownloadProgress,
   UpdateTeamMemberInput,
   WebhookConfig
 } from './types';
@@ -103,6 +109,12 @@ export const api = {
 
   async checkAppUpdate(): Promise<AppUpdateStatus> {
     return invoke<AppUpdateStatus>('check_app_update');
+  },
+
+  async installAppUpdate(version: string, onProgress: (progress: UpdateDownloadProgress) => void): Promise<void> {
+    const progress = new Channel<UpdateDownloadProgress>();
+    progress.onmessage = onProgress;
+    return invoke<void>('install_app_update', { version, progress });
   },
 
   async openAppRelease(version?: string): Promise<void> {
@@ -508,6 +520,30 @@ export const api = {
 
   async syncTeamResources(): Promise<TeamResourceSyncResult> {
     return invoke<TeamResourceSyncResult>('team_sync_resources');
+  },
+
+  async getOwnTeamDevice(): Promise<TeamDeviceStatus | null> {
+    return invoke<TeamDeviceStatus | null>('team_get_own_device');
+  },
+
+  async requestTeamDevice(): Promise<TeamDeviceStatus> {
+    return invoke<TeamDeviceStatus>('team_request_device');
+  },
+
+  async listTeamDevices(): Promise<TeamDevice[]> {
+    return invoke<TeamDevice[]>('team_list_devices');
+  },
+
+  async approveTeamDevice(deviceId: string, expectedRevision: number, pairingCode: string): Promise<TeamDevice> {
+    return invoke<TeamDevice>('team_approve_device', { deviceId, expectedRevision, pairingCode });
+  },
+
+  async previewTeamBatch(group: string): Promise<TeamBatchRow[]> {
+    return invoke<TeamBatchRow[]>('team_preview_batch', { group });
+  },
+
+  async republishTeamGroup(group: string, selected: TeamBatchSelection[]): Promise<TeamBatchResult> {
+    return invoke<TeamBatchResult>('team_republish_group', { group, selected });
   },
 
   async teamListMembers(): Promise<TeamUser[]> {

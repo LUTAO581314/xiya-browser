@@ -15,6 +15,7 @@ use serde_json::json;
 
 use crate::auth::{self, AuthedUser, User};
 use crate::config::{Config, MAX_METADATA_BYTES};
+use crate::devices;
 use crate::error::AppError;
 use crate::locks::{self, AcquireOutcome, Lease};
 use crate::rbac;
@@ -39,6 +40,15 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/auth/me", get(me))
         .route("/api/v1/members", get(list_members).post(create_member))
         .route("/api/v1/members/:id", patch(update_member))
+        .route("/api/v1/team/devices", get(devices::list))
+        .route(
+            "/api/v1/team/devices/:id",
+            get(devices::get_own).put(devices::request).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/api/v1/team/devices/:id/approval",
+            put(devices::approve).layer(DefaultBodyLimit::max(4096)),
+        )
         .route("/api/v1/locks", get(list_locks))
         .route(
             "/api/v1/profiles/:id/lock",

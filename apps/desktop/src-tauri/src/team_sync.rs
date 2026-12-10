@@ -29,6 +29,8 @@ use crate::AppContext;
 
 #[path = "team_resources.rs"]
 pub(crate) mod resources;
+#[path = "team_devices.rs"]
+pub(crate) mod devices;
 
 // ---------------------------------------------------------------------------
 // 配置与持久化结构
@@ -53,6 +55,8 @@ pub struct TeamConfig {
     pub session_token: String,
     #[serde(default)]
     pub vault_key_base64: String,
+    #[serde(default)]
+    pub vault_key_server_url: String,
     #[serde(default)]
     pub device_name: String,
 }
@@ -1008,6 +1012,9 @@ fn build_status(ctx: &AppContext, cfg: &TeamConfig) -> TeamStatus {
 fn apply_auth(ctx: &AppContext, server_url: String, username: String, auth: AuthResponse) -> Result<(), String> {
     ctx.change(|state| {
         let cfg = &mut state.team;
+        if cfg.vault_key_server_url.is_empty() && !cfg.vault_key_base64.trim().is_empty() {
+            cfg.vault_key_server_url = cfg.server_url.clone();
+        }
         cfg.enabled = true;
         cfg.server_url = server_url;
         cfg.username = username;
@@ -1110,8 +1117,15 @@ pub(crate) async fn team_logout(
 #[tauri::command]
 pub(crate) async fn team_generate_vault_key(ctx: tauri::State<'_, AppContext>) -> Result<String, String> {
     let mut cfg = config(&ctx)?;
+    if cfg.enabled {
+        require_login(&cfg)?;
+        if !can_register_profile(&cfg.role) {
+            return Err("仅 Owner 或 Admin 可以生成新的团队密钥".into());
+        }
+    }
     let key = generate_vault_key();
     cfg.vault_key_base64 = key.clone();
+    cfg.vault_key_server_url = cfg.server_url.clone();
     save_config(&ctx, cfg)?;
     ctx.team.push_event("已生成新的 Team Vault Key（仅保存在本机）");
     Ok(key)
@@ -1126,6 +1140,7 @@ pub(crate) async fn team_set_vault_key(
     decode_key(&trimmed)?;
     let mut cfg = config(&ctx)?;
     cfg.vault_key_base64 = trimmed;
+    cfg.vault_key_server_url = cfg.server_url.clone();
     save_config(&ctx, cfg)?;
     ctx.team.push_event("已导入 Team Vault Key");
     Ok(build_status(&ctx, &config(&ctx)?))
@@ -2200,6 +2215,7 @@ mod tests {
             local_api: Default::default(),
             team: TeamConfig::default(),
             team_resource_revisions: vec![],
+            team_devices: vec![],
             remote_console: Default::default(),
             webhook: Default::default(),
             relay: Default::default(),

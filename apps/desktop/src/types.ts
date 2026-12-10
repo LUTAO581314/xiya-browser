@@ -8,6 +8,12 @@ export interface AppUpdateStatus {
   latestVersion: string;
   updateAvailable: boolean;
   hasWindowsInstaller: boolean;
+  canInstallUpdate: boolean;
+}
+
+export interface UpdateDownloadProgress {
+  downloaded: number;
+  total: number;
 }
 
 export interface IpCheckResult {
@@ -337,6 +343,37 @@ export interface TeamResourceSyncResult {
   resources: TeamResourceMeta[];
   imported: number;
   skipped: number;
+  errors: string[];
+}
+
+export interface TeamDevice {
+  id: string;
+  userId: string;
+  username: string;
+  label: string;
+  requestedAt: string;
+  revision: number;
+  approvedBy: string | null;
+}
+
+export interface TeamDeviceStatus {
+  device: TeamDevice | null;
+  pairingCode: string;
+  appliedRevision: number;
+}
+
+export interface TeamBatchSelection {
+  kind: TeamResourceKind;
+  resourceId: string;
+}
+
+export interface TeamBatchRow extends TeamBatchSelection {
+  name: string;
+  selected: boolean;
+}
+
+export interface TeamBatchResult {
+  published: TeamResourceMeta[];
   errors: string[];
 }
 

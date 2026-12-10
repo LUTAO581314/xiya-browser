@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { TeamResourcesPanel } from './TeamResourcesPanel';
+import { TeamDevicesPanel } from './TeamDevicesPanel';
 import { api } from '../api';
 import type { TeamAuditLog, TeamHealth, TeamLease, TeamResourceSyncResult, TeamStatus, TeamUser } from '../types';
 
@@ -26,7 +27,7 @@ interface Props {
   resourcePanel: Omit<ComponentProps<typeof TeamResourcesPanel>, 'status' | 'onConnect'>;
 }
 
-type TabId = 'connection' | 'resources' | 'members' | 'locks' | 'audit';
+type TabId = 'connection' | 'resources' | 'devices' | 'members' | 'locks' | 'audit';
 type AuthMode = 'bootstrap' | 'login';
 type Role = 'owner' | 'admin' | 'operator' | 'viewer';
 
@@ -40,6 +41,7 @@ type ServerProbe = { url: string; health: TeamHealth } | { url: string; error: s
 const TABS: { id: TabId; label: string; icon: LucideIcon }[] = [
   { id: 'connection', label: '连接与同步', icon: Plug },
   { id: 'resources', label: '团队资源', icon: Boxes },
+  { id: 'devices', label: '设备授权', icon: KeyRound },
   { id: 'members', label: '成员与权限', icon: Users },
   { id: 'locks', label: '环境独占锁', icon: Lock },
   { id: 'audit', label: '审计日志', icon: ScrollText }
@@ -313,6 +315,7 @@ export function TeamView({ status, onRefresh, resourcePanel }: Props) {
   }
 
   async function generateVaultKey(): Promise<void> {
+    if (status?.vaultKeySet && !window.confirm('生成新的团队密钥后，需要用新密钥重发资源并重新批准成员设备。继续生成？')) return;
     await run(async () => {
       const key = await api.teamGenerateVaultKey();
       setVaultKey(key);
@@ -351,18 +354,14 @@ export function TeamView({ status, onRefresh, resourcePanel }: Props) {
       const messages: string[] = [];
       const errors: string[] = [];
       let resources: TeamResourceSyncResult | undefined;
-      if (status?.vaultKeySet) {
-        try {
-          resources = await resourcePanel.onSync();
-          messages.push(`团队资源已应用 ${resources.imported} 项，跳过 ${resources.skipped} 项。`);
-          errors.push(...resources.errors);
-        } catch (error) {
-          const detail = String(error);
-          if (detail.includes('当前 Team Server 尚未支持团队资源')) messages.push(detail);
-          else errors.push(`拉取团队资源失败。${detail}`);
-        }
-      } else {
-        messages.push('导入 Team Vault Key 后即可应用加密的团队资源。');
+      try {
+        resources = await resourcePanel.onSync();
+        messages.push(`团队资源已应用 ${resources.imported} 项，跳过 ${resources.skipped} 项。`);
+        errors.push(...resources.errors);
+      } catch (error) {
+        const detail = String(error);
+        if (detail.includes('当前 Team Server 尚未支持团队资源')) messages.push(detail);
+        else errors.push(`拉取团队资源失败。${detail}`);
       }
 
       try {
@@ -557,6 +556,9 @@ export function TeamView({ status, onRefresh, resourcePanel }: Props) {
       {tab === 'resources' && (
         <TeamResourcesPanel {...resourcePanel} status={status} onConnect={() => changeTab('connection')} />
       )}
+      {tab === 'devices' && (
+        <TeamDevicesPanel key={`${status?.serverUrl ?? ''}|${status?.userId ?? ''}`} status={status} onCopy={copyText} />
+      )}
 
       {/* ------------------------------ 连接与同步 ------------------------------ */}
       {tab === 'connection' && (
@@ -746,13 +748,16 @@ export function TeamView({ status, onRefresh, resourcePanel }: Props) {
               </span>
             </div>
             <p className="text-xs text-[var(--muted)]">
-              密钥只保存在本机，服务端零知识：Team Server 仅存储密文，无法读取团队环境中的 Cookie 等数据。
+              成员可以在「设备授权」申请获取团队密钥。手动导入适用于已有密钥或备份恢复。
             </p>
             <div className="flex flex-wrap items-center gap-2">
-              <button type="button" className={button} disabled={busy} onClick={() => void generateVaultKey()}>
-                <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
-                生成新密钥
-              </button>
+              {(status?.role === 'owner' || status?.role === 'admin') && (
+                <button type="button" className={button} disabled={busy} onClick={() => void generateVaultKey()}>
+                  <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
+                  生成新密钥
+                </button>
+              )}
+              <button type="button" className={button} onClick={() => changeTab('devices')}>前往设备授权</button>
             </div>
             {vaultKey && (
               <div className="xiya-subtle flex flex-wrap items-center gap-2 p-2">

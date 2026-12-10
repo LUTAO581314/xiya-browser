@@ -1,16 +1,22 @@
 import { useEffect, useState } from 'react';
-import { ExternalLink, RefreshCw } from 'lucide-react';
+import { Download, ExternalLink, RefreshCw } from 'lucide-react';
 import { api } from '../api';
-import type { AppUpdateStatus } from '../types';
+import type { AppUpdateStatus, UpdateDownloadProgress } from '../types';
 
 type CheckState =
   | { status: 'idle' | 'checking' }
   | { status: 'complete'; result: AppUpdateStatus }
   | { status: 'error'; message: string };
 
+type InstallState =
+  | { status: 'idle' | 'opened' }
+  | { status: 'downloading'; progress?: UpdateDownloadProgress }
+  | { status: 'error'; message: string };
+
 export function AboutUpdatesView() {
   const [version, setVersion] = useState<string | null>();
   const [check, setCheck] = useState<CheckState>({ status: 'idle' });
+  const [install, setInstall] = useState<InstallState>({ status: 'idle' });
   const [openingRelease, setOpeningRelease] = useState(false);
   const [releaseError, setReleaseError] = useState('');
 
@@ -27,15 +33,30 @@ export function AboutUpdatesView() {
   const checking = check.status === 'checking';
   const result = check.status === 'complete' ? check.result : undefined;
   const showDownload = result?.updateAvailable && result.hasWindowsInstaller;
+  const installing = install.status === 'downloading';
 
   const checkForUpdate = async () => {
     setCheck({ status: 'checking' });
+    setInstall({ status: 'idle' });
     try {
       const result = await api.checkAppUpdate();
       setVersion(result.currentVersion);
       setCheck({ status: 'complete', result });
     } catch (error) {
       setCheck({ status: 'error', message: String(error) });
+    }
+  };
+
+  const installUpdate = async () => {
+    if (!result?.canInstallUpdate || installing) return;
+    setInstall({ status: 'downloading' });
+    try {
+      await api.installAppUpdate(result.latestVersion, (progress) => {
+        setInstall((previous) => previous.status === 'downloading' ? { status: 'downloading', progress } : previous);
+      });
+      setInstall({ status: 'opened' });
+    } catch (error) {
+      setInstall({ status: 'error', message: String(error) });
     }
   };
 
@@ -62,13 +83,24 @@ export function AboutUpdatesView() {
       <div className="flex flex-wrap items-center gap-2">
         <button
           type="button"
-          disabled={checking}
+          disabled={checking || installing}
           onClick={checkForUpdate}
           className="xiya-btn inline-flex items-center gap-1.5 px-3 py-1.5 font-medium bg-[var(--accent)] text-[var(--accent-fg)] cursor-pointer disabled:opacity-60 disabled:cursor-default"
         >
           <RefreshCw className={`w-3.5 h-3.5 ${checking ? 'animate-spin' : ''}`} aria-hidden="true" />
           {checking ? '正在检查…' : '检查更新'}
         </button>
+        {result?.canInstallUpdate && (
+          <button
+            type="button"
+            disabled={installing}
+            onClick={installUpdate}
+            className="xiya-btn inline-flex items-center gap-1.5 px-3 py-1.5 font-medium bg-[var(--accent)] text-[var(--accent-fg)] cursor-pointer disabled:opacity-60 disabled:cursor-default"
+          >
+            <Download className="w-3.5 h-3.5" aria-hidden="true" />
+            {installing ? '正在下载…' : '一键更新'}
+          </button>
+        )}
         <button
           type="button"
           disabled={openingRelease}
@@ -87,7 +119,16 @@ export function AboutUpdatesView() {
           </p>
         )}
         {result && !result.updateAvailable && <p>没有发现新版本。</p>}
+        {install.status === 'downloading' && (
+          <p className="text-[var(--muted)]">
+            {install.progress
+              ? `下载进度 ${Math.floor(install.progress.downloaded * 100 / install.progress.total)}%`
+              : '正在获取官方安装包…'}
+          </p>
+        )}
+        {install.status === 'opened' && <p>校验通过，请在 Windows 安装窗口完成更新。</p>}
       </div>
+      {install.status === 'error' && <p role="alert" className="text-[var(--danger)] break-words">{install.message}</p>}
       {check.status === 'error' && (
         <p role="alert" className="text-[var(--danger)] break-words">检查更新失败。{check.message}</p>
       )}

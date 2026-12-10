@@ -9,7 +9,9 @@ use base64::Engine as _;
 use reqwest::{Client, Method, StatusCode};
 use serde_json::{json, Value};
 
-use super::{publish_resource_in, sync_resources_in, ResourceKind};
+use super::{
+    publish_resource_in, republish_group_in, sync_resources_in, BatchSelection, ResourceKind,
+};
 use crate::models::{ExtensionItem, PersistedState, ProxyConfig};
 use crate::team_sync::{TeamConfig, TeamUser};
 use crate::AppContext;
@@ -149,6 +151,7 @@ impl Fixture {
             allowed_groups: user.allowed_groups,
             session_token: auth["token"].as_str().unwrap().into(),
             vault_key_base64: base64::engine::general_purpose::STANDARD.encode([7_u8; 32]),
+            vault_key_server_url: self.origin.clone(),
             device_name: device.into(),
         }
     }
@@ -204,6 +207,42 @@ async fn desktop_resource_round_trip_over_team_server() {
     let writer = fixture.device("writer", &owner_auth);
     let member_auth = fixture.login(MEMBER).await;
     let reader = fixture.device("reader", &member_auth);
+    reader
+        .change(|state| {
+            state.team.vault_key_base64.clear();
+            Ok(())
+        })
+        .unwrap();
+    let application = serde_json::to_value(
+        crate::team_sync::devices::request_in(&reader)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let device_id = application["device"]["id"].as_str().unwrap().to_owned();
+    let code = application["pairingCode"].as_str().unwrap().to_owned();
+    assert!(sync_resources_in(&reader)
+        .await
+        .err()
+        .unwrap()
+        .contains("等待管理员批准"));
+    let hidden = fixture
+        .client
+        .get(format!(
+            "{}/api/v1/team/devices/{device_id}",
+            fixture.origin
+        ))
+        .bearer_auth(owner_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(hidden.status(), StatusCode::NOT_FOUND);
+    let forbidden =
+        crate::team_sync::devices::approve_in(&reader, device_id.clone(), 0, code.clone()).await;
+    assert!(forbidden.is_err());
+    crate::team_sync::devices::approve_in(&writer, device_id.clone(), 0, code.clone())
+        .await
+        .unwrap();
 
     let ext_path = writer.data_dir.join("fixture-extension");
     fs::create_dir(&ext_path).unwrap();
@@ -351,4 +390,45 @@ async fn desktop_resource_round_trip_over_team_server() {
             Ok(())
         })
         .unwrap();
+
+    let selected = vec![
+        BatchSelection {
+            kind: ResourceKind::Profile,
+            resource_id: profile.id.clone(),
+        },
+        BatchSelection {
+            kind: ResourceKind::Extension,
+            resource_id: EXTENSION_ID.into(),
+        },
+        BatchSelection {
+            kind: ResourceKind::Proxy,
+            resource_id: PROXY_ID.into(),
+        },
+    ];
+    writer
+        .change(|state| {
+            state.team.vault_key_base64 =
+                base64::engine::general_purpose::STANDARD.encode([8_u8; 32]);
+            Ok(())
+        })
+        .unwrap();
+    let blocked = republish_group_in(&writer, GROUP.into(), vec![selected[0].clone()])
+        .await
+        .unwrap();
+    assert_eq!(blocked.published.len(), 0);
+    assert_eq!(blocked.errors.len(), 1);
+    let batch = republish_group_in(&writer, GROUP.into(), selected)
+        .await
+        .unwrap();
+    assert!(batch.errors.is_empty(), "{:?}", batch.errors);
+    assert_eq!(batch.published.len(), 3);
+    assert_eq!(batch.published[2].kind, ResourceKind::Profile);
+    let old_key = sync_resources_in(&reader).await.unwrap();
+    assert_eq!(old_key.errors.len(), 3);
+    crate::team_sync::devices::approve_in(&writer, device_id, 1, code)
+        .await
+        .unwrap();
+    let renewed = sync_resources_in(&reader).await.unwrap();
+    assert!(renewed.errors.is_empty(), "{:?}", renewed.errors);
+    assert_eq!(renewed.imported, 3);
 }

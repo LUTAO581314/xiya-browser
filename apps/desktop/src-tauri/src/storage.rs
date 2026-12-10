@@ -51,6 +51,7 @@ pub fn default_state() -> PersistedState {
         local_api: crate::local_api::Settings::default(),
         team: crate::team_sync::TeamConfig::default(),
         team_resource_revisions: vec![],
+        team_devices: vec![],
         remote_console: crate::remote_console::RemoteConsoleConfig::default(),
         webhook: crate::webhook::WebhookConfig::default(),
         relay: crate::relay::RelayConfig::default(),

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -8,7 +9,7 @@ use crate::models::{ExtensionItem, PersistedState, Profile, ProxyConfig};
 use crate::{extensions, team_extension_archive, AppContext, CreateProxyInput};
 
 use super::{
-    auth_header, base_url, can_register_profile, config, decode, decode_key, decrypt_payload,
+    auth_header, base_url, can_register_profile, config, decode, decrypt_payload, devices,
     encrypt_payload, fetch_profiles, http, merge_profile_into, require_login, same_team_session,
     Envelope, TeamConfig,
 };
@@ -21,7 +22,7 @@ const RESOURCE_PATH: &str = "/api/v1/sync/resources";
 const CONFIG_LIMIT: usize = 256 * 1024;
 const EXTENSION_LIMIT: usize = 24 * 1024 * 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum ResourceKind {
     Profile,
@@ -316,14 +317,25 @@ async fn publish_resource_in(
     if !can_register_profile(&cfg.role) {
         return Err("仅 Owner 或 Admin 可以发布团队资源".into());
     }
-    validate_id(&resource_id)?;
-    let group = group.trim();
+    let client = http(&cfg.server_url, 120)?;
+    publish_one(ctx, &cfg, &client, kind, &resource_id, group.trim(), None).await
+}
+
+async fn publish_one(
+    ctx: &AppContext,
+    cfg: &TeamConfig,
+    client: &Client,
+    kind: ResourceKind,
+    resource_id: &str,
+    group: &str,
+    refreshed: Option<&[ResourceMeta]>,
+) -> Result<ResourceMeta, String> {
+    validate_id(resource_id)?;
     if !valid_group(group) {
         return Err("请选择具体的团队分组".into());
     }
-    let key = decode_key(&cfg.vault_key_base64)?;
-    let client = http(&cfg.server_url, 120)?;
-    let resources = list_resources(&client, &cfg).await?;
+    let key = devices::team_key(cfg)?;
+    let resources = list_resources(client, cfg).await?;
     let existing = resources
         .iter()
         .find(|meta| meta.kind == kind && meta.resource_id == resource_id);
@@ -331,7 +343,7 @@ async fn publish_resource_in(
         return Err("已发布资源的授权分组保持不变".into());
     }
     if kind == ResourceKind::Profile
-        && fetch_profiles(&client, &cfg)
+        && fetch_profiles(client, cfg)
             .await?
             .iter()
             .any(|meta| meta.profile_id == resource_id)
@@ -340,16 +352,17 @@ async fn publish_resource_in(
     }
     let previous = existing.map_or(0, |meta| meta.revision);
     let revision = previous.checked_add(1).ok_or("团队资源版本号超出范围")?;
-    let payload = publish_payload(ctx, &cfg, kind, &resource_id, group, &resources).await?;
-    let envelope = encrypt_payload(&key, &aad(kind, &resource_id, revision, group), &payload)?;
+    let dependencies = refreshed.unwrap_or(&resources);
+    let payload = publish_payload(ctx, cfg, kind, resource_id, group, dependencies).await?;
+    let envelope = encrypt_payload(&key, &aad(kind, resource_id, revision, group), &payload)?;
     let bytes = serde_json::to_vec(&envelope).map_err(|e| format!("序列化资源密文失败：{e}"))?;
     if bytes.len() > kind.limit() {
         return Err("团队资源超过发布大小上限".into());
     }
-    ctx.read(|state| active_session(state, &cfg))?;
+    ctx.read(|state| active_session(state, cfg))?;
     let response = client
-        .put(resource_url(&cfg, kind, &resource_id))
-        .header("authorization", auth_header(&cfg))
+        .put(resource_url(cfg, kind, resource_id))
+        .header("authorization", auth_header(cfg))
         .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
         .query(&[
             ("expectedRevision", previous.to_string()),
@@ -368,8 +381,8 @@ async fn publish_resource_in(
         return Err("服务端返回的团队资源与发布内容不符".into());
     }
     ctx.change(|state| {
-        active_session(state, &cfg)?;
-        record_revision(state, &cfg, &meta);
+        active_session(state, cfg)?;
+        record_revision(state, cfg, &meta);
         Ok(())
     })?;
     Ok(meta)
@@ -615,7 +628,14 @@ pub(crate) async fn team_sync_resources(
 async fn sync_resources_in(ctx: &AppContext) -> Result<SyncResult, String> {
     let cfg = config(ctx)?;
     require_login(&cfg)?;
-    let key = decode_key(&cfg.vault_key_base64)?;
+    let cfg = devices::sync_device_key(ctx, &cfg).await?;
+    let key = devices::team_key(&cfg).map_err(|error| {
+        if cfg.vault_key_base64.trim().is_empty() {
+            "请先申请本机设备授权，管理员批准后即可同步".into()
+        } else {
+            error
+        }
+    })?;
     let client = http(&cfg.server_url, 120)?;
     let mut resources = list_resources(&client, &cfg).await?;
     resources.sort_by_key(|meta| meta.kind == ResourceKind::Profile);
@@ -646,4 +666,167 @@ async fn sync_resources_in(ctx: &AppContext) -> Result<SyncResult, String> {
     }
     ctx.read(|state| active_session(state, &cfg))?;
     Ok(result)
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BatchSelection {
+    kind: ResourceKind,
+    resource_id: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BatchRow {
+    #[serde(flatten)]
+    item: BatchSelection,
+    name: String,
+    selected: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BatchResult {
+    published: Vec<ResourceMeta>,
+    errors: Vec<String>,
+}
+
+fn batch_rows(state: &PersistedState, catalog: &[ResourceMeta], group: &str) -> Vec<BatchRow> {
+    let assigned_group = |kind, id: &str| {
+        catalog
+            .iter()
+            .find(|meta| meta.kind == kind && meta.resource_id == id)
+            .map(|meta| meta.group.as_str())
+    };
+    let group_profiles: Vec<_> = state
+        .profiles
+        .iter()
+        .filter(|profile| {
+            assigned_group(ResourceKind::Profile, &profile.id).unwrap_or(profile.group.as_str())
+                == group
+        })
+        .collect();
+    let mut rows = Vec::new();
+    for proxy in &state.proxies {
+        let assigned = assigned_group(ResourceKind::Proxy, &proxy.id);
+        if assigned.is_none_or(|assigned| assigned == group) {
+            let bound = group_profiles
+                .iter()
+                .any(|profile| profile.proxy_id.as_deref() == Some(proxy.id.as_str()));
+            rows.push(BatchRow {
+                item: BatchSelection {
+                    kind: ResourceKind::Proxy,
+                    resource_id: proxy.id.clone(),
+                },
+                name: proxy.label.clone(),
+                selected: assigned.is_some() || bound,
+            });
+        }
+    }
+    for extension in &state.extensions {
+        let assigned = assigned_group(ResourceKind::Extension, &extension.id);
+        if assigned.is_none_or(|assigned| assigned == group) {
+            let bound = group_profiles
+                .iter()
+                .any(|profile| profile.extension_ids.contains(&extension.id));
+            rows.push(BatchRow {
+                item: BatchSelection {
+                    kind: ResourceKind::Extension,
+                    resource_id: extension.id.clone(),
+                },
+                name: extension.name.clone(),
+                selected: assigned.is_some()
+                    || bound
+                    || extension.scope.strip_prefix("GROUP:") == Some(group),
+            });
+        }
+    }
+    rows.extend(group_profiles.into_iter().map(|profile| BatchRow {
+        item: BatchSelection {
+            kind: ResourceKind::Profile,
+            resource_id: profile.id.clone(),
+        },
+        name: profile.name.clone(),
+        selected: true,
+    }));
+    rows
+}
+
+async fn batch_preview(
+    ctx: &AppContext,
+    cfg: &TeamConfig,
+    client: &Client,
+    group: &str,
+) -> Result<Vec<BatchRow>, String> {
+    require_login(cfg)?;
+    if !can_register_profile(&cfg.role) {
+        return Err("仅 Owner 或 Admin 可以批量发布团队资源".into());
+    }
+    if !valid_group(group) {
+        return Err("请选择具体的团队分组".into());
+    }
+    let catalog = list_resources(client, cfg).await?;
+    ctx.read(|state| {
+        active_session(state, cfg)?;
+        Ok(batch_rows(state, &catalog, group))
+    })
+}
+
+#[tauri::command]
+pub(crate) async fn team_preview_batch(
+    ctx: tauri::State<'_, AppContext>,
+    group: String,
+) -> Result<Vec<BatchRow>, String> {
+    let cfg = config(&ctx)?;
+    batch_preview(&ctx, &cfg, &http(&cfg.server_url, 20)?, group.trim()).await
+}
+
+async fn republish_group_in(
+    ctx: &AppContext,
+    group: String,
+    selected: Vec<BatchSelection>,
+) -> Result<BatchResult, String> {
+    let cfg = config(ctx)?;
+    devices::team_key(&cfg)?;
+    let client = http(&cfg.server_url, 120)?;
+    let group = group.trim();
+    let rows = batch_preview(ctx, &cfg, &client, group).await?;
+    let selected: HashSet<_> = selected.into_iter().collect();
+    if selected.is_empty()
+        || selected
+            .iter()
+            .any(|entry| !rows.iter().any(|row| &row.item == entry))
+    {
+        return Err("请选择预览中的资源，分组或本机列表变化后请重新预览".into());
+    }
+    let mut result = BatchResult {
+        published: Vec::new(),
+        errors: Vec::new(),
+    };
+    for row in rows.into_iter().filter(|row| selected.contains(&row.item)) {
+        match publish_one(
+            ctx,
+            &cfg,
+            &client,
+            row.item.kind,
+            &row.item.resource_id,
+            group,
+            Some(&result.published),
+        )
+        .await
+        {
+            Ok(meta) => result.published.push(meta),
+            Err(error) => result.errors.push(format!("{}：{error}", row.name)),
+        }
+    }
+    Ok(result)
+}
+
+#[tauri::command]
+pub(crate) async fn team_republish_group(
+    ctx: tauri::State<'_, AppContext>,
+    group: String,
+    selected: Vec<BatchSelection>,
+) -> Result<BatchResult, String> {
+    republish_group_in(&ctx, group, selected).await
 }

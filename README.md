@@ -1,7 +1,7 @@
 # Xiya Browser（希雅浏览器）
 
 <p>
-  <img src="https://img.shields.io/badge/version-v0.1.3-4f8cff?style=flat-square" alt="Version v0.1.3" />
+  <img src="https://img.shields.io/badge/version-v0.1.5-4f8cff?style=flat-square" alt="Version v0.1.5" />
   <img src="https://img.shields.io/badge/license-AGPL--3.0-22c55e?style=flat-square" alt="License AGPL-3.0" />
   <img src="https://img.shields.io/badge/platform-Windows%20x64-0078d4?style=flat-square" alt="Platform Windows x64" />
   <img src="https://img.shields.io/badge/stack-Tauri%202%20%2B%20Rust%20%2B%20React-f59e0b?style=flat-square" alt="Tech Stack" />
@@ -36,8 +36,8 @@ flowchart LR
 
 前往 [GitHub Releases 最新版本](https://github.com/LUTAO581314/xiya-browser/releases/latest) 下载开箱即用安装包：
 
-- **`Xiya-Browser-0.1.3-windows-x64.msi`**：Windows x64 一体化桌面安装包，已内置 `FingerprintChromium 148.0.7778.215` 内核与许可证声明，安装后可从开始菜单直接启动。
-- **`xiya-team-server-0.1.3-windows-x64.exe`**：Windows x64 独立服务端，内部版本 0.3.1，支持团队资源同步和反向中继（Linux/VPS 推荐配合 Docker Compose 部署）。
+- **`Xiya-Browser-0.1.5-windows-x64.msi`**：Windows x64 一体化桌面安装包，已内置 `FingerprintChromium 148.0.7778.215` 内核与许可证声明，安装后可从开始菜单直接启动。
+- **`Xiya-Team-Server-0.3.2-windows-x64.exe`**：Windows x64 独立服务端，支持团队资源同步、设备审批和反向中继（Linux/VPS 推荐配合 Docker Compose 部署）。
 - **`SHA256SUMS.txt`**：发行包 SHA-256 校验文件，安装前可用 `Get-FileHash -Algorithm SHA256` 核对完整性。
 
 ## 核心特性
@@ -84,7 +84,7 @@ flowchart LR
 
 ### 应用更新与多语言字体兼容
 
-- **检查更新**（`updates.rs` + 「设置 › 关于与更新」）：读取安装包版本，与 GitHub Releases 最新正式版本做语义化版本比较；仅当最新版本提供 `Xiya-Browser-<version>-windows-x64.msi` 安装包时提示下载，并可一键打开对应发布页。检查请求 8 秒超时、失败仅提示错误，不修改任何本地状态。
+- **检查更新**（「设置 › 关于与更新」）：对照 GitHub Releases 最新正式版本。Windows x64 客户端 v0.1.4 起发现更高版本且官方 MSI 带有效摘要时，可点击「一键更新」，由客户端下载、校验 SHA-256，再打开 Windows 安装窗口。官方发布页可用于手动下载。
 - **多语言字体兼容**（设置 › 高级，默认开启）：所有环境启动时使用系统字体回退，修复字体过滤造成的中日韩、南亚及东南亚文字方框。已打开的窗口需重新启动。关闭全局开关后可按环境配置；系统本身缺少的字形可通过 [Windows 可选字体功能](https://learn.microsoft.com/windows/deployment/windows-missing-fonts) 补齐。
 
 ## 本地开发与构建
@@ -124,6 +124,10 @@ curl http://127.0.0.1:18900/health
 桌面端 0.1.3 与 Team Server 0.3.1 起可通过「团队管理 → 团队资源」同步环境配置、代理节点和扩展。Owner 或 Admin 选择本机资源及授权分组后发布，成员导入既有 Vault Key 后点击「立即同步团队环境」。目录和三个本机列表显示由服务端记录的团队创建者。绑定到环境的代理和手动扩展应先发布到同一分组。
 
 新发布的环境配置让各设备保留独立浏览会话，账号凭据、Cookie 和自定义启动参数留在本机。代理节点的连接凭据随节点加密分发。团队扩展下载后需在本机手动启用。旧版团队会话快照和独占锁仍按原有方式同步。
+
+桌面端 0.1.5 搭配 Team Server 0.3.2 时，成员登录后可在「设备授权」申请，私下把设备配对码交给管理员。管理员批准对应账号和设备后，成员点击「立即同步团队环境」即可自动领取团队密钥。设备私钥和配对码由客户端保管，服务器转发加密的交付记录。
+
+换密钥后，管理员在「团队资源 › 按分组批量重发」预览并勾选资源。客户端先发布代理和扩展，再发布依赖它们的环境，并逐项报告结果。已经批准过的设备可在「设备授权」重新批准，成员下次同步时领取新密钥。
 
 ## M4：远程监工台使用步骤
 

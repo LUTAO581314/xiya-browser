@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from 'react';
 import { Download, RefreshCw, Upload } from 'lucide-react';
 import type { ExtensionItem, Profile, ProxyView, TeamResourceMeta, TeamResourceSyncResult, TeamStatus } from '../types';
+import { TeamBatchRepublish } from './TeamBatchRepublish';
 
 type Kind = TeamResourceMeta['kind'];
 
@@ -82,10 +83,12 @@ export function TeamResourcesPanel({ status, groups, profiles, proxies, extensio
     <div className="space-y-3" aria-busy={busy !== null}>
       {!hasVault && (
         <div className="xiya-subtle p-3 flex flex-wrap items-center justify-between gap-2">
-          <span>导入团队的 Vault Key 后，即可发布或应用加密资源。</span>
-          <button type="button" className={button} onClick={onConnect}>前往密钥设置</button>
+          <span>在「设备授权」申请并获批后，可直接拉取团队资源。</span>
+          <button type="button" className={button} onClick={onConnect}>前往连接与同步</button>
         </div>
       )}
+
+      {canPublish && hasVault && <TeamBatchRepublish groups={publishGroups} onPublished={onRefreshCatalog} />}
 
       {canPublish && (
         <form className="xiya-card space-y-3 p-4" onSubmit={(event) => void publish(event)}>
@@ -138,7 +141,7 @@ export function TeamResourcesPanel({ status, groups, profiles, proxies, extensio
               <RefreshCw className="size-3.5" aria-hidden="true" />
               {busy === 'refresh' ? '刷新中…' : '刷新目录'}
             </button>
-            <button type="button" className={primary} disabled={busy !== null || !hasVault} onClick={() => void run('sync', async () => {
+            <button type="button" className={primary} disabled={busy !== null} onClick={() => void run('sync', async () => {
               const result = await onSync();
               setNotice({ text: `已应用 ${result.imported} 项，跳过 ${result.skipped} 项`, errors: result.errors });
             })}>

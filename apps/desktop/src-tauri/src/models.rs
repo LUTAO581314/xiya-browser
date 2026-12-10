@@ -237,6 +237,8 @@ pub struct PersistedState {
     pub team: crate::team_sync::TeamConfig,
     #[serde(default)]
     pub(crate) team_resource_revisions: Vec<crate::team_sync::resources::LocalResourceRevision>,
+    #[serde(default)]
+    pub(crate) team_devices: Vec<crate::team_sync::devices::DeviceIdentity>,
     /// M4 远程监工服务配置（默认关闭，安全优先，由用户主动开启）。
     #[serde(default)]
     pub remote_console: crate::remote_console::RemoteConsoleConfig,

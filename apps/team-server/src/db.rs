@@ -66,6 +66,19 @@ CREATE TABLE IF NOT EXISTS audit_logs (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS team_devices (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    label TEXT NOT NULL,
+    public_key TEXT NOT NULL,
+    requested_at TEXT NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 0,
+    approved_by TEXT,
+    encapsulated_key TEXT,
+    ciphertext TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_team_devices_user ON team_devices(user_id);
+
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
 CREATE INDEX IF NOT EXISTS idx_locks_expires ON locks(expires_at);
 CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_logs(action);
