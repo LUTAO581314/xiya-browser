@@ -1,0 +1,649 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use reqwest::{Client, Response, StatusCode};
+use serde::{Deserialize, Serialize};
+
+use crate::models::{ExtensionItem, PersistedState, Profile, ProxyConfig};
+use crate::{extensions, team_extension_archive, AppContext, CreateProxyInput};
+
+use super::{
+    auth_header, base_url, can_register_profile, config, decode, decode_key, decrypt_payload,
+    encrypt_payload, fetch_profiles, http, merge_profile_into, require_login, same_team_session,
+    Envelope, TeamConfig,
+};
+
+#[cfg(test)]
+#[path = "team_resources_tests.rs"]
+mod tests;
+
+const RESOURCE_PATH: &str = "/api/v1/sync/resources";
+const CONFIG_LIMIT: usize = 256 * 1024;
+const EXTENSION_LIMIT: usize = 24 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum ResourceKind {
+    Profile,
+    Proxy,
+    Extension,
+}
+
+impl ResourceKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Profile => "profile",
+            Self::Proxy => "proxy",
+            Self::Extension => "extension",
+        }
+    }
+
+    fn limit(self) -> usize {
+        match self {
+            Self::Profile | Self::Proxy => CONFIG_LIMIT,
+            Self::Extension => EXTENSION_LIMIT,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ResourceMeta {
+    kind: ResourceKind,
+    resource_id: String,
+    group: String,
+    revision: u64,
+    created_by: String,
+    updated_by: String,
+    updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LocalResourceRevision {
+    server_url: String,
+    kind: ResourceKind,
+    resource_id: String,
+    revision: u64,
+}
+
+#[derive(Deserialize)]
+struct ResourceList {
+    resources: Vec<ResourceMeta>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SyncResult {
+    resources: Vec<ResourceMeta>,
+    imported: usize,
+    skipped: usize,
+    errors: Vec<String>,
+}
+
+fn validate_id(id: &str) -> Result<(), String> {
+    if (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_'))
+    {
+        Ok(())
+    } else {
+        Err("团队资源 ID 格式无效".into())
+    }
+}
+
+fn valid_group(group: &str) -> bool {
+    !group.is_empty() && group != "*" && group.len() <= 128 && !group.chars().any(char::is_control)
+}
+
+fn resource_url(cfg: &TeamConfig, kind: ResourceKind, id: &str) -> String {
+    format!(
+        "{}{RESOURCE_PATH}/{}/{id}",
+        base_url(&cfg.server_url),
+        kind.as_str()
+    )
+}
+
+fn aad(kind: ResourceKind, id: &str, revision: u64, group: &str) -> String {
+    format!(
+        "xiya-team:resource:{}:{id}:{revision}:{group}",
+        kind.as_str()
+    )
+}
+
+fn active_session(state: &PersistedState, cfg: &TeamConfig) -> Result<(), String> {
+    if same_team_session(&state.team, cfg) && state.team.vault_key_base64 == cfg.vault_key_base64 {
+        Ok(())
+    } else {
+        Err("团队登录状态或 Vault Key 已变化，请重试".into())
+    }
+}
+
+async fn list_resources(client: &Client, cfg: &TeamConfig) -> Result<Vec<ResourceMeta>, String> {
+    let response = client
+        .get(format!("{}{RESOURCE_PATH}", base_url(&cfg.server_url)))
+        .header("authorization", auth_header(cfg))
+        .send()
+        .await
+        .map_err(|e| format!("读取团队资源失败：{e}"))?;
+    if response.status() == StatusCode::NOT_FOUND {
+        return Err("当前 Team Server 尚未支持团队资源，请先升级服务端".into());
+    }
+    let list: ResourceList = decode(response).await?;
+    Ok(list.resources)
+}
+
+#[tauri::command]
+pub(crate) async fn team_list_resources(
+    ctx: tauri::State<'_, AppContext>,
+) -> Result<Vec<ResourceMeta>, String> {
+    let cfg = config(&ctx)?;
+    require_login(&cfg)?;
+    let client = http(&cfg.server_url, 20)?;
+    let resources = list_resources(&client, &cfg).await?;
+    ctx.read(|state| active_session(state, &cfg))?;
+    Ok(resources)
+}
+
+fn sanitize_profile(profile: &mut Profile, group: &str) {
+    profile.group = group.into();
+    profile.account_username.clear();
+    profile.account_password.clear();
+    profile.cookies.clear();
+    profile.totp_secret = None;
+    profile.custom_args.clear();
+    profile.last_launch = None;
+    profile.sessions = 0;
+    profile.runtime_min = 0;
+    profile.recent_events.clear();
+    profile.disk_encrypted = false;
+}
+
+fn matching_revision<'a>(
+    state: &'a PersistedState,
+    cfg: &TeamConfig,
+    meta: &ResourceMeta,
+) -> Option<&'a LocalResourceRevision> {
+    state.team_resource_revisions.iter().find(|origin| {
+        origin.server_url == cfg.server_url
+            && origin.kind == meta.kind
+            && origin.resource_id == meta.resource_id
+    })
+}
+
+fn record_revision(state: &mut PersistedState, cfg: &TeamConfig, meta: &ResourceMeta) {
+    if let Some(origin) = state.team_resource_revisions.iter_mut().find(|origin| {
+        origin.server_url == cfg.server_url
+            && origin.kind == meta.kind
+            && origin.resource_id == meta.resource_id
+    }) {
+        origin.revision = origin.revision.max(meta.revision);
+    } else {
+        state.team_resource_revisions.push(LocalResourceRevision {
+            server_url: cfg.server_url.clone(),
+            kind: meta.kind,
+            resource_id: meta.resource_id.clone(),
+            revision: meta.revision,
+        });
+    }
+}
+
+fn resource_exists(state: &PersistedState, meta: &ResourceMeta) -> bool {
+    match meta.kind {
+        ResourceKind::Profile => state
+            .profiles
+            .iter()
+            .any(|item| item.id == meta.resource_id),
+        ResourceKind::Proxy => state.proxies.iter().any(|item| item.id == meta.resource_id),
+        ResourceKind::Extension => state
+            .extensions
+            .iter()
+            .any(|item| item.id == meta.resource_id),
+    }
+}
+
+fn skip_or_conflict(
+    state: &PersistedState,
+    cfg: &TeamConfig,
+    meta: &ResourceMeta,
+) -> Result<bool, String> {
+    active_session(state, cfg)?;
+    let origin = matching_revision(state, cfg, meta);
+    let exists = resource_exists(state, meta);
+    if exists && origin.is_none() {
+        return Err("本机已有同 ID 的独立资源，请保留本地资源或由原创建者发布更新".into());
+    }
+    Ok(exists && origin.is_some_and(|origin| origin.revision >= meta.revision))
+}
+
+fn check_shared_dependencies(
+    profile: &Profile,
+    group: &str,
+    resources: &[ResourceMeta],
+) -> Result<(), String> {
+    let includes = |kind, id: &str| {
+        resources
+            .iter()
+            .any(|meta| meta.kind == kind && meta.resource_id == id && meta.group == group)
+    };
+    if profile
+        .proxy_id
+        .as_ref()
+        .is_some_and(|id| !includes(ResourceKind::Proxy, id))
+    {
+        return Err("请先发布该环境绑定的代理到同一分组".into());
+    }
+    if profile
+        .extension_ids
+        .iter()
+        .any(|id| !includes(ResourceKind::Extension, id))
+    {
+        return Err("请先发布该环境手动绑定的扩展到同一分组".into());
+    }
+    Ok(())
+}
+
+async fn publish_payload(
+    ctx: &AppContext,
+    cfg: &TeamConfig,
+    kind: ResourceKind,
+    id: &str,
+    group: &str,
+    resources: &[ResourceMeta],
+) -> Result<Vec<u8>, String> {
+    match kind {
+        ResourceKind::Profile => {
+            let mut profile = ctx.read(|state| {
+                active_session(state, cfg)?;
+                state
+                    .profiles
+                    .iter()
+                    .find(|item| item.id == id)
+                    .cloned()
+                    .ok_or_else(|| "找不到要发布的本地环境".to_string())
+            })?;
+            check_shared_dependencies(&profile, group, resources)?;
+            sanitize_profile(&mut profile, group);
+            serde_json::to_vec(&profile).map_err(|e| format!("序列化环境配置失败：{e}"))
+        }
+        ResourceKind::Proxy => ctx.read(|state| {
+            active_session(state, cfg)?;
+            let mut proxy = state
+                .proxies
+                .iter()
+                .find(|item| item.id == id)
+                .cloned()
+                .ok_or_else(|| "找不到要发布的本地代理".to_string())?;
+            proxy.last_check = None;
+            serde_json::to_vec(&proxy).map_err(|e| format!("序列化代理配置失败：{e}"))
+        }),
+        ResourceKind::Extension => {
+            let path = ctx.read(|state| {
+                active_session(state, cfg)?;
+                state
+                    .extensions
+                    .iter()
+                    .find(|item| item.id == id)
+                    .map(|item| PathBuf::from(&item.path))
+                    .ok_or_else(|| "找不到要发布的本地扩展".to_string())
+            })?;
+            tokio::task::spawn_blocking(move || team_extension_archive::pack_extension(&path))
+                .await
+                .map_err(|e| format!("打包扩展失败：{e}"))?
+        }
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn team_publish_resource(
+    ctx: tauri::State<'_, AppContext>,
+    kind: ResourceKind,
+    resource_id: String,
+    group: String,
+) -> Result<ResourceMeta, String> {
+    publish_resource_in(&ctx, kind, resource_id, group).await
+}
+
+async fn publish_resource_in(
+    ctx: &AppContext,
+    kind: ResourceKind,
+    resource_id: String,
+    group: String,
+) -> Result<ResourceMeta, String> {
+    let cfg = config(ctx)?;
+    require_login(&cfg)?;
+    if !can_register_profile(&cfg.role) {
+        return Err("仅 Owner 或 Admin 可以发布团队资源".into());
+    }
+    validate_id(&resource_id)?;
+    let group = group.trim();
+    if !valid_group(group) {
+        return Err("请选择具体的团队分组".into());
+    }
+    let key = decode_key(&cfg.vault_key_base64)?;
+    let client = http(&cfg.server_url, 120)?;
+    let resources = list_resources(&client, &cfg).await?;
+    let existing = resources
+        .iter()
+        .find(|meta| meta.kind == kind && meta.resource_id == resource_id);
+    if existing.is_some_and(|meta| meta.group != group) {
+        return Err("已发布资源的授权分组保持不变".into());
+    }
+    if kind == ResourceKind::Profile
+        && fetch_profiles(&client, &cfg)
+            .await?
+            .iter()
+            .any(|meta| meta.profile_id == resource_id)
+    {
+        return Err("该环境已使用旧版团队会话同步，请使用独立的本地环境发布配置".into());
+    }
+    let previous = existing.map_or(0, |meta| meta.revision);
+    let revision = previous.checked_add(1).ok_or("团队资源版本号超出范围")?;
+    let payload = publish_payload(ctx, &cfg, kind, &resource_id, group, &resources).await?;
+    let envelope = encrypt_payload(&key, &aad(kind, &resource_id, revision, group), &payload)?;
+    let bytes = serde_json::to_vec(&envelope).map_err(|e| format!("序列化资源密文失败：{e}"))?;
+    if bytes.len() > kind.limit() {
+        return Err("团队资源超过发布大小上限".into());
+    }
+    ctx.read(|state| active_session(state, &cfg))?;
+    let response = client
+        .put(resource_url(&cfg, kind, &resource_id))
+        .header("authorization", auth_header(&cfg))
+        .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+        .query(&[
+            ("expectedRevision", previous.to_string()),
+            ("group", group.to_string()),
+        ])
+        .body(bytes)
+        .send()
+        .await
+        .map_err(|e| format!("发布团队资源失败：{e}"))?;
+    let meta: ResourceMeta = decode(response).await?;
+    if meta.kind != kind
+        || meta.resource_id != resource_id
+        || meta.group != group
+        || meta.revision != revision
+    {
+        return Err("服务端返回的团队资源与发布内容不符".into());
+    }
+    ctx.change(|state| {
+        active_session(state, &cfg)?;
+        record_revision(state, &cfg, &meta);
+        Ok(())
+    })?;
+    Ok(meta)
+}
+
+async fn bounded_body(mut response: Response, limit: usize) -> Result<Vec<u8>, String> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
+    {
+        return Err("团队资源超过同步大小上限".into());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| format!("读取团队资源失败：{e}"))?
+    {
+        if body.len().saturating_add(chunk.len()) > limit {
+            return Err("团队资源超过同步大小上限".into());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+async fn fetch_payload(
+    client: &Client,
+    cfg: &TeamConfig,
+    key: &[u8; 32],
+    meta: &ResourceMeta,
+) -> Result<Vec<u8>, String> {
+    validate_id(&meta.resource_id)?;
+    if !valid_group(&meta.group) || meta.revision == 0 {
+        return Err("团队资源目录内容无效".into());
+    }
+    let response = client
+        .get(resource_url(cfg, meta.kind, &meta.resource_id))
+        .header("authorization", auth_header(cfg))
+        .send()
+        .await
+        .map_err(|e| format!("下载团队资源失败：{e}"))?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "下载团队资源失败（HTTP {}）",
+            response.status().as_u16()
+        ));
+    }
+    let revision = response
+        .headers()
+        .get("x-resource-revision")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok());
+    if revision != Some(meta.revision) {
+        return Err("资源版本已变化，请重新同步".into());
+    }
+    let body = bounded_body(response, meta.kind.limit()).await?;
+    let envelope: Envelope = serde_json::from_slice(&body).map_err(|_| "团队资源密文格式无效")?;
+    decrypt_payload(
+        key,
+        &aad(meta.kind, &meta.resource_id, meta.revision, &meta.group),
+        &envelope,
+    )
+}
+
+fn preserve_local_profile_fields(profile: &mut Profile, previous: &Profile) {
+    profile
+        .account_username
+        .clone_from(&previous.account_username);
+    profile
+        .account_password
+        .clone_from(&previous.account_password);
+    profile.cookies.clone_from(&previous.cookies);
+    profile.totp_secret.clone_from(&previous.totp_secret);
+    profile.custom_args.clone_from(&previous.custom_args);
+    profile.last_launch.clone_from(&previous.last_launch);
+    profile.sessions = previous.sessions;
+    profile.runtime_min = previous.runtime_min;
+    profile.recent_events.clone_from(&previous.recent_events);
+}
+
+fn decode_proxy(id: &str, payload: &[u8]) -> Result<ProxyConfig, String> {
+    let shared: ProxyConfig = serde_json::from_slice(payload).map_err(|_| "代理配置格式无效")?;
+    crate::proxy_from_input(
+        id.to_string(),
+        CreateProxyInput {
+            label: shared.label,
+            proxy_type: shared.proxy_type,
+            host: shared.host,
+            port: shared.port,
+            username: Some(shared.username),
+            password: Some(shared.password),
+            expected_country: Some(shared.expected_country),
+        },
+        None,
+    )
+}
+
+fn replace_item<T>(items: &mut Vec<T>, item: T, matches: impl FnMut(&T) -> bool) {
+    if let Some(index) = items.iter().position(matches) {
+        items[index] = item;
+    } else {
+        items.push(item);
+    }
+}
+
+fn stage_extension(data_dir: &Path, id: &str, payload: &[u8]) -> Result<ExtensionItem, String> {
+    let extension_root = data_dir.join("team-extensions");
+    fs::create_dir_all(&extension_root).map_err(|e| format!("创建团队扩展目录失败：{e}"))?;
+    let root =
+        fs::canonicalize(&extension_root).map_err(|e| format!("读取团队扩展目录失败：{e}"))?;
+    let parent = fs::canonicalize(data_dir).map_err(|e| format!("读取应用数据目录失败：{e}"))?;
+    if root.parent() != Some(parent.as_path())
+        || root.file_name() != Some(std::ffi::OsStr::new("team-extensions"))
+    {
+        return Err("团队扩展目录必须位于本机应用数据目录下".into());
+    }
+    let path = extension_root.join(uuid::Uuid::new_v4().to_string());
+    team_extension_archive::unpack_extension(payload, &path)?;
+    match extensions::inspect_extension_dir(&path) {
+        Ok((name, version, description)) => Ok(ExtensionItem {
+            id: id.into(),
+            name,
+            version,
+            description,
+            path: path.to_string_lossy().into_owned(),
+            scope: "MANUAL".into(),
+            enabled: false,
+        }),
+        Err(error) => {
+            let _ = fs::remove_dir_all(&path);
+            Err(error)
+        }
+    }
+}
+
+async fn apply_resource(
+    ctx: &AppContext,
+    cfg: &TeamConfig,
+    meta: &ResourceMeta,
+    payload: Vec<u8>,
+) -> Result<bool, String> {
+    match meta.kind {
+        ResourceKind::Profile => {
+            let mut profile: Profile =
+                serde_json::from_slice(&payload).map_err(|_| "环境配置格式无效")?;
+            profile.id.clone_from(&meta.resource_id);
+            sanitize_profile(&mut profile, &meta.group);
+            let _lifecycle = ctx.profile_lifecycle.lock().await;
+            if crate::launcher::list_running_sessions(&ctx.sessions)
+                .await
+                .iter()
+                .any(|session| session.profile_id == meta.resource_id)
+            {
+                return Err("环境正在运行，关闭窗口后重新同步".into());
+            }
+            ctx.change(|state| {
+                if skip_or_conflict(state, cfg, meta)? {
+                    return Ok(false);
+                }
+                if let Some(previous) = state
+                    .profiles
+                    .iter()
+                    .find(|item| item.id == meta.resource_id)
+                {
+                    preserve_local_profile_fields(&mut profile, previous);
+                }
+                merge_profile_into(&mut state.profiles, &mut state.groups, profile);
+                record_revision(state, cfg, meta);
+                Ok(true)
+            })
+        }
+        ResourceKind::Proxy => {
+            let proxy = decode_proxy(&meta.resource_id, &payload)?;
+            ctx.change(|state| {
+                if skip_or_conflict(state, cfg, meta)? {
+                    return Ok(false);
+                }
+                replace_item(&mut state.proxies, proxy, |item| {
+                    item.id == meta.resource_id
+                });
+                record_revision(state, cfg, meta);
+                Ok(true)
+            })
+        }
+        ResourceKind::Extension => {
+            let parent = ctx.data_dir.clone();
+            let id = meta.resource_id.clone();
+            let extension =
+                tokio::task::spawn_blocking(move || stage_extension(&parent, &id, &payload))
+                    .await
+                    .map_err(|e| format!("解包团队扩展失败：{e}"))??;
+            let staged_dir = PathBuf::from(&extension.path);
+            let result = ctx.change(|state| {
+                if skip_or_conflict(state, cfg, meta)? {
+                    return Ok(false);
+                }
+                replace_item(&mut state.extensions, extension, |item| {
+                    item.id == meta.resource_id
+                });
+                record_revision(state, cfg, meta);
+                Ok(true)
+            });
+            if !matches!(&result, Ok(true)) {
+                let _ = fs::remove_dir_all(&staged_dir);
+            }
+            result
+        }
+    }
+}
+
+pub(crate) fn is_shared_configuration(state: &PersistedState, id: &str) -> bool {
+    state
+        .team_resource_revisions
+        .iter()
+        .any(|origin| origin.kind == ResourceKind::Profile && origin.resource_id == id)
+}
+
+pub(crate) fn check_launch_dependencies(
+    state: &PersistedState,
+    profile: &Profile,
+) -> Result<(), String> {
+    if !is_shared_configuration(state, &profile.id) {
+        return Ok(());
+    }
+    if profile
+        .proxy_id
+        .as_ref()
+        .is_some_and(|id| !state.proxies.iter().any(|proxy| &proxy.id == id))
+    {
+        return Err("该团队环境绑定的代理尚未同步，请先同步团队资源".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn team_sync_resources(
+    ctx: tauri::State<'_, AppContext>,
+) -> Result<SyncResult, String> {
+    sync_resources_in(&ctx).await
+}
+
+async fn sync_resources_in(ctx: &AppContext) -> Result<SyncResult, String> {
+    let cfg = config(ctx)?;
+    require_login(&cfg)?;
+    let key = decode_key(&cfg.vault_key_base64)?;
+    let client = http(&cfg.server_url, 120)?;
+    let mut resources = list_resources(&client, &cfg).await?;
+    resources.sort_by_key(|meta| meta.kind == ResourceKind::Profile);
+    let mut result = SyncResult {
+        resources,
+        imported: 0,
+        skipped: 0,
+        errors: Vec::new(),
+    };
+    for meta in &result.resources {
+        let outcome = async {
+            if ctx.read(|state| skip_or_conflict(state, &cfg, meta))? {
+                return Ok::<bool, String>(false);
+            }
+            let bytes = fetch_payload(&client, &cfg, &key, meta).await?;
+            apply_resource(ctx, &cfg, meta, bytes).await
+        }
+        .await;
+        match outcome {
+            Ok(true) => result.imported += 1,
+            Ok(false) => result.skipped += 1,
+            Err(error) => result.errors.push(format!(
+                "{} {}：{error}",
+                meta.kind.as_str(),
+                meta.resource_id
+            )),
+        }
+    }
+    ctx.read(|state| active_session(state, &cfg))?;
+    Ok(result)
+}

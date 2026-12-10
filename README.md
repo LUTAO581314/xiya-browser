@@ -1,7 +1,7 @@
 # Xiya Browser（希雅浏览器）
 
 <p>
-  <img src="https://img.shields.io/badge/version-v0.1.2-4f8cff?style=flat-square" alt="Version v0.1.2" />
+  <img src="https://img.shields.io/badge/version-v0.1.3-4f8cff?style=flat-square" alt="Version v0.1.3" />
   <img src="https://img.shields.io/badge/license-AGPL--3.0-22c55e?style=flat-square" alt="License AGPL-3.0" />
   <img src="https://img.shields.io/badge/platform-Windows%20x64-0078d4?style=flat-square" alt="Platform Windows x64" />
   <img src="https://img.shields.io/badge/stack-Tauri%202%20%2B%20Rust%20%2B%20React-f59e0b?style=flat-square" alt="Tech Stack" />
@@ -36,8 +36,8 @@ flowchart LR
 
 前往 [GitHub Releases 最新版本](https://github.com/LUTAO581314/xiya-browser/releases/latest) 下载开箱即用安装包：
 
-- **`Xiya-Browser-0.1.2-windows-x64.msi`**：Windows x64 一体化桌面安装包，已内置 `FingerprintChromium 148.0.7778.215` 内核与许可证声明，安装后可从开始菜单直接启动。
-- **`xiya-team-server-0.1.2-windows-x64.exe`**：Windows x64 独立服务端单二进制程序，用于在本机或团队服务器上启用 M3 端到端加密同步与 M5 反向中继（Linux/VPS 推荐配合 Docker Compose 部署）。
+- **`Xiya-Browser-0.1.3-windows-x64.msi`**：Windows x64 一体化桌面安装包，已内置 `FingerprintChromium 148.0.7778.215` 内核与许可证声明，安装后可从开始菜单直接启动。
+- **`xiya-team-server-0.1.3-windows-x64.exe`**：Windows x64 独立服务端，内部版本 0.3.1，支持团队资源同步和反向中继（Linux/VPS 推荐配合 Docker Compose 部署）。
 - **`SHA256SUMS.txt`**：发行包 SHA-256 校验文件，安装前可用 `Get-FileHash -Algorithm SHA256` 核对完整性。
 
 ## 核心特性
@@ -119,7 +119,11 @@ curl http://127.0.0.1:18900/health
 2. 若服务端尚未初始化，按提示创建首个 `owner`；否则用已有账号登录。
 3. 生成或导入 **Team Vault Key**（团队内共享同一把；服务端不保存，丢失后无法解密云端快照）。
 4. 团队成员登录后可在「成员与权限」「环境独占锁」「审计日志」子页管理授权与排查冲突。
-5. 启动任一已同步环境时，桌面端会自动申请独占锁、按需拉取并解密云端快照；关闭后回传加密快照并释放锁。
+5. 启动使用会话快照的团队环境时，桌面端会自动申请独占锁，按需拉取并解密云端快照。关闭环境后回传加密快照并释放锁。
+
+桌面端 0.1.3 与 Team Server 0.3.1 起可通过「团队管理 → 团队资源」同步环境配置、代理节点和扩展。Owner 或 Admin 选择本机资源及授权分组后发布，成员导入既有 Vault Key 后点击「立即同步团队环境」。目录和三个本机列表显示由服务端记录的团队创建者。绑定到环境的代理和手动扩展应先发布到同一分组。
+
+新发布的环境配置让各设备保留独立浏览会话，账号凭据、Cookie 和自定义启动参数留在本机。代理节点的连接凭据随节点加密分发。团队扩展下载后需在本机手动启用。旧版团队会话快照和独占锁仍按原有方式同步。
 
 ## M4：远程监工台使用步骤
 

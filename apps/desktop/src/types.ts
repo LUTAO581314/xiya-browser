@@ -321,6 +321,25 @@ export interface TeamAuditLog {
   createdAt: string;
 }
 
+export type TeamResourceKind = 'profile' | 'proxy' | 'extension';
+
+export interface TeamResourceMeta {
+  kind: TeamResourceKind;
+  resourceId: string;
+  group: string;
+  revision: number;
+  createdBy: string;
+  updatedBy: string;
+  updatedAt: string;
+}
+
+export interface TeamResourceSyncResult {
+  resources: TeamResourceMeta[];
+  imported: number;
+  skipped: number;
+  errors: string[];
+}
+
 export interface TeamStatus {
   enabled: boolean;
   loggedIn: boolean;

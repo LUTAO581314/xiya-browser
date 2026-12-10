@@ -235,6 +235,8 @@ pub struct PersistedState {
     /// M3 团队协作模式配置（默认关闭，单机模式不发任何外部请求）。
     #[serde(default)]
     pub team: crate::team_sync::TeamConfig,
+    #[serde(default)]
+    pub(crate) team_resource_revisions: Vec<crate::team_sync::resources::LocalResourceRevision>,
     /// M4 远程监工服务配置（默认关闭，安全优先，由用户主动开启）。
     #[serde(default)]
     pub remote_console: crate::remote_console::RemoteConsoleConfig,

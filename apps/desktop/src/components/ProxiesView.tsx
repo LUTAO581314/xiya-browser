@@ -23,6 +23,7 @@ import {
 
 interface Props {
   proxies: ProxyView[];
+  teamResourceCreators: ReadonlyMap<string, string>;
   profiles: Profile[];
   onSaveProxy: (input: CreateProxyInput, id?: string) => Promise<boolean>;
   onImportProxies: (inputs: CreateProxyInput[], autoTest?: boolean) => Promise<void>;
@@ -51,6 +52,7 @@ function proxyDedupKey(proxyType: string, host: string, port: number, username: 
 
 export function ProxiesView({
   proxies,
+  teamResourceCreators,
   profiles,
   onSaveProxy,
   onImportProxies,
@@ -744,6 +746,9 @@ export function ProxiesView({
               <div className="space-y-1 min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="text-sm font-semibold">{px.label}</span>
+                  {teamResourceCreators.has(px.id) && (
+                    <span className="text-[var(--muted)]">团队创建者 @{teamResourceCreators.get(px.id)}</span>
+                  )}
                   <span className="px-2 py-0.5 rounded bg-[var(--bg-chip)] font-mono text-[var(--muted)]">
                     {px.proxyType.toUpperCase()}
                   </span>

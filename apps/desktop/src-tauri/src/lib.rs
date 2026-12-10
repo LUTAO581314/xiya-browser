@@ -11,6 +11,7 @@ pub mod relay;
 pub mod remote_console;
 mod session_tabs;
 pub mod storage;
+mod team_extension_archive;
 pub mod team_sync;
 mod updates;
 pub mod webhook;
@@ -607,6 +608,7 @@ pub(crate) async fn launch_profile_in_with_search(
             .find(|p| p.id == profile_id)
             .cloned()
             .ok_or_else(|| format!("找不到环境: {profile_id}"))?;
+        team_sync::resources::check_launch_dependencies(state, &prof)?;
         let px = prof
             .proxy_id
             .as_ref()
@@ -1400,6 +1402,9 @@ pub fn run() {
             team_sync::team_set_vault_key,
             team_sync::team_sync_pull,
             team_sync::team_push_profile,
+            team_sync::resources::team_list_resources,
+            team_sync::resources::team_publish_resource,
+            team_sync::resources::team_sync_resources,
             team_sync::team_list_members,
             team_sync::team_create_member,
             team_sync::team_update_member,

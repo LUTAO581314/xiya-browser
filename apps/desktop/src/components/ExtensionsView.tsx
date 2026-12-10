@@ -5,13 +5,14 @@ import type { ExtensionItem } from '../types';
 
 interface Props {
   extensions: ExtensionItem[];
+  teamResourceCreators: ReadonlyMap<string, string>;
   groups: string[];
   onImportDir: (dirPath: string, scope: string) => Promise<boolean>;
   onUpdateScope: (extId: string, scope: string, enabled: boolean) => Promise<void>;
   onDeleteExtension: (extId: string) => Promise<void>;
 }
 
-export function ExtensionsView({ extensions, groups, onImportDir, onUpdateScope, onDeleteExtension }: Props) {
+export function ExtensionsView({ extensions, teamResourceCreators, groups, onImportDir, onUpdateScope, onDeleteExtension }: Props) {
   const [dirPath, setDirPath] = useState('');
   const [scope, setScope] = useState('ALL');
   const [importing, setImporting] = useState(false);
@@ -142,6 +143,9 @@ export function ExtensionsView({ extensions, groups, onImportDir, onUpdateScope,
                     </button>
                   </div>
                 </div>
+                {teamResourceCreators.has(ext.id) && (
+                  <p className="text-[var(--muted)]">团队创建者 @{teamResourceCreators.get(ext.id)}</p>
+                )}
                 <p className="text-[var(--muted)]">{ext.description}</p>
                 <div className="xiya-subtle px-2.5 py-1.5 font-mono text-[var(--muted)] break-all">
                   {ext.path}

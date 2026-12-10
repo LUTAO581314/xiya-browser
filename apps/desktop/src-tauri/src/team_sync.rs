@@ -27,6 +27,9 @@ use sha2::{Digest, Sha256};
 use crate::models::Profile;
 use crate::AppContext;
 
+#[path = "team_resources.rs"]
+pub(crate) mod resources;
+
 // ---------------------------------------------------------------------------
 // 配置与持久化结构
 // ---------------------------------------------------------------------------
@@ -1232,13 +1235,17 @@ fn merge_remote_metadata(
             if !same_team_session(&state.team, cfg) {
                 return Err("团队登录状态已变化，请重试".to_string());
             }
+            if resources::is_shared_configuration(state, &profile.id) {
+                return Ok(false);
+            }
             merge_profile_into(&mut state.profiles, &mut state.groups, profile);
-            Ok(())
+            Ok(true)
         }) {
-            Ok(()) => {
+            Ok(true) => {
                 merged += 1;
                 ctx.team.push_event(format!("已从云端解密并合并环境「{name}」"));
             }
+            Ok(false) => {}
             Err(error) => {
                 failed += 1;
                 ctx.team.push_event(format!("合并环境 {} 失败：{error}", meta.profile_id));
@@ -1546,6 +1553,10 @@ pub(crate) async fn prepare_launch(
     }
     if cfg.role == "viewer" {
         return Err("当前团队角色为 viewer，仅可查看，禁止启动环境".to_string());
+    }
+    if ctx.read(|state| Ok(resources::is_shared_configuration(state, &profile.id)))? {
+        // Team resource configurations keep an independent browser session on each device.
+        return Ok(None);
     }
     let client = http(&cfg.server_url, DEFAULT_TIMEOUT_SECS)?;
     let profiles = match fetch_profiles(&client, &cfg).await {
@@ -2188,6 +2199,7 @@ mod tests {
             settings: crate::models::AppSettings::default(),
             local_api: Default::default(),
             team: TeamConfig::default(),
+            team_resource_revisions: vec![],
             remote_console: Default::default(),
             webhook: Default::default(),
             relay: Default::default(),

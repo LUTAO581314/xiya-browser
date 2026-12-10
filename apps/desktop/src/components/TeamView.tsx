@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
-import type { FormEvent } from 'react';
+import type { ComponentProps, FormEvent } from 'react';
 import {
+  Boxes,
   Copy,
   KeyRound,
   Lock,
@@ -15,15 +16,17 @@ import {
   Users
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
+import { TeamResourcesPanel } from './TeamResourcesPanel';
 import { api } from '../api';
-import type { TeamAuditLog, TeamHealth, TeamLease, TeamStatus, TeamUser } from '../types';
+import type { TeamAuditLog, TeamHealth, TeamLease, TeamResourceSyncResult, TeamStatus, TeamUser } from '../types';
 
 interface Props {
   status: TeamStatus | null;
   onRefresh: () => Promise<void> | void;
+  resourcePanel: Omit<ComponentProps<typeof TeamResourcesPanel>, 'status' | 'onConnect'>;
 }
 
-type TabId = 'connection' | 'members' | 'locks' | 'audit';
+type TabId = 'connection' | 'resources' | 'members' | 'locks' | 'audit';
 type AuthMode = 'bootstrap' | 'login';
 type Role = 'owner' | 'admin' | 'operator' | 'viewer';
 
@@ -36,6 +39,7 @@ type ServerProbe = { url: string; health: TeamHealth } | { url: string; error: s
 
 const TABS: { id: TabId; label: string; icon: LucideIcon }[] = [
   { id: 'connection', label: '连接与同步', icon: Plug },
+  { id: 'resources', label: '团队资源', icon: Boxes },
   { id: 'members', label: '成员与权限', icon: Users },
   { id: 'locks', label: '环境独占锁', icon: Lock },
   { id: 'audit', label: '审计日志', icon: ScrollText }
@@ -131,7 +135,7 @@ async function copyText(value: string): Promise<void> {
   if (!copied) throw new Error('当前环境不支持剪贴板，请手动选择并复制。');
 }
 
-export function TeamView({ status, onRefresh }: Props) {
+export function TeamView({ status, onRefresh, resourcePanel }: Props) {
   const [tab, setTab] = useState<TabId>('connection');
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<Message | null>(null);
@@ -146,7 +150,7 @@ export function TeamView({ status, onRefresh }: Props) {
   const [vaultKey, setVaultKey] = useState('');
   const [vaultReveal, setVaultReveal] = useState(false);
   const [vaultInput, setVaultInput] = useState('');
-  const [syncSummary, setSyncSummary] = useState<{ profiles: number; locks: number } | null>(null);
+  const [syncSummary, setSyncSummary] = useState<{ profiles: number; locks: number; imported?: number; skipped?: number } | null>(null);
 
   // 成员与权限
   const [members, setMembers] = useState<TeamUser[]>([]);
@@ -344,11 +348,33 @@ export function TeamView({ status, onRefresh }: Props) {
 
   async function syncPull(): Promise<void> {
     await run(async () => {
-      const next = await api.teamSyncPull();
-      setSyncSummary({ profiles: next.profiles.length, locks: next.locks.length });
-      setLocalLocks(next.locks);
+      const messages: string[] = [];
+      const errors: string[] = [];
+      let resources: TeamResourceSyncResult | undefined;
+      if (status?.vaultKeySet) {
+        try {
+          resources = await resourcePanel.onSync();
+          messages.push(`团队资源已应用 ${resources.imported} 项，跳过 ${resources.skipped} 项。`);
+          errors.push(...resources.errors);
+        } catch (error) {
+          const detail = String(error);
+          if (detail.includes('当前 Team Server 尚未支持团队资源')) messages.push(detail);
+          else errors.push(`拉取团队资源失败。${detail}`);
+        }
+      } else {
+        messages.push('导入 Team Vault Key 后即可应用加密的团队资源。');
+      }
+
+      try {
+        const next = await api.teamSyncPull();
+        setSyncSummary({ profiles: next.profiles.length, locks: next.locks.length, imported: resources?.imported, skipped: resources?.skipped });
+        setLocalLocks(next.locks);
+        messages.push(`已拉取 ${next.profiles.length} 个旧版团队环境目录和 ${next.locks.length} 个独占锁。`);
+      } catch (error) {
+        errors.push(`拉取旧版团队目录失败。${String(error)}`);
+      }
       await onRefresh();
-      setMessage({ tone: 'ok', text: `同步完成：${next.profiles.length} 个环境，${next.locks.length} 个独占锁。` });
+      setMessage({ tone: errors.length ? 'error' : 'ok', text: [...messages, ...errors].join('\n') });
     });
   }
 
@@ -521,11 +547,15 @@ export function TeamView({ status, onRefresh }: Props) {
       {message && (
         <p
           role={message.tone === 'error' ? 'alert' : 'status'}
-          className="break-words text-xs"
+          className="whitespace-pre-wrap break-words text-xs"
           style={{ color: message.tone === 'error' ? 'var(--danger)' : 'var(--success)' }}
         >
           {message.text}
         </p>
+      )}
+
+      {tab === 'resources' && (
+        <TeamResourcesPanel {...resourcePanel} status={status} onConnect={() => changeTab('connection')} />
       )}
 
       {/* ------------------------------ 连接与同步 ------------------------------ */}
@@ -773,7 +803,7 @@ export function TeamView({ status, onRefresh }: Props) {
               <strong className="text-sm">同步与设备</strong>
             </div>
             <p className="text-xs text-[var(--muted)]">
-              从 Team Server 拉取最新的环境快照、成员锁与版本信息。设备名：
+              拉取团队资源、旧版环境目录和独占锁。会话快照在环境启动时下载。设备名
               <span className="font-mono">{status?.deviceName || '—'}</span>
             </p>
             <div className="flex flex-wrap items-center gap-2">
@@ -788,7 +818,8 @@ export function TeamView({ status, onRefresh }: Props) {
             </div>
             {syncSummary && (
               <p className="text-xs text-[var(--muted)]">
-                最近一次同步：{syncSummary.profiles} 个环境 · {syncSummary.locks} 个独占锁
+                最近一次同步　{syncSummary.profiles} 个旧版环境 · {syncSummary.locks} 个独占锁
+                {syncSummary.imported !== undefined && ` · 团队资源应用 ${syncSummary.imported} 项，跳过 ${syncSummary.skipped} 项`}
               </p>
             )}
             <p className="text-xs text-[var(--muted)]">退出后本机回到单机模式，已同步到本地的数据不会被删除。</p>

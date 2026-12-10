@@ -28,6 +28,9 @@ import type {
   TeamAuditQuery,
   TeamHealth,
   TeamLease,
+  TeamResourceKind,
+  TeamResourceMeta,
+  TeamResourceSyncResult,
   TeamStatus,
   TeamUser,
   UpdateTeamMemberInput,
@@ -493,6 +496,18 @@ export const api = {
 
   async teamPushProfile(profileId: string): Promise<string> {
     return invoke<string>('team_push_profile', { profileId });
+  },
+
+  async listTeamResources(): Promise<TeamResourceMeta[]> {
+    return invoke<TeamResourceMeta[]>('team_list_resources');
+  },
+
+  async publishTeamResource(kind: TeamResourceKind, resourceId: string, group: string): Promise<TeamResourceMeta> {
+    return invoke<TeamResourceMeta>('team_publish_resource', { kind, resourceId, group });
+  },
+
+  async syncTeamResources(): Promise<TeamResourceSyncResult> {
+    return invoke<TeamResourceSyncResult>('team_sync_resources');
   },
 
   async teamListMembers(): Promise<TeamUser[]> {

@@ -246,6 +246,128 @@ fn error_code(body: &Value) -> &str {
     body["error"]["code"].as_str().unwrap_or("<missing code>")
 }
 
+#[tokio::test]
+async fn team_resources_enforce_roles_exact_groups_creator_and_revisions() {
+    let server = TestServer::start().await;
+    let (owner, _) = bootstrap_owner(&server).await;
+    create_member(&server, &owner, "resource-admin", "admin", vec![]).await;
+    create_member(&server, &owner, "resource-operator", "operator", vec!["team-blue"]).await;
+    create_member(&server, &owner, "resource-viewer", "viewer", vec!["Team-Blue"]).await;
+    let admin = login_token(&server, "resource-admin", MEMBER_PASSWORD).await;
+    let operator = login_token(&server, "resource-operator", MEMBER_PASSWORD).await;
+    let viewer = login_token(&server, "resource-viewer", MEMBER_PASSWORD).await;
+    let list = "/api/v1/sync/resources";
+    let detail = "/api/v1/sync/resources/profile/profile-one";
+    let first_path = format!("{detail}?expectedRevision=0&group=team-blue");
+    let second_path = format!("{detail}?expectedRevision=1&group=team-blue");
+
+    assert_eq!(server.get(list, None).await.status(), StatusCode::UNAUTHORIZED);
+    let unauthorized = server.put_bytes(&first_path, Some(&operator), vec![0x01]).await;
+    assert_eq!(unauthorized.status(), StatusCode::FORBIDDEN);
+    let first = expect_json(
+        server.put_bytes(&first_path, Some(&owner), vec![0x00, 0xff]).await,
+        StatusCode::OK,
+    ).await;
+    assert_eq!(first["kind"], "profile");
+    assert_eq!(first["resourceId"], "profile-one");
+    assert_eq!(first["group"], "team-blue");
+    assert_eq!(first["revision"], 1);
+    assert_eq!(first["createdBy"], OWNER_USERNAME);
+    assert_eq!(first["updatedBy"], OWNER_USERNAME);
+    assert!(first["updatedAt"].as_str().is_some());
+
+    let second = expect_json(
+        server.put_bytes(&second_path, Some(&admin), vec![0x88, 0x00, 0xfe]).await,
+        StatusCode::OK,
+    ).await;
+    assert_eq!(second["revision"], 2);
+    assert_eq!(second["createdBy"], OWNER_USERNAME);
+    assert_eq!(second["updatedBy"], "resource-admin");
+
+    let stale = expect_json(
+        server.put_bytes(&second_path, Some(&owner), vec![0x02]).await,
+        StatusCode::CONFLICT,
+    ).await;
+    assert_eq!(error_code(&stale), "revision_conflict");
+    assert_eq!(stale["error"]["currentRevision"], 2);
+
+    let moved = expect_json(
+        server.put_bytes(&format!("{detail}?expectedRevision=2&group=other"), Some(&admin), vec![0xa0]).await,
+        StatusCode::CONFLICT,
+    ).await;
+    assert_eq!(error_code(&moved), "resource_group_conflict");
+
+    let visible = expect_json(server.get(list, Some(&operator)).await, StatusCode::OK).await;
+    assert_eq!(visible, json!({"resources": [second]}));
+    let hidden = expect_json(server.get(list, Some(&viewer)).await, StatusCode::OK).await;
+    assert_eq!(hidden, json!({"resources": []}));
+    assert_eq!(server.get(detail, Some(&viewer)).await.status(), StatusCode::NOT_FOUND);
+    let response = server.get(detail, Some(&operator)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["x-resource-revision"], "2");
+    assert_eq!(response.headers()["content-type"], "application/octet-stream");
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert_eq!(response.bytes().await.unwrap().as_ref(), &[0x88, 0x00, 0xfe]);
+
+    let concurrent_path = format!("{detail}?expectedRevision=2&group=team-blue");
+    let (left, right) = tokio::join!(
+        server.put_bytes(&concurrent_path, Some(&admin), vec![0x11]),
+        server.put_bytes(&concurrent_path, Some(&owner), vec![0x22]),
+    );
+    let statuses = [left.status(), right.status()];
+    assert!(statuses.contains(&StatusCode::OK));
+    assert!(statuses.contains(&StatusCode::CONFLICT));
+}
+
+#[tokio::test]
+async fn team_resources_enforce_kind_specific_limits_and_reject_invalid_input() {
+    let server = TestServer::start_with(30, 32).await;
+    let (owner, _) = bootstrap_owner(&server).await;
+    let catalog = "/api/v1/sync/resources";
+
+    for (kind, limit) in [("profile", 256 * 1024), ("proxy", 256 * 1024), ("extension", 32)] {
+        let path = format!("{catalog}/{kind}/bounded?expectedRevision=0&group=limits");
+        let oversized = server.put_bytes(&path, Some(&owner), vec![0xa5; limit + 1]).await;
+        assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let exact = server.put_bytes(&path, Some(&owner), vec![0xa5; limit]).await;
+        assert_eq!(exact.status(), StatusCode::OK);
+    }
+
+    for path in [
+        format!("{catalog}/unknown/bounded?expectedRevision=0&group=limits"),
+        format!("{catalog}/proxy/bad.id?expectedRevision=0&group=limits"),
+        format!("{catalog}/proxy/fresh?expectedRevision=-1&group=limits"),
+        format!("{catalog}/proxy/fresh?expectedRevision=0&group="),
+        format!("{catalog}/proxy/fresh?expectedRevision=0&group=*"),
+        format!("{catalog}/proxy/fresh?expectedRevision=0&group=limits&createdBy=other"),
+    ] {
+        let response = server.put_bytes(&path, Some(&owner), vec![0x00]).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+}
+
+#[test]
+fn adding_team_resources_preserves_the_existing_database() {
+    let data = TempDir::new().expect("temp directory");
+    let config = Config::for_test(data.path(), 30, 1_024);
+    let conn = xiya_team_server::db::open(&config).expect("initial database");
+    conn.execute_batch(
+        "DROP TABLE team_resources;
+         INSERT INTO profiles
+           (profile_id, group_name, revision, encrypted_metadata, updated_by, updated_at)
+         VALUES ('existing', 'team', 1, 'opaque', 'owner', '2026-01-01');",
+    ).unwrap();
+    drop(conn);
+
+    let upgraded = xiya_team_server::db::open(&config).expect("upgrade existing database");
+    let existing: String = upgraded.query_row(
+        "SELECT encrypted_metadata FROM profiles WHERE profile_id = 'existing'", [], |row| row.get(0),
+    ).unwrap();
+    assert_eq!(existing, "opaque");
+    let count: i64 = upgraded.query_row("SELECT COUNT(*) FROM team_resources", [], |row| row.get(0)).unwrap();
+    assert_eq!(count, 0);
+}
+
 // ---------------------------------------------------------------------------
 // Health & bootstrap
 // ---------------------------------------------------------------------------
@@ -255,7 +377,7 @@ async fn health_reports_bootstrapped_state() {
     let server = TestServer::start().await;
 
     let body = expect_json(server.get("/health", None).await, StatusCode::OK).await;
-    assert_eq!(body["version"], "0.3.0");
+    assert_eq!(body["version"], xiya_team_server::VERSION);
     assert_eq!(body["bootstrapped"], false);
 
     let (token, _) = bootstrap_owner(&server).await;

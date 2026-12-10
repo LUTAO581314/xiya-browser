@@ -8,6 +8,7 @@ import { profileBadgeText } from '../utils/cookieHelper';
 interface Props {
   groups: string[];
   profiles: Profile[];
+  teamResourceCreators: ReadonlyMap<string, string>;
   proxies: ProxyView[];
   extensions: ExtensionItem[];
   runningSessions: RunningSessionView[];
@@ -34,6 +35,7 @@ interface Props {
 export function ProfilesView({
   groups,
   profiles,
+  teamResourceCreators,
   proxies,
   extensions,
   runningSessions,
@@ -443,6 +445,7 @@ export function ProfilesView({
                         const px = p.proxyId ? proxiesById.get(p.proxyId) : undefined;
                         const isSel = selectedProfile?.id === p.id;
                         const teamBlock = lockBlocker(p.id);
+                        const creator = teamResourceCreators.get(p.id);
                         return (
                           <tr
                             key={p.id}
@@ -478,6 +481,7 @@ export function ProfilesView({
                                   </span>
                                 )}
                               </div>
+                              {creator && <div className="text-[var(--muted)]">团队创建者 @{creator}</div>}
                             </td>
                             <td className="py-2.5 px-3 whitespace-nowrap font-mono text-[var(--muted)]">
                               {px ? px.label : '直连'}
@@ -555,6 +559,7 @@ export function ProfilesView({
                   const px = p.proxyId ? proxiesById.get(p.proxyId) : undefined;
                   const isSel = selectedProfile?.id === p.id;
                   const teamBlock = lockBlocker(p.id);
+                  const creator = teamResourceCreators.get(p.id);
                   return (
                     <div
                       key={p.id}
@@ -590,6 +595,7 @@ export function ProfilesView({
                         <span>{px ? px.label : '直连'}</span>
                         <span>#{p.seed} · {p.os}</span>
                         <span>{p.group || '未分组'}</span>
+                        {creator && <span>团队创建者 @{creator}</span>}
                         {p.accountUsername && <span>账号: {p.accountUsername}</span>}
                       </div>
                       <div

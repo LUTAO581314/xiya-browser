@@ -28,6 +28,8 @@ import type {
   MainTabId,
   Profile,
   ProxyView,
+  TeamResourceKind,
+  TeamResourceMeta,
   TeamStatus
 } from './types';
 
@@ -57,11 +59,17 @@ export default function App() {
   const [deleting, setDeleting] = useState(false);
   const [testingProxies, setTestingProxies] = useState(false);
   const [teamStatus, setTeamStatus] = useState<TeamStatus | null>(null);
+  const [teamCatalog, setTeamCatalog] = useState<{ scope: string; resources: TeamResourceMeta[] } | null>(null);
   const dialog = useRef<HTMLDialogElement>(null);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const refreshVersion = useRef(0);
   const teamRefreshVersion = useRef(0);
+  const teamCatalogVersion = useRef(0);
+  const activeTeamCatalogScope = useRef('');
   const profileUpdates = useRef(new Map<string, Promise<void>>());
+  const teamCatalogScope = teamStatus?.enabled && teamStatus.loggedIn
+    ? JSON.stringify([teamStatus.serverUrl, teamStatus.userId, teamStatus.role, teamStatus.allowedGroups])
+    : '';
 
   const notify = useCallback((msg: string, kind: 'ok' | 'err' = 'ok') => {
     if (toastTimer.current !== null) clearTimeout(toastTimer.current);
@@ -114,6 +122,22 @@ export default function App() {
     await Promise.allSettled([refreshTeam(), refresh()]);
   }, [refreshTeam, refresh]);
 
+  const refreshTeamCatalog = useCallback(async () => {
+    const version = ++teamCatalogVersion.current;
+    const resources = await api.listTeamResources();
+    if (version === teamCatalogVersion.current && activeTeamCatalogScope.current === teamCatalogScope) {
+      setTeamCatalog({ scope: teamCatalogScope, resources });
+    }
+    return resources;
+  }, [teamCatalogScope]);
+
+  useEffect(() => {
+    activeTeamCatalogScope.current = teamCatalogScope;
+    if (teamCatalogScope) void refreshTeamCatalog().catch(() => {});
+    else setTeamCatalog(null);
+    return () => { activeTeamCatalogScope.current = ''; };
+  }, [refreshTeamCatalog, teamCatalogScope]);
+
   useEffect(() => {
     void refreshTeam();
     if (!api.isTauri()) return;
@@ -160,6 +184,38 @@ export default function App() {
   }
 
   const { settings, groups, profiles, proxies, extensions, runningSessions, kernels, dataDir, dpapiProtected } = appState;
+  const resources = teamCatalog?.scope === teamCatalogScope ? teamCatalog.resources : [];
+  const resourceCreators = (kind: TeamResourceKind) => new Map(
+    resources.filter((resource) => resource.kind === kind).map((resource) => [resource.resourceId, resource.createdBy])
+  );
+
+  const publishTeamResource = async (kind: TeamResourceKind, resourceId: string, group: string) => {
+    if (kind === 'profile') await profileUpdates.current.get(resourceId);
+    const published = await api.publishTeamResource(kind, resourceId, group);
+    if (activeTeamCatalogScope.current === teamCatalogScope) {
+      ++teamCatalogVersion.current;
+      setTeamCatalog((previous) => ({
+        scope: teamCatalogScope,
+        resources: [
+          published,
+          ...(previous?.scope === teamCatalogScope ? previous.resources : []).filter(
+            (resource) => resource.kind !== kind || resource.resourceId !== resourceId
+          )
+        ]
+      }));
+    }
+    return published;
+  };
+
+  const syncTeamResources = async () => {
+    const result = await api.syncTeamResources();
+    if (activeTeamCatalogScope.current === teamCatalogScope) {
+      ++teamCatalogVersion.current;
+      setTeamCatalog({ scope: teamCatalogScope, resources: result.resources });
+      await refresh();
+    }
+    return result;
+  };
 
   const updateSettings = async (next: AppSettings) => {
     applyThemeTokens(next.theme, next.accent);
@@ -526,6 +582,7 @@ export default function App() {
             <ProfilesView
               groups={groups}
               profiles={profiles}
+              teamResourceCreators={resourceCreators('profile')}
               proxies={proxies}
               extensions={extensions}
               runningSessions={runningSessions}
@@ -553,6 +610,7 @@ export default function App() {
           {activeTab === 'proxies' && (
             <ProxiesView
               proxies={proxies}
+              teamResourceCreators={resourceCreators('proxy')}
               profiles={profiles}
               onSaveProxy={handleSaveProxy}
               onImportProxies={handleImportProxies}
@@ -566,6 +624,7 @@ export default function App() {
           {activeTab === 'extensions' && (
             <ExtensionsView
               extensions={extensions}
+              teamResourceCreators={resourceCreators('extension')}
               groups={groups}
               onImportDir={handleImportExt}
               onUpdateScope={handleUpdateExtScope}
@@ -588,7 +647,18 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'team' && <TeamView status={teamStatus} onRefresh={refreshTeamAndData} />}
+          {activeTab === 'team' && (
+            <TeamView
+              status={teamStatus}
+              onRefresh={refreshTeamAndData}
+              resourcePanel={{
+                groups, profiles, proxies, extensions, resources,
+                onRefreshCatalog: refreshTeamCatalog,
+                onPublish: publishTeamResource,
+                onSync: syncTeamResources
+              }}
+            />
+          )}
 
           {activeTab === 'settings' && (
             <SettingsView

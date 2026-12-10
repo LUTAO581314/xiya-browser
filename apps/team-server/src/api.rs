@@ -19,6 +19,7 @@ use crate::error::AppError;
 use crate::locks::{self, AcquireOutcome, Lease};
 use crate::rbac;
 use crate::relay;
+use crate::resources;
 use crate::state::{self, AppState};
 use crate::sync;
 use crate::audit;
@@ -52,6 +53,11 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/sync/profiles/:id/snapshot",
             get(download_snapshot).put(upload_snapshot),
+        )
+        .route("/api/v1/sync/resources", get(resources::list))
+        .route(
+            "/api/v1/sync/resources/:kind/:id",
+            get(resources::download).put(resources::upload),
         )
         .route("/api/v1/audit-logs", get(list_audit_logs))
         // Reverse relay: host tunnel + public HTTP/WebSocket entry points.

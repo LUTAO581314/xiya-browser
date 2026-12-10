@@ -44,6 +44,18 @@ CREATE TABLE IF NOT EXISTS profiles (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS team_resources (
+    kind TEXT NOT NULL CHECK(kind IN ('profile', 'proxy', 'extension')),
+    resource_id TEXT NOT NULL,
+    group_name TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK(revision > 0),
+    created_by TEXT NOT NULL,
+    updated_by TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    encrypted_payload BLOB NOT NULL,
+    PRIMARY KEY (kind, resource_id)
+);
+
 CREATE TABLE IF NOT EXISTS audit_logs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     action TEXT NOT NULL,
