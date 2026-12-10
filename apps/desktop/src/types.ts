@@ -3,6 +3,13 @@ export type AccentId = 'indigo' | 'emerald' | 'sky' | 'amber';
 export type DensityMode = 'table' | 'card';
 export type MainTabId = 'profiles' | 'proxies' | 'extensions' | 'api' | 'team' | 'settings';
 
+export interface AppUpdateStatus {
+  currentVersion: string;
+  latestVersion: string;
+  updateAvailable: boolean;
+  hasWindowsInstaller: boolean;
+}
+
 export interface IpCheckResult {
   ok: boolean;
   exitIp?: string | null;
@@ -108,6 +115,7 @@ export interface AppSettings {
   ephemeralDefault: boolean;
   trashDays: number;
   disableCanvasSpoof: boolean;
+  useSystemFontFallback: boolean;
   debugLogLevel: string;
 }
 

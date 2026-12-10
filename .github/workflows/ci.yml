@@ -21,7 +21,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: apps/team-server
-      - run: cargo test
+      - run: cargo test --locked
 
   desktop-frontend:
     name: Desktop Frontend (tsc + vite build)
@@ -54,4 +54,24 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: apps/desktop/src-tauri
-      - run: cargo test
+      - name: Prepare bundled Windows kernel
+        working-directory: .
+        shell: pwsh
+        run: |
+          $manifest = Get-Content -Raw -LiteralPath 'kernel/manifest.json' | ConvertFrom-Json
+          $version = $manifest.defaultVersion
+          $kernel = $manifest.versions | Where-Object version -eq $version
+          $asset = $kernel.platforms.'windows-x64'
+          $archive = Join-Path $env:RUNNER_TEMP $asset.filename
+          $destination = Join-Path 'kernel' $version
+
+          Invoke-WebRequest -Uri $asset.url -OutFile $archive
+          $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
+          if ($hash -ne $asset.sha256) {
+            throw "Chromium $version archive checksum did not match kernel/manifest.json"
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $destination
+          if (-not (Test-Path -LiteralPath (Join-Path $destination $asset.executableRelativePath) -PathType Leaf)) {
+            throw "Chromium $version executable is missing after extracting the verified archive"
+          }
+      - run: cargo test --locked

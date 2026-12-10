@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # ---- build stage ---------------------------------------------------------
-FROM rust:1.83-slim AS builder
+FROM rust:1.95.0-slim-bookworm AS builder
 
 WORKDIR /app
 
@@ -15,7 +15,7 @@ RUN apt-get update \
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 
-RUN cargo build --release
+RUN cargo build --release --locked
 
 # ---- runtime stage -------------------------------------------------------
 FROM debian:bookworm-slim

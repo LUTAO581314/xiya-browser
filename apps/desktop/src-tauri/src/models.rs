@@ -139,7 +139,7 @@ pub struct Profile {
     pub disable_audio_spoof: bool,
     #[serde(default)]
     pub disable_client_rects_spoof: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub disable_font_spoof: bool,
     #[serde(default = "default_webrtc_policy")]
     pub webrtc_policy: String,
@@ -188,6 +188,8 @@ pub struct AppSettings {
     pub ephemeral_default: bool,
     pub trash_days: u16,
     pub disable_canvas_spoof: bool,
+    #[serde(default = "default_true")]
+    pub use_system_font_fallback: bool,
     pub debug_log_level: String,
 }
 
@@ -214,6 +216,7 @@ impl Default for AppSettings {
             ephemeral_default: false,
             trash_days: 30,
             disable_canvas_spoof: false,
+            use_system_font_fallback: true,
             debug_log_level: "info".to_string(),
         }
     }

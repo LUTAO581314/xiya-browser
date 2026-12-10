@@ -13,6 +13,7 @@ interface Props {
   runningSessions: RunningSessionView[];
   density: DensityMode;
   kernelVersion: string;
+  useSystemFontFallback: boolean;
   activeGroup: string;
   soundAlert: boolean;
   onSelectGroup: (group: string) => void;
@@ -38,6 +39,7 @@ export function ProfilesView({
   runningSessions,
   density,
   kernelVersion,
+  useSystemFontFallback,
   activeGroup,
   soundAlert,
   onSelectGroup,
@@ -638,6 +640,7 @@ export function ProfilesView({
                 proxies={proxies}
                 extensions={extensions}
                 kernelVersion={kernelVersion}
+                useSystemFontFallback={useSystemFontFallback}
                 session={sessionsByProfile.get(selectedProfile.id)}
                 onCloseDrawer={() => setSelectedId(null)}
                 onUpdateProfile={onUpdateProfile}

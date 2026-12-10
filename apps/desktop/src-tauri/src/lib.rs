@@ -12,6 +12,7 @@ pub mod remote_console;
 mod session_tabs;
 pub mod storage;
 pub mod team_sync;
+mod updates;
 pub mod webhook;
 
 use std::path::PathBuf;
@@ -582,6 +583,17 @@ pub(crate) async fn launch_profile_in(
     profile_id: String,
     mode: Option<String>,
 ) -> Result<RunningSessionView, String> {
+    launch_profile_in_with_search(ctx, profile_id, mode, true).await
+}
+
+/// 与 `launch_profile_in` 相同，但允许自动化调用方跳过后台「默认搜索引擎初始化」标签页：
+/// Cookie Bot 依赖启动后的首个页面目标，额外的 chrome://settings 标签会与其争用页面。
+pub(crate) async fn launch_profile_in_with_search(
+    ctx: &AppContext,
+    profile_id: String,
+    mode: Option<String>,
+    initialize_search: bool,
+) -> Result<RunningSessionView, String> {
     if let Some(mode) = &mode {
         if !mode.eq_ignore_ascii_case("manual") && !mode.eq_ignore_ascii_case("agent") {
             return Err("启动模式仅支持 manual 或 agent".to_string());
@@ -661,7 +673,114 @@ pub(crate) async fn launch_profile_in(
         }
     }
 
-    launch.map(|(view, _)| view)
+    let (view, _) = launch?;
+    drop(_lifecycle);
+    if initialize_search {
+        start_search_initialization(ctx, &view);
+    }
+    Ok(view)
+}
+
+const SEARCH_INITIALIZED_MARKER: &str = ".xiya-search-engine-v2";
+
+fn search_initialization_endpoint(view: &RunningSessionView) -> Option<(u16, &str)> {
+    if !view.mode.eq_ignore_ascii_case("agent") {
+        return None;
+    }
+    view.cdp_port.zip(view.ws_endpoint.as_deref())
+}
+
+fn start_search_initialization(ctx: &AppContext, view: &RunningSessionView) {
+    let Some((port, endpoint)) = search_initialization_endpoint(view) else {
+        return;
+    };
+    let ctx = ctx.clone();
+    let view = view.clone();
+    let endpoint = endpoint.to_owned();
+    tauri::async_runtime::spawn(async move {
+        initialize_search_in_session(&ctx, &view, port, &endpoint).await;
+    });
+}
+
+async fn current_search_profile_dir(
+    ctx: &AppContext,
+    view: &RunningSessionView,
+) -> Option<PathBuf> {
+    let mut sessions = ctx.sessions.sessions.lock().await;
+    let session = sessions.get_mut(&view.profile_id).filter(|session| {
+        session.pid == view.pid
+            && session.started_at == view.started_at
+            && session.ws_endpoint == view.ws_endpoint
+    })?;
+    if !matches!(session.child.try_wait(), Ok(None)) {
+        return None;
+    }
+    Some(session.user_data_dir.clone())
+}
+
+async fn initialize_search_in_session(
+    ctx: &AppContext,
+    view: &RunningSessionView,
+    port: u16,
+    endpoint: &str,
+) {
+    let Some(dir) = current_search_profile_dir(ctx, view).await else {
+        return;
+    };
+    if tokio::fs::read_to_string(dir.join(SEARCH_INITIALIZED_MARKER))
+        .await
+        .is_ok_and(|marker| matches!(marker.trim(), "google" | "initialized"))
+    {
+        return;
+    }
+
+    let result = async {
+        if cdp::default_search_engine_is_configured(&dir)? {
+            return Ok(None);
+        }
+        match cdp::configure_default_search_engine(port, endpoint).await? {
+            cdp::SearchInitialization::Preserved(name) => {
+                return Ok(Some(format!("保留现有默认搜索引擎「{name}」")));
+            }
+            cdp::SearchInitialization::Configured => {}
+        }
+        // Chromium writes Preferences asynchronously. Keep the launch result independent
+        // of this wait and only record completion when the choice is durable.
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            loop {
+                // Chromium 写入 Preferences 的瞬间可能读到半截文件，轮询期间按“未完成”重试，
+                // 只有超时才判定失败；文件真正损坏会在上面的首次读取时报错。
+                if matches!(cdp::default_search_engine_is_configured(&dir), Ok(true)) {
+                    return Ok::<(), String>(());
+                }
+                if current_search_profile_dir(ctx, view).await.is_none() {
+                    return Err("环境会话已关闭".to_string());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        })
+        .await
+        .map_err(|_| "浏览器尚未将默认搜索引擎保存到磁盘".to_string())??;
+        Ok::<_, String>(Some("已将默认搜索引擎设为 Google".to_string()))
+    }
+    .await;
+
+    // Closing or replacing the session while setup was in flight invalidates the result.
+    if current_search_profile_dir(ctx, view).await.as_ref() != Some(&dir) {
+        return;
+    }
+    let note = match result {
+        Ok(note) => {
+            match tokio::fs::write(dir.join(SEARCH_INITIALIZED_MARKER), b"initialized").await {
+                Ok(()) => note,
+                Err(error) => Some(format!("搜索引擎初始化标记写入失败：{error}")),
+            }
+        }
+        Err(error) => Some(format!("默认搜索引擎初始化失败：{error}")),
+    };
+    if let Some(note) = note {
+        record_profile_event(ctx, &view.profile_id, note);
+    }
 }
 
 #[tauri::command]
@@ -1259,6 +1378,9 @@ pub fn run() {
             delete_extension,
             list_kernels,
             open_data_dir,
+            updates::get_app_version,
+            updates::check_app_update,
+            updates::open_app_release,
             local_api::get_local_api,
             local_api::configure_local_api,
             local_api::rotate_local_api_token,
@@ -1316,6 +1438,34 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_initialization_requires_an_agent_session_with_a_ready_endpoint() {
+        let endpoint = "ws://127.0.0.1:9222/devtools/browser/test";
+        let mut view = RunningSessionView {
+            profile_id: "profile-test".into(),
+            mode: "manual".into(),
+            pid: 1,
+            cdp_port: Some(9222),
+            ws_endpoint: Some(endpoint.into()),
+            bridge_port: None,
+            started_at: String::new(),
+            needs_human: false,
+        };
+        assert_eq!(search_initialization_endpoint(&view), None);
+
+        view.mode = "agent".into();
+        assert_eq!(
+            search_initialization_endpoint(&view),
+            Some((9222, endpoint))
+        );
+        view.ws_endpoint = None;
+        assert_eq!(search_initialization_endpoint(&view), None);
+
+        view.ws_endpoint = Some(endpoint.into());
+        view.cdp_port = None;
+        assert_eq!(search_initialization_endpoint(&view), None);
+    }
 
     fn proxy_input(label: &str, host: &str, password: Option<&str>) -> CreateProxyInput {
         CreateProxyInput {

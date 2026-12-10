@@ -20,6 +20,7 @@ interface Props {
   groups: string[];
   defaultGroup: string;
   proxies: ProxyView[];
+  useSystemFontFallback: boolean;
   onClose: () => void;
   onCreate: (input: CreateProfileInput) => Promise<void>;
   onTestProxy?: (id: string) => Promise<IpCheckResult | null>;
@@ -37,7 +38,7 @@ const PLATFORM_SUGGESTIONS = [
   'Shopee'
 ];
 
-export function NewProfileModal({ groups, defaultGroup, proxies, onClose, onCreate, onTestProxy }: Props) {
+export function NewProfileModal({ groups, defaultGroup, proxies, useSystemFontFallback, onClose, onCreate, onTestProxy }: Props) {
   const [name, setName] = useState('');
   const [group, setGroup] = useState(defaultGroup !== 'ALL' ? defaultGroup : '');
   const [platform, setPlatform] = useState('');
@@ -119,13 +120,13 @@ export function NewProfileModal({ groups, defaultGroup, proxies, onClose, onCrea
       setWebrtcPolicy(fp.webrtcPolicy);
       setDoNotTrack(fp.doNotTrack);
       setPortScanProtection(fp.portScanProtection);
-      setSpoofDisabled({
+      setSpoofDisabled((previous) => ({
         disableCanvasSpoof: fp.disableCanvasSpoof,
         disableWebglSpoof: fp.disableWebglSpoof,
         disableAudioSpoof: fp.disableAudioSpoof,
         disableClientRectsSpoof: fp.disableClientRectsSpoof,
-        disableFontSpoof: fp.disableFontSpoof
-      });
+        disableFontSpoof: useSystemFontFallback ? previous.disableFontSpoof : fp.disableFontSpoof
+      }));
       const osLabel = fp.os === 'macos' ? 'macOS' : 'Windows';
       setGeneratedBanner(
         `已按${sourceLabel}生成：${osLabel} / ${fp.brand} · ${fp.cpuCores} 核 · ${fp.screenWidth}×${fp.screenHeight} · ${fp.lang} · 种子 #${fp.seed}`
@@ -578,34 +579,42 @@ export function NewProfileModal({ groups, defaultGroup, proxies, onClose, onCrea
                 </div>
 
                 <div className="space-y-1.5">
-                  <div className="text-[var(--muted)]">指纹噪音分项开关（开启 = 跟随种子噪音伪装；关闭 = 真实硬件特征）：</div>
+                  <div className="text-[var(--muted)]">指纹噪音与字体兼容</div>
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                     {SPOOF_MODULES.map((m) => {
-                      const spoofEnabled = !spoofDisabled[m.key];
+                      const isFont = m.key === 'disableFontSpoof';
+                      const globallyEnabled = isFont && useSystemFontFallback;
+                      const checked = isFont ? globallyEnabled || spoofDisabled[m.key] : !spoofDisabled[m.key];
                       return (
                         <label
                           key={m.key}
-                          className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded border border-[var(--border)] bg-[var(--bg-surface)] cursor-pointer"
+                          className={`flex items-center justify-between gap-2 px-2.5 py-1.5 rounded border border-[var(--border)] bg-[var(--bg-surface)] ${globallyEnabled ? '' : 'cursor-pointer'}`}
                         >
                           <span>
-                            {m.label}
-                            {m.key === 'disableFontSpoof' && (
-                              <span className="block text-[var(--muted)]">默认关闭伪装，避免 Windows 上中文网页出现方框乱码。</span>
+                            {isFont ? '使用系统字体' : m.label}
+                            {isFont && (
+                              <span className="block text-[var(--muted)]">
+                                {globallyEnabled ? '已由「高级 → 多语言字体兼容」开启。' : '开启可改善多语言网页的文字显示。'}
+                              </span>
                             )}
                           </span>
-                          <span className="inline-flex items-center gap-1.5">
-                            <span style={{ color: spoofEnabled ? 'var(--success)' : 'var(--warning)' }}>
-                              {spoofEnabled ? '噪音伪装' : '真实(已关)'}
-                            </span>
+                          <span className="inline-flex items-center gap-1.5 shrink-0">
+                            {!isFont && (
+                              <span style={{ color: checked ? 'var(--success)' : 'var(--warning)' }}>
+                                {checked ? '噪音伪装' : '真实(已关)'}
+                              </span>
+                            )}
                             <input
                               type="checkbox"
-                              checked={spoofEnabled}
-                              onChange={(e) =>
+                              checked={checked}
+                              disabled={globallyEnabled}
+                              onChange={(e) => {
+                                const next = e.currentTarget.checked;
                                 setSpoofDisabled((prev) => ({
                                   ...prev,
-                                  [m.key]: !e.target.checked
-                                }))
-                              }
+                                  [m.key]: isFont ? next : !next
+                                }));
+                              }}
                               style={{ accentColor: 'var(--accent)' }}
                             />
                           </span>

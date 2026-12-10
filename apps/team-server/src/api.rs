@@ -1,4 +1,7 @@
 use std::collections::HashMap;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path as FsPath, PathBuf};
 
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
@@ -9,10 +12,9 @@ use axum::{Json, Router};
 use rusqlite::params_from_iter;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use uuid::Uuid;
 
 use crate::auth::{self, AuthedUser, User};
-use crate::config::MAX_METADATA_BYTES;
+use crate::config::{Config, MAX_METADATA_BYTES};
 use crate::error::AppError;
 use crate::locks::{self, AcquireOutcome, Lease};
 use crate::rbac;
@@ -742,11 +744,10 @@ async fn delete_profile(
     let profile = sync::delete(&conn, &profile_id)?
         .ok_or_else(|| AppError::not_found("profile_not_found", "档案不存在"))?;
 
-    let snapshot_path = state.config.snapshot_path(&profile_id);
-    match std::fs::remove_file(&snapshot_path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
+    remove_snapshot_file(&state.config.snapshot_path(&profile_id))?;
+    let revision = profile.snapshot_revision;
+    for revision in [revision, revision.saturating_add(1)] {
+        remove_snapshot_file(&staged_snapshot_path(&state.config, &profile_id, revision))?;
     }
 
     audit::record(
@@ -778,17 +779,25 @@ async fn download_snapshot(
     if profile.snapshot_revision <= 0 {
         return Err(snapshot_missing());
     }
-    let path = state.config.snapshot_path(&profile_id);
-    let bytes = match std::fs::read(&path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(snapshot_missing())
+    let revision = profile.snapshot_revision;
+    let sha256 = profile.snapshot_sha256.clone().unwrap_or_default();
+    let staged = staged_snapshot_path(&state.config, &profile_id, revision);
+    let bytes = match fs::read(staged) {
+        Ok(bytes) => {
+            if auth::sha256_hex(&bytes) != sha256 {
+                return Err(AppError::internal("已提交快照的校验值不匹配"));
+            }
+            bytes
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            match fs::read(state.config.snapshot_path(&profile_id)) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(snapshot_missing()),
+                Err(error) => return Err(error.into()),
+            }
         }
         Err(error) => return Err(error.into()),
     };
-
-    let revision = profile.snapshot_revision;
-    let sha256 = profile.snapshot_sha256.clone().unwrap_or_default();
     audit::record(
         &conn,
         "snapshot_downloaded",
@@ -842,7 +851,7 @@ async fn upload_snapshot(
         .filter(|value| !value.is_empty())
         .ok_or_else(|| AppError::bad_request("invalid_request", "缺少 leaseId"))?;
 
-    let conn = state.conn()?;
+    let mut conn = state.conn()?;
     let profile = sync::get(&conn, &profile_id)?
         .ok_or_else(|| AppError::not_found("profile_not_found", "档案不存在"))?;
     if !rbac::can_view_group(&authed.user, &profile.group_name) {
@@ -866,42 +875,50 @@ async fn upload_snapshot(
         ));
     }
 
-    let blobs_dir = state.config.blobs_dir();
-    std::fs::create_dir_all(&blobs_dir)?;
-    let temporary = blobs_dir.join(format!(".upload-{}.tmp", Uuid::new_v4()));
-    std::fs::write(&temporary, &body)?;
-    let final_path = state.config.snapshot_path(&profile_id);
-    if let Err(error) = std::fs::rename(&temporary, &final_path) {
-        let _ = std::fs::remove_file(&temporary);
-        return Err(error.into());
-    }
-
     let sha256 = auth::sha256_hex(&body);
-    let snapshot_revision = expected_revision + 1;
+    let snapshot_revision = expected_revision.checked_add(1)
+        .ok_or_else(|| AppError::internal("快照版本号超出范围"))?;
     let snapshot_size = body.len() as i64;
     let updated_at = state::now_string();
-    conn.execute(
-        "UPDATE profiles
-         SET snapshot_revision = ?1, snapshot_sha256 = ?2, snapshot_size = ?3, updated_at = ?4
-         WHERE profile_id = ?5",
-        rusqlite::params![
-            snapshot_revision,
-            sha256,
-            snapshot_size,
-            updated_at,
-            profile_id
-        ],
-    )?;
-    audit::record(
-        &conn,
-        "snapshot_uploaded",
-        Some(&authed.user),
-        Some(&profile_id),
-        Some(json!({
-            "snapshotRevision": snapshot_revision,
-            "size": snapshot_size,
-        })),
-    )?;
+
+    // Keep the old canonical file while committing the new revision. The staged file
+    // remains readable by revision if we stop between the database commit and rename.
+    let staged = staged_snapshot_path(&state.config, &profile_id, snapshot_revision);
+    let transaction = conn.transaction()?;
+    if let Err(error) = persist_staged_snapshot(&staged, &body) {
+        let _ = remove_snapshot_file(&staged);
+        return Err(error.into());
+    }
+    let update = (|| -> Result<(), AppError> {
+        transaction.execute(
+            "UPDATE profiles
+             SET snapshot_revision = ?1, snapshot_sha256 = ?2, snapshot_size = ?3, updated_at = ?4
+             WHERE profile_id = ?5",
+            rusqlite::params![snapshot_revision, sha256, snapshot_size, updated_at, profile_id],
+        )?;
+        audit::record(
+            &transaction,
+            "snapshot_uploaded",
+            Some(&authed.user),
+            Some(&profile_id),
+            Some(json!({"snapshotRevision": snapshot_revision, "size": snapshot_size})),
+        )
+    })();
+    if let Err(error) = update {
+        let _ = remove_snapshot_file(&staged);
+        return Err(error);
+    }
+    // Preserve the staged file if the commit outcome is uncertain.
+    transaction.commit()?;
+
+    let final_path = state.config.snapshot_path(&profile_id);
+    if let Err(error) = fs::rename(&staged, final_path) {
+        eprintln!("[team-server] snapshot revision {snapshot_revision} will be served from staging: {error}");
+    }
+    let previous = staged_snapshot_path(&state.config, &profile_id, expected_revision);
+    if let Err(error) = remove_snapshot_file(&previous) {
+        eprintln!("[team-server] obsolete snapshot staging cleanup failed: {error}");
+    }
 
     Ok(Json(SnapshotUploadResponse {
         profile_id,
@@ -910,6 +927,28 @@ async fn upload_snapshot(
         sha256,
         updated_at,
     }))
+}
+
+fn staged_snapshot_path(config: &Config, profile_id: &str, revision: i64) -> PathBuf {
+    config.blobs_dir().join(format!(".upload-{profile_id}.{revision}.pending"))
+}
+
+fn persist_staged_snapshot(path: &FsPath, body: &[u8]) -> io::Result<()> {
+    let mut file = fs::File::create(path)?;
+    file.write_all(body)?;
+    file.sync_all()?;
+    #[cfg(unix)]
+    if let Some(directory) = path.parent() {
+        fs::File::open(directory)?.sync_all()?;
+    }
+    Ok(())
+}
+
+fn remove_snapshot_file(path: &FsPath) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -1,7 +1,7 @@
 # Xiya Browser（希雅浏览器）
 
 <p>
-  <img src="https://img.shields.io/badge/version-v0.1.1-4f8cff?style=flat-square" alt="Version v0.1.1" />
+  <img src="https://img.shields.io/badge/version-v0.1.2-4f8cff?style=flat-square" alt="Version v0.1.2" />
   <img src="https://img.shields.io/badge/license-AGPL--3.0-22c55e?style=flat-square" alt="License AGPL-3.0" />
   <img src="https://img.shields.io/badge/platform-Windows%20x64-0078d4?style=flat-square" alt="Platform Windows x64" />
   <img src="https://img.shields.io/badge/stack-Tauri%202%20%2B%20Rust%20%2B%20React-f59e0b?style=flat-square" alt="Tech Stack" />
@@ -36,8 +36,8 @@ flowchart LR
 
 前往 [GitHub Releases 最新版本](https://github.com/LUTAO581314/xiya-browser/releases/latest) 下载开箱即用安装包：
 
-- **`Xiya-Browser-0.1.1-windows-x64.msi`**：Windows x64 一体化桌面安装包，已内置 `FingerprintChromium 148.0.7778.215` 内核与许可证声明，安装后可从开始菜单直接启动。
-- **`xiya-team-server-0.1.1-windows-x64.exe`**：Windows x64 独立服务端单二进制程序，用于在本机或团队服务器上启用 M3 端到端加密同步与 M5 反向中继（Linux/VPS 推荐配合 Docker Compose 部署）。
+- **`Xiya-Browser-0.1.2-windows-x64.msi`**：Windows x64 一体化桌面安装包，已内置 `FingerprintChromium 148.0.7778.215` 内核与许可证声明，安装后可从开始菜单直接启动。
+- **`xiya-team-server-0.1.2-windows-x64.exe`**：Windows x64 独立服务端单二进制程序，用于在本机或团队服务器上启用 M3 端到端加密同步与 M5 反向中继（Linux/VPS 推荐配合 Docker Compose 部署）。
 - **`SHA256SUMS.txt`**：发行包 SHA-256 校验文件，安装前可用 `Get-FileHash -Algorithm SHA256` 核对完整性。
 
 ## 核心特性
@@ -81,6 +81,11 @@ flowchart LR
 - **同一份移动端 UI**：`remote_ui.html` 自动识别路径前缀（直连 `/remote` 与中继 `/relay/<hostId>/remote`），登录、总览、投屏、键鼠接管逻辑完全复用。
 - **告警链接自动切换**：Webhook 推送与「需要人工接管」直达链接在启用中继后自动使用 `https://<team-server>/relay/<hostId>/remote#/view/<环境ID>`。
 - **安全边界不变**：口令比对、登录失败限流与 `HttpOnly; SameSite=Strict` Cookie 仍由主机校验；team-server 只做透明隧道。建议为 team-server 配置 HTTPS 反向代理（中继客户端支持 `wss://`）；中继不保存任何会话内容，但服务端运维者在隧道中理论上可见明文流量，请仅在可信团队内部署。
+
+### 应用更新与多语言字体兼容
+
+- **检查更新**（`updates.rs` + 「设置 › 关于与更新」）：读取安装包版本，与 GitHub Releases 最新正式版本做语义化版本比较；仅当最新版本提供 `Xiya-Browser-<version>-windows-x64.msi` 安装包时提示下载，并可一键打开对应发布页。检查请求 8 秒超时、失败仅提示错误，不修改任何本地状态。
+- **多语言字体兼容**（设置 › 高级，默认开启）：所有环境启动时使用系统字体回退，修复字体过滤造成的中日韩、南亚及东南亚文字方框。已打开的窗口需重新启动。关闭全局开关后可按环境配置；系统本身缺少的字形可通过 [Windows 可选字体功能](https://learn.microsoft.com/windows/deployment/windows-missing-fonts) 补齐。
 
 ## 本地开发与构建
 

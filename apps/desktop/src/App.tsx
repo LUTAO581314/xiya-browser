@@ -531,6 +531,7 @@ export default function App() {
               runningSessions={runningSessions}
               density={settings.density}
               kernelVersion={settings.kernelVersion}
+              useSystemFontFallback={settings.useSystemFontFallback}
               activeGroup={activeGroup}
               soundAlert={settings.soundCaptchaAlert}
               teamStatus={teamStatus}
@@ -619,6 +620,7 @@ export default function App() {
           groups={groups}
           defaultGroup={activeGroup}
           proxies={proxies}
+          useSystemFontFallback={settings.useSystemFontFallback}
           onClose={() => setShowNewProfile(false)}
           onCreate={handleCreateProfile}
           onTestProxy={handleTestProxy}

@@ -10,6 +10,7 @@
 //! 同时负责把用户粘贴的 Cookie（JSON 数组或 Header 字符串）规范化成 CDP
 //! 可接受的结构。所有网络请求均绕过系统代理。
 
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use futures_util::stream::{SplitSink, SplitStream};
@@ -447,10 +448,15 @@ pub async fn wait_cdp_ready(cdp_port: u16, timeout: Duration) -> Result<String, 
     }
 }
 
-/// 从 `/json/list` 的响应中挑选首个 `type == "page"` 的页面级 WebSocket 地址。
+/// 从 `/json/list` 的响应中挑选首个可操作的页面级 WebSocket 地址。
+/// 跳过 `chrome://` / `devtools://` 内部页：后台的搜索设置标签不能成为脚本与远控页面。
 fn page_ws_from_list(body: &Value) -> Option<String> {
     body.as_array()?.iter().find_map(|target| {
         if target.get("type").and_then(Value::as_str) != Some("page") {
+            return None;
+        }
+        let url = target.get("url").and_then(Value::as_str).unwrap_or_default();
+        if url.starts_with("chrome://") || url.starts_with("devtools://") {
             return None;
         }
         target_ws(target)
@@ -769,6 +775,259 @@ pub async fn smooth_scroll(client: &mut CdpClient, steps: usize) -> Result<(), S
     Ok(())
 }
 
+/// Chromium does not persist a selection for the factory default. Once a profile
+/// records a provider, preserve it, including an explicit choice of No Search.
+pub(crate) fn default_search_engine_is_configured(user_data_dir: &Path) -> Result<bool, String> {
+    let path = user_data_dir.join("Default").join("Preferences");
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(format!("读取浏览器 Preferences 失败：{error}")),
+    };
+    let root: Value = serde_json::from_str(&raw)
+        .map_err(|error| format!("解析浏览器 Preferences 失败：{error}"))?;
+    let root = root
+        .as_object()
+        .ok_or("浏览器 Preferences 根节点格式异常")?;
+    let mut configured = false;
+    for key in ["default_search_provider", "default_search_provider_data"] {
+        if let Some(provider) = root.get(key) {
+            let provider = provider.as_object().ok_or("浏览器搜索引擎设置格式异常")?;
+            configured |= !provider.is_empty();
+        }
+    }
+    Ok(configured)
+}
+
+const SEARCH_SETTINGS_URL: &str = "chrome://settings/searchEngines";
+const SEARCH_SETTINGS_TIMEOUT: Duration = Duration::from_secs(10);
+const SEARCH_SETTINGS_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SearchInitialization {
+    Configured,
+    Preserved(String),
+}
+
+// Chromium's search-engine models are independent of the display language.
+// Require Ungoogled Chromium's factory provider before modifying this setting.
+const JS_INITIALIZE_SEARCH_ENGINE: &str = r#"(async () => {
+  if (location.protocol !== 'chrome:' || location.hostname !== 'settings' ||
+      location.pathname !== '/searchEngines') {
+    return { error: '搜索设置页地址不符' };
+  }
+
+  function all(selector, root = document) {
+    const matches = Array.from(root.querySelectorAll(selector));
+    for (const element of root.querySelectorAll('*')) {
+      if (element.shadowRoot) matches.push(...all(selector, element.shadowRoot));
+    }
+    return matches;
+  }
+
+  async function waitFor(check) {
+    for (let attempt = 0; attempt < 50; attempt += 1) {
+      const result = check();
+      if (result) return result;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    return null;
+  }
+
+  const searchUrl = 'https://www.google.com/search?q=%s';
+  const normalizedUrl = url => (url || '').replace('{searchTerms}', '%s');
+  const isGoogle = engine => engine && engine.keyword === 'google.com' &&
+      normalizedUrl(engine.url) === searchUrl;
+  const isFactoryNoSearch = engine => engine && engine.name === 'No Search' &&
+      engine.keyword === 'nosearch' && normalizedUrl(engine.url) === 'http://%s';
+  const entries = () => all('settings-search-engine-entry');
+  const selected = () => {
+    const searchPage = all('settings-search-page')[0];
+    const defaultEngine = searchPage?.defaultSearchEngine_;
+    return defaultEngine?.keyword ? defaultEngine :
+        entries().map(entry => entry.engine).find(engine => engine?.default);
+  };
+  const googleRow = () => entries().find(entry => isGoogle(entry.engine));
+
+  const active = await waitFor(selected);
+  if (!active) return { error: '搜索设置页未显示当前默认项' };
+  if (active.isManaged || !isFactoryNoSearch(active)) {
+    return { status: 'already_set', name: active.name };
+  }
+
+  if (!googleRow()) {
+    if (entries().some(entry => entry.engine?.keyword === 'google.com')) {
+      return { error: '已有其他搜索引擎使用 google.com 快捷字词' };
+    }
+    const add = await waitFor(() => all('#addSearchEngine')[0]);
+    if (!add || add.disabled) return { error: '找不到可用的添加搜索引擎按钮' };
+    add.click();
+    const fields = await waitFor(() => {
+      const dialog = all('settings-search-engine-edit-dialog')[0]?.shadowRoot;
+      if (!dialog) return null;
+      const inputs = ['searchEngine', 'keyword', 'queryUrl']
+          .map(id => dialog.getElementById(id));
+      return inputs.every(field => field?.shadowRoot?.querySelector('input')) ?
+          { dialog, inputs } : null;
+    });
+    if (!fields) return { error: '添加搜索引擎对话框未就绪' };
+    for (const [field, value] of fields.inputs.map((field, index) =>
+         [field, ['Google', 'google.com', searchUrl][index]])) {
+      const input = field.shadowRoot.querySelector('input');
+      input.value = value;
+      input.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+    }
+    const save = await waitFor(() => {
+      const button = fields.dialog.getElementById('actionButton');
+      return button && !button.disabled ? button : null;
+    });
+    if (!save) return { error: '搜索引擎信息未通过浏览器校验' };
+    const current = selected();
+    if (!current) return { error: '无法确认当前默认搜索引擎' };
+    if (current.isManaged || !isFactoryNoSearch(current)) {
+      return { status: 'already_set', name: current.name };
+    }
+    save.click();
+  }
+
+  const row = await waitFor(googleRow);
+  if (!row) return { error: '未找到刚添加的 Google 搜索引擎' };
+  if (row.engine.canBeDefault === false) return { error: '浏览器不允许选择该搜索引擎' };
+  let makeDefault = row.shadowRoot?.getElementById('makeDefault');
+  if (!makeDefault) {
+    row.shadowRoot?.querySelector('.icon-more-vert')?.click();
+    makeDefault = await waitFor(() => row.shadowRoot?.getElementById('makeDefault'));
+  }
+  if (!makeDefault || makeDefault.disabled) return { error: '找不到可用的设为默认按钮' };
+  const current = selected();
+  if (!current) return { error: '无法确认当前默认搜索引擎' };
+  if (current.isManaged || !isFactoryNoSearch(current)) {
+    return { status: 'already_set', name: current.name };
+  }
+  makeDefault.click();
+  if (!await waitFor(() => isGoogle(selected()))) {
+    return { error: '浏览器未采用 Google 作为默认搜索引擎' };
+  }
+  return { status: 'configured' };
+})()"#;
+
+/// Seed Google in an existing local Chromium session that still uses No Search.
+/// Use one background settings tab and close only that tab when finished.
+pub(crate) async fn configure_default_search_engine(
+    cdp_port: u16,
+    browser_ws: &str,
+) -> Result<SearchInitialization, String> {
+    let endpoint = reqwest::Url::parse(browser_ws).map_err(|_| "浏览器调试地址格式异常")?;
+    if cdp_port == 0
+        || endpoint.scheme() != "ws"
+        || endpoint.host_str() != Some("127.0.0.1")
+        || endpoint.port_or_known_default() != Some(cdp_port)
+        || !endpoint.path().starts_with("/devtools/browser/")
+        || !endpoint.username().is_empty()
+        || endpoint.password().is_some()
+        || endpoint.query().is_some()
+        || endpoint.fragment().is_some()
+    {
+        return Err("搜索引擎初始化只接受当前会话的本机调试地址".to_string());
+    }
+
+    // Finish cleaning up the temporary tab even if the caller stops awaiting us.
+    tokio::spawn(async move { seed_search_engine_in_settings(cdp_port, endpoint.as_str()).await })
+        .await
+        .map_err(|error| format!("搜索引擎初始化任务异常：{error}"))?
+}
+
+async fn seed_search_engine_in_settings(
+    cdp_port: u16,
+    browser_ws: &str,
+) -> Result<SearchInitialization, String> {
+    let deadline = tokio::time::Instant::now() + SEARCH_SETTINGS_TIMEOUT;
+    let mut browser = tokio::time::timeout_at(deadline, CdpClient::connect(browser_ws))
+        .await
+        .map_err(|_| "连接搜索设置页超时")??;
+    let created = tokio::time::timeout_at(
+        deadline,
+        browser.call(
+            "Target.createTarget",
+            json!({ "url": SEARCH_SETTINGS_URL, "background": true }),
+        ),
+    )
+    .await
+    .map_err(|_| "打开搜索设置页超时")??;
+    let target_id = created
+        .get("targetId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or("浏览器未返回有效的搜索设置页标签")?;
+
+    let result = tokio::time::timeout_at(deadline, async {
+        if !target_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err("浏览器返回的搜索设置页标签格式异常".to_string());
+        }
+        let page_ws = format!("ws://127.0.0.1:{cdp_port}/devtools/page/{target_id}");
+        let mut page = CdpClient::connect(&page_ws).await?;
+        let state = loop {
+            let state = evaluate_json(&mut page, JS_INITIALIZE_SEARCH_ENGINE).await?;
+            if state.get("error").and_then(Value::as_str) != Some("搜索设置页地址不符") {
+                break state;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+        match state.get("status").and_then(Value::as_str) {
+            Some("configured") => Ok(SearchInitialization::Configured),
+            Some("already_set") => {
+                let name = state
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                Ok(SearchInitialization::Preserved(name.to_string()))
+            }
+            _ => Err(state
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("浏览器未返回搜索引擎设置结果")
+                .to_string()),
+        }
+    })
+    .await
+    .unwrap_or_else(|_| Err("搜索引擎初始化超时".to_string()));
+
+    match close_search_settings_tab(&mut browser, target_id).await {
+        Ok(()) => result,
+        Err(cleanup_error) => match result {
+            Ok(_) => Err(cleanup_error),
+            Err(error) => Err(format!("{error}。{cleanup_error}")),
+        },
+    }
+}
+
+async fn close_search_settings_tab(browser: &mut CdpClient, target_id: &str) -> Result<(), String> {
+    tokio::time::timeout(SEARCH_SETTINGS_CLOSE_TIMEOUT, async {
+        let close = browser
+            .call("Target.closeTarget", json!({ "targetId": target_id }))
+            .await;
+        loop {
+            let listing = browser.call("Target.getTargets", json!({})).await?;
+            let targets = listing["targetInfos"]
+                .as_array()
+                .ok_or("浏览器未返回标签列表")?;
+            if !targets
+                .iter()
+                .any(|target| target["targetId"].as_str() == Some(target_id))
+            {
+                return Ok(());
+            }
+            if let Err(error) = &close {
+                return Err(error.clone());
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .map_err(|_| "关闭搜索设置页超时".to_string())?
+    .map_err(|error| format!("关闭搜索设置页失败：{error}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -924,6 +1183,17 @@ mod tests {
 
         let no_ws = json!([{"type": "page", "url": "about:blank"}]);
         assert_eq!(page_ws_from_list(&no_ws), None);
+
+        // 后台的 chrome:// 设置页必须跳过，避免脚本/远控附着到内部页。
+        let with_settings = json!([
+            {"type": "page", "url": "chrome://settings/searchEngines", "webSocketDebuggerUrl": "ws://127.0.0.1:9333/devtools/page/9"},
+            {"type": "page", "url": "https://example.com/", "webSocketDebuggerUrl": "ws://127.0.0.1:9333/devtools/page/1"}
+        ]);
+        assert_eq!(
+            page_ws_from_list(&with_settings).as_deref(),
+            Some("ws://127.0.0.1:9333/devtools/page/1"),
+            "应跳过 chrome:// 内部页"
+        );
         assert_eq!(
             page_ws_from_list(&json!({"type": "page", "webSocketDebuggerUrl": "ws://x/devtools/page/1"})),
             None,
@@ -1032,5 +1302,139 @@ mod tests {
         println!(
             "E2E OK：Storage.setCookies / Storage.getCookies / Page.navigate / Runtime.evaluate / Network.setCookies 全部成功"
         );
+    }
+
+    fn unique_temp_dir(label: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!("xiya-{label}-{}-{nanos}", std::process::id()))
+    }
+
+    #[test]
+    fn detects_explicit_search_engine_choices_without_touching_invalid_preferences() {
+        let dir = unique_temp_dir("dse-test");
+        let prefs = dir.join("Default").join("Preferences");
+        assert!(!default_search_engine_is_configured(&dir).unwrap());
+        std::fs::create_dir_all(prefs.parent().unwrap()).unwrap();
+
+        for content in [
+            r#"{}"#,
+            r#"{"default_search_provider":{},"default_search_provider_data":{}}"#,
+        ] {
+            std::fs::write(&prefs, content).unwrap();
+            assert!(!default_search_engine_is_configured(&dir).unwrap());
+        }
+        for content in [
+            r#"{"default_search_provider":{"guid":"485bf7d3-0215-45af-87dc-538868000003"}}"#,
+            r#"{"default_search_provider_data":{"template_url_data":{"short_name":"Bing"}}}"#,
+            r#"{"default_search_provider_data":{"mirrored_template_url_data":{"short_name":"No Search"}}}"#,
+        ] {
+            std::fs::write(&prefs, content).unwrap();
+            assert!(default_search_engine_is_configured(&dir).unwrap());
+        }
+        for content in ["not-json", "[]", r#"{"default_search_provider_data":null}"#] {
+            std::fs::write(&prefs, content).unwrap();
+            assert!(default_search_engine_is_configured(&dir).is_err());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Opt-in test of the fixed settings workflow against a disposable Chromium.
+    #[tokio::test]
+    #[ignore = "requires XIYA_E2E_KERNEL pointing to the bundled Chromium"]
+    async fn e2e_configure_default_search_engine() {
+        let Some(raw_kernel) = std::env::var_os("XIYA_E2E_KERNEL") else {
+            eprintln!("未设置 XIYA_E2E_KERNEL，跳过默认搜索引擎验证");
+            return;
+        };
+        let dir = unique_temp_dir("dse-e2e");
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let mut child = tokio::process::Command::new(raw_kernel)
+            .args([
+                "--headless=new",
+                "--disable-background-networking",
+                "--disable-gpu",
+                "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost",
+                "--lang=en-US",
+                "--no-proxy-server",
+                "--no-first-run",
+                "--no-default-browser-check",
+                &format!("--remote-debugging-port={port}"),
+                &format!("--user-data-dir={}", dir.display()),
+                "about:blank",
+            ])
+            .kill_on_drop(true)
+            .spawn()
+            .expect("启动用于搜索设置测试的浏览器");
+
+        let result: Result<(), String> = async {
+            let ws = wait_cdp_ready(port, DEFAULT_CDP_TIMEOUT).await?;
+            let mut browser = CdpClient::connect(&ws).await?;
+            let initial_tabs = browser.call("Target.getTargets", json!({})).await?;
+            let first_result = configure_default_search_engine(port, &ws).await;
+            // 运行期间的持久化时序：生产逻辑要等到 Preferences 落盘才判定初始化完成。
+            let flushed = tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    if default_search_engine_is_configured(&dir).unwrap_or(false) {
+                        return true;
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            })
+            .await
+            .unwrap_or(false);
+            assert!(flushed, "运行中的浏览器应把默认搜索引擎写入 Preferences");
+            let after_seed_tabs = browser.call("Target.getTargets", json!({})).await;
+            let second_result = configure_default_search_engine(port, &ws).await;
+            let final_tabs = browser.call("Target.getTargets", json!({})).await;
+            let _ = tokio::time::timeout(
+                SEARCH_SETTINGS_CLOSE_TIMEOUT,
+                browser.call("Browser.close", json!({})),
+            )
+            .await;
+            assert_eq!(first_result?, SearchInitialization::Configured);
+            assert_eq!(
+                second_result?,
+                SearchInitialization::Preserved("Google".to_string())
+            );
+            let after_seed_tabs = after_seed_tabs?;
+            let final_tabs = final_tabs?;
+            assert_eq!(
+                page_tabs(&initial_tabs),
+                page_tabs(&after_seed_tabs),
+                "after seeding"
+            );
+            assert_eq!(
+                page_tabs(&initial_tabs),
+                page_tabs(&final_tabs),
+                "after preserving"
+            );
+            Ok(())
+        }
+        .await;
+        if tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .is_err()
+        {
+            let _ = child.kill().await;
+        }
+        let persisted = default_search_engine_is_configured(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        result.expect("搜索引擎应设置成功，且原始标签页应保留");
+        assert!(persisted.unwrap(), "搜索引擎选择应保存到 Preferences");
+    }
+
+    fn page_tabs(result: &Value) -> std::collections::BTreeMap<&str, &str> {
+        result["targetInfos"]
+            .as_array()
+            .expect("浏览器应返回目标列表")
+            .iter()
+            .filter(|item| item["type"] == "page")
+            .filter_map(|item| Some((item["targetId"].as_str()?, item["url"].as_str()?)))
+            .collect()
     }
 }

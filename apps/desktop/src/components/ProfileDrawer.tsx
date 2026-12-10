@@ -59,6 +59,11 @@ interface FingerprintDraft {
   portScanProtection: boolean;
 }
 
+function fontFallbackLabel(globallyEnabled: boolean, fontSpoofDisabled: boolean): string {
+  if (globallyEnabled) return '全局开启 · 系统字体';
+  return fontSpoofDisabled ? '系统字体' : '字体噪音伪装';
+}
+
 function buildFpDraft(p: Profile): FingerprintDraft {
   return {
     seed: p.seed,
@@ -81,7 +86,7 @@ function buildFpDraft(p: Profile): FingerprintDraft {
     disableWebglSpoof: Boolean(p.disableWebglSpoof),
     disableAudioSpoof: Boolean(p.disableAudioSpoof),
     disableClientRectsSpoof: Boolean(p.disableClientRectsSpoof),
-    disableFontSpoof: Boolean(p.disableFontSpoof),
+    disableFontSpoof: p.disableFontSpoof ?? true,
     webrtcPolicy: p.webrtcPolicy || 'disable_non_proxied_udp',
     doNotTrack: p.doNotTrack || 'default',
     portScanProtection: p.portScanProtection ?? true
@@ -94,6 +99,7 @@ interface Props {
   proxies: ProxyView[];
   extensions: ExtensionItem[];
   kernelVersion: string;
+  useSystemFontFallback: boolean;
   session?: RunningSessionView;
   onCloseDrawer: () => void;
   onUpdateProfile: (id: string, updates: Partial<Profile>) => Promise<void>;
@@ -110,6 +116,7 @@ export function ProfileDrawer({
   proxies,
   extensions,
   kernelVersion,
+  useSystemFontFallback,
   session,
   onCloseDrawer,
   onUpdateProfile,
@@ -360,7 +367,7 @@ export function ProfileDrawer({
     setGeneratingFp(true);
     try {
       const { fp: gen } = await generateFingerprintForProxy(boundProxy, onTestProxy);
-      setFp({
+      setFp((previous) => ({
         seed: gen.seed,
         os: gen.os,
         osVersion: gen.osVersion,
@@ -381,11 +388,12 @@ export function ProfileDrawer({
         disableWebglSpoof: gen.disableWebglSpoof,
         disableAudioSpoof: gen.disableAudioSpoof,
         disableClientRectsSpoof: gen.disableClientRectsSpoof,
-        disableFontSpoof: gen.disableFontSpoof,
+        // 全局“多语言字体兼容”开启时保持使用系统字体，不被新种子覆盖。
+        disableFontSpoof: useSystemFontFallback ? previous.disableFontSpoof : gen.disableFontSpoof,
         webrtcPolicy: gen.webrtcPolicy,
         doNotTrack: gen.doNotTrack,
         portScanProtection: gen.portScanProtection
-      });
+      }));
     } finally {
       setGeneratingFp(false);
     }
@@ -1011,23 +1019,39 @@ export function ProfileDrawer({
             <div className="font-semibold">4. 指纹噪音开关与隐私保护</div>
             <div className="space-y-1.5">
               {SPOOF_MODULES.map((m) => {
-                const spoofEnabled = !fp[m.key];
+                const isFont = m.key === 'disableFontSpoof';
+                const globallyEnabled = isFont && useSystemFontFallback;
+                // 字体项语义与其它噪音模块相反：勾选表示“使用系统字体枚举”，取消勾选表示继续指纹伪装。
+                const checked = isFont ? globallyEnabled || fp.disableFontSpoof : !fp[m.key];
+                const stateText = isFont
+                  ? fontFallbackLabel(globallyEnabled, fp.disableFontSpoof)
+                  : checked
+                    ? '噪音伪装'
+                    : '关闭/真实';
                 return (
                   <label key={m.key} className="flex items-center justify-between gap-2 cursor-pointer">
-                    <span>{m.label}</span>
+                    <span>{isFont ? '系统字体枚举（可改善多语言网页显示）' : m.label}</span>
                     <span className="inline-flex items-center gap-2">
-                      <span style={{ color: spoofEnabled ? 'var(--success)' : 'var(--warning)' }}>
-                        {spoofEnabled ? '噪音伪装' : '关闭/真实'}
+                      <span style={{ color: checked ? 'var(--success)' : 'var(--warning)' }}>
+                        {stateText}
                       </span>
                       <input
                         type="checkbox"
-                        checked={spoofEnabled}
-                        onChange={(e) =>
+                        checked={checked}
+                        disabled={globallyEnabled}
+                        title={
+                          globallyEnabled
+                            ? '已在「设置 › 高级 › 多语言字体兼容」全局开启，所有环境统一使用系统字体'
+                            : undefined
+                        }
+                        onChange={(e) => {
+                          const next = e.currentTarget.checked;
+                          // 字体项勾选表示“使用系统字体”，其它噪音模块勾选表示“开启噪音伪装”，两者取反。
                           setFp((prev) => ({
                             ...prev,
-                            [m.key]: !e.target.checked
-                          }))
-                        }
+                            [m.key]: isFont ? next : !next
+                          }));
+                        }}
                         style={{ accentColor: 'var(--accent)' }}
                       />
                     </span>

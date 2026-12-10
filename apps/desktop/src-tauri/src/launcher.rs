@@ -205,7 +205,7 @@ pub fn allocate_free_port() -> Result<u16, String> {
     Ok(port)
 }
 
-fn custom_launch_args(input: &str) -> Vec<String> {
+fn custom_launch_args(input: &str) -> (Vec<String>, Option<String>) {
     let mut args = Vec::new();
     let mut token = String::new();
     let mut quote = None;
@@ -225,18 +225,36 @@ fn custom_launch_args(input: &str) -> Vec<String> {
     if !token.is_empty() {
         args.push(token);
     }
+    let mut disable_spoofing = None;
+    let mut switches_ended = false;
     args.retain(|arg| {
+        if arg == "--" {
+            switches_ended = true;
+            return true;
+        }
         let switch = arg
             .strip_prefix("--")
             .or_else(|| arg.strip_prefix(['-', '/']));
-        let Some(name) = switch.and_then(|s| s.split(['=', ':']).next()) else {
+        let Some(switch) = switch else {
             return true;
         };
+        let (switch_name, value) = switch.split_once('=').unwrap_or((switch, ""));
+        let is_disable_spoofing = if cfg!(windows) {
+            switch_name.eq_ignore_ascii_case("disable-spoofing")
+        } else {
+            !arg.starts_with('/') && switch_name == "disable-spoofing"
+        };
+        if !switches_ended && is_disable_spoofing {
+            // Chromium takes the last occurrence of a command-line switch.
+            disable_spoofing = Some(value.to_owned());
+            return false;
+        }
+        let name = switch_name.split(':').next().unwrap_or(switch_name);
         !["user-data-dir", "profile-directory", "fingerprint", "remote-debugging-port", "remote-debugging-pipe", "remote-debugging-address"]
             .iter()
             .any(|protected| name.eq_ignore_ascii_case(protected))
     });
-    args
+    (args, disable_spoofing)
 }
 
 pub fn build_launch_args(
@@ -343,10 +361,16 @@ pub fn build_launch_args(
     if profile.disable_client_rects_spoof {
         disabled_spoofs.push("clientrects");
     }
-    if profile.disable_font_spoof {
+    let (custom_args, custom_disable_spoofing) = custom_launch_args(&profile.custom_args);
+    let use_system_fonts = profile.disable_font_spoof || settings.use_system_font_fallback;
+    if let Some(ref custom) = custom_disable_spoofing {
+        // Keep the user's effective custom list and retain the requested font fallback.
+        disabled_spoofs = custom.split(',').map(str::trim).filter(|token| !token.is_empty()).collect();
+    }
+    if use_system_fonts && !disabled_spoofs.contains(&"font") {
         disabled_spoofs.push("font");
     }
-    if !disabled_spoofs.is_empty() {
+    if custom_disable_spoofing.is_some() || !disabled_spoofs.is_empty() {
         args.push(format!("--disable-spoofing={}", disabled_spoofs.join(",")));
     }
 
@@ -357,7 +381,7 @@ pub fn build_launch_args(
         }
     }
 
-    args.extend(custom_launch_args(&profile.custom_args));
+    args.extend(custom_args);
 
     let profile_url = profile.start_url.trim();
     let start_url = if profile_url.is_empty() {
@@ -869,6 +893,63 @@ mod tests {
         assert!(args.contains(&"--disable-spoofing=canvas,gpu,audio,clientrects,font".to_string()));
         assert!(args.contains(&"--force-webrtc-ip-handling-policy=default_public_interface_only".to_string()));
         assert!(args.iter().any(|a| a.contains("BlockInsecurePrivateNetworkRequests")));
+    }
+
+    #[test]
+    fn global_font_fallback_disables_font_spoofing_for_all_profiles() {
+        let mut legacy_settings = serde_json::to_value(AppSettings::default()).unwrap();
+        legacy_settings.as_object_mut().unwrap().remove("useSystemFontFallback");
+        let settings: AppSettings = serde_json::from_value(legacy_settings).unwrap();
+        assert!(settings.use_system_font_fallback);
+
+        let mut legacy_profile = serde_json::to_value(sample_profile()).unwrap();
+        legacy_profile.as_object_mut().unwrap().remove("disableFontSpoof");
+        let profile: Profile = serde_json::from_value(legacy_profile).unwrap();
+        assert!(profile.disable_font_spoof);
+
+        for (global, individual, expected) in [
+            (true, false, true),
+            (false, true, true),
+            (false, false, false),
+        ] {
+            let mut profile = sample_profile();
+            profile.os = "macos".into();
+            profile.disable_font_spoof = individual;
+            let settings = AppSettings {
+                use_system_font_fallback: global,
+                ..AppSettings::default()
+            };
+            for cdp_port in [None, Some(9222)] {
+                let args = build_launch_args(&profile, &settings, Path::new("data"), None, cdp_port, &[]);
+                assert_eq!(args.iter().any(|arg| arg == "--disable-spoofing=font"), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn custom_spoofing_modules_keep_the_effective_value_and_font_fallback() {
+        let mut profile = sample_profile();
+        let last_arg = if cfg!(windows) {
+            "/Disable-Spoofing=audio,font"
+        } else {
+            "-disable-spoofing=audio,font"
+        };
+        profile.custom_args = format!("--disable-spoofing=gpu --disable-gpu {last_arg}");
+        let settings = AppSettings::default();
+        let build = |profile: &Profile| {
+            build_launch_args(profile, &settings, Path::new("data"), None, None, &[])
+        };
+
+        let args = build(&profile);
+        let modules: Vec<&str> = args.iter().filter_map(|arg| arg.strip_prefix("--disable-spoofing=")).collect();
+        assert_eq!(modules, ["audio,font"]);
+        assert!(args.iter().any(|arg| arg == "--disable-gpu"));
+
+        profile.custom_args = "--disable-spoofing=audio".into();
+        assert!(build(&profile).iter().any(|arg| arg == "--disable-spoofing=audio,font"));
+
+        profile.custom_args = "--disable-spoofing=audio --disable-spoofing=".into();
+        assert!(build(&profile).iter().any(|arg| arg == "--disable-spoofing=font"));
     }
 
     #[test]

@@ -5053,7 +5053,7 @@ dependencies = [
 
 [[package]]
 name = "xiya-browser"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "aes-gcm",
  "axum",
@@ -5066,6 +5066,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "reqwest 0.12.28",
+ "semver",
  "serde",
  "serde_json",
  "sha2 0.10.9",

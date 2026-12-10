@@ -558,9 +558,14 @@ async fn process_profile(
     let ctx = app.state::<AppContext>();
     let manager = app.state::<CookieBotManager>();
 
-    let view = crate::launch_profile_in(&ctx, profile.id.clone(), Some("agent".into()))
-        .await
-        .map_err(|error| format!("启动环境失败：{error}"))?;
+    let view = crate::launch_profile_in_with_search(
+        &ctx,
+        profile.id.clone(),
+        Some("agent".into()),
+        false,
+    )
+    .await
+    .map_err(|error| format!("启动环境失败：{error}"))?;
 
     // 对外暴露的 wsEndpoint 是浏览器级地址（供 Playwright connectOverCDP）；
     // Page.* / Runtime.* / Network.setCookies 必须连接页面级目标（/devtools/page/...）。

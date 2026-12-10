@@ -1,7 +1,9 @@
 import { invoke } from '@tauri-apps/api/core';
+import { version as packageVersion } from '../package.json';
 import type {
   AppSettings,
   AppStateResponse,
+  AppUpdateStatus,
   CookieBotConfig,
   CookieBotStatus,
   CreateProfileInput,
@@ -69,6 +71,7 @@ const fallbackState: AppStateResponse = {
     ephemeralDefault: false,
     trashDays: 30,
     disableCanvasSpoof: false,
+    useSystemFontFallback: true,
     debugLogLevel: 'info'
   },
   runningSessions: [],
@@ -90,6 +93,22 @@ const fallbackState: AppStateResponse = {
 
 export const api = {
   isTauri: isTauriRuntime,
+
+  async getAppVersion(): Promise<string> {
+    return isTauriRuntime() ? invoke<string>('get_app_version') : packageVersion;
+  },
+
+  async checkAppUpdate(): Promise<AppUpdateStatus> {
+    return invoke<AppUpdateStatus>('check_app_update');
+  },
+
+  async openAppRelease(version?: string): Promise<void> {
+    if (!isTauriRuntime()) {
+      window.open('https://github.com/LUTAO581314/xiya-browser/releases/latest', '_blank', 'noopener,noreferrer');
+      return;
+    }
+    return invoke<void>('open_app_release', { version: version ?? null });
+  },
 
   async localApiStatus(): Promise<LocalApiStatus> {
     return invoke<LocalApiStatus>('get_local_api');

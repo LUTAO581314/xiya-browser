@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react';
 import { FolderOpen } from 'lucide-react';
+import { AboutUpdatesView } from './AboutUpdatesView';
 import { ACCENTS } from '../theme';
 import type { AccentId, AppSettings, KernelInfo } from '../types';
 
-type SettingsSubTab = 'appearance' | 'sound' | 'system' | 'startup' | 'network' | 'privacy' | 'advanced';
+type SettingsSubTab = 'appearance' | 'sound' | 'system' | 'startup' | 'network' | 'privacy' | 'advanced' | 'about';
 
 const SUBTABS: { id: SettingsSubTab; label: string }[] = [
   { id: 'appearance', label: '外观' },
@@ -12,7 +13,8 @@ const SUBTABS: { id: SettingsSubTab; label: string }[] = [
   { id: 'startup', label: '启动' },
   { id: 'network', label: '网络' },
   { id: 'privacy', label: '隐私' },
-  { id: 'advanced', label: '高级' }
+  { id: 'advanced', label: '高级' },
+  { id: 'about', label: '关于与更新' }
 ];
 
 interface Props {
@@ -84,7 +86,6 @@ export function SettingsView({ settings, kernels, dataDir, dpapiProtected, onUpd
 
   return (
     <div className="space-y-3 text-xs">
-      {/* Donut-style 7 Settings Pills */}
       <div className="flex items-center gap-1.5 overflow-x-auto whitespace-nowrap no-scrollbar pb-2.5 border-b border-[var(--border)]">
         {SUBTABS.map((sb) => {
           const active = subTab === sb.id;
@@ -92,6 +93,7 @@ export function SettingsView({ settings, kernels, dataDir, dpapiProtected, onUpd
             <button
               key={sb.id}
               type="button"
+              aria-pressed={active}
               onClick={() => setSubTab(sb.id)}
               className="px-3 py-1.5 rounded-full text-xs font-medium cursor-pointer transition shrink-0"
               style={{
@@ -290,10 +292,6 @@ export function SettingsView({ settings, kernels, dataDir, dpapiProtected, onUpd
                 style={{ accentColor: 'var(--accent)' }}
               />
             </label>
-            <label className="flex items-center justify-between gap-2 text-[var(--muted)]">
-              <span>自动检查应用和内核更新 · 待接入</span>
-              <input type="checkbox" disabled />
-            </label>
           </div>
         </div>
       )}
@@ -399,6 +397,18 @@ export function SettingsView({ settings, kernels, dataDir, dpapiProtected, onUpd
           <div className="font-semibold text-sm">内核高级兼容开关与日志</div>
           <label className="flex items-start justify-between gap-3 cursor-pointer">
             <div>
+              <div className="font-medium">多语言字体兼容</div>
+              <div className="text-[var(--muted)]">让所有环境使用系统字体回退。关闭并重新启动浏览器窗口后生效。</div>
+            </div>
+            <input
+              type="checkbox"
+              checked={settings.useSystemFontFallback}
+              onChange={(e) => patch({ useSystemFontFallback: e.target.checked })}
+              style={{ accentColor: 'var(--accent)' }}
+            />
+          </label>
+          <label className="flex items-start justify-between gap-3 pt-2 border-t border-[var(--border)] cursor-pointer">
+            <div>
               <div className="font-medium">全局开启 Canvas 兼容兜底（--disable-spoofing=canvas）</div>
               <div className="text-[var(--muted)]">仅切换 150 实验内核遇 WebGL readPixels 阻塞时需要；默认 148 稳定版保持关闭</div>
             </div>
@@ -428,6 +438,8 @@ export function SettingsView({ settings, kernels, dataDir, dpapiProtected, onUpd
           </div>
         </div>
       )}
+
+      {subTab === 'about' && <AboutUpdatesView />}
     </div>
   );
 }

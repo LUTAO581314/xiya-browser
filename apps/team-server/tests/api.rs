@@ -1219,6 +1219,71 @@ async fn encrypted_snapshot_roundtrip() {
 }
 
 #[tokio::test]
+async fn snapshot_reads_follow_the_committed_revision_during_interrupted_publish() {
+    let server = TestServer::start().await;
+    let (token, _) = bootstrap_owner(&server).await;
+    create_profile(&server, &token, "recoverable", "team").await;
+    let lease = acquire_ok(&server, &token, "recoverable", "desktop-a").await;
+    let lease_id = lease["leaseId"].as_str().unwrap();
+    let endpoint = "/api/v1/sync/profiles/recoverable/snapshot";
+    let old = b"previous ciphertext";
+    let new = b"staged ciphertext";
+    let third = b"replacement ciphertext";
+
+    let response = server.put_bytes(
+        &format!("{endpoint}?expectedRevision=0&leaseId={lease_id}"),
+        Some(&token),
+        old.to_vec(),
+    ).await;
+    assert_eq!(expect_json(response, StatusCode::OK).await["snapshotRevision"], 1);
+
+    let blobs = server.data_dir().join("blobs");
+    let canonical = blobs.join("recoverable.bin");
+    let staged = blobs.join(".upload-recoverable.2.pending");
+    std::fs::write(&staged, new).expect("staged content before commit");
+    let response = server.get(endpoint, Some(&token)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["x-snapshot-revision"], "1");
+    assert_eq!(response.bytes().await.unwrap().as_ref(), old);
+
+    // Simulate a persisted commit followed by interruption before the final rename.
+    let conn = rusqlite::Connection::open(server.data_dir().join("team.db")).unwrap();
+    conn.execute(
+        "UPDATE profiles SET snapshot_revision = 2, snapshot_sha256 = ?1, snapshot_size = ?2
+         WHERE profile_id = 'recoverable'",
+        rusqlite::params![sha256_hex(new), new.len() as i64],
+    ).unwrap();
+    let response = server.get(endpoint, Some(&token)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["x-snapshot-revision"], "2");
+    assert_eq!(response.headers()["x-snapshot-sha256"].to_str().unwrap(), sha256_hex(new));
+    assert_eq!(response.bytes().await.unwrap().as_ref(), new);
+    assert_eq!(std::fs::read(&canonical).unwrap(), old);
+
+    // An audit insert failure must roll back the revision and keep the committed data.
+    conn.execute_batch(
+        "CREATE TRIGGER reject_snapshot_audit BEFORE INSERT ON audit_logs
+         WHEN NEW.action = 'snapshot_uploaded' BEGIN
+           SELECT RAISE(ABORT, 'test audit failure');
+         END;",
+    ).unwrap();
+    let replacement = format!("{endpoint}?expectedRevision=2&leaseId={lease_id}");
+    let failure = server.put_bytes(&replacement, Some(&token), third.to_vec()).await;
+    assert_eq!(failure.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(!blobs.join(".upload-recoverable.3.pending").exists());
+    let response = server.get(endpoint, Some(&token)).await;
+    assert_eq!(response.headers()["x-snapshot-revision"], "2");
+    assert_eq!(response.bytes().await.unwrap().as_ref(), new);
+    conn.execute_batch("DROP TRIGGER reject_snapshot_audit;").unwrap();
+
+    let response = server.put_bytes(&replacement, Some(&token), third.to_vec()).await;
+    assert_eq!(expect_json(response, StatusCode::OK).await["snapshotRevision"], 3);
+    assert_eq!(std::fs::read(canonical).unwrap(), third);
+    assert!(!staged.exists());
+    assert!(!blobs.join(".upload-recoverable.3.pending").exists());
+}
+
+#[tokio::test]
 async fn snapshot_rejects_oversized_payloads() {
     let server = TestServer::start_with(30, 64).await;
     let (owner_token, _) = bootstrap_owner(&server).await;
