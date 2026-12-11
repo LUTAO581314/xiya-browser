@@ -1,6 +1,6 @@
 [package]
 name = "xiya-browser"
-version = "0.1.7"
+version = "0.1.8"
 description = "Open-source multi-user anti-detect browser desktop client"
 authors = ["Xiya Browser Contributors"]
 edition = "2021"
@@ -41,4 +41,4 @@ xiya-team-server = { path = "../../team-server" }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell"] }
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_Security_Cryptography", "Win32_UI_WindowsAndMessaging"] }

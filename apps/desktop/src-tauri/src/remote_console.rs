@@ -534,50 +534,114 @@ pub(crate) fn classify_ip(ip: &str) -> &'static str {
     }
 }
 
-fn detect_addresses_uncached() -> Vec<NetworkAddress> {
-    let mut found: Vec<NetworkAddress> = Vec::new();
-    if let Ok(output) = std::process::Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Get-NetIPAddress -AddressFamily IPv4 | ForEach-Object { \"$($_.IPAddress)|$($_.InterfaceAlias)\" }",
-        ])
-        .output()
-    {
-        let text = String::from_utf8_lossy(&output.stdout);
-        for line in text.lines() {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            let mut parts = line.splitn(2, '|');
-            let address = parts.next().unwrap_or_default().trim();
-            let alias = parts.next().unwrap_or_default().trim();
-            if address.parse::<Ipv4Addr>().is_err() || address.starts_with("169.254.") {
-                continue;
-            }
-            let kind = classify_ip(address);
-            let prefix = match kind {
-                "loopback" => "本机",
-                "lan" => "局域网",
-                "tailscale" => "Tailscale",
-                _ => "其他网卡",
-            };
-            let label = if alias.is_empty() {
-                format!("{prefix} {address}")
-            } else {
-                format!("{prefix} {address}（{alias}）")
-            };
-            if !found.iter().any(|item| item.address == address) {
-                found.push(NetworkAddress {
-                    address: address.to_string(),
-                    label,
-                    kind: kind.to_string(),
-                });
+#[cfg(windows)]
+unsafe fn utf16_ptr_to_string(ptr: *const u16) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    while unsafe { *ptr.add(len) } != 0 {
+        len += 1;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+    String::from_utf16_lossy(slice).trim().to_string()
+}
+
+#[cfg(windows)]
+fn push_detected_address(found: &mut Vec<NetworkAddress>, address: &str, alias: &str) {
+    let kind = classify_ip(address);
+    let prefix = match kind {
+        "loopback" => "本机",
+        "lan" => "局域网",
+        "tailscale" => "Tailscale",
+        _ => "其他网卡",
+    };
+    let label = if alias.is_empty() {
+        format!("{prefix} {address}")
+    } else {
+        format!("{prefix} {address}（{alias}）")
+    };
+    if !found.iter().any(|item| item.address == address) {
+        found.push(NetworkAddress {
+            address: address.to_string(),
+            label,
+            kind: kind.to_string(),
+        });
+    }
+}
+
+#[cfg(windows)]
+fn detect_windows_ipv4_adapters(found: &mut Vec<NetworkAddress>) {
+    use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+        GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows_sys::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut size: u32 = 32 * 1024;
+    // 8 字节对齐缓冲区以满足 IP_ADAPTER_ADDRESSES_LH 对齐要求。
+    let mut buf: Vec<u64> = Vec::new();
+    let mut status = ERROR_BUFFER_OVERFLOW;
+
+    for _ in 0..4 {
+        let words = ((size as usize) + 7) / 8;
+        buf.resize(words.max(1), 0);
+        let mut actual_size = (buf.len() * 8) as u32;
+        status = unsafe {
+            GetAdaptersAddresses(
+                AF_INET as u32,
+                flags,
+                std::ptr::null(),
+                buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
+                &mut actual_size,
+            )
+        };
+        if status != ERROR_BUFFER_OVERFLOW {
+            break;
+        }
+        size = actual_size.max(size.saturating_mul(2));
+    }
+
+    if status != NO_ERROR || buf.is_empty() {
+        return;
+    }
+
+    let mut adapter = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+    while !adapter.is_null() {
+        let node = unsafe { &*adapter };
+        if node.OperStatus == IfOperStatusUp {
+            let alias = unsafe { utf16_ptr_to_string(node.FriendlyName) };
+            let mut unicast = node.FirstUnicastAddress;
+            while !unicast.is_null() {
+                let uaddr = unsafe { &*unicast };
+                let lp_sockaddr = uaddr.Address.lpSockaddr;
+                if !lp_sockaddr.is_null()
+                    && (uaddr.Address.iSockaddrLength as usize)
+                        >= std::mem::size_of::<SOCKADDR_IN>()
+                    && unsafe { (*lp_sockaddr).sa_family } == AF_INET
+                {
+                    let sa = lp_sockaddr as *const SOCKADDR_IN;
+                    let octets = unsafe { (*sa).sin_addr.S_un.S_addr.to_ne_bytes() };
+                    let ip = Ipv4Addr::from(octets);
+                    if !ip.is_link_local() {
+                        let address = ip.to_string();
+                        push_detected_address(found, &address, &alias);
+                    }
+                }
+                unicast = uaddr.Next;
             }
         }
+        adapter = node.Next;
     }
+}
+
+fn detect_addresses_uncached() -> Vec<NetworkAddress> {
+    let mut found: Vec<NetworkAddress> = Vec::new();
+    #[cfg(windows)]
+    detect_windows_ipv4_adapters(&mut found);
     if let Ok(socket) = std::net::UdpSocket::bind(("0.0.0.0", 0)) {
         if socket.connect(("8.8.8.8", 80)).is_ok() {
             if let Ok(local) = socket.local_addr() {
@@ -605,14 +669,14 @@ fn detect_addresses_uncached() -> Vec<NetworkAddress> {
     found
 }
 
-/// 本机 IPv4 列表缓存 5 秒，避免每次打开面板都启动 PowerShell。
+/// 本机 IPv4 列表缓存 15 秒，避免高频刷新时重复枚举网卡。
 pub fn detect_network_addresses() -> Vec<NetworkAddress> {
     type Cache = Mutex<Option<(Instant, Vec<NetworkAddress>)>>;
     static CACHE: OnceLock<Cache> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(cache) = cache.lock() {
         if let Some((stamp, addresses)) = cache.as_ref() {
-            if stamp.elapsed() < Duration::from_secs(5) && !addresses.is_empty() {
+            if stamp.elapsed() < Duration::from_secs(15) && !addresses.is_empty() {
                 return addresses.clone();
             }
         }
@@ -1951,5 +2015,30 @@ mod tests {
             target_from_addr("127.0.0.1:18950".parse().unwrap()),
             "127.0.0.1:18950"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_adapter_detection_returns_loopback_quickly_without_powershell() {
+        let started = Instant::now();
+        let addresses = detect_addresses_uncached();
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "detect_addresses_uncached took too long: {elapsed:?}"
+        );
+        assert!(
+            addresses.iter().any(|item| item.address == "127.0.0.1" && item.kind == "loopback"),
+            "expected loopback 127.0.0.1 in {addresses:?}"
+        );
+        for item in &addresses {
+            let parsed = item
+                .address
+                .parse::<Ipv4Addr>()
+                .expect("valid IPv4 address");
+            assert!(!parsed.is_link_local(), "unexpected link-local IP: {parsed}");
+            assert!(!item.label.trim().is_empty());
+        }
     }
 }
