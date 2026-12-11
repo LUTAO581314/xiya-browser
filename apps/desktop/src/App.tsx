@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   Code2,
   Globe,
+  MessageSquareShare,
   Monitor,
   Moon,
   Puzzle,
@@ -24,6 +25,7 @@ import { ProfilesView } from './components/ProfilesView';
 import { ProxiesView } from './components/ProxiesView';
 import { SettingsView } from './components/SettingsView';
 import { TeamView } from './components/TeamView';
+import { TeamHubView } from './components/TeamHubView';
 import { applyThemeTokens } from './theme';
 import type {
   AppSettings,
@@ -75,6 +77,7 @@ export default function App() {
   const [testingProxies, setTestingProxies] = useState(false);
   const [teamStatus, setTeamStatus] = useState<TeamStatus | null>(null);
   const [teamCatalog, setTeamCatalog] = useState<{ scope: string; resources: TeamResourceMeta[] } | null>(null);
+  const [hubPendingCount, setHubPendingCount] = useState<number>(0);
   const dialog = useRef<HTMLDialogElement>(null);
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const refreshVersion = useRef(0);
@@ -84,10 +87,11 @@ export default function App() {
   const activeTeamSyncScope = useRef('');
   const syncAllPromiseRef = useRef<Promise<TeamSyncAllResult | null> | null>(null);
   const profileUpdates = useRef(new Map<string, Promise<void>>());
-  const teamCatalogScope = teamStatus?.enabled && teamStatus.loggedIn
+  const teamLoggedIn = Boolean(teamStatus?.enabled && teamStatus.loggedIn);
+  const teamCatalogScope = teamLoggedIn && teamStatus
     ? JSON.stringify([teamStatus.serverUrl, teamStatus.userId, teamStatus.role, teamStatus.allowedGroups])
     : '';
-  const teamSyncScope = teamStatus?.enabled && teamStatus.loggedIn && teamStatus.vaultKeySet
+  const teamSyncScope = teamLoggedIn && teamStatus?.vaultKeySet
     ? JSON.stringify([teamStatus.serverUrl, teamStatus.userId, teamStatus.role, teamStatus.allowedGroups, teamStatus.vaultKeySet])
     : '';
 
@@ -164,6 +168,36 @@ export default function App() {
     const timer = setInterval(() => { void refreshTeam(); }, 20_000);
     return () => clearInterval(timer);
   }, [refreshTeam]);
+
+  // 退出 Team Server 时若停留在「团队协同」则自动切回「环境配置」
+  useEffect(() => {
+    if (teamStatus !== null && !teamLoggedIn && activeTab === 'team-hub') {
+      setActiveTab('profiles');
+    }
+  }, [teamStatus, teamLoggedIn, activeTab]);
+
+  // 登录后立即与每 20 秒静默拉取待发协同作品计数（无 toast 弹窗干扰）
+  useEffect(() => {
+    if (!teamLoggedIn || !api.isTauri()) {
+      setHubPendingCount(0);
+      return;
+    }
+    let active = true;
+    const fetchPendingCount = async () => {
+      try {
+        const overview = await api.teamHubOverview({ group: '*' });
+        if (active) setHubPendingCount(overview.stats.pendingPostCount);
+      } catch {
+        // 静默忽略后台计数轮询错误
+      }
+    };
+    void fetchPendingCount();
+    const timer = setInterval(() => { void fetchPendingCount(); }, 20_000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
+  }, [teamLoggedIn, teamCatalogScope]);
 
   const runTeamSyncAll = useCallback(async (silent: boolean): Promise<TeamSyncAllResult | null> => {
     if (syncAllPromiseRef.current) {
@@ -607,10 +641,14 @@ export default function App() {
     }
   };
 
+  const navTabs = teamLoggedIn
+    ? [...NAV_TABS, { id: 'team-hub' as MainTabId, label: '团队协同', icon: MessageSquareShare }]
+    : NAV_TABS;
+
   const currentTabTitle =
     activeTab === 'settings'
       ? '设置'
-      : NAV_TABS.find((t) => t.id === activeTab)?.label || '环境配置';
+      : navTabs.find((t) => t.id === activeTab)?.label || '环境配置';
 
   return (
     <div
@@ -673,7 +711,7 @@ export default function App() {
           style={{ background: 'var(--bg-sidebar)', backdropFilter: 'var(--blur)' }}
         >
           <div className="space-y-1">
-            {NAV_TABS.map((tab) => {
+            {navTabs.map((tab) => {
               const Icon = tab.icon;
               const active = activeTab === tab.id;
               return (
@@ -681,14 +719,29 @@ export default function App() {
                   key={tab.id}
                   type="button"
                   onClick={() => setActiveTab(tab.id)}
-                  className="xiya-btn w-full flex items-center gap-2.5 px-3 py-2 text-xs font-medium transition cursor-pointer"
+                  className="xiya-btn w-full flex items-center justify-between gap-2 px-3 py-2 text-xs font-medium transition cursor-pointer"
                   style={{
                     background: active ? 'var(--accent-soft)' : 'transparent',
                     color: active ? 'var(--accent)' : 'var(--muted)'
                   }}
                 >
-                  <Icon className="w-4 h-4 shrink-0" />
-                  <span>{tab.label}</span>
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <Icon className="w-4 h-4 shrink-0" />
+                    <span className="truncate">{tab.label}</span>
+                  </span>
+                  {tab.id === 'team-hub' && hubPendingCount > 0 && (
+                    <span
+                      className="px-1.5 py-0.5 rounded-full text-[10px] font-mono font-semibold leading-none shrink-0"
+                      style={{
+                        background: 'rgba(245, 158, 11, 0.18)',
+                        color: 'var(--warning)',
+                        border: '1px solid rgba(245, 158, 11, 0.38)'
+                      }}
+                      title={`当前有 ${hubPendingCount} 个待发布协同作品`}
+                    >
+                      {hubPendingCount}
+                    </span>
+                  )}
                 </button>
               );
             })}
@@ -819,6 +872,16 @@ export default function App() {
                 onPushProfileSnapshot: handlePushProfileSnapshot,
                 onUnshareResource: handleUnshareResource
               }}
+            />
+          )}
+
+          {activeTab === 'team-hub' && teamStatus?.enabled && teamStatus.loggedIn && (
+            <TeamHubView
+              teamStatus={teamStatus}
+              profiles={profiles}
+              groups={groups}
+              notify={notify}
+              onStatsChange={(stats) => setHubPendingCount(stats.pendingPostCount)}
             />
           )}
 

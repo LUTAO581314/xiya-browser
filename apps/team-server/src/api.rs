@@ -9,7 +9,7 @@ use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, Query
 use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get, patch, post, put};
+use axum::routing::{any, delete, get, patch, post, put};
 use axum::{Json, Router};
 use futures_util::StreamExt;
 use rusqlite::params_from_iter;
@@ -22,6 +22,7 @@ use crate::auth::{self, AuthedUser, User};
 use crate::config::{Config, MAX_METADATA_BYTES};
 use crate::devices;
 use crate::error::AppError;
+use crate::hub;
 use crate::locks::{self, AcquireOutcome, Lease};
 use crate::rbac;
 use crate::relay;
@@ -36,6 +37,10 @@ pub fn build_router(state: AppState) -> Router {
         .max_snapshot_bytes
         .saturating_add(1024 * 1024)
         .max(2 * 1024 * 1024);
+
+    let media_upload_router = Router::new()
+        .route("/api/v1/hub/media", post(hub::upload_media))
+        .layer(DefaultBodyLimit::disable());
 
     Router::new()
         .route("/health", get(health))
@@ -78,6 +83,20 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/v1/audit-logs", get(list_audit_logs))
         .route("/api/v1/audit-logs/events", post(record_client_event))
+        // Team Communication & AI Video/Post Dispatch Hub (v0.5.0).
+        .route(
+            "/api/v1/hub/messages",
+            get(hub::list_messages).post(hub::create_message),
+        )
+        .route(
+            "/api/v1/hub/posts",
+            get(hub::list_posts).post(hub::create_post),
+        )
+        .route("/api/v1/hub/posts/:id/status", patch(hub::update_post_status))
+        .route("/api/v1/hub/posts/:id", delete(hub::delete_post))
+        .route("/api/v1/hub/media/:id", get(hub::download_media))
+        .route("/api/v1/hub/stats", get(hub::get_stats))
+        .route("/api/v1/hub/purge-published", post(hub::purge_published))
         // Reverse relay: host tunnel + public HTTP/WebSocket entry points.
         .route("/api/v1/relay/host", get(relay::host_ws))
         .route("/relay/:host_id/remote", any(relay::relay_http))
@@ -87,6 +106,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/relay/:host_id/remote/*path", any(relay::relay_http))
         .layer(DefaultBodyLimit::max(body_limit))
+        .merge(media_upload_router)
         .with_state(state)
 }
 

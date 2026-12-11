@@ -8,7 +8,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../.." && pwd)"
 SRC_DIR="${REPO_ROOT}/apps/team-server"
 OUT_DIR="${1:-${REPO_ROOT}/dist/team-server}"
-VERSION="${VERSION:-0.4.0}"
+VERSION="${VERSION:-0.5.0}"
 OUT_BIN="Xiya-Team-Server-${VERSION}-linux-x86_64"
 
 mkdir -p "${OUT_DIR}"

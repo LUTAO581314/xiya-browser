@@ -7,6 +7,7 @@ pub mod config;
 pub mod db;
 mod devices;
 pub mod error;
+pub mod hub;
 pub mod locks;
 pub mod rbac;
 pub mod relay;
@@ -29,12 +30,15 @@ pub async fn serve_with_shutdown(
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let state = AppState::new(config)?;
+    let sweep_handle = hub::spawn_media_sweep_task(state.clone());
     let app = build_router(state);
-    axum::serve(
+    let result = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(shutdown)
-    .await?;
+    .await;
+    sweep_handle.abort();
+    result?;
     Ok(())
 }

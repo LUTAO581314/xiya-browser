@@ -33,6 +33,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let data_dir = config.data_dir.clone();
 
     let state = AppState::new(config)?;
+    let _sweep_handle = xiya_team_server::hub::spawn_media_sweep_task(state.clone());
     let app = build_router(state);
 
     let listener = tokio::net::TcpListener::bind(&bind).await?;

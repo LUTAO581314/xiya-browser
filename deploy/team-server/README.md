@@ -1,6 +1,6 @@
 # Xiya Team Server — 1C1G Linux Deployment Guide
 
-Deploy `xiya-team-server` (`v0.4.0`, static `x86_64-unknown-linux-musl` binary) on a lightweight **1 vCPU / 1 GB RAM** Linux VPS (Ubuntu, Debian, CentOS, Rocky, AlmaLinux, Alibaba Cloud Linux, OpenCloudOS).
+Deploy `xiya-team-server` (`v0.5.0`, static `x86_64-unknown-linux-musl` binary) on a lightweight **1 vCPU / 1 GB RAM** Linux VPS (Ubuntu, Debian, CentOS, Rocky, AlmaLinux, Alibaba Cloud Linux, OpenCloudOS).
 
 ## What the 1C1G Optimization Includes
 
@@ -22,7 +22,7 @@ chmod +x install-linux-1c1g.sh
 sudo ./install-linux-1c1g.sh
 ```
 
-> **Offline / Local Binary Install:** Place `Xiya-Team-Server-0.4.0-linux-x86_64` in the same directory as `install-linux-1c1g.sh` (or your current working directory). The installer detects it automatically and skips downloading from GitHub Releases.
+> **Offline / Local Binary Install:** Place `Xiya-Team-Server-0.5.0-linux-x86_64` in the same directory as `install-linux-1c1g.sh` (or your current working directory). The installer detects it automatically and skips downloading from GitHub Releases.
 
 ### Installed Paths
 

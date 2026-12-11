@@ -18,6 +18,7 @@ mod session_tabs;
 mod inspection;
 pub mod storage;
 mod team_extension_archive;
+pub mod team_hub;
 pub mod team_sync;
 mod updates;
 pub mod webhook;
@@ -1792,6 +1793,7 @@ pub fn run() {
             test_proxy,
             list_extensions,
             folder_picker::choose_extension_folder,
+            folder_picker::choose_media_files,
             import_extension_dir,
             update_extension_scope,
             delete_extension,
@@ -1840,6 +1842,14 @@ pub fn run() {
             team_sync::team_list_locks,
             team_sync::team_force_unlock,
             team_sync::team_list_audit_logs,
+            team_hub::team_hub_overview,
+            team_hub::team_send_hub_message,
+            team_hub::team_upload_hub_media,
+            team_hub::team_create_hub_post,
+            team_hub::team_update_hub_post_status,
+            team_hub::team_delete_hub_post,
+            team_hub::team_download_hub_media,
+            team_hub::team_purge_published_media,
             remote_console::get_remote_console,
             remote_console::save_remote_console,
             remote_console::rotate_remote_console_token,

@@ -169,13 +169,15 @@ fn visible_target_ids(conn: &Connection, viewer: &User) -> Result<Vec<String>, A
     for sql in [
         "SELECT profile_id, group_name FROM profiles",
         "SELECT resource_id, group_name FROM team_resources",
+        "SELECT id, group_name FROM team_posts",
+        "SELECT id, group_name FROM team_media",
     ] {
         let mut stmt = conn.prepare(sql)?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             let id: String = row.get(0)?;
             let group_name: String = row.get(1)?;
-            if rbac::can_view_group(viewer, &group_name) {
+            if group_name == "*" || rbac::can_view_group(viewer, &group_name) {
                 ids.insert(id);
             }
         }

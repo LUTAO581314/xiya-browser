@@ -1969,6 +1969,113 @@ pub async fn human_scroll_in_session(
     }))
 }
 
+fn validate_upload_files(files: &[String]) -> Result<Vec<String>, String> {
+    if files.is_empty() {
+        return Err("files 不能为空，请至少提供一个本地文件路径".to_string());
+    }
+    let mut resolved = Vec::with_capacity(files.len());
+    for raw in files {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("文件路径不能为空字符串".to_string());
+        }
+        let path = Path::new(trimmed);
+        let abs = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map_err(|e| format!("获取当前工作目录失败：{e}"))?
+                .join(path)
+        };
+        let meta = std::fs::metadata(&abs)
+            .map_err(|e| format!("待上传文件不存在或无法访问（{}）：{e}", abs.display()))?;
+        if !meta.is_file() {
+            return Err(format!("待上传路径不是常规文件：{}", abs.display()));
+        }
+        resolved.push(abs.to_string_lossy().into_owned());
+    }
+    Ok(resolved)
+}
+
+/// 无 `Runtime.enable` 通过 `DOM.getDocument` / `DOM.querySelector` + `DOM.setFileInputFiles` 注入本地文件。
+pub async fn upload_files_to_input(
+    cdp_port: u16,
+    files: &[String],
+    backend_node_id: Option<i64>,
+    selector: Option<&str>,
+) -> Result<Value, String> {
+    let resolved_files = validate_upload_files(files)?;
+    let page_ws = wait_page_ws(cdp_port, DEFAULT_CDP_TIMEOUT).await?;
+    let mut client = CdpClient::connect(&page_ws).await?;
+    let _ = client.call("DOM.enable", json!({})).await;
+
+    if let Some(bn_id) = backend_node_id {
+        client
+            .call(
+                "DOM.setFileInputFiles",
+                json!({
+                    "files": resolved_files,
+                    "backendNodeId": bn_id
+                }),
+            )
+            .await?;
+    } else {
+        let css = selector
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("input[type=\"file\"]");
+        let doc = client
+            .call("DOM.getDocument", json!({ "depth": 1 }))
+            .await?;
+        let root_node_id = doc
+            .pointer("/root/nodeId")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| "无法获取页面 DOM 根节点".to_string())?;
+        let query_res = client
+            .call(
+                "DOM.querySelector",
+                json!({
+                    "nodeId": root_node_id,
+                    "selector": css
+                }),
+            )
+            .await?;
+        let node_id = query_res
+            .get("nodeId")
+            .and_then(Value::as_i64)
+            .filter(|&id| id > 0)
+            .ok_or_else(|| format!("未找到匹配的文件输入框：{css}"))?;
+        client
+            .call(
+                "DOM.setFileInputFiles",
+                json!({
+                    "files": resolved_files,
+                    "nodeId": node_id
+                }),
+            )
+            .await?;
+    }
+
+    Ok(json!({
+        "uploaded": resolved_files.len(),
+        "files": resolved_files
+    }))
+}
+
+pub async fn upload_files_in_session(
+    manager: &SessionManager,
+    profile_id: &str,
+    files: &[String],
+    backend_node_id: Option<i64>,
+    selector: Option<&str>,
+) -> Result<Value, String> {
+    let _ = validate_upload_files(files)?;
+    let (cdp_port, spoof_focus, resolved_geo, _) =
+        session_cdp_context(manager, profile_id).await?;
+    let _ = (spoof_focus, resolved_geo);
+    upload_files_to_input(cdp_port, files, backend_node_id, selector).await
+}
+
 async fn close_search_settings_tab(browser: &mut CdpClient, target_id: &str) -> Result<(), String> {
     tokio::time::timeout(SEARCH_SETTINGS_CLOSE_TIMEOUT, async {
         let close = browser
@@ -2404,5 +2511,26 @@ mod tests {
             .filter(|item| item["type"] == "page")
             .filter_map(|item| Some((item["targetId"].as_str()?, item["url"].as_str()?)))
             .collect()
+    }
+
+    #[test]
+    fn validate_upload_files_checks_existence_and_regular_files() {
+        assert!(validate_upload_files(&[]).is_err());
+        assert!(validate_upload_files(&["   ".into()]).is_err());
+
+        let dir = unique_temp_dir("upload-files-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(validate_upload_files(&[dir.to_string_lossy().into_owned()]).is_err());
+
+        let missing = dir.join("missing.mp4");
+        assert!(validate_upload_files(&[missing.to_string_lossy().into_owned()]).is_err());
+
+        let file_path = dir.join("clip.mp4");
+        std::fs::write(&file_path, b"video-bytes").unwrap();
+        let ok = validate_upload_files(&[file_path.to_string_lossy().into_owned()]).unwrap();
+        assert_eq!(ok.len(), 1);
+        assert!(Path::new(&ok[0]).is_absolute());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

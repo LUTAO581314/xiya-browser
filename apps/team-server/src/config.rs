@@ -4,6 +4,9 @@ pub const DEFAULT_BIND: &str = "0.0.0.0:18900";
 pub const DEFAULT_DATA_DIR: &str = "./team-data";
 pub const DEFAULT_LOCK_TTL_SECS: u64 = 90;
 pub const DEFAULT_MAX_SNAPSHOT_MB: u64 = 50;
+pub const DEFAULT_MAX_MEDIA_MB: u64 = 250;
+pub const DEFAULT_MEDIA_POOL_MAX_MB: u64 = 5120;
+pub const DEFAULT_MEDIA_RETENTION_HOURS: u64 = 72;
 pub const MAX_METADATA_BYTES: usize = 256 * 1024;
 pub const SESSION_TTL_DAYS: i64 = 7;
 
@@ -19,6 +22,12 @@ pub struct Config {
     pub lock_ttl: u64,
     /// Maximum accepted encrypted snapshot size in bytes.
     pub max_snapshot_bytes: usize,
+    /// Maximum accepted single media upload size in bytes.
+    pub max_media_bytes: usize,
+    /// Maximum total active (non-purged) media pool size in bytes.
+    pub media_pool_max_bytes: u64,
+    /// Hours after publication before media blobs are automatically purged.
+    pub media_retention_hours: u64,
 }
 
 impl Config {
@@ -32,11 +41,23 @@ impl Config {
         let max_mb = env_u64("XIYA_MAX_SNAPSHOT_MB")
             .filter(|v| *v > 0)
             .unwrap_or(DEFAULT_MAX_SNAPSHOT_MB);
+        let max_media_mb = env_u64("XIYA_MAX_MEDIA_MB")
+            .filter(|v| *v > 0)
+            .unwrap_or(DEFAULT_MAX_MEDIA_MB);
+        let media_pool_max_mb = env_u64("XIYA_MEDIA_POOL_MAX_MB")
+            .filter(|v| *v > 0)
+            .unwrap_or(DEFAULT_MEDIA_POOL_MAX_MB);
+        let media_retention_hours = env_u64("XIYA_MEDIA_RETENTION_HOURS")
+            .filter(|v| *v > 0)
+            .unwrap_or(DEFAULT_MEDIA_RETENTION_HOURS);
         Self {
             bind,
             data_dir: PathBuf::from(data_dir),
             lock_ttl,
             max_snapshot_bytes: (max_mb as usize).saturating_mul(1024 * 1024),
+            max_media_bytes: (max_media_mb as usize).saturating_mul(1024 * 1024),
+            media_pool_max_bytes: media_pool_max_mb.saturating_mul(1024 * 1024),
+            media_retention_hours,
         }
     }
 
@@ -47,6 +68,9 @@ impl Config {
             data_dir: data_dir.into(),
             lock_ttl,
             max_snapshot_bytes,
+            max_media_bytes: (DEFAULT_MAX_MEDIA_MB as usize).saturating_mul(1024 * 1024),
+            media_pool_max_bytes: DEFAULT_MEDIA_POOL_MAX_MB.saturating_mul(1024 * 1024),
+            media_retention_hours: DEFAULT_MEDIA_RETENTION_HOURS,
         }
     }
 
@@ -56,6 +80,14 @@ impl Config {
 
     pub fn blobs_dir(&self) -> PathBuf {
         self.data_dir.join("blobs")
+    }
+
+    pub fn media_dir(&self) -> PathBuf {
+        self.blobs_dir().join("media")
+    }
+
+    pub fn media_path(&self, media_id: &str) -> PathBuf {
+        self.media_dir().join(format!("{media_id}.bin"))
     }
 
     pub fn snapshot_path(&self, profile_id: &str) -> PathBuf {

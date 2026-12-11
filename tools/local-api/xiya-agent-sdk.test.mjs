@@ -363,6 +363,277 @@ test('covers all 21 MCP tools, REST endpoints, and guardrail error propagation',
   await assert.rejects(client.humanScroll('prof-demo', { deltaY: Number.NaN }), /finite numbers/);
 });
 
+test('covers v0.2.3 Team Hub and file upload SDK methods (MCP + REST)', async (t) => {
+  const dir = await createTempDataDir(t);
+  const mock = await startMockServer(t, dir, {
+    onToolCall(name, args) {
+      if (name === 'list_team_posts') {
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                posts: [
+                  {
+                    id: 'post-1',
+                    group: args.group ?? 'US',
+                    platform: args.platform ?? 'tiktok',
+                    status: args.status ?? 'pending',
+                    title: 'Morning Launch',
+                    media: [{ id: 'med-1', fileName: 'clip.mp4', sizeBytes: 1024 }],
+                  },
+                ],
+              }),
+            },
+          ],
+          isError: false,
+        };
+      }
+      if (name === 'download_team_media') {
+        if (args.mediaId === 'med-purged') {
+          return {
+            content: [{ type: 'text', text: '该视频已发布并完成自动空间清理' }],
+            isError: true,
+          };
+        }
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                localPath: args.saveAsPath ?? 'C:\\cache\\med-1-clip.mp4',
+                fileName: 'clip.mp4',
+                mimeType: 'video/mp4',
+                sizeBytes: 1024,
+                sha256: 'abc123',
+              }),
+            },
+          ],
+          isError: false,
+        };
+      }
+      if (name === 'update_team_post_status') {
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                id: args.postId,
+                status: args.status,
+                publishedUrl: args.publishedUrl ?? null,
+              }),
+            },
+          ],
+          isError: false,
+        };
+      }
+      if (name === 'page_upload_files') {
+        return {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({ uploaded: args.files.length, files: args.files }),
+            },
+          ],
+          isError: false,
+        };
+      }
+      return null;
+    },
+    onRest({ method, url, body }) {
+      if (method === 'POST' && url === '/api/v1/team-hub/messages') {
+        if (body?.channelGroup === 'forbidden') {
+          return {
+            status: 403,
+            payload: { ok: false, data: null, error: 'Viewer cannot post messages' },
+          };
+        }
+        return {
+          status: 201,
+          payload: {
+            ok: true,
+            data: {
+              id: 42,
+              channelGroup: body.channelGroup,
+              body: body.body,
+              postId: body.postId ?? null,
+              kind: 'chat',
+            },
+            error: null,
+          },
+        };
+      }
+      return null;
+    },
+  });
+  await mock.publish();
+
+  const client = createXiyaAgentClient({ dataDir: dir, token: TOKEN });
+
+  const allPosts = await client.listTeamPosts();
+  assert.equal(allPosts.posts[0].id, 'post-1');
+
+  const filteredPosts = await client.listTeamPosts({
+    group: 'US',
+    status: 'pending',
+    profileId: 'prof-demo',
+    platform: 'tiktok',
+    limit: 20,
+  });
+  assert.equal(filteredPosts.posts[0].platform, 'tiktok');
+
+  const media = await client.downloadTeamMedia({
+    postId: 'post-1',
+    mediaId: 'med-1',
+    claimForProfileId: 'prof-demo',
+    saveAsPath: 'C:\\tmp\\clip.mp4',
+  });
+  assert.equal(media.localPath, 'C:\\tmp\\clip.mp4');
+  assert.equal(media.sha256, 'abc123');
+
+  await client.downloadTeamMedia({ mediaId: 'med-2' });
+
+  const claimed = await client.updateTeamPostStatus('post-1', {
+    status: 'claimed',
+    profileId: 'prof-demo',
+    note: 'Claimed by agent',
+  });
+  assert.equal(claimed.status, 'claimed');
+
+  const published = await client.updateTeamPostStatus('post-1', {
+    status: 'published',
+    profileId: 'prof-demo',
+    publishedUrl: 'https://www.tiktok.com/@demo/video/123',
+    note: 'Uploaded cleanly',
+  });
+  assert.equal(published.status, 'published');
+  assert.equal(published.publishedUrl, 'https://www.tiktok.com/@demo/video/123');
+
+  const uploadDefault = await client.pageUploadFiles('prof-demo', ['C:\\tmp\\clip.mp4']);
+  assert.equal(uploadDefault.uploaded, 1);
+
+  await client.pageUploadFiles('prof-demo', ['C:\\tmp\\a.mp4', 'C:\\tmp\\b.jpg'], {
+    selector: 'input[type="file"]',
+    backendNodeId: 77,
+  });
+  await client.pageUploadFiles('prof-demo', ['C:\\tmp\\a.mp4'], 'input.upload');
+  await client.pageUploadFiles('prof-demo', ['C:\\tmp\\a.mp4'], 99);
+
+  const msgDefault = await client.sendTeamMessage({ body: 'Starting upload batch' });
+  assert.equal(msgDefault.channelGroup, '*');
+  assert.equal(msgDefault.body, 'Starting upload batch');
+
+  const msgScoped = await client.sendTeamMessage({
+    channelGroup: 'US',
+    body: 'Published post-1',
+    postId: 'post-1',
+  });
+  assert.equal(msgScoped.channelGroup, 'US');
+  assert.equal(msgScoped.postId, 'post-1');
+
+  assert.deepEqual(
+    mock.recordedTools.map((entry) => entry.name),
+    [
+      'list_team_posts',
+      'list_team_posts',
+      'download_team_media',
+      'download_team_media',
+      'update_team_post_status',
+      'update_team_post_status',
+      'page_upload_files',
+      'page_upload_files',
+      'page_upload_files',
+      'page_upload_files',
+    ],
+  );
+  assert.deepEqual(mock.recordedTools[0].args, {});
+  assert.deepEqual(mock.recordedTools[1].args, {
+    group: 'US',
+    status: 'pending',
+    profileId: 'prof-demo',
+    platform: 'tiktok',
+    limit: 20,
+  });
+  assert.deepEqual(mock.recordedTools[2].args, {
+    postId: 'post-1',
+    mediaId: 'med-1',
+    claimForProfileId: 'prof-demo',
+    saveAsPath: 'C:\\tmp\\clip.mp4',
+  });
+  assert.deepEqual(mock.recordedTools[3].args, { mediaId: 'med-2' });
+  assert.deepEqual(mock.recordedTools[5].args, {
+    postId: 'post-1',
+    status: 'published',
+    profileId: 'prof-demo',
+    publishedUrl: 'https://www.tiktok.com/@demo/video/123',
+    note: 'Uploaded cleanly',
+  });
+  assert.deepEqual(mock.recordedTools[6].args, {
+    profileId: 'prof-demo',
+    files: ['C:\\tmp\\clip.mp4'],
+  });
+  assert.deepEqual(mock.recordedTools[7].args, {
+    profileId: 'prof-demo',
+    files: ['C:\\tmp\\a.mp4', 'C:\\tmp\\b.jpg'],
+    backendNodeId: 77,
+    selector: 'input[type="file"]',
+  });
+  assert.deepEqual(mock.recordedTools[8].args, {
+    profileId: 'prof-demo',
+    files: ['C:\\tmp\\a.mp4'],
+    selector: 'input.upload',
+  });
+  assert.deepEqual(mock.recordedTools[9].args, {
+    profileId: 'prof-demo',
+    files: ['C:\\tmp\\a.mp4'],
+    backendNodeId: 99,
+  });
+
+  assert.deepEqual(mock.recordedRest, [
+    {
+      method: 'POST',
+      url: '/api/v1/team-hub/messages',
+      body: { channelGroup: '*', body: 'Starting upload batch' },
+    },
+    {
+      method: 'POST',
+      url: '/api/v1/team-hub/messages',
+      body: { channelGroup: 'US', body: 'Published post-1', postId: 'post-1' },
+    },
+  ]);
+
+  // Error propagation and validation guards.
+  await assert.rejects(
+    client.downloadTeamMedia({ mediaId: 'med-purged' }),
+    (err) => err instanceof XiyaApiError && err.code === 'MCP_TOOL_ERROR' && /自动空间清理/.test(err.message),
+  );
+  await assert.rejects(
+    client.sendTeamMessage({ channelGroup: 'forbidden', body: 'Blocked' }),
+    (err) => err instanceof XiyaApiError && err.status === 403 && /Viewer/.test(err.message),
+  );
+  await assert.rejects(client.listTeamPosts({ profileId: 'bad-id' }), /Invalid profile id/);
+  await assert.rejects(client.listTeamPosts({ limit: 0 }), /positive integer/);
+  await assert.rejects(client.downloadTeamMedia({}), /requires mediaId or postId/);
+  await assert.rejects(
+    client.downloadTeamMedia({ mediaId: 'med-1', claimForProfileId: 'bad-id' }),
+    /Invalid profile id/,
+  );
+  await assert.rejects(
+    client.updateTeamPostStatus('', { status: 'published' }),
+    /postId must be a non-empty string/,
+  );
+  await assert.rejects(
+    client.updateTeamPostStatus('post-1', { status: 'archived' }),
+    /pending, claimed, published, needs_review/,
+  );
+  await assert.rejects(client.pageUploadFiles('prof-demo', []), /non-empty array/);
+  await assert.rejects(
+    client.pageUploadFiles('prof-demo', ['C:\\tmp\\a.mp4'], { backendNodeId: 1.5 }),
+    /integer/,
+  );
+  await assert.rejects(client.sendTeamMessage({ body: '   ' }), /body must be a non-empty string/);
+});
+
 test('gaussianPointInBox samples integer points strictly within [0.15..0.85] across 200 samples', () => {
   const boxes = [
     { x: 100, y: 200, width: 120, height: 44 },

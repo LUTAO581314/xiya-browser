@@ -1,7 +1,7 @@
 export type ThemeId = 'darkA' | 'lightD';
 export type AccentId = 'indigo' | 'emerald' | 'sky' | 'amber';
 export type DensityMode = 'table' | 'card';
-export type MainTabId = 'profiles' | 'proxies' | 'extensions' | 'api' | 'team' | 'settings';
+export type MainTabId = 'profiles' | 'proxies' | 'extensions' | 'api' | 'team' | 'team-hub' | 'settings';
 
 export interface AppUpdateStatus {
   currentVersion: string;
@@ -613,4 +613,107 @@ export interface HygieneCleanResult {
   repairedSeeds: number;
   skippedRunning: number;
   report: EnvironmentHealthReport;
+}
+
+// ---- 团队协同中心（频道沟通 & 待发作品/视频派单池）----
+
+export type HubPostStatus = 'pending' | 'claimed' | 'published' | 'needs_review' | string;
+
+export interface HubMessage {
+  id: number;
+  channelGroup: string;
+  senderId: string;
+  senderUsername: string;
+  kind: 'chat' | 'post_notice' | string;
+  body: string;
+  postId?: string | null;
+  createdAt: string;
+}
+
+export interface HubMediaMeta {
+  id: string;
+  postId?: string | null;
+  group: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  sha256: string;
+  uploadedById: string;
+  uploadedByUsername: string;
+  createdAt: string;
+  purged: boolean;
+  purgedReason?: string | null;
+  purgedAt?: string | null;
+}
+
+export interface HubPost {
+  id: string;
+  group: string;
+  platform: string;
+  title: string;
+  body: string;
+  hashtags: string;
+  status: HubPostStatus;
+  targetProfileId?: string | null;
+  targetProfileName?: string | null;
+  externalMediaUrl?: string | null;
+  scheduledAt?: string | null;
+  claimedBy?: string | null;
+  claimedProfileId?: string | null;
+  claimedAt?: string | null;
+  publishedUrl?: string | null;
+  publishedAt?: string | null;
+  note?: string | null;
+  createdById: string;
+  createdByUsername: string;
+  createdAt: string;
+  updatedAt: string;
+  media: HubMediaMeta[];
+}
+
+export interface HubStats {
+  activeMediaBytes: number;
+  activeMediaCount: number;
+  pendingMediaBytes: number;
+  publishedMediaBytes: number;
+  purgedMediaCount: number;
+  mediaPoolMaxBytes: number;
+  maxMediaBytes: number;
+  mediaRetentionHours: number;
+  pendingPostCount: number;
+  claimedPostCount: number;
+  publishedPostCount: number;
+  needsReviewPostCount: number;
+}
+
+export interface HubOverview {
+  messages: HubMessage[];
+  posts: HubPost[];
+  stats: HubStats;
+}
+
+export interface CreateHubPostInput {
+  group: string;
+  platform: string;
+  title: string;
+  body: string;
+  hashtags: string;
+  targetProfileId?: string | null;
+  targetProfileName?: string | null;
+  externalMediaUrl?: string | null;
+  scheduledAt?: string | null;
+  mediaIds: string[];
+}
+
+export interface HubDownloadedMedia {
+  localPath: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  sha256: string;
+}
+
+export interface HubPurgeResult {
+  purgedFiles: number;
+  freedBytes: number;
 }

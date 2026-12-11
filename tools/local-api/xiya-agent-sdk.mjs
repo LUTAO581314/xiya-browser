@@ -12,8 +12,10 @@ const PROFILE_PATTERN = /^prof-[A-Za-z0-9-]{1,123}$/;
 const PROXY_PATTERN = /^px-[A-Za-z0-9-]{1,125}$/;
 const MAX_RESPONSE = 16 * 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 30_000;
+const DOWNLOAD_TIMEOUT_MS = 300_000;
 const HEALTH_TIMEOUT_MS = 4_000;
 const NON_RETRYABLE_STATUSES = new Set([400, 401, 403, 404, 409, 422, 429]);
+const TEAM_POST_STATUSES = new Set(['pending', 'claimed', 'published', 'needs_review']);
 
 export class XiyaApiError extends Error {
   constructor(message, { code = 'XIYA_API_ERROR', status, rpcCode, details } = {}) {
@@ -43,6 +45,18 @@ function assertProfileId(profileId) {
 function assertProxyId(proxyId) {
   if (typeof proxyId !== 'string' || !PROXY_PATTERN.test(proxyId)) {
     throw new XiyaApiError('Invalid proxy id', { code: 'INVALID_ARGUMENT' });
+  }
+}
+
+function assertPlainObject(value, name) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new XiyaApiError(`${name} must be a plain object`, { code: 'INVALID_ARGUMENT' });
+  }
+}
+
+function assertNonEmptyString(value, name) {
+  if (typeof value !== 'string' || !value.trim()) {
+    throw new XiyaApiError(`${name} must be a non-empty string`, { code: 'INVALID_ARGUMENT' });
   }
 }
 
@@ -277,7 +291,7 @@ export function createXiyaAgentClient({
           {
             protocolVersion: MCP_VERSION,
             capabilities: {},
-            clientInfo: { name: 'xiya-agent-sdk', version: '0.2.0' },
+            clientInfo: { name: 'xiya-agent-sdk', version: '0.2.3' },
           },
           undefined,
           false,
@@ -513,6 +527,152 @@ export function createXiyaAgentClient({
     async resetCooldown(profileId) {
       assertProfileId(profileId);
       return callTool('manage_guardrails', { profileId, action: 'reset_cooldown' });
+    },
+    async listTeamPosts(filter = {}) {
+      assertPlainObject(filter, 'filter');
+      const { group, status, profileId, platform, limit } = filter;
+      if (group !== undefined && group !== null && typeof group !== 'string') {
+        throw new XiyaApiError('group must be a string', { code: 'INVALID_ARGUMENT' });
+      }
+      if (status !== undefined && status !== null && typeof status !== 'string') {
+        throw new XiyaApiError('status must be a string', { code: 'INVALID_ARGUMENT' });
+      }
+      if (profileId !== undefined && profileId !== null) {
+        if (typeof profileId !== 'string') {
+          throw new XiyaApiError('Invalid profile id', { code: 'INVALID_ARGUMENT' });
+        }
+        if (profileId !== '') {
+          assertProfileId(profileId);
+        }
+      }
+      if (platform !== undefined && platform !== null && typeof platform !== 'string') {
+        throw new XiyaApiError('platform must be a string', { code: 'INVALID_ARGUMENT' });
+      }
+      if (limit !== undefined && limit !== null && (!Number.isInteger(limit) || limit <= 0)) {
+        throw new XiyaApiError('limit must be a positive integer', { code: 'INVALID_ARGUMENT' });
+      }
+      return callTool('list_team_posts', {
+        ...(group !== undefined && group !== null ? { group } : {}),
+        ...(status !== undefined && status !== null ? { status } : {}),
+        ...(profileId !== undefined && profileId !== null && profileId !== '' ? { profileId } : {}),
+        ...(platform !== undefined && platform !== null ? { platform } : {}),
+        ...(limit !== undefined && limit !== null ? { limit } : {}),
+      });
+    },
+    async downloadTeamMedia(options = {}) {
+      assertPlainObject(options, 'options');
+      const { postId, mediaId, claimForProfileId, saveAsPath, timeoutMs: downloadTimeoutMs } = options;
+      if (mediaId !== undefined && mediaId !== null) {
+        assertNonEmptyString(mediaId, 'mediaId');
+      }
+      if (postId !== undefined && postId !== null) {
+        assertNonEmptyString(postId, 'postId');
+      }
+      if ((mediaId === undefined || mediaId === null) && (postId === undefined || postId === null)) {
+        throw new XiyaApiError('downloadTeamMedia requires mediaId or postId', {
+          code: 'INVALID_ARGUMENT',
+        });
+      }
+      if (claimForProfileId !== undefined && claimForProfileId !== null) {
+        assertProfileId(claimForProfileId);
+      }
+      if (saveAsPath !== undefined && saveAsPath !== null) {
+        assertNonEmptyString(saveAsPath, 'saveAsPath');
+      }
+      if (
+        downloadTimeoutMs !== undefined &&
+        (!Number.isFinite(downloadTimeoutMs) || downloadTimeoutMs <= 0)
+      ) {
+        throw new XiyaApiError('timeoutMs must be a positive number', { code: 'INVALID_ARGUMENT' });
+      }
+      const reqTimeout = downloadTimeoutMs ?? Math.max(timeoutMs, DOWNLOAD_TIMEOUT_MS);
+      return callTool(
+        'download_team_media',
+        {
+          ...(postId !== undefined && postId !== null ? { postId } : {}),
+          ...(mediaId !== undefined && mediaId !== null ? { mediaId } : {}),
+          ...(claimForProfileId !== undefined && claimForProfileId !== null
+            ? { claimForProfileId }
+            : {}),
+          ...(saveAsPath !== undefined && saveAsPath !== null ? { saveAsPath } : {}),
+        },
+        reqTimeout,
+      );
+    },
+    async updateTeamPostStatus(postId, update = {}) {
+      assertNonEmptyString(postId, 'postId');
+      assertPlainObject(update, 'update');
+      const { status, profileId, publishedUrl, note } = update;
+      if (typeof status !== 'string' || !TEAM_POST_STATUSES.has(status)) {
+        throw new XiyaApiError('status must be one of pending, claimed, published, needs_review', {
+          code: 'INVALID_ARGUMENT',
+        });
+      }
+      if (profileId !== undefined && profileId !== null) {
+        assertProfileId(profileId);
+      }
+      if (publishedUrl !== undefined && publishedUrl !== null && typeof publishedUrl !== 'string') {
+        throw new XiyaApiError('publishedUrl must be a string', { code: 'INVALID_ARGUMENT' });
+      }
+      if (note !== undefined && note !== null && typeof note !== 'string') {
+        throw new XiyaApiError('note must be a string', { code: 'INVALID_ARGUMENT' });
+      }
+      return callTool('update_team_post_status', {
+        postId,
+        status,
+        ...(profileId !== undefined && profileId !== null ? { profileId } : {}),
+        ...(publishedUrl !== undefined && publishedUrl !== null ? { publishedUrl } : {}),
+        ...(note !== undefined && note !== null ? { note } : {}),
+      });
+    },
+    async pageUploadFiles(profileId, files, target = {}) {
+      assertProfileId(profileId);
+      if (
+        !Array.isArray(files) ||
+        files.length === 0 ||
+        files.some((file) => typeof file !== 'string' || !file.trim())
+      ) {
+        throw new XiyaApiError('files must be a non-empty array of local file paths', {
+          code: 'INVALID_ARGUMENT',
+        });
+      }
+      const args = { profileId, files: [...files] };
+      if (typeof target === 'string') {
+        assertNonEmptyString(target, 'selector');
+        args.selector = target;
+      } else if (typeof target === 'number') {
+        if (!Number.isInteger(target)) {
+          throw new XiyaApiError('backendNodeId must be an integer', { code: 'INVALID_ARGUMENT' });
+        }
+        args.backendNodeId = target;
+      } else if (target !== undefined && target !== null) {
+        assertPlainObject(target, 'target');
+        if (target.backendNodeId !== undefined && target.backendNodeId !== null) {
+          if (!Number.isInteger(target.backendNodeId)) {
+            throw new XiyaApiError('backendNodeId must be an integer', { code: 'INVALID_ARGUMENT' });
+          }
+          args.backendNodeId = target.backendNodeId;
+        }
+        if (target.selector !== undefined && target.selector !== null) {
+          assertNonEmptyString(target.selector, 'selector');
+          args.selector = target.selector;
+        }
+      }
+      return callTool('page_upload_files', args);
+    },
+    async sendTeamMessage(message = {}) {
+      assertPlainObject(message, 'message');
+      const { channelGroup = '*', body, postId } = message;
+      assertNonEmptyString(channelGroup, 'channelGroup');
+      assertNonEmptyString(body, 'body');
+      if (postId !== undefined && postId !== null) {
+        assertNonEmptyString(postId, 'postId');
+      }
+      return rest('POST', '/api/v1/team-hub/messages', {
+        channelGroup,
+        body,
+        ...(postId !== undefined && postId !== null ? { postId } : {}),
+      });
     },
   };
 }

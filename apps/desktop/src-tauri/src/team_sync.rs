@@ -485,7 +485,7 @@ fn is_local_ipv4(ip: std::net::Ipv4Addr) -> bool {
         || matches!(ip.octets(), [100, 64..=127, _, _])
 }
 
-fn base_url(server_url: &str) -> String {
+pub(crate) fn base_url(server_url: &str) -> String {
     server_url.trim().trim_end_matches('/').to_string()
 }
 
@@ -509,7 +509,7 @@ fn normalize_server_url(raw: &str) -> Result<String, String> {
     Ok(base_url(url.as_str()))
 }
 
-fn config(ctx: &AppContext) -> Result<TeamConfig, String> {
+pub(crate) fn config(ctx: &AppContext) -> Result<TeamConfig, String> {
     ctx.read(|state| Ok(state.team.clone()))
 }
 
@@ -527,7 +527,7 @@ fn default_device_name() -> String {
         .unwrap_or_else(|| "xiya-device".to_string())
 }
 
-fn require_login(cfg: &TeamConfig) -> Result<(), String> {
+pub(crate) fn require_login(cfg: &TeamConfig) -> Result<(), String> {
     if !cfg.enabled {
         return Err("当前为单机模式，请先在「团队管理 → 连接与同步」登录 Team Server".to_string());
     }
@@ -554,7 +554,7 @@ fn with_current_team_session<T>(ctx: &AppContext, expected: &TeamConfig, update:
     })
 }
 
-fn extract_error(text: &str) -> Option<String> {
+pub(crate) fn extract_error(text: &str) -> Option<String> {
     serde_json::from_str::<ApiError>(text)
         .ok()
         .map(|error| {
@@ -568,7 +568,7 @@ fn extract_error(text: &str) -> Option<String> {
         .filter(|message| !message.trim().is_empty())
 }
 
-async fn ensure_ok(resp: reqwest::Response) -> Result<(), String> {
+pub(crate) async fn ensure_ok(resp: reqwest::Response) -> Result<(), String> {
     let status = resp.status();
     if status.is_success() {
         return Ok(());
@@ -585,7 +585,7 @@ async fn ensure_ok(resp: reqwest::Response) -> Result<(), String> {
     })
 }
 
-async fn decode<T: DeserializeOwned>(resp: reqwest::Response) -> Result<T, String> {
+pub(crate) async fn decode<T: DeserializeOwned>(resp: reqwest::Response) -> Result<T, String> {
     let status = resp.status();
     let text = resp
         .text()
@@ -601,7 +601,7 @@ async fn decode<T: DeserializeOwned>(resp: reqwest::Response) -> Result<T, Strin
     serde_json::from_str(&text).map_err(|error| format!("解析 Team Server 响应失败：{error}"))
 }
 
-fn auth_header(cfg: &TeamConfig) -> String {
+pub(crate) fn auth_header(cfg: &TeamConfig) -> String {
     format!("Bearer {}", cfg.session_token.trim())
 }
 

@@ -47,6 +47,11 @@ const restEndpoints = [
   ['POST', '/api/v1/profiles/:id/page/click', 'WindMouse 物理轨迹 + 高斯区域点击'],
   ['POST', '/api/v1/profiles/:id/page/type', '对数正态人工打字节律输入'],
   ['POST', '/api/v1/profiles/:id/page/scroll', '惯性衰减曲线模拟滚轮滚动'],
+  ['POST', '/api/v1/profiles/:id/page/upload', '无 Runtime.enable 通过 DOM.setFileInputFiles 注入本地文件'],
+  ['GET / POST', '/api/v1/team-hub/posts', '读取或创建团队协同待发作品/视频派单'],
+  ['POST', '/api/v1/team-hub/messages', '向团队协同频道发送实时消息'],
+  ['POST', '/api/v1/team-hub/posts/:id/download-media', '断点续传并校验 SHA-256 下载待发视频（可选认领）'],
+  ['PATCH', '/api/v1/team-hub/posts/:id/status', '更新协同作品状态（认领 / 回填已发布 URL / 需复核）'],
   ['GET', '/api/v1/sessions', '读取活动会话、wsEndpoint 及接管状态'],
   ['GET', '/api/v1/profiles/:id/inspection', '检查运行中的环境登录状态'],
   ['GET', '/api/v1/proxies', '读取脱敏代理列表'],
@@ -88,6 +93,15 @@ const mcpToolGroups: { title: string; tools: [string, string][] }[] = [
       ['human_type', '对数正态打字节律输入文本'],
       ['human_scroll', '惯性衰减曲线模拟真实滚轮'],
       ['manage_guardrails', '配额护栏、静默时段、人工接管与冷却重置']
+    ]
+  },
+  {
+    title: '团队协同派单与隐身文件上传',
+    tools: [
+      ['list_team_posts', '查询待发视频与帖子派单池（支持分组/状态/环境筛选）'],
+      ['download_team_media', '断点续传 + SHA-256 校验下载待发视频到本机缓存'],
+      ['update_team_post_status', '认领作品、回填已发布链接或标记需复核'],
+      ['page_upload_files', '无 Runtime.enable 通过 DOM.setFileInputFiles 注入文件']
     ]
   }
 ];
@@ -228,13 +242,28 @@ const session = await response.json();
 const wsEndpoint = session.data.wsEndpoint;
 
 // 2) 官方 Node.js Agent SDK（tools/local-api/xiya-agent-sdk.mjs）：
-//    内置自动端口发现、21 工具闭环、WindMouse/高斯点击/对数正态输入物理拟人化工具
+//    内置自动端口发现、25 工具闭环、WindMouse/高斯点击/对数正态输入 + 团队派单自动发布闭环
 import { createXiyaAgentClient } from './tools/local-api/xiya-agent-sdk.mjs';
 const client = createXiyaAgentClient();
-await client.launchProfile('<profileId>', { mode: 'agent' });
-await client.pageNavigate('<profileId>', 'https://example.com');
-const ax = await client.pageSnapshot('<profileId>');
-await client.humanClick('<profileId>', { backendNodeId: ax.interactiveNodes[0].backendNodeId });
+const posts = await client.listTeamPosts({ status: 'pending', limit: 10 });
+const post = posts[0];
+if (post) {
+  const media = await client.downloadTeamMedia({
+    postId: post.id,
+    mediaId: post.media[0].id,
+    claimForProfileId: post.targetProfileId ?? '<profileId>'
+  });
+  await client.launchProfile(post.targetProfileId ?? '<profileId>', { mode: 'agent' });
+  await client.pageNavigate(post.targetProfileId ?? '<profileId>', 'https://www.tiktok.com/creator-center/upload');
+  await client.pageUploadFiles(post.targetProfileId ?? '<profileId>', [media.localPath]);
+  const ax = await client.pageSnapshot(post.targetProfileId ?? '<profileId>');
+  await client.humanClick(post.targetProfileId ?? '<profileId>', { backendNodeId: ax.interactiveNodes[0].backendNodeId });
+  await client.updateTeamPostStatus(post.id, {
+    status: 'published',
+    profileId: post.targetProfileId ?? '<profileId>',
+    publishedUrl: 'https://www.tiktok.com/@demo/video/123456'
+  });
+}
 
 // 3) 或使用 Playwright / Patchright 直接连接（connectOverCDP）
 const browser = await chromium.connectOverCDP(wsEndpoint);
@@ -308,7 +337,7 @@ console.log(await page.title());` : '';
           {address && (
             <section className="xiya-card space-y-2 p-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <strong>MCP Streamable HTTP（21 工具闭环）</strong>
+                <strong>MCP Streamable HTTP（25 工具闭环）</strong>
                 <button type="button" className={button} disabled={busy} onClick={() => void copy(mcpConfig, '已复制 MCP 配置')}>复制配置</button>
               </div>
               <pre className="xiya-subtle overflow-x-auto p-3 text-xs">{mcpConfig}</pre>
@@ -316,13 +345,13 @@ console.log(await page.title());` : '';
           )}
           <section className="xiya-card space-y-3 p-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <h2 className="font-semibold">21 项闭环 MCP 工具目录 &amp; 官方 Agent SDK</h2>
+              <h2 className="font-semibold">25 项闭环 MCP 工具目录 &amp; 官方 Agent SDK</h2>
               <code className="text-xs text-[var(--muted)]">tools/local-api/xiya-agent-sdk.mjs</code>
             </div>
             <p className="text-xs text-[var(--muted)]">
-              支持通过 <code>/mcp</code> 或官方零依赖 ES 模块 <code>tools/local-api/xiya-agent-sdk.mjs</code>（<code>createXiyaAgentClient</code> + WindMouse/Gaussian/LogNormal/Inertial 拟人化工具）实现创建、绑代理、物理级拟人操控与护栏全闭环。
+              支持通过 <code>/mcp</code> 或官方零依赖 ES 模块 <code>tools/local-api/xiya-agent-sdk.mjs</code>（<code>createXiyaAgentClient</code> + WindMouse/Gaussian/LogNormal/Inertial 拟人化工具 + 团队视频派单与文件注入）实现拉单、下载媒体、拟人发布与回填全闭环。
             </p>
-            <div className="grid gap-3 md:grid-cols-3">
+            <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
               {mcpToolGroups.map((group) => (
                 <div key={group.title} className="xiya-subtle space-y-1.5 p-3 text-xs">
                   <div className="font-semibold text-[var(--accent)]">{group.title}</div>

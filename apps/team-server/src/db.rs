@@ -81,16 +81,71 @@ CREATE TABLE IF NOT EXISTS team_devices (
 );
 CREATE INDEX IF NOT EXISTS idx_team_devices_user ON team_devices(user_id);
 
+CREATE TABLE IF NOT EXISTS team_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel_group TEXT NOT NULL,
+    sender_id TEXT NOT NULL,
+    sender_username TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'chat',
+    body TEXT NOT NULL,
+    post_id TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS team_posts (
+    id TEXT PRIMARY KEY,
+    group_name TEXT NOT NULL,
+    platform TEXT NOT NULL,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    hashtags TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    target_profile_id TEXT,
+    target_profile_name TEXT,
+    external_media_url TEXT,
+    scheduled_at TEXT,
+    claimed_by TEXT,
+    claimed_profile_id TEXT,
+    claimed_at TEXT,
+    published_url TEXT,
+    published_at TEXT,
+    note TEXT,
+    created_by_id TEXT NOT NULL,
+    created_by_username TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS team_media (
+    id TEXT PRIMARY KEY,
+    post_id TEXT,
+    group_name TEXT NOT NULL,
+    file_name TEXT NOT NULL,
+    mime_type TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    uploaded_by_id TEXT NOT NULL,
+    uploaded_by_username TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    purged INTEGER NOT NULL DEFAULT 0,
+    purged_reason TEXT,
+    purged_at TEXT
+);
+
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
 CREATE INDEX IF NOT EXISTS idx_locks_expires ON locks(expires_at);
 CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_logs(action);
 CREATE INDEX IF NOT EXISTS idx_audit_target ON audit_logs(target_id);
+CREATE INDEX IF NOT EXISTS idx_team_messages_group_id ON team_messages(channel_group, id);
+CREATE INDEX IF NOT EXISTS idx_team_posts_status ON team_posts(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_team_media_post ON team_media(post_id);
 "#;
 
 /// Open (and initialize) the embedded SQLite database under `config.data_dir`.
 pub fn open(config: &Config) -> Result<Connection, Box<dyn std::error::Error + Send + Sync>> {
     std::fs::create_dir_all(&config.data_dir)?;
     std::fs::create_dir_all(config.blobs_dir())?;
+    std::fs::create_dir_all(config.media_dir())?;
 
     let conn = Connection::open(config.db_path())?;
     let _journal_mode: String = conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;

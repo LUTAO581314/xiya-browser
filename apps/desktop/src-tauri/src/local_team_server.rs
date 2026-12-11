@@ -236,6 +236,11 @@ impl Controller {
             lock_ttl: xiya_team_server::config::DEFAULT_LOCK_TTL_SECS,
             max_snapshot_bytes: (xiya_team_server::config::DEFAULT_MAX_SNAPSHOT_MB as usize)
                 .saturating_mul(1024 * 1024),
+            max_media_bytes: (xiya_team_server::config::DEFAULT_MAX_MEDIA_MB as usize)
+                .saturating_mul(1024 * 1024),
+            media_pool_max_bytes: xiya_team_server::config::DEFAULT_MEDIA_POOL_MAX_MB
+                .saturating_mul(1024 * 1024),
+            media_retention_hours: xiya_team_server::config::DEFAULT_MEDIA_RETENTION_HOURS,
         };
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);

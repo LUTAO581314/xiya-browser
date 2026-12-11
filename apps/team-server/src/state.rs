@@ -14,6 +14,7 @@ pub struct AppState {
     pub relay: Arc<RelayHub>,
     pub auth_semaphore: Arc<Semaphore>,
     pub snapshot_semaphore: Arc<Semaphore>,
+    pub media_semaphore: Arc<Semaphore>,
 }
 
 impl AppState {
@@ -25,6 +26,7 @@ impl AppState {
             relay: Arc::new(RelayHub::default()),
             auth_semaphore: Arc::new(Semaphore::new(2)),
             snapshot_semaphore: Arc::new(Semaphore::new(3)),
+            media_semaphore: Arc::new(Semaphore::new(2)),
         })
     }
 

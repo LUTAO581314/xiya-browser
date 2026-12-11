@@ -7,12 +7,19 @@ import type {
   ConsistencyReport,
   CookieBotConfig,
   CookieBotStatus,
+  CreateHubPostInput,
   CreateProfileInput,
   CreateProxyInput,
   CreateTeamMemberInput,
   EnvironmentHealthReport,
   ExportedCookies,
   ExtensionItem,
+  HubDownloadedMedia,
+  HubMediaMeta,
+  HubMessage,
+  HubOverview,
+  HubPost,
+  HubPurgeResult,
   HygieneCleanOptions,
   HygieneCleanResult,
   IpCheckResult,
@@ -802,7 +809,7 @@ export const api = {
         running: false,
         bindHost: '0.0.0.0',
         port: 18900,
-        version: '0.4.0',
+        version: '0.5.0',
         localUrl: 'http://127.0.0.1:18900',
         lanUrls: [],
         dataDir: '%LOCALAPPDATA%\\XiyaBrowser\\data\\team-server',
@@ -853,5 +860,127 @@ export const api = {
       throw new Error('环境清洗需要在 Tauri 桌面端中执行');
     }
     return invoke<HygieneCleanResult>('clean_environment_hygiene', { options });
+  },
+
+  // ---- 团队协同中心（频道沟通 & 待发作品/视频派单池）----
+
+  async chooseMediaFiles(): Promise<string[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke<string[]>('choose_media_files');
+  },
+
+  async teamHubOverview(options?: {
+    group?: string | null;
+    status?: string | null;
+    sinceMessageId?: number | null;
+  }): Promise<HubOverview> {
+    if (!isTauriRuntime()) {
+      return {
+        messages: [],
+        posts: [],
+        stats: {
+          activeMediaBytes: 0,
+          activeMediaCount: 0,
+          pendingMediaBytes: 0,
+          publishedMediaBytes: 0,
+          purgedMediaCount: 0,
+          mediaPoolMaxBytes: 5 * 1024 * 1024 * 1024,
+          maxMediaBytes: 250 * 1024 * 1024,
+          mediaRetentionHours: 72,
+          pendingPostCount: 0,
+          claimedPostCount: 0,
+          publishedPostCount: 0,
+          needsReviewPostCount: 0
+        }
+      };
+    }
+    return invoke<HubOverview>('team_hub_overview', {
+      group: options?.group?.trim() ? options.group.trim() : null,
+      status: options?.status?.trim() ? options.status.trim() : null,
+      sinceMessageId: options?.sinceMessageId ?? null
+    });
+  },
+
+  async teamSendHubMessage(
+    channelGroup: string,
+    body: string,
+    postId?: string | null
+  ): Promise<HubMessage> {
+    if (!isTauriRuntime()) {
+      throw new Error('团队频道消息需要在 Tauri 桌面端中发送');
+    }
+    return invoke<HubMessage>('team_send_hub_message', {
+      channelGroup,
+      body,
+      postId: postId?.trim() ? postId.trim() : null
+    });
+  },
+
+  async teamUploadHubMedia(filePath: string, group: string): Promise<HubMediaMeta> {
+    if (!isTauriRuntime()) {
+      throw new Error('流式媒体上传需要在 Tauri 桌面端中执行');
+    }
+    return invoke<HubMediaMeta>('team_upload_hub_media', { filePath, group });
+  },
+
+  async teamCreateHubPost(input: CreateHubPostInput): Promise<HubPost> {
+    if (!isTauriRuntime()) {
+      throw new Error('发布待发作品需要在 Tauri 桌面端中执行');
+    }
+    return invoke<HubPost>('team_create_hub_post', { input });
+  },
+
+  async teamUpdateHubPostStatus(
+    postId: string,
+    status: string,
+    options?: {
+      profileId?: string | null;
+      publishedUrl?: string | null;
+      note?: string | null;
+    }
+  ): Promise<HubPost> {
+    if (!isTauriRuntime()) {
+      throw new Error('更新作品状态需要在 Tauri 桌面端中执行');
+    }
+    return invoke<HubPost>('team_update_hub_post_status', {
+      postId,
+      status,
+      profileId: options?.profileId?.trim() ? options.profileId.trim() : null,
+      publishedUrl: options?.publishedUrl?.trim() ? options.publishedUrl.trim() : null,
+      note: options?.note?.trim() ? options.note.trim() : null
+    });
+  },
+
+  async teamDeleteHubPost(postId: string): Promise<void> {
+    if (!isTauriRuntime()) {
+      throw new Error('删除协同作品需要在 Tauri 桌面端中执行');
+    }
+    return invoke<void>('team_delete_hub_post', { postId });
+  },
+
+  async teamDownloadHubMedia(
+    mediaId: string,
+    options?: {
+      postId?: string | null;
+      claimForProfileId?: string | null;
+      saveAsPath?: string | null;
+    }
+  ): Promise<HubDownloadedMedia> {
+    if (!isTauriRuntime()) {
+      throw new Error('下载团队媒体文件需要在 Tauri 桌面端中执行');
+    }
+    return invoke<HubDownloadedMedia>('team_download_hub_media', {
+      postId: options?.postId?.trim() ? options.postId.trim() : null,
+      mediaId,
+      claimForProfileId: options?.claimForProfileId?.trim() ? options.claimForProfileId.trim() : null,
+      saveAsPath: options?.saveAsPath?.trim() ? options.saveAsPath.trim() : null
+    });
+  },
+
+  async teamPurgePublishedMedia(): Promise<HubPurgeResult> {
+    if (!isTauriRuntime()) {
+      throw new Error('清理已发布媒体空间需要在 Tauri 桌面端中执行');
+    }
+    return invoke<HubPurgeResult>('team_purge_published_media');
   }
 };

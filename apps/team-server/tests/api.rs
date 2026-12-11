@@ -25,12 +25,21 @@ impl TestServer {
     }
 
     async fn start_with(lock_ttl_secs: u64, max_snapshot_bytes: usize) -> Self {
+        Self::start_with_config(lock_ttl_secs, max_snapshot_bytes, |_| {}).await
+    }
+
+    async fn start_with_config(
+        lock_ttl_secs: u64,
+        max_snapshot_bytes: usize,
+        configure: impl FnOnce(&mut Config),
+    ) -> Self {
         let dir = TempDir::new().expect("create temp dir");
-        let config = Config::for_test(
+        let mut config = Config::for_test(
             dir.path().to_path_buf(),
             lock_ttl_secs,
             max_snapshot_bytes,
         );
+        configure(&mut config);
         let state = AppState::new(config).expect("create app state");
         let router = build_router(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -113,6 +122,15 @@ impl TestServer {
             .send()
             .await
             .expect("PUT bytes request failed")
+    }
+
+    async fn post_bytes(&self, path: &str, token: Option<&str>, body: Vec<u8>) -> Response {
+        self.request(Method::POST, path, token)
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .body(body)
+            .send()
+            .await
+            .expect("POST bytes request failed")
     }
 
     async fn delete(&self, path: &str, token: Option<&str>) -> Response {
@@ -2155,5 +2173,799 @@ async fn team_resource_delete_download_audit_and_device_audit_events() {
             "label": "MacBook 团队机",
             "revision": 1
         })
+    );
+}
+
+#[tokio::test]
+async fn hub_messages_posts_media_streaming_and_range_download() {
+    // Use tiny max_snapshot_bytes (1024 -> 2 MiB body_limit) to prove /api/v1/hub/media
+    // bypasses the outer body_limit while enforcing max_media_bytes via streaming.
+    let server = TestServer::start_with(30, 1024).await;
+    let (owner_token, _) = bootstrap_owner(&server).await;
+    create_member(&server, &owner_token, "hub-op", "operator", vec!["team-a"]).await;
+    create_member(&server, &owner_token, "hub-view", "viewer", vec!["team-a"]).await;
+    let op_token = login_token(&server, "hub-op", MEMBER_PASSWORD).await;
+    let view_token = login_token(&server, "hub-view", MEMBER_PASSWORD).await;
+
+    // 1) Messages: chat + sinceId + viewer write block + 4000 char bound
+    let msg1 = expect_json(
+        server
+            .post_json(
+                "/api/v1/hub/messages",
+                Some(&op_token),
+                json!({ "channelGroup": "*", "body": "大家好，准备发今日视频" }),
+            )
+            .await,
+        StatusCode::CREATED,
+    )
+    .await;
+    let msg1_id = msg1["id"].as_i64().unwrap();
+    assert_eq!(msg1["kind"], "chat");
+    assert_eq!(msg1["channelGroup"], "*");
+
+    let msg2 = expect_json(
+        server
+            .post_json(
+                "/api/v1/hub/messages",
+                Some(&op_token),
+                json!({ "channelGroup": "team-a", "body": "team-a 频道通知" }),
+            )
+            .await,
+        StatusCode::CREATED,
+    )
+    .await;
+    let msg2_id = msg2["id"].as_i64().unwrap();
+
+    // Viewer cannot send messages, but can read
+    assert_eq!(
+        server
+            .post_json(
+                "/api/v1/hub/messages",
+                Some(&view_token),
+                json!({ "channelGroup": "*", "body": "viewer try" }),
+            )
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let view_msgs = expect_json(
+        server
+            .get("/api/v1/hub/messages?group=*&sinceId=0&limit=100", Some(&view_token))
+            .await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(view_msgs["messages"].as_array().unwrap().len(), 1);
+    assert_eq!(view_msgs["messages"][0]["id"], msg1_id);
+
+    // sinceId filtering on team-a
+    let team_msgs_since = expect_json(
+        server
+            .get(
+                &format!("/api/v1/hub/messages?group=team-a&sinceId={msg2_id}"),
+                Some(&op_token),
+            )
+            .await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(team_msgs_since["messages"].as_array().unwrap().len(), 0);
+
+    // > 4000 chars rejected
+    let too_long = "a".repeat(4001);
+    assert_eq!(
+        server
+            .post_json(
+                "/api/v1/hub/messages",
+                Some(&op_token),
+                json!({ "channelGroup": "*", "body": too_long }),
+            )
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // 2) Streaming media upload (> 2 MiB outer body_limit) + HTTP Range 206 download
+    let media_len = 2_200_000usize;
+    let mut media_bytes = vec![0u8; media_len];
+    for (idx, b) in media_bytes.iter_mut().enumerate() {
+        *b = (idx % 251) as u8;
+    }
+    let expected_sha = sha256_hex(&media_bytes);
+
+    let upload_resp = server
+        .request(
+            Method::POST,
+            "/api/v1/hub/media?group=team-a&fileName=launch%20demo.mp4&mimeType=video/mp4",
+            Some(&op_token),
+        )
+        .header(reqwest::header::CONTENT_TYPE, "video/mp4")
+        .header("x-forwarded-for", "203.0.113.50")
+        .header("x-xiya-device", "Hub-Studio")
+        .body(media_bytes.clone())
+        .send()
+        .await
+        .expect("upload media");
+    let media_meta = expect_json(upload_resp, StatusCode::CREATED).await;
+    let media_id = media_meta["id"].as_str().unwrap().to_string();
+    assert_eq!(media_meta["sizeBytes"], media_len as i64);
+    assert_eq!(media_meta["sha256"], expected_sha);
+    assert_eq!(media_meta["fileName"], "launch demo.mp4");
+    assert_eq!(media_meta["mimeType"], "video/mp4");
+    assert_eq!(media_meta["purged"], false);
+
+    let media_file = server
+        .data_dir()
+        .join("blobs")
+        .join("media")
+        .join(format!("{media_id}.bin"));
+    assert!(media_file.exists());
+
+    // HTTP Range 206 partial content
+    let range_resp = server
+        .request(
+            Method::GET,
+            &format!("/api/v1/hub/media/{media_id}"),
+            Some(&view_token),
+        )
+        .header(reqwest::header::RANGE, "bytes=100-199")
+        .send()
+        .await
+        .expect("range download");
+    assert_eq!(range_resp.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        range_resp.headers().get("accept-ranges").unwrap().to_str().unwrap(),
+        "bytes"
+    );
+    assert_eq!(
+        range_resp.headers().get("content-range").unwrap().to_str().unwrap(),
+        format!("bytes 100-199/{media_len}")
+    );
+    assert_eq!(
+        range_resp.headers().get("content-type").unwrap().to_str().unwrap(),
+        "video/mp4"
+    );
+    let slice = range_resp.bytes().await.unwrap();
+    assert_eq!(&slice[..], &media_bytes[100..200]);
+
+    // Suffix / open-ended range
+    let tail_resp = server
+        .request(
+            Method::GET,
+            &format!("/api/v1/hub/media/{media_id}"),
+            Some(&op_token),
+        )
+        .header(reqwest::header::RANGE, "bytes=2199900-")
+        .send()
+        .await
+        .expect("tail range download");
+    assert_eq!(tail_resp.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        tail_resp.headers().get("content-range").unwrap().to_str().unwrap(),
+        format!("bytes 2199900-2199999/{media_len}")
+    );
+    assert_eq!(&tail_resp.bytes().await.unwrap()[..], &media_bytes[2199900..]);
+
+    // Out-of-bounds range -> 416
+    let bad_range = server
+        .request(
+            Method::GET,
+            &format!("/api/v1/hub/media/{media_id}"),
+            Some(&op_token),
+        )
+        .header(reqwest::header::RANGE, "bytes=9999999-")
+        .send()
+        .await
+        .expect("bad range");
+    assert_eq!(bad_range.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+
+    // 3) Create post linking media, verify post_notice & filters & status transitions
+    let created_post = expect_json(
+        server
+            .post_json(
+                "/api/v1/hub/posts",
+                Some(&op_token),
+                json!({
+                    "group": "team-a",
+                    "platform": "TikTok",
+                    "title": "夏日新品开箱",
+                    "body": "超轻便携款上线",
+                    "hashtags": "#summer #unboxing",
+                    "targetProfileId": "prof-tiktok-1",
+                    "targetProfileName": "TikTok官方号",
+                    "mediaIds": [media_id],
+                }),
+            )
+            .await,
+        StatusCode::CREATED,
+    )
+    .await;
+    let post_id = created_post["id"].as_str().unwrap().to_string();
+    assert_eq!(created_post["status"], "pending");
+    assert_eq!(created_post["media"].as_array().unwrap().len(), 1);
+    assert_eq!(created_post["media"][0]["postId"], post_id);
+
+    let filtered_posts = expect_json(
+        server
+            .get(
+                "/api/v1/hub/posts?group=team-a&status=pending&profileId=prof-tiktok-1&platform=tiktok",
+                Some(&view_token),
+            )
+            .await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(filtered_posts["posts"].as_array().unwrap().len(), 1);
+    assert_eq!(filtered_posts["posts"][0]["id"], post_id);
+
+    // Status transition: pending -> claimed -> published
+    let claimed = expect_json(
+        server
+            .patch_json(
+                &format!("/api/v1/hub/posts/{post_id}/status"),
+                Some(&op_token),
+                json!({
+                    "status": "claimed",
+                    "profileId": "prof-tiktok-1",
+                    "note": "AI 准备发布",
+                }),
+            )
+            .await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(claimed["status"], "claimed");
+    assert_eq!(claimed["claimedBy"], "hub-op");
+    assert_eq!(claimed["claimedProfileId"], "prof-tiktok-1");
+    assert!(claimed["claimedAt"].is_string());
+
+    let published = expect_json(
+        server
+            .patch_json(
+                &format!("/api/v1/hub/posts/{post_id}/status"),
+                Some(&op_token),
+                json!({
+                    "status": "published",
+                    "profileId": "prof-tiktok-1",
+                    "publishedUrl": "https://www.tiktok.com/@shop/video/12345",
+                    "note": "发布成功",
+                }),
+            )
+            .await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(published["status"], "published");
+    assert_eq!(
+        published["publishedUrl"],
+        "https://www.tiktok.com/@shop/video/12345"
+    );
+    assert!(published["publishedAt"].is_string());
+
+    // Verify post_notice messages in team-a
+    let notices = expect_json(
+        server
+            .get(
+                &format!("/api/v1/hub/messages?group=team-a&sinceId={msg2_id}"),
+                Some(&op_token),
+            )
+            .await,
+        StatusCode::OK,
+    )
+    .await;
+    let notice_msgs = notices["messages"].as_array().unwrap();
+    assert_eq!(notice_msgs.len(), 3);
+    assert!(notice_msgs.iter().all(|m| m["kind"] == "post_notice"));
+
+    // Verify audit logs recorded
+    let audit_logs = expect_json(
+        server
+            .get("/api/v1/audit-logs?action=hub_media_uploaded", Some(&owner_token))
+            .await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(audit_logs["logs"][0]["actorIp"], "203.0.113.50");
+    assert_eq!(audit_logs["logs"][0]["deviceName"], "Hub-Studio");
+
+    // 4) Delete post removes .bin + rows and audits hub_post_deleted
+    expect_empty(
+        server
+            .delete(&format!("/api/v1/hub/posts/{post_id}"), Some(&op_token))
+            .await,
+        StatusCode::NO_CONTENT,
+    )
+    .await;
+    assert!(!media_file.exists());
+    assert_eq!(
+        server
+            .get(&format!("/api/v1/hub/media/{media_id}"), Some(&owner_token))
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let del_audit = expect_json(
+        server
+            .get("/api/v1/audit-logs?action=hub_post_deleted", Some(&owner_token))
+            .await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(del_audit["logs"][0]["targetId"], post_id);
+}
+
+#[tokio::test]
+async fn hub_purge_published_quota_eviction_and_410_gone() {
+    let server = TestServer::start_with_config(30, 1024 * 1024, |cfg| {
+        cfg.max_media_bytes = 1024 * 1024;
+        cfg.media_pool_max_bytes = 2500;
+        cfg.media_retention_hours = 72;
+    })
+    .await;
+    let (owner_token, _) = bootstrap_owner(&server).await;
+    create_member(&server, &owner_token, "quota-op", "operator", vec!["*"]).await;
+    let op_token = login_token(&server, "quota-op", MEMBER_PASSWORD).await;
+
+    // Upload M1 (1000B), link to P1, mark published
+    let m1 = expect_json(
+        server
+            .post_bytes(
+                "/api/v1/hub/media?group=*&fileName=v1.mp4&mimeType=video/mp4",
+                Some(&op_token),
+                vec![1u8; 1000],
+            )
+            .await,
+        StatusCode::CREATED,
+    )
+    .await;
+    let m1_id = m1["id"].as_str().unwrap().to_string();
+    let p1 = expect_json(
+        server
+            .post_json(
+                "/api/v1/hub/posts",
+                Some(&op_token),
+                json!({
+                    "group": "*",
+                    "platform": "YouTube",
+                    "title": "视频1",
+                    "body": "文案1保留",
+                    "hashtags": "#v1",
+                    "mediaIds": [&m1_id],
+                }),
+            )
+            .await,
+        StatusCode::CREATED,
+    )
+    .await;
+    let p1_id = p1["id"].as_str().unwrap().to_string();
+    expect_json(
+        server
+            .patch_json(
+                &format!("/api/v1/hub/posts/{p1_id}/status"),
+                Some(&op_token),
+                json!({
+                    "status": "published",
+                    "publishedUrl": "https://youtu.be/v1",
+                }),
+            )
+            .await,
+        StatusCode::OK,
+    )
+    .await;
+
+    // Upload M2 (1000B), link to P2 (stays pending)
+    let m2 = expect_json(
+        server
+            .post_bytes(
+                "/api/v1/hub/media?group=*&fileName=v2.mp4&mimeType=video/mp4",
+                Some(&op_token),
+                vec![2u8; 1000],
+            )
+            .await,
+        StatusCode::CREATED,
+    )
+    .await;
+    let m2_id = m2["id"].as_str().unwrap().to_string();
+    expect_json(
+        server
+            .post_json(
+                "/api/v1/hub/posts",
+                Some(&op_token),
+                json!({
+                    "group": "*",
+                    "platform": "YouTube",
+                    "title": "视频2",
+                    "body": "待发布文案",
+                    "mediaIds": [&m2_id],
+                }),
+            )
+            .await,
+        StatusCode::CREATED,
+    )
+    .await;
+
+    // Check /stats
+    let stats = expect_json(
+        server.get("/api/v1/hub/stats", Some(&op_token)).await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(stats["activeMediaBytes"], 2000);
+    assert_eq!(stats["publishedMediaBytes"], 1000);
+    assert_eq!(stats["pendingMediaBytes"], 1000);
+    assert_eq!(stats["mediaPoolMaxBytes"], 2500);
+    assert_eq!(stats["pendingPostCount"], 1);
+    assert_eq!(stats["publishedPostCount"], 1);
+
+    // Upload M3 (1000B): 2000 + 1000 > 2500 -> auto-evicts oldest published media M1
+    let m3 = expect_json(
+        server
+            .post_bytes(
+                "/api/v1/hub/media?group=*&fileName=v3.mp4&mimeType=video/mp4",
+                Some(&op_token),
+                vec![3u8; 1000],
+            )
+            .await,
+        StatusCode::CREATED,
+    )
+    .await;
+    let m3_id = m3["id"].as_str().unwrap().to_string();
+
+    // M1 blob removed & returns 410 Gone, while P1 text & URL remain intact
+    let m1_file = server
+        .data_dir()
+        .join("blobs")
+        .join("media")
+        .join(format!("{m1_id}.bin"));
+    assert!(!m1_file.exists());
+    let (m1_status, m1_err) = split_json(
+        server
+            .get(&format!("/api/v1/hub/media/{m1_id}"), Some(&op_token))
+            .await,
+    )
+    .await;
+    assert_eq!(m1_status, StatusCode::GONE);
+    assert_eq!(error_code(&m1_err), "media_purged");
+    assert_eq!(
+        m1_err["error"]["message"],
+        "该视频已发布并完成自动空间清理"
+    );
+
+    let posts = expect_json(
+        server.get("/api/v1/hub/posts", Some(&op_token)).await,
+        StatusCode::OK,
+    )
+    .await;
+    let p1_after = posts["posts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == p1_id)
+        .unwrap();
+    assert_eq!(p1_after["body"], "文案1保留");
+    assert_eq!(p1_after["publishedUrl"], "https://youtu.be/v1");
+    assert_eq!(p1_after["media"][0]["purged"], true);
+    assert_eq!(
+        p1_after["media"][0]["purgedReason"],
+        "1H1G 媒体池配额循环淘汰"
+    );
+
+    // Upload M4 (1000B): active is 2000 (M2 pending + M3 unlinked), zero published left -> 413 media_pool_full
+    let (m4_status, m4_err) = split_json(
+        server
+            .post_bytes(
+                "/api/v1/hub/media?group=*&fileName=v4.mp4&mimeType=video/mp4",
+                Some(&op_token),
+                vec![4u8; 1000],
+            )
+            .await,
+    )
+    .await;
+    assert_eq!(m4_status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(error_code(&m4_err), "media_pool_full");
+
+    // Link M3 to P3 and publish P3
+    let p3 = expect_json(
+        server
+            .post_json(
+                "/api/v1/hub/posts",
+                Some(&op_token),
+                json!({
+                    "group": "*",
+                    "platform": "Instagram",
+                    "title": "视频3",
+                    "body": "文案3保留",
+                    "mediaIds": [&m3_id],
+                }),
+            )
+            .await,
+        StatusCode::CREATED,
+    )
+    .await;
+    let p3_id = p3["id"].as_str().unwrap().to_string();
+    expect_json(
+        server
+            .patch_json(
+                &format!("/api/v1/hub/posts/{p3_id}/status"),
+                Some(&op_token),
+                json!({
+                    "status": "published",
+                    "publishedUrl": "https://instagram.com/p/v3",
+                }),
+            )
+            .await,
+        StatusCode::OK,
+    )
+    .await;
+
+    // Non-admin blocked from purge-published; admin succeeds
+    assert_eq!(
+        server
+            .post("/api/v1/hub/purge-published", Some(&op_token))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let purged = expect_json(
+        server
+            .post("/api/v1/hub/purge-published", Some(&owner_token))
+            .await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(purged["purgedFiles"], 1);
+    assert_eq!(purged["freedBytes"], 1000);
+    assert_eq!(
+        server
+            .get(&format!("/api/v1/hub/media/{m3_id}"), Some(&owner_token))
+            .await
+            .status(),
+        StatusCode::GONE
+    );
+
+    // Now M4 upload succeeds!
+    expect_json(
+        server
+            .post_bytes(
+                "/api/v1/hub/media?group=*&fileName=v4.mp4&mimeType=video/mp4",
+                Some(&op_token),
+                vec![4u8; 1000],
+            )
+            .await,
+        StatusCode::CREATED,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn hub_rbac_group_isolation_and_retention_sweep() {
+    let server = TestServer::start().await;
+    let (owner_token, _) = bootstrap_owner(&server).await;
+    create_member(&server, &owner_token, "op-a", "operator", vec!["group-a"]).await;
+    create_member(&server, &owner_token, "op-b", "operator", vec!["group-b"]).await;
+    create_member(&server, &owner_token, "view-a", "viewer", vec!["group-a"]).await;
+    create_member(&server, &owner_token, "op-none", "operator", vec![]).await;
+
+    let op_a = login_token(&server, "op-a", MEMBER_PASSWORD).await;
+    let op_b = login_token(&server, "op-b", MEMBER_PASSWORD).await;
+    let view_a = login_token(&server, "view-a", MEMBER_PASSWORD).await;
+    let op_none = login_token(&server, "op-none", MEMBER_PASSWORD).await;
+
+    // op-none can chat in '*', cannot access group-a
+    expect_json(
+        server
+            .post_json(
+                "/api/v1/hub/messages",
+                Some(&op_none),
+                json!({ "channelGroup": "*", "body": "全员大厅你好" }),
+            )
+            .await,
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_eq!(
+        server
+            .get("/api/v1/hub/messages?group=group-a", Some(&op_none))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // op-a uploads media + creates post in group-a
+    let media_a = expect_json(
+        server
+            .post_bytes(
+                "/api/v1/hub/media?group=group-a&fileName=a.mp4",
+                Some(&op_a),
+                b"group-a-video".to_vec(),
+            )
+            .await,
+        StatusCode::CREATED,
+    )
+    .await;
+    let media_a_id = media_a["id"].as_str().unwrap().to_string();
+
+    let post_a = expect_json(
+        server
+            .post_json(
+                "/api/v1/hub/posts",
+                Some(&op_a),
+                json!({
+                    "group": "group-a",
+                    "platform": "Facebook",
+                    "title": "Group A 独占",
+                    "body": "仅 A 组可见",
+                    "mediaIds": [&media_a_id],
+                }),
+            )
+            .await,
+        StatusCode::CREATED,
+    )
+    .await;
+    let post_a_id = post_a["id"].as_str().unwrap().to_string();
+
+    // op-b is isolated from group-a
+    assert_eq!(
+        server
+            .get("/api/v1/hub/messages?group=group-a", Some(&op_b))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        server
+            .get("/api/v1/hub/posts?group=group-a", Some(&op_b))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        server
+            .get(&format!("/api/v1/hub/media/{media_a_id}"), Some(&op_b))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        server
+            .patch_json(
+                &format!("/api/v1/hub/posts/{post_a_id}/status"),
+                Some(&op_b),
+                json!({ "status": "claimed" }),
+            )
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        server
+            .delete(&format!("/api/v1/hub/posts/{post_a_id}"), Some(&op_b))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let op_b_all_posts = expect_json(
+        server.get("/api/v1/hub/posts", Some(&op_b)).await,
+        StatusCode::OK,
+    )
+    .await;
+    assert!(op_b_all_posts["posts"].as_array().unwrap().is_empty());
+
+    // view-a can read group-a posts/media and see pendingPostCount=1, but cannot mutate
+    let view_posts = expect_json(
+        server.get("/api/v1/hub/posts", Some(&view_a)).await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(view_posts["posts"].as_array().unwrap().len(), 1);
+    let view_stats = expect_json(
+        server.get("/api/v1/hub/stats", Some(&view_a)).await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(view_stats["pendingPostCount"], 1);
+    assert_eq!(
+        server
+            .post_bytes(
+                "/api/v1/hub/media?group=group-a&fileName=v.mp4",
+                Some(&view_a),
+                b"nope".to_vec(),
+            )
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        server
+            .post_json(
+                "/api/v1/hub/posts",
+                Some(&view_a),
+                json!({ "group": "group-a", "platform": "TikTok", "title": "no" }),
+            )
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        server
+            .patch_json(
+                &format!("/api/v1/hub/posts/{post_a_id}/status"),
+                Some(&view_a),
+                json!({ "status": "claimed" }),
+            )
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        server
+            .delete(&format!("/api/v1/hub/posts/{post_a_id}"), Some(&view_a))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // Retention sweep: mark post_a published, create orphan media, backdate both in SQLite, run sweep_media
+    expect_json(
+        server
+            .patch_json(
+                &format!("/api/v1/hub/posts/{post_a_id}/status"),
+                Some(&op_a),
+                json!({ "status": "published", "publishedUrl": "https://fb.com/1" }),
+            )
+            .await,
+        StatusCode::OK,
+    )
+    .await;
+    let orphan = expect_json(
+        server
+            .post_bytes(
+                "/api/v1/hub/media?group=group-a&fileName=orphan.mp4",
+                Some(&op_a),
+                b"orphan-bytes".to_vec(),
+            )
+            .await,
+        StatusCode::CREATED,
+    )
+    .await;
+    let orphan_id = orphan["id"].as_str().unwrap().to_string();
+
+    {
+        let conn = rusqlite::Connection::open(server.data_dir().join("team.db")).unwrap();
+        let old_time = "2020-01-01T00:00:00.000Z";
+        conn.execute(
+            "UPDATE team_posts SET published_at = ?1 WHERE id = ?2",
+            rusqlite::params![old_time, &post_a_id],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE team_media SET created_at = ?1 WHERE id = ?2",
+            rusqlite::params![old_time, &orphan_id],
+        )
+        .unwrap();
+    }
+
+    let sweep_state = AppState::new(Config::for_test(
+        server.data_dir().to_path_buf(),
+        30,
+        1024 * 1024,
+    ))
+    .unwrap();
+    let outcome = xiya_team_server::hub::sweep_media(&sweep_state, 0).unwrap();
+    assert_eq!(outcome.purged_files, 2);
+
+    assert_eq!(
+        server
+            .get(&format!("/api/v1/hub/media/{media_a_id}"), Some(&op_a))
+            .await
+            .status(),
+        StatusCode::GONE
+    );
+    assert_eq!(
+        server
+            .get(&format!("/api/v1/hub/media/{orphan_id}"), Some(&op_a))
+            .await
+            .status(),
+        StatusCode::GONE
     );
 }

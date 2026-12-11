@@ -1,5 +1,17 @@
 # 更新记录
 
+## 0.2.3（2026-12-12）
+
+- **动态侧边栏「团队协同」中心与频道实时沟通（Team Server v0.5.0）**：
+  - 仅在已启用并登录 Team Server 后于左侧导航「团队管理」下方动态显示 **「团队协同」** 入口及待发布作品琥珀色计数徽章（退出团队登录自动切回「环境配置」，无后台 Toast 干扰）。
+  - 右侧 **「团队频道实时沟通」** 支持 `全员大厅 (*)` 与用户授权分组频道切换、每 5 秒自动同步成员消息与高亮派单动态通知卡片（`post_notice`，支持一键定位对应作品）以及 `Enter` 快捷发送。
+- **待发视频/作品派单池与 1H1G 零 OOM 流式传输**：
+  - 桌面端新增原生 Win32 多选媒体选择器（`choose_media_files`）与 64 KiB 磁盘流式上传/HTTP `Range` 断点续传下载 + SHA-256 校验缓存（`ai-media-cache`），百兆视频全程不进 WebView 内存。
+  - 支持平台筛选（`TikTok` / `Facebook` / `Instagram` / `小红书` / `YouTube` / `通用`）、文案/Hashtags 一键复制、外链媒体、人工接手/已发布 URL 回填/需复核状态流转，以及一键复制 **AI 自动发布 MCP 指令**。
+  - 顶部新增 **1H1G 媒体池水位条**：实时监控服务端存储水位（默认 5.0 GB 池上限、单文件 250 MB、已发布视频 72h 自动清理、配额循环淘汰已发布视频并返回 `410 Gone` 释放空间同时保留作品文案与已发布链接），Owner/Admin 支持一键释放已发布视频空间。
+- **25 工具 MCP 全闭环（新增 4 项协同与隐身上传工具）**：
+  - 新增 `list_team_posts`、`download_team_media`、`update_team_post_status` 与无 `Runtime.enable` CDP `DOM.setFileInputFiles` 隐身注入工具 `page_upload_files`，并同步升级 `tools/local-api/xiya-agent-sdk.mjs` 与 5 条对应 Local REST 路由。
+
 ## 0.2.2（2026-12-12）
 
 - **AI 控号防风控 21 工具 MCP 全闭环**：Local REST API 与 MCP 服务从 7 个工具扩展至 **21 个全闭环工具**（新增 `list_proxies`、`test_proxy`、`create_profile`、`bind_proxy`、`update_profile_tags`、`check_profile_consistency`、`export_storage_state`、`import_storage_state`、`page_navigate`、`page_snapshot`、`page_screenshot`、`human_click`、`human_type`、`human_scroll`、`manage_guardrails`），无 `Runtime.enable` 采集 AXTree 与完整 `StorageState`（含 IndexedDB）。

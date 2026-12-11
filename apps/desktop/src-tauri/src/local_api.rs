@@ -862,6 +862,18 @@ async fn human_scroll_action(
     crate::cdp::human_scroll_in_session(&ctx.sessions, profile_id, delta_y, delta_x).await
 }
 
+async fn page_upload_files_action(
+    ctx: &AppContext,
+    profile_id: &str,
+    files: &[String],
+    backend_node_id: Option<i64>,
+    selector: Option<&str>,
+) -> Result<Value, String> {
+    crate::guardrails::check_and_record(ctx, profile_id, "upload", 1).await?;
+    crate::cdp::upload_files_in_session(&ctx.sessions, profile_id, files, backend_node_id, selector)
+        .await
+}
+
 async fn manage_guardrails_action(
     app_opt: Option<&AppHandle>,
     ctx: &AppContext,
@@ -1095,6 +1107,137 @@ async fn rest(
             let delta_x = body.get("deltaX").and_then(Value::as_f64).unwrap_or(0.0);
             human_scroll_action(ctx, id, delta_y, delta_x).await
         }
+        (&Method::POST, ["", "api", "v1", "profiles", id, "page", "upload"]) => {
+            if let Err(message) = only_fields(&body, &["files", "backendNodeId", "selector"]) {
+                return error(StatusCode::BAD_REQUEST, message);
+            }
+            let files: Vec<String> = match body.get("files").cloned().map(serde_json::from_value) {
+                Some(Ok(list)) => list,
+                _ => return error(StatusCode::BAD_REQUEST, "files 必须是字符串数组"),
+            };
+            if files.is_empty() || files.iter().any(|f| f.trim().is_empty()) {
+                return error(StatusCode::BAD_REQUEST, "files 不能为空字符串数组");
+            }
+            let backend_node_id = match body.get("backendNodeId") {
+                None | Some(Value::Null) => None,
+                Some(Value::Number(n)) if n.as_i64().is_some() => n.as_i64(),
+                Some(_) => return error(StatusCode::BAD_REQUEST, "backendNodeId 必须是整数"),
+            };
+            let selector = match optional_string(&body, "selector") {
+                Ok(v) => v,
+                Err(message) => return error(StatusCode::BAD_REQUEST, message),
+            };
+            page_upload_files_action(ctx, id, &files, backend_node_id, selector.as_deref()).await
+        }
+        (&Method::GET, ["", "api", "v1", "team-hub", "posts"]) => {
+            let group = decoded_query_param(query, "group");
+            let status = decoded_query_param(query, "status");
+            let profile_id = decoded_query_param(query, "profileId");
+            let platform = decoded_query_param(query, "platform");
+            let limit = match decoded_query_param(query, "limit") {
+                None => None,
+                Some(raw) => match raw.parse::<usize>() {
+                    Ok(v) if (1..=500).contains(&v) => Some(v),
+                    _ => return error(StatusCode::BAD_REQUEST, "limit 必须是 1-500 整数"),
+                },
+            };
+            crate::team_hub::list_posts_in(ctx, group, status, profile_id, platform, limit)
+                .await
+                .map(|posts| json!({ "posts": posts }))
+        }
+        (&Method::POST, ["", "api", "v1", "team-hub", "posts"]) => {
+            let input: crate::team_hub::CreateHubPostInput = match serde_json::from_value(body) {
+                Ok(v) => v,
+                Err(_) => return error(StatusCode::BAD_REQUEST, "作品参数格式无效"),
+            };
+            crate::team_hub::create_hub_post_in(ctx, input)
+                .await
+                .map(|post| json!(post))
+        }
+        (&Method::POST, ["", "api", "v1", "team-hub", "messages"]) => {
+            if let Err(message) = only_fields(&body, &["channelGroup", "body", "postId"]) {
+                return error(StatusCode::BAD_REQUEST, message);
+            }
+            let channel_group = match optional_string(&body, "channelGroup") {
+                Ok(Some(g)) if !g.trim().is_empty() => g,
+                Ok(_) => "*".to_string(),
+                Err(message) => return error(StatusCode::BAD_REQUEST, message),
+            };
+            let msg_body = match optional_string(&body, "body") {
+                Ok(Some(b)) if !b.trim().is_empty() => b,
+                Ok(_) => return error(StatusCode::BAD_REQUEST, "缺少消息正文 body"),
+                Err(message) => return error(StatusCode::BAD_REQUEST, message),
+            };
+            let post_id = match optional_string(&body, "postId") {
+                Ok(v) => v,
+                Err(message) => return error(StatusCode::BAD_REQUEST, message),
+            };
+            crate::team_hub::send_hub_message_in(ctx, channel_group, msg_body, post_id)
+                .await
+                .map(|msg| json!(msg))
+        }
+        (&Method::POST, ["", "api", "v1", "team-hub", "posts", post_id, "download-media"]) => {
+            if let Err(message) =
+                only_fields(&body, &["mediaId", "claimForProfileId", "saveAsPath"])
+            {
+                return error(StatusCode::BAD_REQUEST, message);
+            }
+            let media_id = match optional_string(&body, "mediaId") {
+                Ok(v) => v,
+                Err(message) => return error(StatusCode::BAD_REQUEST, message),
+            };
+            let claim_for_profile_id = match optional_string(&body, "claimForProfileId") {
+                Ok(v) => v,
+                Err(message) => return error(StatusCode::BAD_REQUEST, message),
+            };
+            let save_as_path = match optional_string(&body, "saveAsPath") {
+                Ok(v) => v,
+                Err(message) => return error(StatusCode::BAD_REQUEST, message),
+            };
+            crate::team_hub::download_hub_media_in(
+                ctx,
+                Some((*post_id).to_string()),
+                media_id,
+                claim_for_profile_id,
+                save_as_path,
+            )
+            .await
+            .map(|downloaded| json!(downloaded))
+        }
+        (&Method::PATCH, ["", "api", "v1", "team-hub", "posts", post_id, "status"]) => {
+            if let Err(message) =
+                only_fields(&body, &["status", "profileId", "publishedUrl", "note"])
+            {
+                return error(StatusCode::BAD_REQUEST, message);
+            }
+            let status = match optional_string(&body, "status") {
+                Ok(Some(s)) if !s.trim().is_empty() => s,
+                Ok(_) => return error(StatusCode::BAD_REQUEST, "缺少 status 参数"),
+                Err(message) => return error(StatusCode::BAD_REQUEST, message),
+            };
+            let profile_id = match optional_string(&body, "profileId") {
+                Ok(v) => v,
+                Err(message) => return error(StatusCode::BAD_REQUEST, message),
+            };
+            let published_url = match optional_string(&body, "publishedUrl") {
+                Ok(v) => v,
+                Err(message) => return error(StatusCode::BAD_REQUEST, message),
+            };
+            let note = match optional_string(&body, "note") {
+                Ok(v) => v,
+                Err(message) => return error(StatusCode::BAD_REQUEST, message),
+            };
+            crate::team_hub::update_hub_post_status_in(
+                ctx,
+                (*post_id).to_string(),
+                status,
+                profile_id,
+                published_url,
+                note,
+            )
+            .await
+            .map(|post| json!(post))
+        }
         (&Method::POST, ["", "api", "v1", "proxies", id, "test"]) => {
             crate::test_proxy_in(ctx, (*id).into())
                 .await
@@ -1121,6 +1264,14 @@ fn query_param<'a>(query: Option<&'a str>, name: &str) -> Option<&'a str> {
     })
 }
 
+fn decoded_query_param(query: Option<&str>, name: &str) -> Option<String> {
+    let mut url = reqwest::Url::parse("http://localhost/").ok()?;
+    url.set_query(query);
+    url.query_pairs()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.into_owned())
+}
+
 fn rpc_error(id: Value, code: i32, message: &str) -> HttpResponse {
     respond(
         StatusCode::OK,
@@ -1131,7 +1282,7 @@ fn rpc_error(id: Value, code: i32, message: &str) -> HttpResponse {
 #[derive(Clone)]
 struct ApiStateChanged;
 
-const TOOL_NAMES: [&str; 21] = [
+const TOOL_NAMES: [&str; 25] = [
     "list_profiles",
     "list_proxies",
     "test_proxy",
@@ -1153,6 +1304,10 @@ const TOOL_NAMES: [&str; 21] = [
     "human_type",
     "human_scroll",
     "manage_guardrails",
+    "list_team_posts",
+    "download_team_media",
+    "update_team_post_status",
+    "page_upload_files",
 ];
 
 fn profile_id_schema() -> Value {
@@ -1412,7 +1567,81 @@ fn tools() -> Vec<Value> {
                 "required":["profileId","action"]
             }),
         ),
+        tool(
+            "list_team_posts",
+            "查询 Team Server 协同作品/视频派单池（支持按分组、状态、环境与平台筛选）",
+            json!({
+                "type":"object",
+                "additionalProperties":false,
+                "properties":{
+                    "group":{"type":"string","maxLength":128},
+                    "status":{"type":"string","enum":["pending","claimed","published","needs_review"]},
+                    "profileId":profile_id_schema(),
+                    "platform":{"type":"string","maxLength":64},
+                    "limit":{"type":"integer","minimum":1,"maximum":500}
+                }
+            }),
+        ),
+        tool(
+            "download_team_media",
+            "从 Team Server 断点续传并校验 SHA-256 下载待发布媒体到本机缓存目录（可选认领作品）",
+            json!({
+                "type":"object",
+                "additionalProperties":false,
+                "properties":{
+                    "postId":{"type":"string","minLength":1,"maxLength":128},
+                    "mediaId":{"type":"string","minLength":1,"maxLength":128},
+                    "claimForProfileId":profile_id_schema(),
+                    "saveAsPath":{"type":"string","minLength":1,"maxLength":1024}
+                }
+            }),
+        ),
+        tool(
+            "update_team_post_status",
+            "更新 Team Server 协同作品状态（认领、回填已发布链接、标记需复核）",
+            json!({
+                "type":"object",
+                "additionalProperties":false,
+                "properties":{
+                    "postId":{"type":"string","minLength":1,"maxLength":128},
+                    "status":{"type":"string","enum":["pending","claimed","published","needs_review"]},
+                    "profileId":profile_id_schema(),
+                    "publishedUrl":{"type":"string","maxLength":2048},
+                    "note":{"type":"string","maxLength":2000}
+                },
+                "required":["postId","status"]
+            }),
+        ),
+        tool(
+            "page_upload_files",
+            "无 Runtime.enable 通过 CDP DOM.setFileInputFiles 向网页文件输入框注入本机文件",
+            json!({
+                "type":"object",
+                "additionalProperties":false,
+                "properties":{
+                    "profileId":profile_id_schema(),
+                    "files":{"type":"array","items":{"type":"string","minLength":1,"maxLength":1024},"minItems":1,"maxItems":32},
+                    "backendNodeId":{"type":"integer"},
+                    "selector":{"type":"string","maxLength":1024}
+                },
+                "required":["profileId","files"]
+            }),
+        ),
     ]
+}
+
+fn validate_profile_id_str(id: &str) -> Result<String, &'static str> {
+    let suffix = id.strip_prefix("prof-").filter(|suffix| !suffix.is_empty());
+    if id.len() > 128
+        || !suffix.is_some_and(|suffix| {
+            suffix
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+    {
+        return Err("ID 格式无效");
+    }
+    Ok(id.to_owned())
 }
 
 fn parse_arguments(args: Option<&Value>) -> Result<Map<String, Value>, &'static str> {
@@ -1436,17 +1665,18 @@ fn args_profile_id(args: &Map<String, Value>) -> Result<String, &'static str> {
         .get("profileId")
         .and_then(Value::as_str)
         .ok_or("profileId 必须是字符串")?;
-    let suffix = id.strip_prefix("prof-").filter(|suffix| !suffix.is_empty());
-    if id.len() > 128
-        || !suffix.is_some_and(|suffix| {
-            suffix
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-        })
-    {
-        return Err("ID 格式无效");
+    validate_profile_id_str(id)
+}
+
+fn args_optional_profile_id(
+    args: &Map<String, Value>,
+    field: &str,
+) -> Result<Option<String>, &'static str> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(id)) => validate_profile_id_str(id).map(Some),
+        Some(_) => Err("profileId 必须是字符串"),
     }
-    Ok(id.to_owned())
 }
 
 fn args_optional_string(
@@ -2024,6 +2254,202 @@ async fn mcp(
                         Err(e) => Err(e),
                     }
                 }
+                "list_team_posts" => {
+                    if let Err(reason) =
+                        args_allow(&args, &["group", "status", "profileId", "platform", "limit"])
+                    {
+                        return rpc_error(id, -32602, reason);
+                    }
+                    let group = match args_optional_string(&args, "group", 128) {
+                        Ok(v) => v,
+                        Err(reason) => return rpc_error(id, -32602, reason),
+                    };
+                    let status = match args_optional_string(&args, "status", 32) {
+                        Ok(Some(s))
+                            if matches!(
+                                s.as_str(),
+                                "pending" | "claimed" | "published" | "needs_review"
+                            ) =>
+                        {
+                            Some(s)
+                        }
+                        Ok(None) => None,
+                        _ => {
+                            return rpc_error(
+                                id,
+                                -32602,
+                                "status 必须是 pending / claimed / published / needs_review",
+                            )
+                        }
+                    };
+                    let profile_id = match args_optional_profile_id(&args, "profileId") {
+                        Ok(v) => v,
+                        Err(reason) => return rpc_error(id, -32602, reason),
+                    };
+                    let platform = match args_optional_string(&args, "platform", 64) {
+                        Ok(v) => v,
+                        Err(reason) => return rpc_error(id, -32602, reason),
+                    };
+                    let limit = match args.get("limit") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::Number(n))
+                            if n.as_u64().is_some_and(|v| (1..=500).contains(&v)) =>
+                        {
+                            Some(n.as_u64().unwrap() as usize)
+                        }
+                        Some(_) => return rpc_error(id, -32602, "limit 必须是 1-500 整数"),
+                    };
+                    crate::team_hub::list_posts_in(ctx, group, status, profile_id, platform, limit)
+                        .await
+                        .map(|posts| json!({ "posts": posts }))
+                }
+                "download_team_media" => {
+                    if let Err(reason) = args_allow(
+                        &args,
+                        &["postId", "mediaId", "claimForProfileId", "saveAsPath"],
+                    ) {
+                        return rpc_error(id, -32602, reason);
+                    }
+                    let post_id = match args_optional_string(&args, "postId", 128) {
+                        Ok(Some(v)) => {
+                            if crate::team_hub::validate_hub_id(&v, "postId").is_err() {
+                                return rpc_error(id, -32602, "postId 格式无效");
+                            }
+                            Some(v)
+                        }
+                        Ok(None) => None,
+                        Err(reason) => return rpc_error(id, -32602, reason),
+                    };
+                    let media_id = match args_optional_string(&args, "mediaId", 128) {
+                        Ok(Some(v)) => {
+                            if crate::team_hub::validate_hub_id(&v, "mediaId").is_err() {
+                                return rpc_error(id, -32602, "mediaId 格式无效");
+                            }
+                            Some(v)
+                        }
+                        Ok(None) => None,
+                        Err(reason) => return rpc_error(id, -32602, reason),
+                    };
+                    if post_id.is_none() && media_id.is_none() {
+                        return rpc_error(id, -32602, "必须提供 mediaId 或 postId");
+                    }
+                    let claim_for_profile_id =
+                        match args_optional_profile_id(&args, "claimForProfileId") {
+                            Ok(v) => v,
+                            Err(reason) => return rpc_error(id, -32602, reason),
+                        };
+                    let save_as_path = match args_optional_string(&args, "saveAsPath", 1024) {
+                        Ok(Some(p)) if !p.trim().is_empty() => Some(p),
+                        Ok(None) => None,
+                        _ => return rpc_error(id, -32602, "saveAsPath 必须是非空字符串"),
+                    };
+                    crate::team_hub::download_hub_media_in(
+                        ctx,
+                        post_id,
+                        media_id,
+                        claim_for_profile_id,
+                        save_as_path,
+                    )
+                    .await
+                    .map(|downloaded| json!(downloaded))
+                }
+                "update_team_post_status" => {
+                    if let Err(reason) = args_allow(
+                        &args,
+                        &["postId", "status", "profileId", "publishedUrl", "note"],
+                    ) {
+                        return rpc_error(id, -32602, reason);
+                    }
+                    let Some(post_id) = args
+                        .get("postId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        return rpc_error(id, -32602, "postId 必须是非空字符串");
+                    };
+                    if crate::team_hub::validate_hub_id(post_id, "postId").is_err() {
+                        return rpc_error(id, -32602, "postId 格式无效");
+                    }
+                    let Some(status) = args.get("status").and_then(Value::as_str) else {
+                        return rpc_error(id, -32602, "status 必须是字符串");
+                    };
+                    if !matches!(
+                        status,
+                        "pending" | "claimed" | "published" | "needs_review"
+                    ) {
+                        return rpc_error(
+                            id,
+                            -32602,
+                            "status 必须是 pending / claimed / published / needs_review",
+                        );
+                    }
+                    let profile_id = match args_optional_profile_id(&args, "profileId") {
+                        Ok(v) => v,
+                        Err(reason) => return rpc_error(id, -32602, reason),
+                    };
+                    let published_url = match args_optional_string(&args, "publishedUrl", 2048) {
+                        Ok(v) => v,
+                        Err(reason) => return rpc_error(id, -32602, reason),
+                    };
+                    let note = match args_optional_string(&args, "note", 2000) {
+                        Ok(v) => v,
+                        Err(reason) => return rpc_error(id, -32602, reason),
+                    };
+                    crate::team_hub::update_hub_post_status_in(
+                        ctx,
+                        post_id.to_string(),
+                        status.to_string(),
+                        profile_id,
+                        published_url,
+                        note,
+                    )
+                    .await
+                    .map(|post| json!(post))
+                }
+                "page_upload_files" => {
+                    if let Err(reason) = args_allow(
+                        &args,
+                        &["profileId", "files", "backendNodeId", "selector"],
+                    ) {
+                        return rpc_error(id, -32602, reason);
+                    }
+                    let profile_id = match args_profile_id(&args) {
+                        Ok(profile_id) => profile_id,
+                        Err(reason) => return rpc_error(id, -32602, reason),
+                    };
+                    let Some(files_val) = args.get("files") else {
+                        return rpc_error(id, -32602, "files 必须是非空文件路径数组");
+                    };
+                    let Ok(files) = serde_json::from_value::<Vec<String>>(files_val.clone()) else {
+                        return rpc_error(id, -32602, "files 必须是字符串数组");
+                    };
+                    if files.is_empty()
+                        || files.len() > 32
+                        || files
+                            .iter()
+                            .any(|f| f.trim().is_empty() || f.chars().count() > 1024)
+                    {
+                        return rpc_error(id, -32602, "files 必须包含 1-32 个非空文件路径");
+                    }
+                    let backend_node_id = match args.get("backendNodeId") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::Number(n)) if n.as_i64().is_some() => n.as_i64(),
+                        Some(_) => return rpc_error(id, -32602, "backendNodeId 必须是整数"),
+                    };
+                    let selector = match args_optional_string(&args, "selector", 1024) {
+                        Ok(v) => v,
+                        Err(reason) => return rpc_error(id, -32602, reason),
+                    };
+                    page_upload_files_action(
+                        ctx,
+                        &profile_id,
+                        &files,
+                        backend_node_id,
+                        selector.as_deref(),
+                    )
+                    .await
+                }
                 _ => return rpc_error(id, -32602, "Unknown tool"),
             };
             match result {
@@ -2388,9 +2814,13 @@ mod tests {
                 "human_type",
                 "human_scroll",
                 "manage_guardrails",
+                "list_team_posts",
+                "download_team_media",
+                "update_team_post_status",
+                "page_upload_files",
             ]
         );
-        assert_eq!(names.len(), 21);
+        assert_eq!(names.len(), 25);
         let definitions = result["result"]["tools"].as_array().unwrap().clone();
         for schema in &definitions {
             assert_eq!(schema["inputSchema"]["additionalProperties"], false);
@@ -3028,5 +3458,171 @@ mod tests {
         // Clean up dummy process.
         let _ = crate::launcher::close_profile_session(&ctx.sessions, &pid).await;
         let _ = fs::remove_dir_all(&ctx.data_dir);
+    }
+
+    #[tokio::test]
+    async fn mcp_and_rest_validate_team_hub_and_upload_arguments_and_dispatch() {
+        let ctx = context();
+        let token = settings(&ctx).unwrap().api_token;
+
+        for (tool, args) in [
+            ("list_team_posts", json!({ "extra": true })),
+            ("list_team_posts", json!({ "status": "archived" })),
+            ("list_team_posts", json!({ "profileId": "bad-id" })),
+            ("list_team_posts", json!({ "limit": 0 })),
+            ("download_team_media", json!({})),
+            ("download_team_media", json!({ "mediaId": "../escape" })),
+            (
+                "download_team_media",
+                json!({ "mediaId": "med-1", "claimForProfileId": "bad-id" }),
+            ),
+            ("download_team_media", json!({ "mediaId": "med-1", "saveAsPath": "  " })),
+            ("update_team_post_status", json!({})),
+            (
+                "update_team_post_status",
+                json!({ "postId": "../bad", "status": "published" }),
+            ),
+            (
+                "update_team_post_status",
+                json!({ "postId": "post-1", "status": "archived" }),
+            ),
+            (
+                "update_team_post_status",
+                json!({ "postId": "post-1", "status": "claimed", "profileId": "bad-id" }),
+            ),
+            ("page_upload_files", json!({ "profileId": "prof-demo", "files": [] })),
+            ("page_upload_files", json!({ "profileId": "prof-demo", "files": ["  "] })),
+            (
+                "page_upload_files",
+                json!({ "profileId": "prof-demo", "files": ["a.mp4"], "backendNodeId": 1.5 }),
+            ),
+            ("page_upload_files", json!({ "profileId": "bad", "files": ["a.mp4"] })),
+        ] {
+            let call = request(
+                Method::POST,
+                "/mcp",
+                Some(&token),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": { "name": tool, "arguments": args }
+                }),
+            );
+            let result = json_body(handle(&ctx, call, 18801).await).await;
+            assert_eq!(result["error"]["code"], -32602, "{tool} {args}");
+        }
+
+        // Valid arguments dispatch to business logic and return tool errors when unauthenticated/missing.
+        for (tool, args, expected_substr) in [
+            ("list_team_posts", json!({ "status": "pending", "limit": 10 }), "单机模式"),
+            (
+                "download_team_media",
+                json!({ "postId": "post-1", "mediaId": "med-1", "claimForProfileId": "prof-demo" }),
+                "单机模式",
+            ),
+            (
+                "update_team_post_status",
+                json!({ "postId": "post-1", "status": "published", "publishedUrl": "https://tiktok.com/@a/video/1" }),
+                "单机模式",
+            ),
+            (
+                "page_upload_files",
+                json!({ "profileId": "prof-missing", "files": ["missing-file.mp4"], "selector": "input[type=\"file\"]" }),
+                "找不到环境",
+            ),
+        ] {
+            let call = request(
+                Method::POST,
+                "/mcp",
+                Some(&token),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": { "name": tool, "arguments": args }
+                }),
+            );
+            let result = json_body(handle(&ctx, call, 18801).await).await;
+            assert_eq!(result["result"]["isError"], true, "{tool}");
+            let text = result["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains(expected_substr), "{tool}: {text}");
+        }
+
+        // REST route wiring & validation checks.
+        let posts_bad_limit = handle(
+            &ctx,
+            request(Method::GET, "/api/v1/team-hub/posts?limit=0", Some(&token), Value::Null),
+            18801,
+        )
+        .await;
+        assert_eq!(posts_bad_limit.status(), StatusCode::BAD_REQUEST);
+
+        let posts_unauth = handle(
+            &ctx,
+            request(Method::GET, "/api/v1/team-hub/posts?group=US&status=pending", Some(&token), Value::Null),
+            18801,
+        )
+        .await;
+        assert_eq!(posts_unauth.status(), StatusCode::BAD_REQUEST);
+        assert!(json_body(posts_unauth).await["error"]
+            .as_str()
+            .unwrap()
+            .contains("单机模式"));
+
+        let msg_missing_body = handle(
+            &ctx,
+            request(Method::POST, "/api/v1/team-hub/messages", Some(&token), json!({ "channelGroup": "*" })),
+            18801,
+        )
+        .await;
+        assert_eq!(msg_missing_body.status(), StatusCode::BAD_REQUEST);
+
+        let dl_unauth = handle(
+            &ctx,
+            request(
+                Method::POST,
+                "/api/v1/team-hub/posts/post-1/download-media",
+                Some(&token),
+                json!({ "mediaId": "med-1" }),
+            ),
+            18801,
+        )
+        .await;
+        assert_eq!(dl_unauth.status(), StatusCode::BAD_REQUEST);
+        assert!(json_body(dl_unauth).await["error"]
+            .as_str()
+            .unwrap()
+            .contains("单机模式"));
+
+        let status_missing = handle(
+            &ctx,
+            request(
+                Method::PATCH,
+                "/api/v1/team-hub/posts/post-1/status",
+                Some(&token),
+                json!({}),
+            ),
+            18801,
+        )
+        .await;
+        assert_eq!(status_missing.status(), StatusCode::BAD_REQUEST);
+
+        let upload_missing = handle(
+            &ctx,
+            request(
+                Method::POST,
+                "/api/v1/profiles/prof-missing/page/upload",
+                Some(&token),
+                json!({ "files": ["clip.mp4"] }),
+            ),
+            18801,
+        )
+        .await;
+        assert_eq!(upload_missing.status(), StatusCode::BAD_REQUEST);
+        assert!(json_body(upload_missing).await["error"]
+            .as_str()
+            .unwrap()
+            .contains("找不到环境"));
     }
 }

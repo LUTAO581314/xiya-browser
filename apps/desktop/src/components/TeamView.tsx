@@ -98,7 +98,12 @@ const AUDIT_ACTION_META: Record<string, { label: string; severity: AuditSeverity
   member_created: { label: '创建团队成员', severity: 'warn' },
   member_updated: { label: '修改成员权限', severity: 'warn' },
   device_requested: { label: '申请设备密钥', severity: 'info' },
-  device_approved: { label: '批准设备授权', severity: 'warn' }
+  device_approved: { label: '批准设备授权', severity: 'warn' },
+  hub_post_created: { label: '发布协同作品', severity: 'info' },
+  hub_post_status_changed: { label: '变更作品状态', severity: 'info' },
+  hub_post_deleted: { label: '删除协同作品', severity: 'danger' },
+  hub_media_uploaded: { label: '上传协同媒体', severity: 'info' },
+  hub_media_purged: { label: '清理已发布媒体', severity: 'warn' }
 };
 
 const FIELD_LABELS: Record<string, string> = {
