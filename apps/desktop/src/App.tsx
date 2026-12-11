@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import {
+  AlertCircle,
   BookOpen,
+  CheckCircle2,
   Code2,
   Globe,
   Monitor,
@@ -9,7 +11,8 @@ import {
   Puzzle,
   Settings,
   Sun,
-  Users
+  Users,
+  X
 } from 'lucide-react';
 import { api } from './api';
 import { ApiView } from './components/ApiView';
@@ -579,20 +582,6 @@ export default function App() {
             <h1 className="text-base font-semibold">{currentTabTitle}</h1>
           </div>
 
-          {toast && (
-            <div
-              role={toast.kind === 'err' ? 'alert' : 'status'}
-              className="rounded-lg px-3.5 py-2 text-xs border"
-              style={{
-                background: 'var(--bg-surface)',
-                borderColor: toast.kind === 'err' ? 'var(--danger)' : 'var(--success)',
-                color: toast.kind === 'err' ? 'var(--danger)' : 'var(--success)'
-              }}
-            >
-              {toast.msg}
-            </div>
-          )}
-
           {activeTab === 'profiles' && (
             <ProfilesView
               groups={groups}
@@ -767,6 +756,36 @@ export default function App() {
             </div>
           </form>
         </dialog>
+      )}
+      {toast && (
+        <div className="pointer-events-none fixed inset-x-0 top-3 z-[70] flex justify-center px-4">
+          <div
+            role={toast.kind === 'err' ? 'alert' : 'status'}
+            className="pointer-events-auto max-w-lg rounded-xl px-3.5 py-2 text-xs font-medium border shadow-2xl flex items-center gap-2.5"
+            style={{
+              background: 'var(--bg-surface)',
+              backdropFilter: 'blur(12px)',
+              borderColor: toast.kind === 'err' ? 'var(--danger)' : 'var(--success)',
+              color: toast.kind === 'err' ? 'var(--danger)' : 'var(--success)',
+              boxShadow: '0 10px 28px rgba(0, 0, 0, 0.38)'
+            }}
+          >
+            {toast.kind === 'err' ? (
+              <AlertCircle className="w-4 h-4 shrink-0" aria-hidden="true" />
+            ) : (
+              <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+            )}
+            <span className="break-words">{toast.msg}</span>
+            <button
+              type="button"
+              onClick={() => setToast(null)}
+              aria-label="关闭提示"
+              className="ml-1 rounded p-0.5 opacity-70 hover:opacity-100 transition cursor-pointer shrink-0"
+            >
+              <X className="w-3.5 h-3.5" aria-hidden="true" />
+            </button>
+          </div>
+        </div>
       )}
     </div>
   );

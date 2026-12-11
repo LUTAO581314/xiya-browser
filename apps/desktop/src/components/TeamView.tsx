@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import type { ComponentProps, FormEvent } from 'react';
 import {
+  AlertCircle,
   Boxes,
+  CheckCircle2,
   Copy,
   KeyRound,
   Lock,
@@ -16,7 +18,8 @@ import {
   Square,
   Unlock,
   UserPlus,
-  Users
+  Users,
+  X
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { TeamResourcesPanel } from './TeamResourcesPanel';
@@ -265,6 +268,13 @@ export function TeamView({ status, onRefresh, resourcePanel, onOpenHygiene }: Pr
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
   }, [tab]);
+
+  // 成功提示 4 秒后自动收起；错误提示保留至用户手动关闭或下一次操作。
+  useEffect(() => {
+    if (message?.tone !== 'ok') return;
+    const timer = setTimeout(() => setMessage(null), 4000);
+    return () => clearTimeout(timer);
+  }, [message]);
 
   async function run(action: () => Promise<void>): Promise<void> {
     setBusy(true);
@@ -627,7 +637,8 @@ export function TeamView({ status, onRefresh, resourcePanel, onOpenHygiene }: Pr
   }
 
   return (
-    <div className="space-y-3 text-xs" aria-busy={busy}>
+    <>
+      <div className="space-y-3 text-xs" aria-busy={busy}>
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] pb-2.5">
         <nav aria-label="团队管理" className="flex flex-wrap items-center gap-1.5">
           {TABS.map(({ id, label, icon: Icon }) => (
@@ -641,16 +652,6 @@ export function TeamView({ status, onRefresh, resourcePanel, onOpenHygiene }: Pr
           {connected && status ? `@${status.username} · ${roleMeta(status.role).label}` : '单机模式'}
         </span>
       </div>
-
-      {message && (
-        <p
-          role={message.tone === 'error' ? 'alert' : 'status'}
-          className="whitespace-pre-wrap break-words text-xs"
-          style={{ color: message.tone === 'error' ? 'var(--danger)' : 'var(--success)' }}
-        >
-          {message.text}
-        </p>
-      )}
 
       {tab === 'resources' && (
         <TeamResourcesPanel {...resourcePanel} status={status} onConnect={() => changeTab('connection')} />
@@ -1502,6 +1503,38 @@ export function TeamView({ status, onRefresh, resourcePanel, onOpenHygiene }: Pr
           {audit.length > 0 && <p className="text-xs text-[var(--muted)]">共 {audit.length} 条记录。</p>}
         </div>
       )}
-    </div>
+      </div>
+
+      {message && (
+        <div className="pointer-events-none fixed inset-x-0 top-3 z-[70] flex justify-center px-4">
+          <div
+            role={message.tone === 'error' ? 'alert' : 'status'}
+            className="pointer-events-auto max-w-lg rounded-xl px-3.5 py-2 text-xs font-medium border shadow-2xl flex items-start gap-2.5"
+            style={{
+              background: 'var(--bg-surface)',
+              backdropFilter: 'blur(12px)',
+              borderColor: message.tone === 'error' ? 'var(--danger)' : 'var(--success)',
+              color: message.tone === 'error' ? 'var(--danger)' : 'var(--success)',
+              boxShadow: '0 10px 28px rgba(0, 0, 0, 0.38)'
+            }}
+          >
+            {message.tone === 'error' ? (
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+            ) : (
+              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+            )}
+            <span className="whitespace-pre-wrap break-words">{message.text}</span>
+            <button
+              type="button"
+              onClick={() => setMessage(null)}
+              aria-label="关闭提示"
+              className="ml-1 rounded p-0.5 opacity-70 hover:opacity-100 transition cursor-pointer shrink-0"
+            >
+              <X className="w-3.5 h-3.5" aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+      )}
+    </>
   );
 }
