@@ -3,6 +3,7 @@ import {
   Activity,
   CheckCircle2,
   ClipboardPaste,
+  CloudUpload,
   FileUp,
   Pencil,
   Plus,
@@ -11,7 +12,7 @@ import {
   Upload,
   XCircle
 } from 'lucide-react';
-import type { CreateProxyInput, Profile, ProxyView } from '../types';
+import type { CreateProxyInput, Profile, ProxyView, TeamStatus } from '../types';
 import {
   PROXY_FORMAT_OPTIONS,
   inferProxyCountry,
@@ -28,6 +29,9 @@ interface Props {
   proxies: ProxyView[];
   teamResourceCreators: ReadonlyMap<string, string>;
   profiles: Profile[];
+  groups?: string[];
+  teamStatus?: TeamStatus | null;
+  onShareProxy?: (proxyId: string, group: string) => Promise<void>;
   onSaveProxy: (input: CreateProxyInput, id?: string) => Promise<boolean>;
   onImportProxies: (inputs: CreateProxyInput[], autoTest?: boolean) => Promise<void>;
   onDeleteProxy: (id: string) => Promise<void>;
@@ -57,6 +61,9 @@ export function ProxiesView({
   proxies,
   teamResourceCreators,
   profiles,
+  groups = [],
+  teamStatus,
+  onShareProxy,
   onSaveProxy,
   onImportProxies,
   onDeleteProxy,
@@ -70,6 +77,16 @@ export function ProxiesView({
   const [saving, setSaving] = useState(false);
   const [removePassword, setRemovePassword] = useState(false);
   const formRef = useRef<HTMLFormElement>(null);
+  const [sharingProxyId, setSharingProxyId] = useState<string | null>(null);
+  const [shareGroup, setShareGroup] = useState('');
+  const [sharingBusy, setSharingBusy] = useState(false);
+
+  const teamManager = Boolean(
+    teamStatus?.enabled &&
+      teamStatus.loggedIn &&
+      (teamStatus.role === 'owner' || teamStatus.role === 'admin')
+  );
+  const shareableGroups = groups.filter((g) => g.trim() && g.trim() !== '*');
 
   // Batch import & auto-parse state
   const [rawText, setRawText] = useState('');
@@ -329,6 +346,28 @@ export function ProxiesView({
       await onTestProxy(id);
     } finally {
       setTestingId(null);
+    }
+  };
+
+  const openSharePrompt = (px: ProxyView) => {
+    if (sharingProxyId === px.id) {
+      setSharingProxyId(null);
+      return;
+    }
+    const boundGroup = profiles.find((p) => p.proxyId === px.id && p.group && p.group !== '*')?.group;
+    setShareGroup(boundGroup || shareableGroups[0] || 'default');
+    setSharingProxyId(px.id);
+  };
+
+  const confirmShareProxy = async (proxyId: string) => {
+    if (!onShareProxy || sharingBusy) return;
+    const targetGroup = shareGroup.trim() || 'default';
+    setSharingBusy(true);
+    try {
+      await onShareProxy(proxyId, targetGroup);
+      setSharingProxyId(null);
+    } finally {
+      setSharingBusy(false);
     }
   };
 
@@ -796,8 +835,68 @@ export function ProxiesView({
                   {px.username ? ` · 用户 ${px.username}` : ''}
                   {px.hasPassword ? ' · 已保存密码' : ''}
                 </div>
+                {teamManager && onShareProxy && sharingProxyId === px.id && (
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1.5">
+                    <span className="text-[var(--muted)]">目标分组：</span>
+                    {shareableGroups.length > 0 && (
+                      <select
+                        aria-label="代理共享分组"
+                        value={shareableGroups.includes(shareGroup) ? shareGroup : '__custom__'}
+                        onChange={(e) => {
+                          if (e.target.value !== '__custom__') setShareGroup(e.target.value);
+                        }}
+                        className="px-2 py-1 rounded border border-[var(--border)] bg-[var(--bg-subtle)] outline-none"
+                      >
+                        {shareableGroups.map((g) => (
+                          <option key={g} value={g} style={{ background: 'var(--bg-surface)', color: 'var(--text)' }}>
+                            {g}
+                          </option>
+                        ))}
+                        <option value="__custom__" style={{ background: 'var(--bg-surface)', color: 'var(--text)' }}>
+                          自定义…
+                        </option>
+                      </select>
+                    )}
+                    <input
+                      type="text"
+                      value={shareGroup}
+                      onChange={(e) => setShareGroup(e.target.value)}
+                      placeholder="分组名（如 default）"
+                      className="w-32 px-2 py-1 rounded border border-[var(--border)] bg-[var(--bg-subtle)] outline-none"
+                    />
+                    <button
+                      type="button"
+                      disabled={sharingBusy}
+                      onClick={() => void confirmShareProxy(px.id)}
+                      className="xiya-btn px-2.5 py-1 font-medium bg-[var(--accent)] text-[var(--accent-fg)] cursor-pointer disabled:opacity-50"
+                    >
+                      {sharingBusy ? '共享中…' : '确认共享'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={sharingBusy}
+                      onClick={() => setSharingProxyId(null)}
+                      className="xiya-btn px-2 py-1 border border-[var(--border)] bg-[var(--bg-subtle)] cursor-pointer"
+                    >
+                      取消
+                    </button>
+                  </div>
+                )}
               </div>
-              <div className="flex items-center gap-2 shrink-0">
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                {teamManager && onShareProxy && (
+                  <button
+                    type="button"
+                    disabled={sharingBusy}
+                    onClick={() => openSharePrompt(px)}
+                    className="xiya-btn inline-flex items-center gap-1 px-2.5 py-1.5 font-medium border border-[var(--accent)] bg-[var(--accent-soft)] cursor-pointer disabled:opacity-50"
+                    style={{ color: 'var(--accent)' }}
+                    title="加密共享代理节点及账密到团队"
+                  >
+                    <CloudUpload className="w-3.5 h-3.5" />
+                    共享到团队
+                  </button>
+                )}
                 <button
                   type="button"
                   disabled={testingAll || Boolean(testingId)}

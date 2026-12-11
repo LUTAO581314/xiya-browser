@@ -11,6 +11,7 @@ import {
   RESOLUTION_PRESETS,
   SPOOF_MODULES,
   WEBRTC_OPTIONS,
+  alignCrossPlatformDraft,
   generateFingerprintForProxy,
   isWindowsDesktop,
   type SpoofDisableField
@@ -57,7 +58,8 @@ export function NewProfileModal({ groups, defaultGroup, proxies, useSystemFontFa
   const [screenHeight, setScreenHeight] = useState(0);
 
   const [autoTimezoneByIp, setAutoTimezoneByIp] = useState(true);
-  const [autoLangByIp, setAutoLangByIp] = useState(false);
+  const [autoLangByIp, setAutoLangByIp] = useState(true);
+  const [spoofFocusVisibility, setSpoofFocusVisibility] = useState(true);
   const [lang, setLang] = useState('en-US');
   const [acceptLang, setAcceptLang] = useState('en-US,en');
   const [timezone, setTimezone] = useState('America/New_York');
@@ -115,6 +117,7 @@ export function NewProfileModal({ groups, defaultGroup, proxies, useSystemFontFa
       setTimezone(fp.timezone);
       setAutoTimezoneByIp(fp.autoTimezoneByIp);
       setAutoLangByIp(fp.autoLangByIp);
+      setSpoofFocusVisibility(fp.spoofFocusVisibility);
       setGeolocationMode(fp.geolocationMode);
       setHardwareAcceleration(fp.hardwareAcceleration);
       setWebrtcPolicy(fp.webrtcPolicy);
@@ -165,6 +168,7 @@ export function NewProfileModal({ groups, defaultGroup, proxies, useSystemFontFa
         webrtcPolicy,
         doNotTrack,
         portScanProtection,
+        spoofFocusVisibility,
         ...spoofDisabled,
         startUrl: startUrl.trim(),
         defaultMode,
@@ -291,7 +295,22 @@ export function NewProfileModal({ groups, defaultGroup, proxies, useSystemFontFa
                 </select>
                 <select
                   value={os}
-                  onChange={(e) => setOs(e.target.value)}
+                  onChange={(e) => {
+                    const nextOs = e.target.value;
+                    const { aligned } = alignCrossPlatformDraft({
+                      os: nextOs,
+                      brand,
+                      osVersion,
+                      disableWebglSpoof: spoofDisabled.disableWebglSpoof,
+                      userAgent
+                    });
+                    setOs(aligned.os);
+                    setBrand(aligned.brand);
+                    setOsVersion(aligned.osVersion);
+                    if (aligned.disableWebglSpoof !== spoofDisabled.disableWebglSpoof) {
+                      setSpoofDisabled((prev) => ({ ...prev, disableWebglSpoof: aligned.disableWebglSpoof }));
+                    }
+                  }}
                   className="px-2.5 py-2 rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] outline-none"
                 >
                   {OS_OPTIONS.map((item) => (
@@ -575,6 +594,15 @@ export function NewProfileModal({ groups, defaultGroup, proxies, useSystemFontFa
                       style={{ accentColor: 'var(--accent)' }}
                     />
                     <span>端口扫描保护（Private Network Access）</span>
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={spoofFocusVisibility}
+                      onChange={(e) => setSpoofFocusVisibility(e.target.checked)}
+                      style={{ accentColor: 'var(--accent)' }}
+                    />
+                    <span>后台失焦/可见性保活欺骗 (Focus/Visibility Spoof)</span>
                   </label>
                 </div>
 

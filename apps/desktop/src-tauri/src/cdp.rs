@@ -21,6 +21,9 @@ use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
+use crate::humanizer;
+use crate::launcher::SessionManager;
+
 /// 等待 CDP 端口就绪的默认超时时间。
 pub const DEFAULT_CDP_TIMEOUT: Duration = Duration::from_secs(8);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
@@ -999,6 +1002,971 @@ async fn seed_search_engine_in_settings(
             Err(error) => Err(format!("{error}。{cleanup_error}")),
         },
     }
+}
+
+/// 在页面级目标上应用焦点/可见性伪装与地理位置覆盖（绝不调用 `Runtime.enable`）。
+pub async fn apply_emulation_overrides_on_client(
+    client: &mut CdpClient,
+    spoof_focus: bool,
+    geo: Option<(f64, f64)>,
+) -> Result<(), String> {
+    if spoof_focus {
+        client
+            .call("Emulation.setFocusEmulationEnabled", json!({ "enabled": true }))
+            .await?;
+    }
+    if let Some((latitude, longitude)) = geo {
+        client
+            .call(
+                "Emulation.setGeolocationOverride",
+                json!({
+                    "latitude": latitude,
+                    "longitude": longitude,
+                    "accuracy": 35.0
+                }),
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+pub async fn apply_emulation_overrides(
+    page_ws: &str,
+    spoof_focus: bool,
+    geo: Option<(f64, f64)>,
+) -> Result<(), String> {
+    if !spoof_focus && geo.is_none() {
+        return Ok(());
+    }
+    let mut client = CdpClient::connect(page_ws).await?;
+    apply_emulation_overrides_on_client(&mut client, spoof_focus, geo).await
+}
+
+/// 在隔离执行上下文（Isolated World）中执行 JS 表达式，全程不触发主世界 `Runtime.enable`。
+pub async fn eval_in_isolated_world_client(
+    client: &mut CdpClient,
+    expression: &str,
+    await_promise: bool,
+) -> Result<Value, String> {
+    let frame_tree = client.call("Page.getFrameTree", json!({})).await?;
+    let frame_id = frame_tree
+        .pointer("/frameTree/frame/id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| "无法获取主文档 frameId".to_string())?;
+    let world = client
+        .call(
+            "Page.createIsolatedWorld",
+            json!({
+                "frameId": frame_id,
+                "worldName": "xiya_isolated",
+                "grantUniveralAccess": true
+            }),
+        )
+        .await?;
+    let context_id = world
+        .get("executionContextId")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| "createIsolatedWorld 未返回 executionContextId".to_string())?;
+    let eval_res = client
+        .call(
+            "Runtime.evaluate",
+            json!({
+                "expression": expression,
+                "contextId": context_id,
+                "returnByValue": true,
+                "awaitPromise": await_promise
+            }),
+        )
+        .await?;
+    if let Some(exception) = eval_res.get("exceptionDetails") {
+        let text = exception
+            .pointer("/exception/description")
+            .or_else(|| exception.get("text"))
+            .and_then(Value::as_str)
+            .unwrap_or("隔离世界脚本执行异常");
+        return Err(format!("页面隔离执行失败: {text}"));
+    }
+    Ok(eval_res
+        .pointer("/result/value")
+        .cloned()
+        .unwrap_or(Value::Null))
+}
+
+pub async fn eval_in_isolated_world(
+    page_ws: &str,
+    expression: &str,
+    await_promise: bool,
+) -> Result<Value, String> {
+    let mut client = CdpClient::connect(page_ws).await?;
+    eval_in_isolated_world_client(&mut client, expression, await_promise).await
+}
+
+async fn list_page_targets(cdp_port: u16) -> Result<Vec<(String, String)>, String> {
+    let client = no_proxy_client()?;
+    let url = format!("http://127.0.0.1:{cdp_port}/json/list");
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("读取 CDP 页面列表失败: {e}"))?;
+    let items: Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析 CDP 页面列表失败: {e}"))?;
+    let mut pages = Vec::new();
+    if let Some(arr) = items.as_array() {
+        for item in arr {
+            if item.get("type").and_then(Value::as_str) != Some("page") {
+                continue;
+            }
+            let page_url = item
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            if !is_http_url(&page_url) {
+                continue;
+            }
+            if let Some(ws) = target_ws(item) {
+                pages.push((page_url, ws));
+            }
+        }
+    }
+    Ok(pages)
+}
+
+fn playwright_cookie_from_cdp(cookie: &Value) -> Option<Value> {
+    let name = cookie.get("name").and_then(Value::as_str)?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let expires = cookie.get("expires").and_then(Value::as_f64).unwrap_or(-1.0);
+    let session = cookie
+        .get("session")
+        .and_then(Value::as_bool)
+        .unwrap_or(expires <= 0.0);
+    let pw_expires = if session || expires <= 0.0 {
+        -1.0
+    } else {
+        expires
+    };
+    let same_site = normalize_same_site(cookie.get("sameSite").and_then(Value::as_str))
+        .unwrap_or("Lax");
+    Some(json!({
+        "name": name,
+        "value": cookie.get("value").and_then(Value::as_str).unwrap_or_default(),
+        "domain": cookie.get("domain").and_then(Value::as_str).unwrap_or_default(),
+        "path": cookie.get("path").and_then(Value::as_str).unwrap_or("/"),
+        "expires": pw_expires,
+        "httpOnly": cookie.get("httpOnly").and_then(Value::as_bool).unwrap_or(false),
+        "secure": cookie.get("secure").and_then(Value::as_bool).unwrap_or(false),
+        "sameSite": same_site,
+    }))
+}
+
+const JS_EXPORT_ORIGIN_STORAGE: &str = r#"(async (includeIdb) => {
+  const readKv = (store) => {
+    const out = [];
+    try {
+      for (let i = 0; i < store.length; i++) {
+        const key = store.key(i);
+        if (key !== null) out.push({ name: String(key), value: String(store.getItem(key) ?? '') });
+      }
+    } catch {}
+    return out;
+  };
+  const indexedDBList = [];
+  if (includeIdb && typeof indexedDB !== 'undefined' && typeof indexedDB.databases === 'function') {
+    try {
+      const dbs = await indexedDB.databases();
+      for (const info of dbs) {
+        if (!info?.name) continue;
+        try {
+          const db = await new Promise((resolve, reject) => {
+            const req = indexedDB.open(info.name);
+            req.onsuccess = () => resolve(req.result);
+            req.onerror = () => reject(req.error);
+          });
+          const stores = [];
+          const names = Array.from(db.objectStoreNames || []);
+          if (names.length > 0) {
+            const tx = db.transaction(names, 'readonly');
+            for (const storeName of names) {
+              const store = tx.objectStore(storeName);
+              const records = await new Promise((resolve) => {
+                const all = [];
+                const cursorReq = store.openCursor();
+                cursorReq.onsuccess = (ev) => {
+                  const cursor = ev.target.result;
+                  if (!cursor || all.length >= 200) { resolve(all); return; }
+                  try {
+                    all.push({ key: cursor.key, value: JSON.parse(JSON.stringify(cursor.value)) });
+                  } catch {}
+                  cursor.continue();
+                };
+                cursorReq.onerror = () => resolve(all);
+              });
+              stores.push({
+                name: storeName,
+                keyPath: store.keyPath,
+                autoIncrement: Boolean(store.autoIncrement),
+                records
+              });
+            }
+          }
+          indexedDBList.push({ name: info.name, version: db.version, stores });
+          db.close();
+        } catch {}
+      }
+    } catch {}
+  }
+  return {
+    origin: location.origin,
+    localStorage: readKv(localStorage),
+    sessionStorage: readKv(sessionStorage),
+    indexedDB: indexedDBList
+  };
+})"#;
+
+/// 导出 Playwright/Patchright 兼容的完整 StorageState（Cookies + localStorage/sessionStorage/indexedDB）。
+pub async fn export_storage_state(
+    cdp_port: u16,
+    include_indexed_db: bool,
+) -> Result<Value, String> {
+    let browser_ws = wait_cdp_ready(cdp_port, DEFAULT_CDP_TIMEOUT).await?;
+    let mut browser = CdpClient::connect(&browser_ws).await?;
+    let raw_cookies = match browser.call("Storage.getCookies", json!({})).await {
+        Ok(res) => res
+            .get("cookies")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+        Err(_) => {
+            if let Ok(page_ws) = wait_page_ws(cdp_port, DEFAULT_CDP_TIMEOUT).await {
+                let mut page = CdpClient::connect(&page_ws).await?;
+                let _ = page.call("Network.enable", json!({})).await;
+                page.call("Network.getAllCookies", json!({}))
+                    .await?
+                    .get("cookies")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        }
+    };
+    let cookies: Vec<Value> = raw_cookies
+        .iter()
+        .filter_map(playwright_cookie_from_cdp)
+        .collect();
+
+    let pages = list_page_targets(cdp_port).await.unwrap_or_default();
+    let mut seen_origins = std::collections::HashSet::new();
+    let mut origins = Vec::new();
+    let expr = format!(
+        "({JS_EXPORT_ORIGIN_STORAGE})({})",
+        if include_indexed_db { "true" } else { "false" }
+    );
+    for (page_url, ws_url) in pages {
+        let Ok(parsed) = reqwest::Url::parse(&page_url) else {
+            continue;
+        };
+        let origin = parsed.origin().ascii_serialization();
+        if !seen_origins.insert(origin.clone()) {
+            continue;
+        }
+        if let Ok(val) = eval_in_isolated_world(&ws_url, &expr, true).await {
+            if val.is_object() {
+                origins.push(val);
+            }
+        }
+    }
+
+    Ok(json!({
+        "cookies": cookies,
+        "origins": origins
+    }))
+}
+
+const JS_IMPORT_ORIGIN_STORAGE: &str = r#"(async (payload) => {
+  try {
+    if (Array.isArray(payload.localStorage)) {
+      for (const item of payload.localStorage) {
+        if (item && typeof item.name === 'string') {
+          localStorage.setItem(item.name, String(item.value ?? ''));
+        }
+      }
+    }
+    if (Array.isArray(payload.sessionStorage)) {
+      for (const item of payload.sessionStorage) {
+        if (item && typeof item.name === 'string') {
+          sessionStorage.setItem(item.name, String(item.value ?? ''));
+        }
+      }
+    }
+    if (Array.isArray(payload.indexedDB) && typeof indexedDB !== 'undefined') {
+      for (const dbSpec of payload.indexedDB) {
+        if (!dbSpec?.name || !Array.isArray(dbSpec.stores)) continue;
+        try {
+          const version = Math.max(1, Number(dbSpec.version) || 1);
+          const db = await new Promise((resolve, reject) => {
+            const req = indexedDB.open(dbSpec.name, version);
+            req.onupgradeneeded = () => {
+              const d = req.result;
+              for (const s of dbSpec.stores) {
+                if (s?.name && !d.objectStoreNames.contains(s.name)) {
+                  const opts = {};
+                  if (s.keyPath !== undefined && s.keyPath !== null) opts.keyPath = s.keyPath;
+                  if (s.autoIncrement) opts.autoIncrement = true;
+                  d.createObjectStore(s.name, opts);
+                }
+              }
+            };
+            req.onsuccess = () => resolve(req.result);
+            req.onerror = () => reject(req.error);
+          });
+          const names = dbSpec.stores.map(s => s?.name).filter(n => n && db.objectStoreNames.contains(n));
+          if (names.length > 0) {
+            const tx = db.transaction(names, 'readwrite');
+            for (const s of dbSpec.stores) {
+              if (!s?.name || !db.objectStoreNames.contains(s.name) || !Array.isArray(s.records)) continue;
+              const store = tx.objectStore(s.name);
+              for (const rec of s.records) {
+                if (!rec) continue;
+                try {
+                  if (store.keyPath !== null && store.keyPath !== undefined) {
+                    store.put(rec.value);
+                  } else {
+                    store.put(rec.value, rec.key);
+                  }
+                } catch {}
+              }
+            }
+          }
+          db.close();
+        } catch {}
+      }
+    }
+    return true;
+  } catch (err) {
+    return { error: String(err) };
+  }
+})"#;
+
+/// 导入 Playwright/Patchright 兼容的 StorageState（Cookies + origins）。
+pub async fn import_storage_state(
+    cdp_port: u16,
+    state: &Value,
+    navigate_origin: bool,
+) -> Result<Value, String> {
+    let browser_ws = wait_cdp_ready(cdp_port, DEFAULT_CDP_TIMEOUT).await?;
+    let mut cookies_injected = 0usize;
+    if let Some(cookies_val) = state.get("cookies").and_then(Value::as_array) {
+        if !cookies_val.is_empty() {
+            let raw = serde_json::to_string(cookies_val)
+                .map_err(|e| format!("序列化 StorageState cookies 失败: {e}"))?;
+            let specs = parse_cookies_input(&raw, "")?;
+            cookies_injected = inject_browser_then_page(&browser_ws, cdp_port, &specs).await?;
+        }
+    }
+
+    let mut origins_restored = 0usize;
+    if let Some(origins_arr) = state.get("origins").and_then(Value::as_array) {
+        for origin_entry in origins_arr {
+            let Some(origin) = origin_entry.get("origin").and_then(Value::as_str) else {
+                continue;
+            };
+            if !is_http_url(origin) {
+                continue;
+            }
+            let pages = list_page_targets(cdp_port).await.unwrap_or_default();
+            let matching_ws = pages.into_iter().find_map(|(url, ws)| {
+                reqwest::Url::parse(&url)
+                    .ok()
+                    .filter(|u| u.origin().ascii_serialization() == origin)
+                    .map(|_| ws)
+            });
+
+            let target_ws = if let Some(ws) = matching_ws {
+                Some(ws)
+            } else if navigate_origin {
+                let ws = wait_page_ws(cdp_port, DEFAULT_CDP_TIMEOUT).await?;
+                let mut page = CdpClient::connect(&ws).await?;
+                let _ = page.call("Page.enable", json!({})).await;
+                page.call("Page.navigate", json!({ "url": origin })).await?;
+                let deadline = Instant::now() + Duration::from_secs(8);
+                while Instant::now() < deadline {
+                    if let Ok(ready) = eval_in_isolated_world_client(
+                        &mut page,
+                        "document.readyState === 'interactive' || document.readyState === 'complete'",
+                        false,
+                    )
+                    .await
+                    {
+                        if ready.as_bool() == Some(true) {
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                }
+                Some(ws)
+            } else {
+                None
+            };
+
+            if let Some(ws) = target_ws {
+                let payload_json = serde_json::to_string(origin_entry)
+                    .map_err(|e| format!("序列化 origin 存储状态失败: {e}"))?;
+                let expr = format!("({JS_IMPORT_ORIGIN_STORAGE})({payload_json})");
+                eval_in_isolated_world(&ws, &expr, true).await?;
+                origins_restored += 1;
+            }
+        }
+    }
+
+    Ok(json!({
+        "cookiesInjected": cookies_injected,
+        "originsRestored": origins_restored
+    }))
+}
+
+fn box_from_content_quad(quad: &[Value]) -> Option<Value> {
+    if quad.len() < 8 {
+        return None;
+    }
+    let xs = [
+        quad[0].as_f64()?,
+        quad[2].as_f64()?,
+        quad[4].as_f64()?,
+        quad[6].as_f64()?,
+    ];
+    let ys = [
+        quad[1].as_f64()?,
+        quad[3].as_f64()?,
+        quad[5].as_f64()?,
+        quad[7].as_f64()?,
+    ];
+    let min_x = xs.iter().copied().fold(f64::INFINITY, f64::min);
+    let max_x = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let min_y = ys.iter().copied().fold(f64::INFINITY, f64::min);
+    let max_y = ys.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let width = (max_x - min_x).max(0.0);
+    let height = (max_y - min_y).max(0.0);
+    if width <= 0.5 || height <= 0.5 {
+        return None;
+    }
+    Some(json!({
+        "x": min_x.round(),
+        "y": min_y.round(),
+        "width": width.round(),
+        "height": height.round()
+    }))
+}
+
+fn is_interactive_ax_node(node: &Value) -> bool {
+    if node.get("ignored").and_then(Value::as_bool) == Some(true) {
+        return false;
+    }
+    if node.get("backendDOMNodeId").and_then(Value::as_i64).is_none() {
+        return false;
+    }
+    let role = node
+        .pointer("/role/value")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if matches!(
+        role.as_str(),
+        "button"
+            | "link"
+            | "textbox"
+            | "searchbox"
+            | "combobox"
+            | "checkbox"
+            | "radio"
+            | "switch"
+            | "menuitem"
+            | "menuitemcheckbox"
+            | "menuitemradio"
+            | "tab"
+            | "option"
+            | "slider"
+            | "spinbutton"
+            | "textarea"
+            | "listbox"
+    ) {
+        return true;
+    }
+    node.get("properties")
+        .and_then(Value::as_array)
+        .is_some_and(|props| {
+            props.iter().any(|p| {
+                p.get("name").and_then(Value::as_str) == Some("focusable")
+                    && p.pointer("/value/value").and_then(Value::as_bool) == Some(true)
+            })
+        })
+}
+
+/// 通过 Accessibility.getFullAXTree + DOM.getBoxModel 采集页面语义快照（不触发 Runtime.enable）。
+pub async fn capture_ax_snapshot(cdp_port: u16, max_nodes: usize) -> Result<Value, String> {
+    let page_ws = wait_page_ws(cdp_port, DEFAULT_CDP_TIMEOUT).await?;
+    let mut client = CdpClient::connect(&page_ws).await?;
+    let _ = client.call("Accessibility.enable", json!({})).await;
+    let _ = client.call("DOM.enable", json!({})).await;
+
+    let page_meta = eval_in_isolated_world_client(
+        &mut client,
+        "(() => ({ url: location.href, title: document.title || '', textSample: (document.body ? (document.body.innerText || '') : '').slice(0, 4000) }))()",
+        false,
+    )
+    .await
+    .unwrap_or_else(|_| json!({ "url": "", "title": "", "textSample": "" }));
+
+    let ax_tree = client.call("Accessibility.getFullAXTree", json!({})).await?;
+    let limit = max_nodes.clamp(1, 300);
+    let mut interactive_nodes = Vec::new();
+    if let Some(nodes) = ax_tree.get("nodes").and_then(Value::as_array) {
+        for node in nodes {
+            if interactive_nodes.len() >= limit {
+                break;
+            }
+            if !is_interactive_ax_node(node) {
+                continue;
+            }
+            let Some(backend_node_id) = node.get("backendDOMNodeId").and_then(Value::as_i64) else {
+                continue;
+            };
+            let bounds = client
+                .call("DOM.getBoxModel", json!({ "backendNodeId": backend_node_id }))
+                .await
+                .ok()
+                .and_then(|res| {
+                    res.pointer("/model/content")
+                        .and_then(Value::as_array)
+                        .and_then(|q| box_from_content_quad(q))
+                });
+            let role = node
+                .pointer("/role/value")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let name = node
+                .pointer("/name/value")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let value = node
+                .pointer("/value/value")
+                .cloned()
+                .unwrap_or(Value::Null);
+            interactive_nodes.push(json!({
+                "backendNodeId": backend_node_id,
+                "role": role,
+                "name": name,
+                "value": value,
+                "bounds": bounds,
+            }));
+        }
+    }
+
+    Ok(json!({
+        "url": page_meta.get("url").and_then(Value::as_str).unwrap_or_default(),
+        "title": page_meta.get("title").and_then(Value::as_str).unwrap_or_default(),
+        "interactiveNodes": interactive_nodes,
+        "textSample": page_meta.get("textSample").and_then(Value::as_str).unwrap_or_default(),
+    }))
+}
+
+pub async fn capture_screenshot(
+    cdp_port: u16,
+    format: &str,
+    quality: u8,
+) -> Result<String, String> {
+    let page_ws = wait_page_ws(cdp_port, DEFAULT_CDP_TIMEOUT).await?;
+    let mut client = CdpClient::connect(&page_ws).await?;
+    let fmt = if format.eq_ignore_ascii_case("jpeg") || format.eq_ignore_ascii_case("jpg") {
+        "jpeg"
+    } else {
+        "png"
+    };
+    let params = if fmt == "jpeg" {
+        json!({ "format": "jpeg", "quality": quality.clamp(10, 100) })
+    } else {
+        json!({ "format": "png" })
+    };
+    let result = client.call("Page.captureScreenshot", params).await?;
+    result
+        .get("data")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| "截图未返回 base64 数据".to_string())
+}
+
+async fn session_cdp_context(
+    manager: &SessionManager,
+    profile_id: &str,
+) -> Result<(u16, bool, Option<(f64, f64)>, (f64, f64)), String> {
+    let mut sessions = manager.sessions.lock().await;
+    let session = sessions
+        .get_mut(profile_id)
+        .ok_or_else(|| "当前环境未在运行".to_string())?;
+    if !session.mode.eq_ignore_ascii_case("agent") {
+        return Err("当前环境未以自动化 CDP 模式运行".to_string());
+    }
+    if !matches!(session.child.try_wait(), Ok(None)) {
+        return Err("当前环境进程已退出".to_string());
+    }
+    if session.needs_human {
+        return Err("NEEDS_HUMAN_TAKEOVER: 当前环境正等待人工接管处理".to_string());
+    }
+    let port = session
+        .cdp_port
+        .ok_or_else(|| "当前会话未分配 CDP 端口".to_string())?;
+    Ok((
+        port,
+        session.spoof_focus,
+        session.resolved_geo,
+        session.cursor_pos,
+    ))
+}
+
+async fn update_session_cursor(manager: &SessionManager, profile_id: &str, pos: (f64, f64)) {
+    let mut sessions = manager.sessions.lock().await;
+    if let Some(session) = sessions.get_mut(profile_id) {
+        session.cursor_pos = pos;
+    }
+}
+
+pub async fn navigate_stealth(
+    manager: &SessionManager,
+    profile_id: &str,
+    url: &str,
+    timeout_ms: u64,
+) -> Result<Value, String> {
+    if !is_http_url(url) {
+        return Err("导航地址必须以 http:// 或 https:// 开头".to_string());
+    }
+    let (cdp_port, spoof_focus, resolved_geo, _) = session_cdp_context(manager, profile_id).await?;
+    let page_ws = wait_page_ws(cdp_port, DEFAULT_CDP_TIMEOUT).await?;
+    let mut client = CdpClient::connect(&page_ws).await?;
+    let _ = apply_emulation_overrides_on_client(&mut client, spoof_focus, resolved_geo).await;
+    let _ = client.call("Page.enable", json!({})).await;
+    client
+        .call("Page.navigate", json!({ "url": url.trim() }))
+        .await?;
+
+    let wait_budget = Duration::from_millis(timeout_ms.clamp(1_000, 60_000));
+    let deadline = Instant::now() + wait_budget;
+    let mut meta = json!({ "url": url.trim(), "title": "", "readyState": "loading", "textSample": "" });
+    while Instant::now() < deadline {
+        if let Ok(state) = eval_in_isolated_world_client(
+            &mut client,
+            "(() => ({ url: location.href, title: document.title || '', readyState: document.readyState || 'loading', textSample: (document.body ? (document.body.innerText || '') : '').slice(0, 4000) }))()",
+            false,
+        )
+        .await
+        {
+            meta = state;
+            let rs = meta
+                .get("readyState")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if rs == "complete" || rs == "interactive" {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+    }
+    Ok(meta)
+}
+
+async fn resolve_target_rect(
+    client: &mut CdpClient,
+    backend_node_id: Option<i64>,
+    selector: Option<&str>,
+) -> Result<(f64, f64, f64, f64), String> {
+    if let Some(node_id) = backend_node_id {
+        let _ = client.call("DOM.enable", json!({})).await;
+        let _ = client
+            .call(
+                "DOM.scrollIntoViewIfNeeded",
+                json!({ "backendNodeId": node_id }),
+            )
+            .await;
+        let box_res = client
+            .call("DOM.getBoxModel", json!({ "backendNodeId": node_id }))
+            .await?;
+        let quad = box_res
+            .pointer("/model/content")
+            .and_then(Value::as_array)
+            .ok_or_else(|| format!("节点 {node_id} 不可见或无布局盒模型"))?;
+        let rect = box_from_content_quad(quad)
+            .ok_or_else(|| format!("节点 {node_id} 宽高为 0，无法点击"))?;
+        return Ok((
+            rect["x"].as_f64().unwrap_or(0.0),
+            rect["y"].as_f64().unwrap_or(0.0),
+            rect["width"].as_f64().unwrap_or(1.0),
+            rect["height"].as_f64().unwrap_or(1.0),
+        ));
+    }
+
+    let sel = selector
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "必须提供 backendNodeId 或 selector".to_string())?;
+    let sel_json = serde_json::to_string(sel).map_err(|e| e.to_string())?;
+    let expr = format!(
+        r#"(() => {{
+          const el = document.querySelector({sel_json});
+          if (!el) return {{ error: '未找到匹配元素' }};
+          el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }});
+          const r = el.getBoundingClientRect();
+          if (!r || r.width <= 0 || r.height <= 0) return {{ error: '元素尺寸为 0 或不可见' }};
+          return {{ x: r.left, y: r.top, width: r.width, height: r.height }};
+        }})()"#
+    );
+    let rect = eval_in_isolated_world_client(client, &expr, false).await?;
+    if let Some(err) = rect.get("error").and_then(Value::as_str) {
+        return Err(err.to_string());
+    }
+    Ok((
+        rect["x"].as_f64().ok_or("元素缺少 x 坐标")?,
+        rect["y"].as_f64().ok_or("元素缺少 y 坐标")?,
+        rect["width"].as_f64().ok_or("元素缺少 width")?,
+        rect["height"].as_f64().ok_or("元素缺少 height")?,
+    ))
+}
+
+pub async fn human_click_in_session(
+    manager: &SessionManager,
+    profile_id: &str,
+    backend_node_id: Option<i64>,
+    selector: Option<&str>,
+    button: &str,
+    click_count: i64,
+) -> Result<Value, String> {
+    let (cdp_port, spoof_focus, resolved_geo, cursor_pos) =
+        session_cdp_context(manager, profile_id).await?;
+    let page_ws = wait_page_ws(cdp_port, DEFAULT_CDP_TIMEOUT).await?;
+    let mut client = CdpClient::connect(&page_ws).await?;
+    let _ = apply_emulation_overrides_on_client(&mut client, spoof_focus, resolved_geo).await;
+
+    let (rx, ry, rw, rh) = resolve_target_rect(&mut client, backend_node_id, selector).await?;
+    let (tx, ty) = humanizer::gaussian_point_in_rect(rx, ry, rw, rh);
+    let path = humanizer::wind_mouse_path(cursor_pos, (tx as f64, ty as f64));
+
+    for step in &path {
+        if step.delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(step.delay_ms)).await;
+        }
+        client
+            .call(
+                "Input.dispatchMouseEvent",
+                json!({
+                    "type": "mouseMoved",
+                    "x": step.x,
+                    "y": step.y,
+                    "pointerType": "mouse"
+                }),
+            )
+            .await?;
+    }
+
+    let btn = match button.trim().to_ascii_lowercase().as_str() {
+        "right" => "right",
+        "middle" => "middle",
+        _ => "left",
+    };
+    let buttons_mask = match btn {
+        "right" => 2,
+        "middle" => 4,
+        _ => 1,
+    };
+    let clicks = click_count.clamp(1, 3);
+
+    tokio::time::sleep(Duration::from_millis(45)).await;
+    for click_idx in 1..=clicks {
+        client
+            .call(
+                "Input.dispatchMouseEvent",
+                json!({
+                    "type": "mousePressed",
+                    "x": tx,
+                    "y": ty,
+                    "button": btn,
+                    "buttons": buttons_mask,
+                    "clickCount": click_idx
+                }),
+            )
+            .await?;
+        tokio::time::sleep(Duration::from_millis(55)).await;
+        client
+            .call(
+                "Input.dispatchMouseEvent",
+                json!({
+                    "type": "mouseReleased",
+                    "x": tx,
+                    "y": ty,
+                    "button": btn,
+                    "buttons": 0,
+                    "clickCount": click_idx
+                }),
+            )
+            .await?;
+        if click_idx < clicks {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+    }
+
+    update_session_cursor(manager, profile_id, (tx as f64, ty as f64)).await;
+    Ok(json!({
+        "x": tx,
+        "y": ty,
+        "steps": path.len(),
+        "button": btn,
+        "clickCount": clicks
+    }))
+}
+
+pub async fn human_type_in_session(
+    manager: &SessionManager,
+    profile_id: &str,
+    text: &str,
+    backend_node_id: Option<i64>,
+    selector: Option<&str>,
+    clear_first: bool,
+) -> Result<Value, String> {
+    if backend_node_id.is_some() || selector.is_some() {
+        human_click_in_session(manager, profile_id, backend_node_id, selector, "left", 1).await?;
+    }
+    let (cdp_port, spoof_focus, resolved_geo, _) = session_cdp_context(manager, profile_id).await?;
+    let page_ws = wait_page_ws(cdp_port, DEFAULT_CDP_TIMEOUT).await?;
+    let mut client = CdpClient::connect(&page_ws).await?;
+    let _ = apply_emulation_overrides_on_client(&mut client, spoof_focus, resolved_geo).await;
+
+    if clear_first {
+        let _ = eval_in_isolated_world_client(
+            &mut client,
+            "(() => { const el = document.activeElement; if (el && typeof el.select === 'function') { el.select(); } else { document.execCommand('selectAll'); } return true; })()",
+            false,
+        )
+        .await;
+        client
+            .call(
+                "Input.dispatchKeyEvent",
+                json!({
+                    "type": "keyDown",
+                    "key": "Backspace",
+                    "code": "Backspace",
+                    "windowsVirtualKeyCode": 8
+                }),
+            )
+            .await?;
+        client
+            .call(
+                "Input.dispatchKeyEvent",
+                json!({
+                    "type": "keyUp",
+                    "key": "Backspace",
+                    "code": "Backspace",
+                    "windowsVirtualKeyCode": 8
+                }),
+            )
+            .await?;
+    }
+
+    let schedule = humanizer::lognormal_typing_schedule(text);
+    for step in &schedule {
+        let ch_str = step.ch.to_string();
+        if step.ch == '\n' {
+            client
+                .call(
+                    "Input.dispatchKeyEvent",
+                    json!({
+                        "type": "keyDown",
+                        "key": "Enter",
+                        "code": "Enter",
+                        "windowsVirtualKeyCode": 13,
+                        "text": "\r"
+                    }),
+                )
+                .await?;
+            tokio::time::sleep(Duration::from_millis(step.hold_ms)).await;
+            client
+                .call(
+                    "Input.dispatchKeyEvent",
+                    json!({
+                        "type": "keyUp",
+                        "key": "Enter",
+                        "code": "Enter",
+                        "windowsVirtualKeyCode": 13
+                    }),
+                )
+                .await?;
+        } else {
+            client
+                .call(
+                    "Input.dispatchKeyEvent",
+                    json!({
+                        "type": "keyDown",
+                        "key": ch_str,
+                        "text": ch_str
+                    }),
+                )
+                .await?;
+            tokio::time::sleep(Duration::from_millis(step.hold_ms)).await;
+            client
+                .call(
+                    "Input.dispatchKeyEvent",
+                    json!({
+                        "type": "keyUp",
+                        "key": ch_str
+                    }),
+                )
+                .await?;
+        }
+        tokio::time::sleep(Duration::from_millis(step.after_ms)).await;
+    }
+
+    Ok(json!({ "typed": schedule.len() }))
+}
+
+pub async fn human_scroll_in_session(
+    manager: &SessionManager,
+    profile_id: &str,
+    delta_y: f64,
+    delta_x: f64,
+) -> Result<Value, String> {
+    let (cdp_port, spoof_focus, resolved_geo, cursor_pos) =
+        session_cdp_context(manager, profile_id).await?;
+    let page_ws = wait_page_ws(cdp_port, DEFAULT_CDP_TIMEOUT).await?;
+    let mut client = CdpClient::connect(&page_ws).await?;
+    let _ = apply_emulation_overrides_on_client(&mut client, spoof_focus, resolved_geo).await;
+
+    let steps = humanizer::inertial_scroll_steps(delta_y, delta_x);
+    let cx = cursor_pos.0.round() as i32;
+    let cy = cursor_pos.1.round() as i32;
+    for step in &steps {
+        client
+            .call(
+                "Input.dispatchMouseEvent",
+                json!({
+                    "type": "mouseWheel",
+                    "x": cx,
+                    "y": cy,
+                    "deltaX": step.dx,
+                    "deltaY": step.dy
+                }),
+            )
+            .await?;
+        tokio::time::sleep(Duration::from_millis(step.delay_ms)).await;
+    }
+
+    Ok(json!({
+        "deltaX": delta_x,
+        "deltaY": delta_y,
+        "steps": steps.len()
+    }))
 }
 
 async fn close_search_settings_tab(browser: &mut CdpClient, target_id: &str) -> Result<(), String> {

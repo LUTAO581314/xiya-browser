@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::{
+    api::ClientMeta,
     audit,
     auth::{self, AuthedUser},
     error::AppError,
@@ -107,6 +108,7 @@ fn no_store(value: impl Serialize) -> Response {
 pub(crate) async fn request(
     State(state): State<AppState>,
     authed: AuthedUser,
+    meta: ClientMeta,
     Path(id): Path<String>,
     Json(input): Json<RequestInput>,
 ) -> Result<Response, AppError> {
@@ -132,12 +134,13 @@ pub(crate) async fn request(
         .filter(|row| row.user_id == authed.user.id && row.public_key == input.public_key)
         .ok_or_else(|| AppError::conflict("device_conflict", "设备已绑定到其他账号或公钥"))?;
     if inserted != 0 {
-        audit::record(
+        audit::record_ctx(
             &tx,
-            "team_device_requested",
+            "device_requested",
             Some(&authed.user),
             Some(&id),
-            None,
+            Some(json!({ "deviceId": &id, "label": label })),
+            &meta.context(),
         )?;
     }
     tx.commit()?;
@@ -188,6 +191,7 @@ pub(crate) async fn get_own(
 pub(crate) async fn approve(
     State(state): State<AppState>,
     authed: AuthedUser,
+    meta: ClientMeta,
     Path(id): Path<String>,
     Json(input): Json<Approval>,
 ) -> Result<Response, AppError> {
@@ -225,12 +229,18 @@ pub(crate) async fn approve(
         "UPDATE team_devices SET revision=?1,approved_by=?2,encapsulated_key=?3,ciphertext=?4 WHERE id=?5",
         params![device.revision, device.approved_by, input.delivery.encapsulated_key, input.delivery.ciphertext, id],
     )?;
-    audit::record(
+    audit::record_ctx(
         &tx,
-        "team_device_approved",
+        "device_approved",
         Some(&requester),
         Some(&id),
-        Some(json!({ "username": device.username, "revision": device.revision })),
+        Some(json!({
+            "deviceId": &id,
+            "targetUsername": &device.username,
+            "label": &device.label,
+            "revision": device.revision,
+        })),
+        &meta.context(),
     )?;
     tx.commit()?;
     Ok(no_store(device))

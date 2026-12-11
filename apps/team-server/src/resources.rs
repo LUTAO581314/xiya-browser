@@ -1,5 +1,5 @@
 use axum::extract::{Path, Query, Request, State};
-use axum::http::{header, HeaderMap, HeaderValue};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use futures_util::StreamExt;
@@ -7,6 +7,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::api::ClientMeta;
 use crate::auth::AuthedUser;
 use crate::config::MAX_METADATA_BYTES;
 use crate::error::AppError;
@@ -107,6 +108,7 @@ pub(crate) async fn list(
 pub(crate) async fn download(
     State(state): State<AppState>,
     authed: AuthedUser,
+    client_meta: ClientMeta,
     Path((kind, resource_id)): Path<(String, String)>,
 ) -> Result<Response, AppError> {
     validate_resource(&kind, &resource_id)?;
@@ -118,6 +120,14 @@ pub(crate) async fn download(
         "SELECT encrypted_payload FROM team_resources WHERE kind = ?1 AND resource_id = ?2",
         params![kind, resource_id],
         |row| row.get(0),
+    )?;
+    audit::record_ctx(
+        &conn,
+        "team_resource_downloaded",
+        Some(&authed.user),
+        Some(&meta.resource_id),
+        Some(json!({"kind": meta.kind, "group": meta.group, "revision": meta.revision})),
+        &client_meta.context(),
     )?;
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -136,6 +146,7 @@ pub(crate) async fn download(
 pub(crate) async fn upload(
     State(state): State<AppState>,
     authed: AuthedUser,
+    client_meta: ClientMeta,
     Path((kind, resource_id)): Path<(String, String)>,
     Query(query): Query<UploadQuery>,
     request: Request,
@@ -219,13 +230,51 @@ pub(crate) async fn upload(
         params![meta.kind, meta.resource_id, meta.group, meta.revision, meta.created_by,
                 meta.updated_by, meta.updated_at, payload],
     )?;
-    audit::record(
+    audit::record_ctx(
         &tx,
         "team_resource_published",
         Some(&authed.user),
         Some(&meta.resource_id),
         Some(json!({"kind": meta.kind, "group": meta.group, "revision": meta.revision})),
+        &client_meta.context(),
     )?;
     tx.commit()?;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(meta)).into_response())
+}
+
+pub(crate) async fn delete(
+    State(state): State<AppState>,
+    authed: AuthedUser,
+    client_meta: ClientMeta,
+    Path((kind, resource_id)): Path<(String, String)>,
+) -> Result<StatusCode, AppError> {
+    rbac::require_admin(&authed.user)?;
+    validate_resource(&kind, &resource_id)?;
+
+    let mut conn = state.conn()?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let Some(prior) = find_meta(&tx, &kind, &resource_id)? else {
+        return Err(resource_missing());
+    };
+    let deleted = tx.execute(
+        "DELETE FROM team_resources WHERE kind = ?1 AND resource_id = ?2",
+        params![&kind, &resource_id],
+    )?;
+    if deleted == 0 {
+        return Err(resource_missing());
+    }
+    audit::record_ctx(
+        &tx,
+        "team_resource_deleted",
+        Some(&authed.user),
+        Some(&resource_id),
+        Some(json!({
+            "kind": kind,
+            "group": prior.group,
+            "revision": prior.revision,
+        })),
+        &client_meta.context(),
+    )?;
+    tx.commit()?;
+    Ok(StatusCode::NO_CONTENT)
 }

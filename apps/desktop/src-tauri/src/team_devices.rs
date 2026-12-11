@@ -13,8 +13,8 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use super::{
-    auth_header, base_url, can_register_profile, config, decode, decode_key, http, require_login,
-    same_team_session, TeamConfig,
+    auth_header, base_url, can_register_profile, config, decode, decode_key, http_for_cfg,
+    require_login, same_team_session, TeamConfig,
 };
 use crate::AppContext;
 
@@ -242,7 +242,7 @@ async fn decode_device_response<T: serde::de::DeserializeOwned>(
 pub(super) async fn request_in(ctx: &AppContext) -> Result<DeviceStatus, String> {
     let cfg = config(ctx)?;
     require_login(&cfg)?;
-    let client = http(&cfg.server_url, 20)?;
+    let client = http_for_cfg(&cfg, 20)?;
     let local = ctx.change(|state| {
         check_session(&state.team, &cfg)?;
         if let Some(identity) = state
@@ -315,7 +315,7 @@ pub(crate) async fn team_get_own_device(
     let Some(local) = local_identity(&ctx, &cfg)? else {
         return Ok(None);
     };
-    let client = http(&cfg.server_url, 20)?;
+    let client = http_for_cfg(&cfg, 20)?;
     let device = own_device(&client, &cfg, &local.id)
         .await?
         .map(|response| response.device);
@@ -336,7 +336,7 @@ pub(crate) async fn team_list_devices(
 ) -> Result<Vec<Device>, String> {
     let cfg = config(&ctx)?;
     require_login(&cfg)?;
-    let devices = list(&http(&cfg.server_url, 20)?, &cfg).await?;
+    let devices = list(&http_for_cfg(&cfg, 20)?, &cfg).await?;
     ctx.read(|state| check_session(&state.team, &cfg))?;
     Ok(devices)
 }
@@ -353,7 +353,7 @@ pub(super) async fn approve_in(
         return Err("仅 Owner 或 Admin 可以批准成员设备".into());
     }
     let key = team_key(&cfg)?;
-    let client = http(&cfg.server_url, 20)?;
+    let client = http_for_cfg(&cfg, 20)?;
     let device = list(&client, &cfg)
         .await?
         .into_iter()
@@ -405,7 +405,7 @@ pub(super) async fn sync_device_key(
     let Some(local) = local_identity(ctx, cfg)? else {
         return Ok(cfg.clone());
     };
-    let client = http(&cfg.server_url, 20)?;
+    let client = http_for_cfg(&cfg, 20)?;
     let Some(remote) = own_device(&client, cfg, &local.id).await? else {
         return Ok(cfg.clone());
     };

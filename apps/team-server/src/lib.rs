@@ -1,3 +1,5 @@
+use std::net::SocketAddr;
+
 pub mod api;
 pub mod audit;
 pub mod auth;
@@ -12,7 +14,7 @@ mod resources;
 pub mod state;
 pub mod sync;
 
-pub use api::build_router;
+pub use api::{build_router, ClientMeta};
 pub use config::Config;
 pub use error::AppError;
 pub use state::AppState;
@@ -28,8 +30,11 @@ pub async fn serve_with_shutdown(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let state = AppState::new(config)?;
     let app = build_router(state);
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown)
-        .await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await?;
     Ok(())
 }

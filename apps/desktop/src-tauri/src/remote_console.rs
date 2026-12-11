@@ -174,6 +174,14 @@ fn target_from_addr(addr: SocketAddr) -> String {
     }
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AccessUrlItem {
+    pub label: String,
+    pub kind: String,
+    pub url: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
@@ -186,6 +194,7 @@ pub struct Status {
     running: bool,
     online: usize,
     access_url: Option<String>,
+    access_urls: Vec<AccessUrlItem>,
     error: Option<String>,
     network_addresses: Vec<NetworkAddress>,
 }
@@ -399,12 +408,14 @@ impl ScreencastState {
             .clamp(1, 100_000) as u32;
         self.frames += 1;
         self.acks += 1;
+        let seq = self.frames;
         self.last_session_id = Some(session_id);
         self.last_frame = Some((device_width, device_height));
         Ok((
             json!({ "sessionId": session_id }),
             json!({
                 "type": "frame",
+                "seq": seq,
                 "data": data,
                 "deviceWidth": device_width,
                 "deviceHeight": device_height,
@@ -413,6 +424,112 @@ impl ScreencastState {
             }),
         ))
     }
+}
+
+const DEFAULT_SCREENCAST_QUALITY: u8 = 65;
+const DEFAULT_SCREENCAST_MAX_WIDTH: u32 = 1280;
+const DEFAULT_SCREENCAST_MAX_FPS: u8 = 12;
+const SCREENCAST_MAX_IN_FLIGHT: u64 = 2;
+const SCREENCAST_STALL_TIMEOUT: Duration = Duration::from_millis(1500);
+const SCREENCAST_FLUSH_TICK: Duration = Duration::from_millis(30);
+const WS_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ScreencastConfig {
+    pub quality: u8,
+    pub max_width: u32,
+    pub max_fps: u8,
+}
+
+impl ScreencastConfig {
+    pub fn from_query(quality: Option<u8>, max_width: Option<u32>, max_fps: Option<u8>) -> Self {
+        Self {
+            quality: quality.unwrap_or(DEFAULT_SCREENCAST_QUALITY).clamp(20, 95),
+            max_width: max_width.unwrap_or(DEFAULT_SCREENCAST_MAX_WIDTH).clamp(320, 3840),
+            max_fps: max_fps.unwrap_or(DEFAULT_SCREENCAST_MAX_FPS).clamp(2, 30),
+        }
+    }
+
+    pub fn apply_configure(&mut self, command: &Value) {
+        if let Some(quality) = command.get("quality").and_then(Value::as_u64) {
+            self.quality = quality.clamp(20, 95) as u8;
+        }
+        if let Some(max_width) = command.get("maxWidth").and_then(Value::as_u64) {
+            self.max_width = max_width.clamp(320, 3840) as u32;
+        }
+        if let Some(max_fps) = command.get("maxFps").and_then(Value::as_u64) {
+            self.max_fps = max_fps.clamp(2, 30) as u8;
+        }
+    }
+
+    pub fn min_frame_interval(self) -> Duration {
+        Duration::from_millis(1000 / self.max_fps.clamp(2, 30) as u64)
+    }
+}
+
+/// 弱网零膨胀帧调度器：始终只保留最新一帧，按帧率上限与客户端 ACK 窗口放行。
+pub(crate) struct ScreencastPacer {
+    pub client_acked_seq: u64,
+    pub last_sent_seq: u64,
+    pub pending_frame: Option<Value>,
+    pub min_frame_interval: Duration,
+    pub last_sent_at: Option<Instant>,
+}
+
+impl ScreencastPacer {
+    pub fn new(min_frame_interval: Duration) -> Self {
+        Self {
+            client_acked_seq: 0,
+            last_sent_seq: 0,
+            pending_frame: None,
+            min_frame_interval,
+            last_sent_at: None,
+        }
+    }
+
+    pub fn set_min_frame_interval(&mut self, interval: Duration) {
+        self.min_frame_interval = interval;
+    }
+
+    pub fn push_frame(&mut self, frame: Value) {
+        self.pending_frame = Some(frame);
+    }
+
+    pub fn ack(&mut self, seq: u64) {
+        self.client_acked_seq = self.client_acked_seq.max(seq.min(self.last_sent_seq));
+    }
+
+    pub fn can_send(&self, now: Instant) -> bool {
+        let interval_ok = match self.last_sent_at {
+            None => true,
+            Some(last) => now.saturating_duration_since(last) >= self.min_frame_interval,
+        };
+        if !interval_ok {
+            return false;
+        }
+        let in_flight = self.last_sent_seq.saturating_sub(self.client_acked_seq);
+        if in_flight < SCREENCAST_MAX_IN_FLIGHT {
+            return true;
+        }
+        self.last_sent_at
+            .is_some_and(|last| now.saturating_duration_since(last) >= SCREENCAST_STALL_TIMEOUT)
+    }
+
+    pub fn try_flush(&mut self, now: Instant) -> Option<Value> {
+        if self.pending_frame.is_none() || !self.can_send(now) {
+            return None;
+        }
+        let mut frame = self.pending_frame.take()?;
+        self.last_sent_seq += 1;
+        frame["seq"] = json!(self.last_sent_seq);
+        self.last_sent_at = Some(now);
+        Some(frame)
+    }
+}
+
+pub(crate) fn pong_for_ping(command: &Value) -> Value {
+    let ts = command.get("ts").and_then(Value::as_f64).unwrap_or(0.0);
+    json!({ "type": "pong", "ts": ts })
 }
 
 /// 把远程端归一化/视口坐标 clamp 到页面可视区域内（NaN 视为 0）。
@@ -547,13 +664,60 @@ unsafe fn utf16_ptr_to_string(ptr: *const u16) -> String {
     String::from_utf16_lossy(slice).trim().to_string()
 }
 
-#[cfg(windows)]
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn is_virtual_adapter(alias: &str) -> bool {
+    let lower = alias.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower.contains("tailscale") || lower.contains("zerotier") {
+        return false;
+    }
+    const VIRTUAL_PATTERNS: &[&str] = &[
+        "karing",
+        "clash",
+        "mihomo",
+        "sing-box",
+        "v2ray",
+        "nekobox",
+        "wintun",
+        "tap-windows",
+        "tun",
+        "wsl",
+        "hyper-v",
+        "vethernet",
+        "vmware",
+        "virtualbox",
+        "docker",
+        "bluetooth",
+        "蓝牙",
+        "npcap",
+    ];
+    VIRTUAL_PATTERNS.iter().any(|pattern| lower.contains(pattern))
+}
+
+fn kind_priority(kind: &str) -> u8 {
+    match kind {
+        "loopback" => 0,
+        "tailscale" => 1,
+        "lan" => 2,
+        "other" => 3,
+        "virtual" => 4,
+        _ => 5,
+    }
+}
+
+#[cfg(any(windows, test))]
 fn push_detected_address(found: &mut Vec<NetworkAddress>, address: &str, alias: &str) {
-    let kind = classify_ip(address);
+    let mut kind = classify_ip(address);
+    if kind != "loopback"
+        && is_virtual_adapter(alias)
+        && !alias.to_ascii_lowercase().contains("tailscale")
+    {
+        kind = "virtual";
+    }
     let prefix = match kind {
         "loopback" => "本机",
         "lan" => "局域网",
         "tailscale" => "Tailscale",
+        "virtual" => "虚拟网卡",
         _ => "其他网卡",
     };
     let label = if alias.is_empty() {
@@ -642,16 +806,28 @@ fn detect_addresses_uncached() -> Vec<NetworkAddress> {
     let mut found: Vec<NetworkAddress> = Vec::new();
     #[cfg(windows)]
     detect_windows_ipv4_adapters(&mut found);
-    if let Ok(socket) = std::net::UdpSocket::bind(("0.0.0.0", 0)) {
-        if socket.connect(("8.8.8.8", 80)).is_ok() {
-            if let Ok(local) = socket.local_addr() {
-                let address = local.ip().to_string();
-                if !found.iter().any(|item| item.address == address) {
-                    found.push(NetworkAddress {
-                        label: format!("局域网 {address}"),
-                        kind: classify_ip(&address).to_string(),
-                        address,
-                    });
+    let has_real_interface = found
+        .iter()
+        .any(|item| item.kind == "tailscale" || item.kind == "lan");
+    if !has_real_interface {
+        if let Ok(socket) = std::net::UdpSocket::bind(("0.0.0.0", 0)) {
+            if socket.connect(("8.8.8.8", 80)).is_ok() {
+                if let Ok(local) = socket.local_addr() {
+                    let address = local.ip().to_string();
+                    if !found.iter().any(|item| item.address == address) {
+                        let kind = classify_ip(&address);
+                        let prefix = match kind {
+                            "loopback" => "本机",
+                            "tailscale" => "Tailscale",
+                            "lan" => "局域网",
+                            _ => "其他网卡",
+                        };
+                        found.push(NetworkAddress {
+                            label: format!("{prefix} {address}"),
+                            kind: kind.to_string(),
+                            address,
+                        });
+                    }
                 }
             }
         }
@@ -666,6 +842,7 @@ fn detect_addresses_uncached() -> Vec<NetworkAddress> {
             },
         );
     }
+    found.sort_by_key(|item| kind_priority(&item.kind));
     found
 }
 
@@ -719,6 +896,105 @@ fn ensure_token(app: &AppHandle) -> Result<RemoteConsoleConfig, String> {
     Ok(config)
 }
 
+fn push_unique_access_url(items: &mut Vec<AccessUrlItem>, item: AccessUrlItem) {
+    if !items.iter().any(|existing| existing.url == item.url) {
+        items.push(item);
+    }
+}
+
+pub(crate) fn build_access_urls(
+    config: &RemoteConsoleConfig,
+    port: u16,
+    addresses: &[NetworkAddress],
+) -> Vec<AccessUrlItem> {
+    if port == 0 {
+        return Vec::new();
+    }
+    let mut items = Vec::new();
+    let base = config.public_base_url.trim().trim_end_matches('/');
+    if !base.is_empty() {
+        push_unique_access_url(
+            &mut items,
+            AccessUrlItem {
+                label: "自定义公网地址".to_string(),
+                kind: "public".to_string(),
+                url: format!("{base}/remote"),
+            },
+        );
+    }
+    let bind_host = config.bind_host.trim();
+    if bind_host == "0.0.0.0" {
+        let mut sorted: Vec<&NetworkAddress> = addresses
+            .iter()
+            .filter(|item| item.kind == "tailscale" || item.kind == "lan")
+            .collect();
+        sorted.sort_by_key(|item| kind_priority(&item.kind));
+        for item in sorted {
+            push_unique_access_url(
+                &mut items,
+                AccessUrlItem {
+                    label: item.label.clone(),
+                    kind: item.kind.clone(),
+                    url: format!("http://{}:{port}/remote", item.address),
+                },
+            );
+        }
+    } else if !bind_host.is_empty() {
+        let (label, kind) = if let Some(found) = addresses.iter().find(|item| item.address == bind_host) {
+            (found.label.clone(), found.kind.clone())
+        } else {
+            let kind = classify_ip(bind_host).to_string();
+            let prefix = match kind.as_str() {
+                "loopback" => "本机",
+                "tailscale" => "Tailscale",
+                "lan" => "局域网",
+                _ => "监听地址",
+            };
+            (format!("{prefix} {bind_host}"), kind)
+        };
+        push_unique_access_url(
+            &mut items,
+            AccessUrlItem {
+                label,
+                kind,
+                url: format!("http://{bind_host}:{port}/remote"),
+            },
+        );
+    }
+    items
+}
+
+fn access_url_from(
+    config: &RemoteConsoleConfig,
+    port: u16,
+    addresses: &[NetworkAddress],
+) -> Option<String> {
+    if port == 0 {
+        return None;
+    }
+    let base = config.public_base_url.trim().trim_end_matches('/');
+    if !base.is_empty() {
+        return Some(format!("{base}/remote"));
+    }
+    let bind_host = config.bind_host.trim();
+    let host = if bind_host == "0.0.0.0" {
+        addresses
+            .iter()
+            .find(|item| item.kind == "tailscale")
+            .or_else(|| addresses.iter().find(|item| item.kind == "lan"))
+            .or_else(|| {
+                addresses
+                    .iter()
+                    .find(|item| item.kind != "loopback" && item.kind != "virtual")
+            })
+            .map(|item| item.address.clone())
+            .unwrap_or_else(|| "127.0.0.1".to_string())
+    } else {
+        bind_host.to_string()
+    };
+    Some(format!("http://{host}:{port}/remote"))
+}
+
 fn access_url(config: &RemoteConsoleConfig, port: u16) -> Option<String> {
     if port == 0 {
         return None;
@@ -727,16 +1003,11 @@ fn access_url(config: &RemoteConsoleConfig, port: u16) -> Option<String> {
     if !base.is_empty() {
         return Some(format!("{base}/remote"));
     }
-    let host = if config.bind_host == "0.0.0.0" {
-        detect_network_addresses()
-            .into_iter()
-            .find(|item| item.kind != "loopback")
-            .map(|item| item.address)
-            .unwrap_or_else(|| "127.0.0.1".to_string())
-    } else {
-        config.bind_host.clone()
-    };
-    Some(format!("http://{host}:{port}/remote"))
+    if config.bind_host.trim() != "0.0.0.0" {
+        return Some(format!("http://{}:{port}/remote", config.bind_host.trim()));
+    }
+    let addresses = detect_network_addresses();
+    access_url_from(config, port, &addresses)
 }
 
 fn build_status(app: &AppHandle) -> Result<Status, String> {
@@ -750,6 +1021,10 @@ fn build_status(app: &AppHandle) -> Result<Status, String> {
             .map_err(|_| "远程监工状态锁异常".to_string())?;
         (runtime.port, runtime.error.clone())
     };
+    let network_addresses = detect_network_addresses();
+    let access_urls = running_port
+        .map(|port| build_access_urls(&config, port, &network_addresses))
+        .unwrap_or_default();
     Ok(Status {
         enabled: config.enabled,
         bind_host: config.bind_host.clone(),
@@ -759,9 +1034,11 @@ fn build_status(app: &AppHandle) -> Result<Status, String> {
         allow_credential_copy: config.allow_credential_copy,
         running: running_port.is_some(),
         online: controller.online.load(Ordering::SeqCst),
-        access_url: running_port.and_then(|port| access_url(&config, port)),
+        access_url: running_port
+            .and_then(|port| access_url_from(&config, port, &network_addresses)),
+        access_urls,
         error,
-        network_addresses: detect_network_addresses(),
+        network_addresses,
     })
 }
 
@@ -1015,6 +1292,7 @@ fn parse_body<T: for<'de> Deserialize<'de>>(body: &Bytes) -> Result<T, Response>
 }
 
 async fn serve(state: Arc<ServerState>, listener: TcpListener) {
+    use axum::serve::ListenerExt as _;
     let router = Router::new()
         .route("/remote", get(index_page))
         .route("/remote/", get(index_page))
@@ -1033,6 +1311,9 @@ async fn serve(state: Arc<ServerState>, listener: TcpListener) {
         .route("/remote/ws/screencast/{id}", get(ws_screencast))
         .fallback(|| async { error_response(StatusCode::NOT_FOUND, "接口不存在") })
         .with_state(state);
+    let listener = listener.tap_io(|stream| {
+        let _ = stream.set_nodelay(true);
+    });
     if let Err(error) = axum::serve(
         listener,
         router.into_make_service_with_connect_info::<SocketAddr>(),
@@ -1485,6 +1766,8 @@ struct ScreencastQuery {
     quality: Option<u8>,
     #[serde(default)]
     max_width: Option<u32>,
+    #[serde(default)]
+    max_fps: Option<u8>,
 }
 
 async fn ws_screencast(
@@ -1501,13 +1784,12 @@ async fn ws_screencast(
         Ok(ws_url) => ws_url,
         Err(error) => return error_response(StatusCode::BAD_REQUEST, error),
     };
-    let quality = query.quality.unwrap_or(65).clamp(20, 95);
-    let max_width = query.max_width.unwrap_or(1280).clamp(320, 3840);
+    let config = ScreencastConfig::from_query(query.quality, query.max_width, query.max_fps);
     let shutdown = state.shutdown.clone();
     let app = state.app.clone();
     let online = state.online.clone();
     ws.on_upgrade(move |socket| async move {
-        run_screencast(app, socket, ws_url, quality, max_width, online, shutdown).await;
+        run_screencast(app, socket, ws_url, config, online, shutdown).await;
     })
 }
 
@@ -1547,8 +1829,7 @@ async fn run_screencast(
     app: AppHandle,
     socket: WebSocket,
     ws_url: String,
-    quality: u8,
-    max_width: u32,
+    mut config: ScreencastConfig,
     online: Arc<AtomicUsize>,
     mut shutdown: watch::Receiver<bool>,
 ) {
@@ -1558,7 +1839,7 @@ async fn run_screencast(
         app: app.clone(),
     };
     let (mut remote_tx, mut remote_rx) = socket.split();
-    let (cdp_ws, _) = match tokio_tungstenite::connect_async(&ws_url).await {
+    let (cdp_ws, _) = match tokio_tungstenite::connect_async_with_config(&ws_url, None, true).await {
         Ok(connection) => connection,
         Err(error) => {
             let _ = remote_tx
@@ -1570,6 +1851,7 @@ async fn run_screencast(
     let (mut cdp_tx, mut cdp_rx) = cdp_ws.split();
     let mut next_id: u64 = 1;
     let mut tracker = ScreencastState::default();
+    let mut pacer = ScreencastPacer::new(config.min_frame_interval());
     // 跟踪按键状态：部分滑块/拖拽控件在 mousemove 期间会校验 e.buttons === 1。
     let mut mouse_buttons: u32 = 0;
 
@@ -1596,8 +1878,8 @@ async fn run_screencast(
     let _ = cdp_command(&mut cdp_tx, &mut next_id, "Page.enable", json!({})).await;
     let start_params = json!({
         "format": "jpeg",
-        "quality": quality,
-        "maxWidth": max_width,
+        "quality": config.quality,
+        "maxWidth": config.max_width,
         "maxHeight": 900,
         "everyNthFrame": 1,
     });
@@ -1606,11 +1888,31 @@ async fn run_screencast(
         .send(text_message(&json!({ "type": "ready", "targetId": ws_url })))
         .await;
 
-    let mut viewport = (max_width, 900u32);
+    let mut viewport = (config.max_width, 900u32);
+    let mut flush_tick = tokio::time::interval(SCREENCAST_FLUSH_TICK);
+    flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut ws_ping_tick = tokio::time::interval_at(
+        tokio::time::Instant::now() + WS_KEEPALIVE_INTERVAL,
+        WS_KEEPALIVE_INTERVAL,
+    );
+    ws_ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
     'outer: loop {
         tokio::select! {
             _ = shutdown.changed() => {
                 if *shutdown.borrow() || shutdown.has_changed().is_err() {
+                    break 'outer;
+                }
+            }
+            _ = flush_tick.tick() => {
+                if let Some(frame) = pacer.try_flush(Instant::now()) {
+                    if remote_tx.send(text_message(&frame)).await.is_err() {
+                        break 'outer;
+                    }
+                }
+            }
+            _ = ws_ping_tick.tick() => {
+                if remote_tx.send(RemoteMessage::Ping(Vec::new().into())).await.is_err() {
                     break 'outer;
                 }
             }
@@ -1629,13 +1931,16 @@ async fn run_screencast(
                 let params = message.get("params").cloned().unwrap_or_else(|| json!({}));
                 match tracker.handle_frame(&params) {
                     Ok((ack, frame)) => {
-                        // 必须先 ack，再转发帧；否则 Chrome 发完几帧后停止推送。
+                        // 必须先 ack Chrome，再走本地节奏调度；否则 Chrome 发完几帧后停止推送。
                         let _ = cdp_command(&mut cdp_tx, &mut next_id, "Page.screencastFrameAck", ack).await;
                         if let Some((width, height)) = tracker.last_frame {
                             viewport = (width, height);
                         }
-                        if remote_tx.send(text_message(&frame)).await.is_err() {
-                            break 'outer;
+                        pacer.push_frame(frame);
+                        if let Some(out_frame) = pacer.try_flush(Instant::now()) {
+                            if remote_tx.send(text_message(&out_frame)).await.is_err() {
+                                break 'outer;
+                            }
                         }
                     }
                     Err(_) => continue,
@@ -1655,6 +1960,22 @@ async fn run_screencast(
                 };
                 let kind = command.get("type").and_then(Value::as_str).unwrap_or_default();
                 match kind {
+                    "frameAck" => {
+                        if let Some(seq) = command.get("seq").and_then(Value::as_u64) {
+                            pacer.ack(seq);
+                            if let Some(out_frame) = pacer.try_flush(Instant::now()) {
+                                if remote_tx.send(text_message(&out_frame)).await.is_err() {
+                                    break 'outer;
+                                }
+                            }
+                        }
+                    }
+                    "ping" => {
+                        let pong = pong_for_ping(&command);
+                        if remote_tx.send(text_message(&pong)).await.is_err() {
+                            break 'outer;
+                        }
+                    }
                     "mouse" => {
                         let action = command.get("action").and_then(Value::as_str).unwrap_or("move");
                         let (x, y) = clamp_point(
@@ -1733,22 +2054,13 @@ async fn run_screencast(
                             let _ = cdp_command(&mut cdp_tx, &mut next_id, "Input.dispatchKeyEvent", up).await;
                         }
                     }
-                    "quality" => {
-                        let next_quality = command
-                            .get("quality")
-                            .and_then(Value::as_u64)
-                            .map(|value| value.clamp(20, 95) as u8)
-                            .unwrap_or(quality);
-                        let next_width = command
-                            .get("maxWidth")
-                            .and_then(Value::as_u64)
-                            .map(|value| value.clamp(320, 3840) as u32)
-                            .unwrap_or(max_width);
-                        let _ = cdp_command(&mut cdp_tx, &mut next_id, "Page.stopScreencast", json!({})).await;
+                    "configure" | "quality" => {
+                        config.apply_configure(&command);
+                        pacer.set_min_frame_interval(config.min_frame_interval());
                         let params = json!({
                             "format": "jpeg",
-                            "quality": next_quality,
-                            "maxWidth": next_width,
+                            "quality": config.quality,
+                            "maxWidth": config.max_width,
                             "maxHeight": 900,
                             "everyNthFrame": 1,
                         });
@@ -1916,6 +2228,7 @@ mod tests {
             .unwrap();
         assert_eq!(ack, json!({ "sessionId": 7 }));
         assert_eq!(frame["type"], "frame");
+        assert_eq!(frame["seq"], 1);
         assert_eq!(frame["data"], "AAAA");
         assert_eq!(frame["deviceWidth"], 1280);
         assert_eq!(frame["deviceHeight"], 800);
@@ -1926,9 +2239,109 @@ mod tests {
         assert_eq!(state.last_frame, Some((1280, 800)));
 
         assert!(state.handle_frame(&json!({ "sessionId": 8 })).is_err());
-        assert!(state.handle_frame(&json!({ "data": "AA", "sessionId": 9 })).is_ok());
+        let (_ack2, frame2) = state.handle_frame(&json!({ "data": "AA", "sessionId": 9 })).unwrap();
+        assert_eq!(frame2["seq"], 2);
         assert_eq!(state.frames, 2);
         assert_eq!(state.acks, 2);
+    }
+
+    #[test]
+    fn screencast_pacer_coalesces_stale_frames_and_enforces_interval() {
+        let mut pacer = ScreencastPacer::new(Duration::from_millis(100));
+        let t0 = Instant::now();
+
+        pacer.push_frame(json!({ "type": "frame", "data": "f1" }));
+        let out1 = pacer.try_flush(t0).expect("first frame flushes immediately");
+        assert_eq!(out1["seq"], 1);
+        assert_eq!(out1["data"], "f1");
+
+        // Within min_frame_interval, newer frame overwrites older unsent frame.
+        pacer.push_frame(json!({ "type": "frame", "data": "f2" }));
+        assert!(pacer.try_flush(t0 + Duration::from_millis(40)).is_none());
+        pacer.push_frame(json!({ "type": "frame", "data": "f3" }));
+        assert!(pacer.try_flush(t0 + Duration::from_millis(80)).is_none());
+
+        // Once min_frame_interval passes, only latest frame (f3) is flushed with seq 2.
+        let out2 = pacer
+            .try_flush(t0 + Duration::from_millis(100))
+            .expect("coalesced latest frame flushes after interval");
+        assert_eq!(out2["seq"], 2);
+        assert_eq!(out2["data"], "f3");
+        assert!(pacer.pending_frame.is_none());
+    }
+
+    #[test]
+    fn screencast_pacer_enforces_inflight_backpressure_and_stall_recovery() {
+        let mut pacer = ScreencastPacer::new(Duration::from_millis(50));
+        let t0 = Instant::now();
+
+        pacer.push_frame(json!({ "type": "frame", "data": "f1" }));
+        assert_eq!(pacer.try_flush(t0).unwrap()["seq"], 1);
+
+        pacer.push_frame(json!({ "type": "frame", "data": "f2" }));
+        assert_eq!(
+            pacer.try_flush(t0 + Duration::from_millis(60)).unwrap()["seq"],
+            2
+        );
+
+        // 2 frames in flight (seq 1 and 2 unacked): third frame must be held back.
+        pacer.push_frame(json!({ "type": "frame", "data": "f3" }));
+        assert!(pacer.try_flush(t0 + Duration::from_millis(200)).is_none());
+
+        // Client acks seq 1 -> backpressure lifts immediately.
+        pacer.ack(1);
+        let out3 = pacer
+            .try_flush(t0 + Duration::from_millis(200))
+            .expect("frameAck lifts backpressure");
+        assert_eq!(out3["seq"], 3);
+        assert_eq!(out3["data"], "f3");
+
+        // Now seq 2 and 3 are unacked: f4 is blocked until 1.5s stall timeout elapses.
+        pacer.push_frame(json!({ "type": "frame", "data": "f4" }));
+        assert!(pacer.try_flush(t0 + Duration::from_millis(1000)).is_none());
+        let out4 = pacer
+            .try_flush(t0 + Duration::from_millis(1700))
+            .expect("stall timeout recovers unacked stream");
+        assert_eq!(out4["seq"], 4);
+        assert_eq!(out4["data"], "f4");
+    }
+
+    #[test]
+    fn screencast_config_clamps_query_and_configure_updates() {
+        let mut cfg = ScreencastConfig::from_query(Some(10), Some(100), Some(60));
+        assert_eq!(cfg.quality, 20);
+        assert_eq!(cfg.max_width, 320);
+        assert_eq!(cfg.max_fps, 30);
+
+        let defaults = ScreencastConfig::from_query(None, None, None);
+        assert_eq!(defaults.quality, 65);
+        assert_eq!(defaults.max_width, 1280);
+        assert_eq!(defaults.max_fps, 12);
+        assert_eq!(defaults.min_frame_interval(), Duration::from_millis(83));
+
+        cfg.apply_configure(&json!({
+            "type": "configure",
+            "quality": 99,
+            "maxWidth": 9000,
+            "maxFps": 1
+        }));
+        assert_eq!(cfg.quality, 95);
+        assert_eq!(cfg.max_width, 3840);
+        assert_eq!(cfg.max_fps, 2);
+        assert_eq!(cfg.min_frame_interval(), Duration::from_millis(500));
+
+        // Partial update preserves untouched fields.
+        cfg.apply_configure(&json!({ "type": "configure", "maxFps": 15 }));
+        assert_eq!(cfg.quality, 95);
+        assert_eq!(cfg.max_width, 3840);
+        assert_eq!(cfg.max_fps, 15);
+    }
+
+    #[test]
+    fn screencast_ping_produces_pong_with_matching_timestamp() {
+        let pong = pong_for_ping(&json!({ "type": "ping", "ts": 1733980000123.5 }));
+        assert_eq!(pong["type"], "pong");
+        assert_eq!(pong["ts"], 1733980000123.5);
     }
 
     #[test]
@@ -2040,5 +2453,59 @@ mod tests {
             assert!(!parsed.is_link_local(), "unexpected link-local IP: {parsed}");
             assert!(!item.label.trim().is_empty());
         }
+    }
+
+    #[test]
+    fn virtual_adapter_classification_and_access_urls() {
+        assert!(is_virtual_adapter("Karing TUN Network Adapter"));
+        assert!(is_virtual_adapter("WSL"));
+        assert!(is_virtual_adapter("vEthernet (WSL (Hyper-V firewall))"));
+        assert!(is_virtual_adapter("Clash Tunnel"));
+        assert!(is_virtual_adapter("Mihomo"));
+        assert!(is_virtual_adapter("sing-box tun"));
+        assert!(is_virtual_adapter("蓝牙网络连接"));
+        assert!(!is_virtual_adapter("Tailscale"));
+        assert!(!is_virtual_adapter("ZeroTier One [abcd]"));
+        assert!(!is_virtual_adapter("WLAN"));
+        assert!(!is_virtual_adapter("以太网"));
+
+        let mut found = Vec::new();
+        push_detected_address(&mut found, "10.20.0.1", "Karing TUN Network Adapter");
+        push_detected_address(&mut found, "172.25.80.1", "vEthernet (WSL)");
+        push_detected_address(&mut found, "192.168.1.50", "WLAN");
+        push_detected_address(&mut found, "100.64.0.12", "Tailscale");
+        found.sort_by_key(|item| kind_priority(&item.kind));
+
+        assert_eq!(found[0].kind, "tailscale");
+        assert_eq!(found[1].kind, "lan");
+        assert_eq!(found[2].kind, "virtual");
+        assert_eq!(
+            found[2].label,
+            "虚拟网卡 10.20.0.1（Karing TUN Network Adapter）"
+        );
+
+        let mut cfg = RemoteConsoleConfig::default();
+        cfg.bind_host = "0.0.0.0".to_string();
+        let urls = build_access_urls(&cfg, 18950, &found);
+        assert_eq!(urls.len(), 2);
+        assert_eq!(urls[0].kind, "tailscale");
+        assert_eq!(urls[0].url, "http://100.64.0.12:18950/remote");
+        assert_eq!(urls[1].kind, "lan");
+        assert_eq!(urls[1].url, "http://192.168.1.50:18950/remote");
+        assert_eq!(
+            access_url_from(&cfg, 18950, &found).as_deref(),
+            Some("http://100.64.0.12:18950/remote")
+        );
+
+        // Even if only virtual exists, access_url_from does not pick virtual.
+        let only_virtual = vec![NetworkAddress {
+            address: "10.20.0.1".to_string(),
+            label: "虚拟网卡 10.20.0.1（Karing TUN Network Adapter）".to_string(),
+            kind: "virtual".to_string(),
+        }];
+        assert_eq!(
+            access_url_from(&cfg, 18950, &only_virtual).as_deref(),
+            Some("http://127.0.0.1:18950/remote")
+        );
     }
 }

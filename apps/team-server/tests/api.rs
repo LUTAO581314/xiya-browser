@@ -1,3 +1,4 @@
+use std::net::SocketAddr;
 use std::path::Path;
 use std::time::Duration;
 
@@ -37,7 +38,11 @@ impl TestServer {
             .expect("bind test listener");
         let addr = listener.local_addr().expect("read listener addr");
         let handle = tokio::spawn(async move {
-            let _ = axum::serve(listener, router).await;
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
         });
         let client = Client::builder()
             .timeout(Duration::from_secs(15))
@@ -1425,6 +1430,14 @@ async fn snapshot_rejects_oversized_payloads() {
         .await;
     let body = expect_json(response, StatusCode::PAYLOAD_TOO_LARGE).await;
     assert_eq!(error_code(&body), "snapshot_too_large");
+    assert!(
+        !server
+            .data_dir()
+            .join("blobs")
+            .join(".upload-small.1.pending")
+            .exists(),
+        ".pending staging file must be cleaned up on 413"
+    );
 
     let body = expect_json(
         server
@@ -1453,8 +1466,119 @@ async fn snapshot_rejects_oversized_payloads() {
     let response = server
         .get("/api/v1/sync/profiles/small/snapshot", Some(&owner_token))
         .await;
+    assert_eq!(
+        response
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok()),
+        Some("64")
+    );
     let bytes = response.bytes().await.expect("body");
     assert_eq!(bytes.as_ref(), exact.as_slice());
+}
+
+#[tokio::test]
+async fn streaming_snapshot_multi_chunk_limit_and_pending_cleanup() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const LIMIT: usize = 256 * 1024; // 4 x 64 KiB streaming chunks
+    let server = TestServer::start_with(30, LIMIT).await;
+    let (owner_token, _) = bootstrap_owner(&server).await;
+    create_profile(&server, &owner_token, "streaming", "team").await;
+    let lease = acquire_ok(&server, &owner_token, "streaming", "desktop").await;
+    let lease_id = lease["leaseId"].as_str().expect("lease id");
+
+    let upload_path = format!(
+        "/api/v1/sync/profiles/streaming/snapshot?expectedRevision=0&leaseId={lease_id}"
+    );
+    let pending_path = server
+        .data_dir()
+        .join("blobs")
+        .join(".upload-streaming.1.pending");
+
+    // 1. Chunked transfer encoding (no Content-Length) exceeding limit by 1 byte
+    //    must fail with 413 snapshot_too_large and immediately delete .pending.
+    let addr = server.base.strip_prefix("http://").expect("http base");
+    let mut stream = tokio::net::TcpStream::connect(addr)
+        .await
+        .expect("connect raw tcp");
+    let head = format!(
+        "PUT {upload_path} HTTP/1.1\r\n\
+         Host: {addr}\r\n\
+         Authorization: Bearer {owner_token}\r\n\
+         Content-Type: application/octet-stream\r\n\
+         Transfer-Encoding: chunked\r\n\
+         Connection: close\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes()).await.expect("write head");
+
+    let chunk_64k = vec![0x5Au8; 64 * 1024];
+    for _ in 0..4 {
+        let len_line = format!("{:x}\r\n", chunk_64k.len());
+        stream.write_all(len_line.as_bytes()).await.expect("chunk len");
+        stream.write_all(&chunk_64k).await.expect("chunk data");
+        stream.write_all(b"\r\n").await.expect("chunk crlf");
+    }
+    // +1 overflow byte
+    stream.write_all(b"1\r\n\xff\r\n0\r\n\r\n").await.expect("overflow chunk");
+    stream.flush().await.expect("flush");
+
+    let mut raw_response = Vec::new();
+    stream.read_to_end(&mut raw_response).await.expect("read response");
+    let response_text = String::from_utf8_lossy(&raw_response);
+    assert!(
+        response_text.starts_with("HTTP/1.1 413 "),
+        "expected 413 response, got: {response_text}"
+    );
+    assert!(
+        response_text.contains("snapshot_too_large"),
+        "expected snapshot_too_large in body: {response_text}"
+    );
+    assert!(
+        !pending_path.exists(),
+        ".pending file must be removed immediately after chunked 413 overflow"
+    );
+
+    // 2. Exact max_snapshot_bytes (256 KiB) passes and round-trips via 64 KiB streaming download.
+    let exact: Vec<u8> = (0..LIMIT).map(|i| (i % 251) as u8).collect();
+    let digest = sha256_hex(&exact);
+    let response = server
+        .put_bytes(&upload_path, Some(&owner_token), exact.clone())
+        .await;
+    let uploaded = expect_json(response, StatusCode::OK).await;
+    assert_eq!(uploaded["snapshotRevision"], 1);
+    assert_eq!(uploaded["snapshotSize"], LIMIT as i64);
+    assert_eq!(uploaded["sha256"], digest);
+    assert!(!pending_path.exists());
+
+    let response = server
+        .get("/api/v1/sync/profiles/streaming/snapshot", Some(&owner_token))
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok()),
+        Some("262144")
+    );
+    assert_eq!(
+        response
+            .headers()
+            .get("x-snapshot-revision")
+            .and_then(|value| value.to_str().ok()),
+        Some("1")
+    );
+    assert_eq!(
+        response
+            .headers()
+            .get("x-snapshot-sha256")
+            .and_then(|value| value.to_str().ok()),
+        Some(digest.as_str())
+    );
+    let downloaded = response.bytes().await.expect("downloaded body");
+    assert_eq!(downloaded.len(), LIMIT);
+    assert_eq!(downloaded.as_ref(), exact.as_slice());
 }
 
 // ---------------------------------------------------------------------------
@@ -1589,5 +1713,447 @@ async fn audit_logs_cover_actions_and_respect_visibility() {
         logs.iter()
             .any(|log| log["action"] == "lock_acquired" && log["actorId"] == operator_id),
         "operator should see its own lock_acquired audit"
+    );
+}
+
+#[test]
+fn migrating_pre_040_audit_logs_adds_ip_and_device_columns_idempotently() {
+    let data = TempDir::new().expect("temp directory");
+    let config = Config::for_test(data.path(), 30, 1_024);
+    let conn = xiya_team_server::db::open(&config).expect("initial database");
+    conn.execute_batch(
+        "DROP TABLE audit_logs;
+         CREATE TABLE audit_logs (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             action TEXT NOT NULL,
+             actor_id TEXT,
+             actor_username TEXT,
+             target_id TEXT,
+             detail TEXT,
+             created_at TEXT NOT NULL
+         );
+         INSERT INTO audit_logs (action, actor_id, actor_username, target_id, detail, created_at)
+         VALUES ('auth_login', 'u-1', 'owner', NULL, '{\"username\":\"owner\"}', '2026-01-01T00:00:00Z');",
+    )
+    .unwrap();
+    drop(conn);
+
+    let upgraded = xiya_team_server::db::open(&config).expect("first migration");
+    drop(upgraded);
+    let reopened = xiya_team_server::db::open(&config).expect("idempotent second open");
+
+    let mut stmt = reopened.prepare("PRAGMA table_info(audit_logs)").unwrap();
+    let cols: Vec<String> = stmt
+        .query_map([], |row| row.get(1))
+        .unwrap()
+        .map(|row| row.unwrap())
+        .collect();
+    assert!(cols.iter().any(|c| c == "actor_ip"));
+    assert!(cols.iter().any(|c| c == "device_name"));
+
+    let index_count: i64 = reopened
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_audit_actor'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(index_count, 1);
+
+    let (action, actor_ip, device_name): (String, Option<String>, Option<String>) = reopened
+        .query_row(
+            "SELECT action, actor_ip, device_name FROM audit_logs WHERE id = 1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(action, "auth_login");
+    assert_eq!(actor_ip, None);
+    assert_eq!(device_name, None);
+}
+
+#[tokio::test]
+async fn audit_logs_track_ip_device_login_failures_actor_filter_and_client_events() {
+    let server = TestServer::start().await;
+    let (owner_token, owner_user) = bootstrap_owner(&server).await;
+    let owner_id = owner_user["id"].as_str().expect("owner id").to_string();
+
+    let alice = create_member(&server, &owner_token, "alice", "operator", vec!["team-a"]).await;
+    let alice_id = alice["id"].as_str().expect("alice id").to_string();
+    let alice_token = login_token(&server, "alice", MEMBER_PASSWORD).await;
+
+    let disabled_user =
+        create_member(&server, &owner_token, "disabled_bob", "viewer", vec!["team-a"]).await;
+    let disabled_id = disabled_user["id"].as_str().expect("disabled id").to_string();
+    expect_json(
+        server
+            .patch_json(
+                &format!("/api/v1/members/{disabled_id}"),
+                Some(&owner_token),
+                json!({ "disabled": true }),
+            )
+            .await,
+        StatusCode::OK,
+    )
+    .await;
+
+    // 1. Missing user login failure with X-Forwarded-For & percent-encoded Chinese device header
+    let missing_login = server
+        .request(Method::POST, "/api/v1/auth/login", None)
+        .header("x-forwarded-for", "bad, 203.0.113.42, 10.0.0.5")
+        .header("x-xiya-device", "%E5%BC%A0%E4%B8%89%E7%9A%84%E7%94%B5%E8%84%91")
+        .json(&json!({ "username": "ghost_user", "password": "wrongpassword" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_login.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Wrong password login failure with X-Real-IP
+    let wrong_pw_login = server
+        .request(Method::POST, "/api/v1/auth/login", None)
+        .header("x-real-ip", "198.51.100.88")
+        .header("x-xiya-device", "Office-PC%0A%07")
+        .json(&json!({ "username": "alice", "password": "not-the-password" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_pw_login.status(), StatusCode::UNAUTHORIZED);
+
+    // 3. Disabled account login failure (uses ConnectInfo 127.0.0.1 fallback)
+    let disabled_login = server
+        .post_json(
+            "/api/v1/auth/login",
+            None,
+            json!({ "username": "disabled_bob", "password": MEMBER_PASSWORD }),
+        )
+        .await;
+    assert_eq!(disabled_login.status(), StatusCode::FORBIDDEN);
+
+    let failed_logs = expect_json(
+        server
+            .get("/api/v1/audit-logs?action=auth_login_failed", Some(&owner_token))
+            .await,
+        StatusCode::OK,
+    )
+    .await;
+    let failed_logs = failed_logs["logs"].as_array().unwrap();
+    assert_eq!(failed_logs.len(), 3);
+
+    // Ordered DESC: disabled_bob, alice, ghost_user
+    assert_eq!(failed_logs[0]["actorId"], disabled_id);
+    assert_eq!(failed_logs[0]["actorUsername"], "disabled_bob");
+    assert_eq!(failed_logs[0]["actorIp"], "127.0.0.1");
+    let detail0: Value = serde_json::from_str(failed_logs[0]["detail"].as_str().unwrap()).unwrap();
+    assert_eq!(detail0["reason"], "account_disabled");
+    assert_eq!(detail0["username"], "disabled_bob");
+
+    assert_eq!(failed_logs[1]["actorId"], alice_id);
+    assert_eq!(failed_logs[1]["actorIp"], "198.51.100.88");
+    assert_eq!(failed_logs[1]["deviceName"], "Office-PC");
+    let detail1: Value = serde_json::from_str(failed_logs[1]["detail"].as_str().unwrap()).unwrap();
+    assert_eq!(detail1["reason"], "invalid_credentials");
+
+    assert_eq!(failed_logs[2]["actorId"], Value::Null);
+    assert_eq!(failed_logs[2]["actorIp"], "203.0.113.42");
+    assert_eq!(failed_logs[2]["deviceName"], "张三的电脑");
+    let detail2: Value = serde_json::from_str(failed_logs[2]["detail"].as_str().unwrap()).unwrap();
+    assert_eq!(detail2["reason"], "invalid_credentials");
+    assert_eq!(detail2["username"], "ghost_user");
+
+    // 4. Lock acquired falls back to body deviceName when header is absent
+    create_profile(&server, &owner_token, "lock-audit-prof", "team-a").await;
+    let _ = acquire_ok(&server, &alice_token, "lock-audit-prof", "Alice-Laptop").await;
+    let lock_logs = expect_json(
+        server
+            .get("/api/v1/audit-logs?action=lock_acquired", Some(&owner_token))
+            .await,
+        StatusCode::OK,
+    )
+    .await;
+    let lock_log = &lock_logs["logs"].as_array().unwrap()[0];
+    assert_eq!(lock_log["deviceName"], "Alice-Laptop");
+    assert_eq!(lock_log["actorIp"], "127.0.0.1");
+
+    // 5. Client audit event endpoint validation + persistence
+    assert_eq!(
+        server
+            .post_json(
+                "/api/v1/audit-logs/events",
+                None,
+                json!({ "action": "session_opened" }),
+            )
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    let invalid_action = expect_json(
+        server
+            .post_json(
+                "/api/v1/audit-logs/events",
+                Some(&alice_token),
+                json!({ "action": "arbitrary_evil_action" }),
+            )
+            .await,
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(error_code(&invalid_action), "invalid_audit_action");
+
+    let long_target = "a".repeat(129);
+    assert_eq!(
+        server
+            .post_json(
+                "/api/v1/audit-logs/events",
+                Some(&alice_token),
+                json!({ "action": "session_opened", "targetId": long_target }),
+            )
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    let big_detail = "x".repeat(4097);
+    assert_eq!(
+        server
+            .post_json(
+                "/api/v1/audit-logs/events",
+                Some(&alice_token),
+                json!({ "action": "session_opened", "detail": { "blob": big_detail } }),
+            )
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    let event_resp = server
+        .request(Method::POST, "/api/v1/audit-logs/events", Some(&alice_token))
+        .header("x-forwarded-for", "192.0.2.55")
+        .header("x-xiya-device", "%E6%B5%8B%E8%AF%95%E6%9C%BA")
+        .json(&json!({
+            "action": "cookie_exported",
+            "targetId": "lock-audit-prof",
+            "detail": { "profileName": "Shop A", "savedToProfile": true }
+        }))
+        .send()
+        .await
+        .unwrap();
+    let event_body = expect_json(event_resp, StatusCode::CREATED).await;
+    assert_eq!(event_body, json!({ "ok": true }));
+
+    // 6. Actor filter (by username and by id) + limit up to 500
+    let by_username = expect_json(
+        server
+            .get("/api/v1/audit-logs?actor=alice&limit=500", Some(&owner_token))
+            .await,
+        StatusCode::OK,
+    )
+    .await;
+    let by_username = by_username["logs"].as_array().unwrap();
+    assert!(by_username.iter().all(|l| l["actorUsername"] == "alice"));
+    assert_eq!(by_username[0]["action"], "cookie_exported");
+    assert_eq!(by_username[0]["actorIp"], "192.0.2.55");
+    assert_eq!(by_username[0]["deviceName"], "测试机");
+
+    let by_id = expect_json(
+        server
+            .get(
+                &format!("/api/v1/audit-logs?actor={owner_id}"),
+                Some(&owner_token),
+            )
+            .await,
+        StatusCode::OK,
+    )
+    .await;
+    let by_id = by_id["logs"].as_array().unwrap();
+    assert!(!by_id.is_empty());
+    assert!(by_id.iter().all(|l| l["actorId"] == owner_id));
+}
+
+#[tokio::test]
+async fn team_resource_delete_download_audit_and_device_audit_events() {
+    let server = TestServer::start().await;
+    let (owner_token, _) = bootstrap_owner(&server).await;
+    create_member(&server, &owner_token, "res-op", "operator", vec!["team-a"]).await;
+    let op_token = login_token(&server, "res-op", MEMBER_PASSWORD).await;
+    create_member(&server, &owner_token, "other-op", "operator", vec!["team-b"]).await;
+    let other_token = login_token(&server, "other-op", MEMBER_PASSWORD).await;
+
+    // Publish and download team resource
+    let put_path = "/api/v1/sync/resources/proxy/proxy-a?expectedRevision=0&group=team-a";
+    expect_json(
+        server.put_bytes(put_path, Some(&owner_token), vec![1, 2, 3, 4]).await,
+        StatusCode::OK,
+    )
+    .await;
+
+    let dl = server
+        .request(Method::GET, "/api/v1/sync/resources/proxy/proxy-a", Some(&op_token))
+        .header("x-xiya-device", "%E8%BF%90%E8%90%A5%E7%AB%AF")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dl.status(), StatusCode::OK);
+
+    // team-a operator sees team_resource_published & team_resource_downloaded for proxy-a;
+    // team-b operator does NOT see them.
+    let op_logs = expect_json(
+        server.get("/api/v1/audit-logs", Some(&op_token)).await,
+        StatusCode::OK,
+    )
+    .await;
+    let op_actions: Vec<&str> = op_logs["logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|l| l["action"].as_str())
+        .collect();
+    assert!(op_actions.contains(&"team_resource_published"));
+    assert!(op_actions.contains(&"team_resource_downloaded"));
+
+    let other_logs = expect_json(
+        server.get("/api/v1/audit-logs", Some(&other_token)).await,
+        StatusCode::OK,
+    )
+    .await;
+    assert!(other_logs["logs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|l| l["targetId"] != "proxy-a"));
+
+    // Non-admin cannot delete resource; missing resource returns 404
+    assert_eq!(
+        server
+            .delete("/api/v1/sync/resources/proxy/proxy-a", Some(&op_token))
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let missing = expect_json(
+        server
+            .delete("/api/v1/sync/resources/proxy/nonexistent", Some(&owner_token))
+            .await,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    assert_eq!(error_code(&missing), "resource_not_found");
+
+    // Admin deletes resource -> 204, gone from catalog & download, audit recorded
+    let del_resp = server
+        .request(
+            Method::DELETE,
+            "/api/v1/sync/resources/proxy/proxy-a",
+            Some(&owner_token),
+        )
+        .header("x-forwarded-for", "198.51.100.12")
+        .header("x-xiya-device", "Admin-Workstation")
+        .send()
+        .await
+        .unwrap();
+    expect_empty(del_resp, StatusCode::NO_CONTENT).await;
+
+    let catalog = expect_json(
+        server.get("/api/v1/sync/resources", Some(&owner_token)).await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(catalog["resources"], json!([]));
+    assert_eq!(
+        server
+            .get("/api/v1/sync/resources/proxy/proxy-a", Some(&owner_token))
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    let del_logs = expect_json(
+        server
+            .get(
+                "/api/v1/audit-logs?action=team_resource_deleted",
+                Some(&owner_token),
+            )
+            .await,
+        StatusCode::OK,
+    )
+    .await;
+    let del_log = &del_logs["logs"].as_array().unwrap()[0];
+    assert_eq!(del_log["targetId"], "proxy-a");
+    assert_eq!(del_log["actorIp"], "198.51.100.12");
+    assert_eq!(del_log["deviceName"], "Admin-Workstation");
+    let del_detail: Value = serde_json::from_str(del_log["detail"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        del_detail,
+        json!({ "kind": "proxy", "group": "team-a", "revision": 1 })
+    );
+
+    // Device request & approval audit events
+    let device_id = "11111111-2222-4333-8444-555555555555";
+    let pub_key = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [7u8; 32]);
+    let enc_key = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [8u8; 32]);
+    let ciphertext = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [9u8; 48]);
+
+    expect_json(
+        server
+            .put_json(
+                &format!("/api/v1/team/devices/{device_id}"),
+                Some(&op_token),
+                json!({ "label": "MacBook 团队机", "publicKey": pub_key }),
+            )
+            .await,
+        StatusCode::OK,
+    )
+    .await;
+
+    expect_json(
+        server
+            .put_json(
+                &format!("/api/v1/team/devices/{device_id}/approval"),
+                Some(&owner_token),
+                json!({
+                    "expectedRevision": 0,
+                    "publicKey": pub_key,
+                    "delivery": {
+                        "encapsulatedKey": enc_key,
+                        "ciphertext": ciphertext,
+                    }
+                }),
+            )
+            .await,
+        StatusCode::OK,
+    )
+    .await;
+
+    let req_logs = expect_json(
+        server
+            .get("/api/v1/audit-logs?action=device_requested", Some(&owner_token))
+            .await,
+        StatusCode::OK,
+    )
+    .await;
+    let req_detail: Value =
+        serde_json::from_str(req_logs["logs"][0]["detail"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        req_detail,
+        json!({ "deviceId": device_id, "label": "MacBook 团队机" })
+    );
+
+    let app_logs = expect_json(
+        server
+            .get("/api/v1/audit-logs?action=device_approved", Some(&owner_token))
+            .await,
+        StatusCode::OK,
+    )
+    .await;
+    let app_detail: Value =
+        serde_json::from_str(app_logs["logs"][0]["detail"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        app_detail,
+        json!({
+            "deviceId": device_id,
+            "targetUsername": "res-op",
+            "label": "MacBook 团队机",
+            "revision": 1
+        })
     );
 }

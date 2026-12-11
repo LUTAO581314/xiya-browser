@@ -34,10 +34,17 @@ import type {
   MainTabId,
   Profile,
   ProxyView,
+  RunningSessionView,
   TeamResourceKind,
   TeamResourceMeta,
-  TeamStatus
+  TeamShareResult,
+  TeamStatus,
+  TeamSyncAllResult
 } from './types';
+
+function canonicalResourceId(resourceId: string): string {
+  return resourceId.split('__g_')[0] || resourceId;
+}
 
 const NAV_TABS: { id: MainTabId; label: string; icon: typeof Monitor }[] = [
   { id: 'profiles', label: '环境配置', icon: Monitor },
@@ -74,9 +81,14 @@ export default function App() {
   const teamRefreshVersion = useRef(0);
   const teamCatalogVersion = useRef(0);
   const activeTeamCatalogScope = useRef('');
+  const activeTeamSyncScope = useRef('');
+  const syncAllPromiseRef = useRef<Promise<TeamSyncAllResult | null> | null>(null);
   const profileUpdates = useRef(new Map<string, Promise<void>>());
   const teamCatalogScope = teamStatus?.enabled && teamStatus.loggedIn
     ? JSON.stringify([teamStatus.serverUrl, teamStatus.userId, teamStatus.role, teamStatus.allowedGroups])
+    : '';
+  const teamSyncScope = teamStatus?.enabled && teamStatus.loggedIn && teamStatus.vaultKeySet
+    ? JSON.stringify([teamStatus.serverUrl, teamStatus.userId, teamStatus.role, teamStatus.allowedGroups, teamStatus.vaultKeySet])
     : '';
 
   const notify = useCallback((msg: string, kind: 'ok' | 'err' = 'ok') => {
@@ -153,6 +165,61 @@ export default function App() {
     return () => clearInterval(timer);
   }, [refreshTeam]);
 
+  const runTeamSyncAll = useCallback(async (silent: boolean): Promise<TeamSyncAllResult | null> => {
+    if (syncAllPromiseRef.current) {
+      return syncAllPromiseRef.current;
+    }
+    const scopeAtStart = activeTeamSyncScope.current;
+    const catalogScopeAtStart = activeTeamCatalogScope.current;
+    let task: Promise<TeamSyncAllResult | null> | null = null;
+    task = (async (): Promise<TeamSyncAllResult | null> => {
+      try {
+        const res = await api.teamSyncAll();
+        if (activeTeamSyncScope.current === scopeAtStart && scopeAtStart !== '') {
+          ++teamRefreshVersion.current;
+          setTeamStatus(res.status);
+          if (catalogScopeAtStart) {
+            ++teamCatalogVersion.current;
+            setTeamCatalog({ scope: catalogScopeAtStart, resources: res.resources });
+          }
+          await refresh();
+        }
+        if (!silent) {
+          const summary = `同步完成：环境 ${res.profilesSynced} 个，导入资源 ${res.resourcesImported} 项，跳过 ${res.resourcesSkipped} 项`;
+          if (res.errors.length > 0) {
+            notify(`${summary}（${res.errors[0]}）`, 'err');
+          } else {
+            notify(summary);
+          }
+        }
+        return res;
+      } catch (e) {
+        if (!silent) notify(String(e), 'err');
+        return null;
+      } finally {
+        if (syncAllPromiseRef.current === task) {
+          syncAllPromiseRef.current = null;
+        }
+      }
+    })();
+    syncAllPromiseRef.current = task;
+    return task;
+  }, [notify, refresh]);
+
+  // 登录且配置 Vault Key 后：激活时静默全量同步一次，此后每 30 秒静默同步
+  useEffect(() => {
+    activeTeamSyncScope.current = teamSyncScope;
+    if (!teamSyncScope || !api.isTauri()) return () => { activeTeamSyncScope.current = ''; };
+    void runTeamSyncAll(true);
+    const timer = setInterval(() => {
+      void runTeamSyncAll(true);
+    }, 30_000);
+    return () => {
+      activeTeamSyncScope.current = '';
+      clearInterval(timer);
+    };
+  }, [teamSyncScope, runTeamSyncAll]);
+
   useEffect(() => {
     if (!api.isTauri()) return;
     let active = true;
@@ -193,9 +260,16 @@ export default function App() {
 
   const { settings, groups, profiles, proxies, extensions, runningSessions, kernels, dataDir, dpapiProtected } = appState;
   const resources = teamCatalog?.scope === teamCatalogScope ? teamCatalog.resources : [];
-  const resourceCreators = (kind: TeamResourceKind) => new Map(
-    resources.filter((resource) => resource.kind === kind).map((resource) => [resource.resourceId, resource.createdBy])
-  );
+  const resourceCreators = (kind: TeamResourceKind) => {
+    const map = new Map<string, string>();
+    for (const resource of resources) {
+      if (resource.kind !== kind) continue;
+      map.set(resource.resourceId, resource.createdBy);
+      const canonical = canonicalResourceId(resource.resourceId);
+      if (!map.has(canonical)) map.set(canonical, resource.createdBy);
+    }
+    return map;
+  };
 
   const publishTeamResource = async (kind: TeamResourceKind, resourceId: string, group: string) => {
     if (kind === 'profile') await profileUpdates.current.get(resourceId);
@@ -223,6 +297,65 @@ export default function App() {
       await refresh();
     }
     return result;
+  };
+
+  const handleShareProfiles = async (profileIds: string[], group?: string): Promise<TeamShareResult | null> => {
+    try {
+      await Promise.allSettled(profileIds.map((id) => profileUpdates.current.get(id)));
+      const res = await api.teamShareProfiles(profileIds, group);
+      ++teamRefreshVersion.current;
+      setTeamStatus(res.status);
+      await Promise.allSettled([refresh(), refreshTeamCatalog().catch(() => {})]);
+      const parts = [
+        `环境 ${res.profilesShared} 个`,
+        res.proxiesShared ? `代理 ${res.proxiesShared} 条` : '',
+        res.extensionsShared ? `扩展 ${res.extensionsShared} 个` : ''
+      ].filter(Boolean).join('、');
+      if (res.errors.length > 0) {
+        notify(`已共享 ${parts}，但有 ${res.errors.length} 项失败：${res.errors[0]}`, 'err');
+      } else if (res.skipped.length > 0) {
+        notify(`已共享 ${parts}；${res.skipped[0]}`);
+      } else {
+        notify(`已一键共享到团队：${parts}`);
+      }
+      return res;
+    } catch (e) {
+      notify(String(e), 'err');
+      return null;
+    }
+  };
+
+  const handlePushProfileSnapshot = async (profileId: string): Promise<string | null> => {
+    try {
+      await profileUpdates.current.get(profileId);
+      const msg = await api.teamPushProfile(profileId);
+      await Promise.allSettled([refreshTeam(), refresh()]);
+      notify(msg || '已同步环境配置与最新 Cookie / 历史快照到团队');
+      return msg;
+    } catch (e) {
+      notify(String(e), 'err');
+      return null;
+    }
+  };
+
+  const handleUnshareResource = async (kind: TeamResourceKind | 'stateful_profile', resourceId: string): Promise<void> => {
+    try {
+      await api.teamUnshareResource(kind, resourceId);
+      await Promise.allSettled([refreshTeam(), refreshTeamCatalog().catch(() => {}), refresh()]);
+      notify('已从团队目录取消共享');
+    } catch (e) {
+      notify(String(e), 'err');
+      throw e;
+    }
+  };
+
+  const handleTakeoverChange = (session: RunningSessionView, needsHuman: boolean) => {
+    setAppState((current) => current && ({
+      ...current,
+      runningSessions: current.runningSessions.map((item) =>
+        item.profileId === session.profileId && item.pid === session.pid ? { ...item, needsHuman } : item
+      )
+    }));
   };
 
   const updateSettings = async (next: AppSettings) => {
@@ -597,6 +730,11 @@ export default function App() {
               soundAlert={settings.soundCaptchaAlert}
               teamStatus={teamStatus}
               onRefreshTeam={refreshTeam}
+              onRefresh={refresh}
+              onSyncAll={() => runTeamSyncAll(false)}
+              onShareProfiles={handleShareProfiles}
+              onPushProfileSnapshot={handlePushProfileSnapshot}
+              onTakeoverChange={handleTakeoverChange}
               onSelectGroup={setActiveGroup}
               onCreateGroup={handleCreateGroup}
               onDeleteGroup={handleDeleteGroup}
@@ -617,6 +755,16 @@ export default function App() {
               proxies={proxies}
               teamResourceCreators={resourceCreators('proxy')}
               profiles={profiles}
+              groups={groups}
+              teamStatus={teamStatus}
+              onShareProxy={async (proxyId, group) => {
+                try {
+                  const meta = await publishTeamResource('proxy', proxyId, group);
+                  notify(`代理已加密共享到团队分组「${meta.group}」`);
+                } catch (e) {
+                  notify(String(e), 'err');
+                }
+              }}
               onSaveProxy={handleSaveProxy}
               onImportProxies={handleImportProxies}
               onDeleteProxy={handleDeleteProxy}
@@ -631,6 +779,15 @@ export default function App() {
               extensions={extensions}
               teamResourceCreators={resourceCreators('extension')}
               groups={groups}
+              teamStatus={teamStatus}
+              onShareExtension={async (extId, group) => {
+                try {
+                  const meta = await publishTeamResource('extension', extId, group);
+                  notify(`扩展已加密共享到团队分组「${meta.group}」`);
+                } catch (e) {
+                  notify(String(e), 'err');
+                }
+              }}
               onImportDir={handleImportExt}
               onUpdateScope={handleUpdateExtScope}
               onDeleteExtension={handleDeleteExt}
@@ -643,12 +800,7 @@ export default function App() {
               runningSessions={runningSessions}
               soundAlert={settings.soundCaptchaAlert}
               onCloseProfile={handleCloseProfile}
-              onTakeoverChange={(session, needsHuman) => setAppState((current) => current && ({
-                ...current,
-                runningSessions: current.runningSessions.map((item) =>
-                  item.profileId === session.profileId && item.pid === session.pid ? { ...item, needsHuman } : item
-                )
-              }))}
+              onTakeoverChange={handleTakeoverChange}
             />
           )}
 
@@ -656,12 +808,16 @@ export default function App() {
             <TeamView
               status={teamStatus}
               onRefresh={refreshTeamAndData}
+              onSyncAll={() => runTeamSyncAll(false)}
               onOpenHygiene={() => setShowHygiene(true)}
               resourcePanel={{
                 groups, profiles, proxies, extensions, resources,
                 onRefreshCatalog: refreshTeamCatalog,
                 onPublish: publishTeamResource,
-                onSync: syncTeamResources
+                onSync: syncTeamResources,
+                onShareProfiles: handleShareProfiles,
+                onPushProfileSnapshot: handlePushProfileSnapshot,
+                onUnshareResource: handleUnshareResource
               }}
             />
           )}

@@ -6,7 +6,7 @@
 //! - Vault Key 仅保存在本机 DPAPI 加密的 state.json 中，永远不上传；
 //! - 快照、元数据均以密文信封传输，服务端零明文。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
@@ -118,6 +119,10 @@ pub struct AuditLog {
     pub actor_username: String,
     pub target_id: String,
     pub detail: String,
+    #[serde(default)]
+    pub actor_ip: String,
+    #[serde(default)]
+    pub device_name: String,
     pub created_at: String,
 }
 
@@ -166,7 +171,7 @@ struct AuditLogsResponse {
     logs: Vec<AuditLogWire>,
 }
 
-/// 服务端审计记录里的 actor / target / detail 可为 `null`，这里做一次归一化，
+/// 服务端审计记录里的 actor / target / detail / ip / device 可为 `null`，这里做一次归一化，
 /// 保证前端拿到的一直是字符串。
 #[derive(Debug, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -181,6 +186,10 @@ struct AuditLogWire {
     target_id: Option<String>,
     #[serde(default)]
     detail: Option<String>,
+    #[serde(default)]
+    actor_ip: Option<String>,
+    #[serde(default)]
+    device_name: Option<String>,
     created_at: String,
 }
 
@@ -193,6 +202,8 @@ impl From<AuditLogWire> for AuditLog {
             actor_username: wire.actor_username.unwrap_or_default(),
             target_id: wire.target_id.unwrap_or_default(),
             detail: wire.detail.unwrap_or_default(),
+            actor_ip: wire.actor_ip.unwrap_or_default(),
+            device_name: wire.device_name.unwrap_or_default(),
             created_at: wire.created_at,
         }
     }
@@ -367,9 +378,25 @@ const DEFAULT_TIMEOUT_SECS: u64 = 20;
 const SNAPSHOT_TIMEOUT_SECS: u64 = 120;
 const HEARTBEAT_INTERVAL_SECS: u64 = 30;
 
+fn percent_encode_header(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.trim().as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{:02X}", byte));
+        }
+    }
+    out
+}
+
 /// 按目标地址决定是否走系统代理：本机 / 内网 / Tailscale（100.64/10）直连，
 /// 公网域名默认允许系统代理；`XIYA_TEAM_PROXY=1/0` 可强制覆盖。
-fn http(server_url: &str, timeout: u64) -> Result<reqwest::Client, String> {
+fn http_with_device(
+    server_url: &str,
+    timeout: u64,
+    device_name: &str,
+) -> Result<reqwest::Client, String> {
     let override_value = std::env::var("XIYA_TEAM_PROXY").ok();
     let direct = bypasses_proxy_with(server_url, override_value.as_deref());
     let mut builder = reqwest::Client::builder()
@@ -383,10 +410,32 @@ fn http(server_url: &str, timeout: u64) -> Result<reqwest::Client, String> {
                 attempt.follow()
             }
         }));
+    let device = device_name.trim();
+    if !device.is_empty() {
+        let encoded = percent_encode_header(device);
+        if let Ok(value) = reqwest::header::HeaderValue::from_str(&encoded) {
+            let mut headers = reqwest::header::HeaderMap::new();
+            headers.insert(reqwest::header::HeaderName::from_static("x-xiya-device"), value);
+            builder = builder.default_headers(headers);
+        }
+    }
     if direct {
         builder = builder.no_proxy();
     }
     builder.build().map_err(|error| format!("创建 Team Server HTTP 客户端失败：{error}"))
+}
+
+fn http(server_url: &str, timeout: u64) -> Result<reqwest::Client, String> {
+    http_with_device(server_url, timeout, "")
+}
+
+pub(super) fn http_for_cfg(cfg: &TeamConfig, timeout: u64) -> Result<reqwest::Client, String> {
+    let device = if cfg.device_name.trim().is_empty() {
+        default_device_name()
+    } else {
+        cfg.device_name.clone()
+    };
+    http_with_device(&cfg.server_url, timeout, &device)
 }
 
 fn bypasses_proxy_with(url: &str, override_value: Option<&str>) -> bool {
@@ -763,13 +812,28 @@ pub(crate) fn decrypt_payload(key: &[u8; 32], expected_aad: &str, envelope: &Env
 // 会话白名单打包（tar.gz）
 // ---------------------------------------------------------------------------
 
-/// 会话快照白名单：只同步登录态必要路径，绝不打包浏览器缓存。
+/// 会话快照白名单：只同步登录态、历史、书签与扩展设置，绝不打包浏览器缓存。
 pub(crate) const SESSION_WHITELIST: &[&str] = &[
     "Default/Network/Cookies",
+    "Default/Network/Cookies-journal",
+    "Default/Network/Cookies-wal",
     "Default/Cookies",
+    "Default/Cookies-journal",
+    "Default/Cookies-wal",
+    "Default/History",
+    "Default/History-journal",
+    "Default/History-wal",
+    "Default/Bookmarks",
+    "Default/Bookmarks.bak",
+    "Default/Visited Links",
+    "Default/Web Data",
+    "Default/Web Data-journal",
     "Default/Local Storage/leveldb",
     "Default/Session Storage",
     "Default/IndexedDB",
+    "Default/Extension State",
+    "Default/Local Extension Settings",
+    "Default/Sync Extension Settings",
     "Default/Preferences",
 ];
 
@@ -1044,7 +1108,12 @@ pub(crate) async fn team_bootstrap(
     if username.is_empty() || password.is_empty() {
         return Err("用户名与密码不能为空".to_string());
     }
-    let resp = http(&server_url, DEFAULT_TIMEOUT_SECS)?
+    let device_name = config(&ctx)
+        .ok()
+        .map(|c| c.device_name)
+        .filter(|d| !d.trim().is_empty())
+        .unwrap_or_else(default_device_name);
+    let resp = http_with_device(&server_url, DEFAULT_TIMEOUT_SECS, &device_name)?
         .post(format!("{server_url}/api/v1/auth/bootstrap"))
         .json(&json!({ "username": username.clone(), "password": password }))
         .send()
@@ -1068,7 +1137,12 @@ pub(crate) async fn team_login(
 ) -> Result<TeamStatus, String> {
     let server_url = normalize_server_url(&server_url)?;
     let username = username.trim().to_string();
-    let resp = http(&server_url, DEFAULT_TIMEOUT_SECS)?
+    let device_name = config(&ctx)
+        .ok()
+        .map(|c| c.device_name)
+        .filter(|d| !d.trim().is_empty())
+        .unwrap_or_else(default_device_name);
+    let resp = http_with_device(&server_url, DEFAULT_TIMEOUT_SECS, &device_name)?
         .post(format!("{server_url}/api/v1/auth/login"))
         .json(&json!({ "username": username.clone(), "password": password }))
         .send()
@@ -1103,7 +1177,7 @@ pub(crate) async fn team_logout(
     // 登出后立即断开反向中继，避免使用失效 Token 继续重连。
     crate::relay::restart(&app);
     if require_login(&previous).is_ok() {
-        if let Ok(client) = http(&previous.server_url, 3) {
+        if let Ok(client) = http_for_cfg(&previous, 3) {
             let _ = client
                 .post(format!("{}/api/v1/auth/logout", base_url(&previous.server_url)))
                 .header("authorization", auth_header(&previous))
@@ -1150,12 +1224,17 @@ pub(crate) async fn team_set_vault_key(
 pub(crate) async fn team_sync_pull(ctx: tauri::State<'_, AppContext>) -> Result<TeamStatus, String> {
     let cfg = config(&ctx)?;
     require_login(&cfg)?;
-    let client = http(&cfg.server_url, DEFAULT_TIMEOUT_SECS)?;
+    let client = http_for_cfg(&cfg, DEFAULT_TIMEOUT_SECS)?;
     let (profiles, locks) = tokio::join!(fetch_profiles(&client, &cfg), fetch_locks(&client, &cfg));
     let profiles = profiles?;
     let locks = locks?;
     with_current_team_session(&ctx, &cfg, || ctx.team.set_sync(profiles.clone(), locks.clone()))?;
-    let merged = merge_remote_metadata(&ctx, &cfg, &profiles);
+    let running_ids: HashSet<String> = crate::launcher::list_running_sessions(&ctx.sessions)
+        .await
+        .into_iter()
+        .map(|s| s.profile_id)
+        .collect();
+    let merged = merge_remote_metadata(&ctx, &cfg, &profiles, &running_ids);
     ctx.team.push_event(format!(
         "同步完成：{} 个团队环境（其中 {merged} 个配置已解密合并到本机），{} 个活跃独占锁",
         profiles.len(),
@@ -1184,6 +1263,7 @@ fn merge_remote_metadata(
     ctx: &AppContext,
     cfg: &TeamConfig,
     profiles: &[ProfileMeta],
+    running_ids: &HashSet<String>,
 ) -> usize {
     if profiles.iter().all(|meta| meta.encrypted_metadata.trim().is_empty()) {
         return 0;
@@ -1201,7 +1281,7 @@ fn merge_remote_metadata(
     let mut merged = 0usize;
     let mut failed = 0usize;
     for meta in profiles {
-        if meta.encrypted_metadata.trim().is_empty() {
+        if meta.encrypted_metadata.trim().is_empty() || running_ids.contains(&meta.profile_id) {
             continue;
         }
         let envelope: Envelope = match serde_json::from_str(&meta.encrypted_metadata) {
@@ -1281,7 +1361,7 @@ fn merge_remote_metadata(
 pub(crate) async fn team_list_members(ctx: tauri::State<'_, AppContext>) -> Result<Vec<TeamUser>, String> {
     let cfg = config(&ctx)?;
     require_login(&cfg)?;
-    fetch_members(&http(&cfg.server_url, DEFAULT_TIMEOUT_SECS)?, &cfg).await
+    fetch_members(&http_for_cfg(&cfg, DEFAULT_TIMEOUT_SECS)?, &cfg).await
 }
 
 #[tauri::command]
@@ -1291,7 +1371,7 @@ pub(crate) async fn team_create_member(
 ) -> Result<Vec<TeamUser>, String> {
     let cfg = config(&ctx)?;
     require_login(&cfg)?;
-    let client = http(&cfg.server_url, DEFAULT_TIMEOUT_SECS)?;
+    let client = http_for_cfg(&cfg, DEFAULT_TIMEOUT_SECS)?;
     let resp = client
         .post(format!("{}/api/v1/members", base_url(&cfg.server_url)))
         .header("authorization", auth_header(&cfg))
@@ -1317,7 +1397,7 @@ pub(crate) async fn team_update_member(
 ) -> Result<Vec<TeamUser>, String> {
     let cfg = config(&ctx)?;
     require_login(&cfg)?;
-    let client = http(&cfg.server_url, DEFAULT_TIMEOUT_SECS)?;
+    let client = http_for_cfg(&cfg, DEFAULT_TIMEOUT_SECS)?;
     let resp = client
         .patch(format!("{}/api/v1/members/{member_id}", base_url(&cfg.server_url)))
         .header("authorization", auth_header(&cfg))
@@ -1334,7 +1414,7 @@ pub(crate) async fn team_update_member(
 pub(crate) async fn team_list_locks(ctx: tauri::State<'_, AppContext>) -> Result<Vec<Lease>, String> {
     let cfg = config(&ctx)?;
     require_login(&cfg)?;
-    let locks = fetch_locks(&http(&cfg.server_url, DEFAULT_TIMEOUT_SECS)?, &cfg).await?;
+    let locks = fetch_locks(&http_for_cfg(&cfg, DEFAULT_TIMEOUT_SECS)?, &cfg).await?;
     with_current_team_session(&ctx, &cfg, || ctx.team.set_locks(locks.clone()))?;
     Ok(locks)
 }
@@ -1349,7 +1429,7 @@ pub(crate) async fn team_force_unlock(
     if cfg.role != "owner" && cfg.role != "admin" {
         return Err("只有 owner / admin 可以强制解锁".to_string());
     }
-    let client = http(&cfg.server_url, DEFAULT_TIMEOUT_SECS)?;
+    let client = http_for_cfg(&cfg, DEFAULT_TIMEOUT_SECS)?;
     release_lock(&client, &cfg, &profile_id, "", true).await?;
     ctx.team.push_event(format!("已强制解锁环境 {profile_id}"));
     let locks = fetch_locks(&client, &cfg).await?;
@@ -1362,11 +1442,12 @@ pub(crate) async fn team_list_audit_logs(
     ctx: tauri::State<'_, AppContext>,
     action: Option<String>,
     target_id: Option<String>,
+    actor: Option<String>,
     limit: Option<u32>,
 ) -> Result<Vec<AuditLog>, String> {
     let cfg = config(&ctx)?;
     require_login(&cfg)?;
-    let mut request = http(&cfg.server_url, DEFAULT_TIMEOUT_SECS)?
+    let mut request = http_for_cfg(&cfg, DEFAULT_TIMEOUT_SECS)?
         .get(format!("{}/api/v1/audit-logs", base_url(&cfg.server_url)))
         .header("authorization", auth_header(&cfg));
     if let Some(action) = action.filter(|value| !value.trim().is_empty()) {
@@ -1375,13 +1456,52 @@ pub(crate) async fn team_list_audit_logs(
     if let Some(target_id) = target_id.filter(|value| !value.trim().is_empty()) {
         request = request.query(&[("targetId", target_id.trim().to_string())]);
     }
-    request = request.query(&[("limit", limit.unwrap_or(100).min(200).to_string())]);
+    if let Some(actor) = actor.filter(|value| !value.trim().is_empty()) {
+        request = request.query(&[("actor", actor.trim().to_string())]);
+    }
+    request = request.query(&[("limit", limit.unwrap_or(100).clamp(1, 500).to_string())]);
     let resp = request
         .send()
         .await
         .map_err(|error| format!("连接 Team Server 失败：{error}"))?;
     let response: AuditLogsResponse = decode(resp).await?;
     Ok(response.logs.into_iter().map(AuditLog::from).collect())
+}
+
+pub(crate) fn report_audit_event(
+    ctx: &AppContext,
+    action: &str,
+    target_id: Option<&str>,
+    detail: serde_json::Value,
+) {
+    let Ok(cfg) = config(ctx) else {
+        return;
+    };
+    if !cfg.enabled || cfg.session_token.trim().is_empty() || cfg.server_url.trim().is_empty() {
+        return;
+    }
+    let action = action.to_string();
+    let target_id = target_id.map(str::to_string);
+    let fut = async move {
+        let Ok(client) = http_for_cfg(&cfg, 5) else {
+            return;
+        };
+        let _ = client
+            .post(format!("{}/api/v1/audit-logs/events", base_url(&cfg.server_url)))
+            .header("authorization", auth_header(&cfg))
+            .json(&json!({
+                "action": action,
+                "targetId": target_id,
+                "detail": detail,
+            }))
+            .send()
+            .await;
+    };
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(fut);
+    } else {
+        tauri::async_runtime::spawn(fut);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1421,9 +1541,11 @@ async fn register_profile_metadata(
     known: Option<&ProfileMeta>,
 ) -> Result<ProfileMeta, String> {
     let revision = known.map(|meta| meta.revision).unwrap_or(0) + 1;
-    let group = known
-        .map(|meta| meta.group.clone())
-        .unwrap_or_else(|| profile.group.clone());
+    let group = if !profile.group.trim().is_empty() {
+        profile.group.trim().to_string()
+    } else {
+        known.map(|meta| meta.group.clone()).unwrap_or_default()
+    };
     let meta_body = profile_metadata_envelope(key, profile, revision)?;
     let resp = client
         .put(format!(
@@ -1473,7 +1595,12 @@ async fn push_profile_snapshot(ctx: &AppContext, cfg: &TeamConfig, profile_id: &
             .cloned()
             .ok_or_else(|| format!("找不到环境: {profile_id}"))
     })?;
-    let client = http(&cfg.server_url, SNAPSHOT_TIMEOUT_SECS)?;
+    let client = http_for_cfg(cfg, SNAPSHOT_TIMEOUT_SECS)?;
+    if let Ok(server_profiles) = fetch_profiles(&client, cfg).await {
+        let _ = with_current_team_session(ctx, cfg, || {
+            ctx.team.set_sync(server_profiles, ctx.team.snapshot().locks)
+        });
+    }
     let known = ctx
         .team
         .snapshot()
@@ -1573,7 +1700,7 @@ pub(crate) async fn prepare_launch(
         // Team resource configurations keep an independent browser session on each device.
         return Ok(None);
     }
-    let client = http(&cfg.server_url, DEFAULT_TIMEOUT_SECS)?;
+    let client = http_for_cfg(&cfg, DEFAULT_TIMEOUT_SECS)?;
     let profiles = match fetch_profiles(&client, &cfg).await {
         Ok(profiles) => {
             with_current_team_session(ctx, &cfg, || {
@@ -1636,11 +1763,18 @@ async fn download_and_apply_snapshot(
     Ok(files.len())
 }
 
-/// 关闭后：加密上传新快照并释放独占锁（仅当本机持有锁时执行）。
+/// 关闭后：加密上传新快照并释放独占锁（仅当本机持有锁时执行），并上报关闭审计事件。
+#[allow(dead_code)]
 pub(crate) async fn finalize_close(ctx: &AppContext, profile: &Profile) {
-    let Some(lease_id) = ctx.team.lease_for(&profile.id) else {
-        return;
-    };
+    finalize_close_with_report(ctx, profile, &profile.default_mode, 0).await;
+}
+
+pub(crate) async fn finalize_close_with_report(
+    ctx: &AppContext,
+    profile: &Profile,
+    mode: &str,
+    duration_secs: u64,
+) {
     let cfg = match config(ctx) {
         Ok(cfg) => cfg,
         Err(error) => {
@@ -1653,7 +1787,21 @@ pub(crate) async fn finalize_close(ctx: &AppContext, profile: &Profile) {
         ctx.team.forget_lease(&profile.id);
         return;
     }
-    let client = match http(&cfg.server_url, SNAPSHOT_TIMEOUT_SECS) {
+    let Some(lease_id) = ctx.team.lease_for(&profile.id) else {
+        report_audit_event(
+            ctx,
+            "session_closed",
+            Some(&profile.id),
+            json!({
+                "profileName": profile.name,
+                "mode": mode,
+                "durationSecs": duration_secs,
+                "snapshotUploaded": false,
+            }),
+        );
+        return;
+    };
+    let client = match http_for_cfg(&cfg, SNAPSHOT_TIMEOUT_SECS) {
         Ok(client) => client,
         Err(error) => {
             ctx.team.push_event(error);
@@ -1661,9 +1809,13 @@ pub(crate) async fn finalize_close(ctx: &AppContext, profile: &Profile) {
             return;
         }
     };
+    let mut snapshot_uploaded = false;
     if cfg.role != "viewer" {
-        match push_profile_snapshot_with_lease(ctx, &client, &cfg, profile, &lease_id).await {
-            Ok(message) => ctx.team.push_event(message),
+        match push_profile_snapshot_with_lease_retry(ctx, &client, &cfg, profile, &lease_id).await {
+            Ok((uploaded, message)) => {
+                snapshot_uploaded = uploaded;
+                ctx.team.push_event(message);
+            }
             Err(error) => ctx.team.push_event(format!(
                 "关闭后上传团队快照失败，已释放独占锁：{error}"
             )),
@@ -1676,6 +1828,38 @@ pub(crate) async fn finalize_close(ctx: &AppContext, profile: &Profile) {
     }
     ctx.team.forget_lease(&profile.id);
     spill_team_events(ctx, &profile.id);
+    report_audit_event(
+        ctx,
+        "session_closed",
+        Some(&profile.id),
+        json!({
+            "profileName": profile.name,
+            "mode": mode,
+            "durationSecs": duration_secs,
+            "snapshotUploaded": snapshot_uploaded,
+        }),
+    );
+}
+
+async fn push_profile_snapshot_with_lease_retry(
+    ctx: &AppContext,
+    client: &reqwest::Client,
+    cfg: &TeamConfig,
+    profile: &Profile,
+    lease_id: &str,
+) -> Result<(bool, String), String> {
+    match push_profile_snapshot_with_lease(ctx, client, cfg, profile, lease_id).await {
+        Ok(res) => Ok(res),
+        Err(err) if err.contains("revision_conflict") || err.contains("409") => {
+            if let Ok(profiles) = fetch_profiles(client, cfg).await {
+                let _ = with_current_team_session(ctx, cfg, || {
+                    ctx.team.set_sync(profiles, ctx.team.snapshot().locks);
+                });
+            }
+            push_profile_snapshot_with_lease(ctx, client, cfg, profile, lease_id).await
+        }
+        Err(err) => Err(err),
+    }
 }
 
 async fn push_profile_snapshot_with_lease(
@@ -1684,7 +1868,7 @@ async fn push_profile_snapshot_with_lease(
     cfg: &TeamConfig,
     profile: &Profile,
     lease_id: &str,
-) -> Result<String, String> {
+) -> Result<(bool, String), String> {
     let key = decode_key(&cfg.vault_key_base64)?;
     let session_dir = ctx.data_dir.join("profiles").join(&profile.id);
     if !session_dir.is_dir() {
@@ -1699,7 +1883,10 @@ async fn push_profile_snapshot_with_lease(
     let next_revision = known.as_ref().map(|meta| meta.snapshot_revision).unwrap_or(0) + 1;
     let (payload, files) = pack_session(&session_dir)?;
     if files.is_empty() {
-        return Ok("本机没有可同步的会话文件，跳过团队快照上传".to_string());
+        return Ok((
+            false,
+            "本机没有可同步的会话文件，跳过团队快照上传".to_string(),
+        ));
     }
     let envelope = encrypt_payload(&key, &snapshot_aad(&profile.id, next_revision), &payload)?;
     let envelope_bytes =
@@ -1733,12 +1920,15 @@ async fn push_profile_snapshot_with_lease(
         active_lock: None,
     };
     let _ = with_current_team_session(ctx, cfg, || ctx.team.upsert_profile(meta));
-    Ok(format!(
-        "已加密上传环境「{}」快照（{} 个文件，{} KiB，revision {}）",
-        profile.name,
-        files.len(),
-        payload.len() / 1024,
-        next_revision
+    Ok((
+        true,
+        format!(
+            "已加密上传环境「{}」快照（{} 个文件，{} KiB，revision {}）",
+            profile.name,
+            files.len(),
+            payload.len() / 1024,
+            next_revision
+        ),
     ))
 }
 
@@ -1749,7 +1939,7 @@ pub(crate) async fn abort_launch(ctx: &AppContext, profile_id: &str) {
     };
     if let Ok(cfg) = config(ctx) {
         if cfg.enabled {
-            if let Ok(client) = http(&cfg.server_url, DEFAULT_TIMEOUT_SECS) {
+            if let Ok(client) = http_for_cfg(&cfg, DEFAULT_TIMEOUT_SECS) {
                 let _ = release_lock(&client, &cfg, profile_id, &lease_id, false).await;
             }
         }
@@ -1765,7 +1955,7 @@ pub(crate) fn spawn_heartbeat(
     lease_id: String,
 ) {
     tauri::async_runtime::spawn(async move {
-        let client = match http(&cfg.server_url, DEFAULT_TIMEOUT_SECS) {
+        let client = match http_for_cfg(&cfg, DEFAULT_TIMEOUT_SECS) {
             Ok(client) => client,
             Err(error) => {
                 runtime.push_event(error);
@@ -1861,6 +2051,609 @@ pub(crate) fn ensure_proxy_manage_allowed(ctx: &AppContext) -> Result<(), String
 #[allow(dead_code)]
 pub(crate) fn proxy_password_hidden(ctx: &AppContext) -> bool {
     matches!(config(ctx), Ok(cfg) if cfg.enabled && proxy_manage_denied(&cfg.role))
+}
+
+// ---------------------------------------------------------------------------
+// 一键接入码、跨分组全量共享、取消共享与统一同步
+// ---------------------------------------------------------------------------
+
+const INVITE_PREFIX: &str = "xiya-team://v1/";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct InvitePayload {
+    pub(crate) server_url: String,
+    #[serde(default)]
+    pub(crate) username: String,
+    #[serde(default)]
+    pub(crate) password: String,
+    pub(crate) vault_key: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamInviteBundle {
+    pub invite_code: String,
+    pub server_url: String,
+    pub username: String,
+    pub has_password: bool,
+    pub message_text: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamShareResult {
+    pub profiles_shared: usize,
+    pub proxies_shared: usize,
+    pub extensions_shared: usize,
+    pub skipped: Vec<String>,
+    pub errors: Vec<String>,
+    pub status: TeamStatus,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TeamSyncAllResult {
+    pub status: TeamStatus,
+    pub resources: Vec<resources::ResourceMeta>,
+    pub profiles_synced: usize,
+    pub resources_imported: usize,
+    pub resources_skipped: usize,
+    pub errors: Vec<String>,
+}
+
+fn is_localhost_url(raw: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw.trim()) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+}
+
+fn ensure_vault_key_for_admin(ctx: &AppContext, cfg: &mut TeamConfig) -> Result<(), String> {
+    if cfg.vault_key_base64.trim().is_empty() {
+        let key = generate_vault_key();
+        cfg.vault_key_base64 = key;
+        cfg.vault_key_server_url = cfg.server_url.clone();
+        save_config(ctx, cfg.clone())?;
+        ctx.team
+            .push_event("已自动生成 Team Vault Key（仅保存在本机并用于团队端到端加密）");
+    } else {
+        decode_key(&cfg.vault_key_base64)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn encode_invite_code(payload: &InvitePayload) -> Result<String, String> {
+    let bytes =
+        serde_json::to_vec(payload).map_err(|e| format!("序列化团队接入码失败：{e}"))?;
+    Ok(format!("{INVITE_PREFIX}{}", URL_SAFE_NO_PAD.encode(bytes)))
+}
+
+pub(crate) fn parse_invite_code(raw: &str) -> Result<InvitePayload, String> {
+    let Some(start) = raw.find(INVITE_PREFIX) else {
+        return Err("未在粘贴内容中找到有效的团队接入码（xiya-team://v1/...）".to_string());
+    };
+    let rest = &raw[start + INVITE_PREFIX.len()..];
+    let token: String = rest
+        .chars()
+        .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_')
+        .collect();
+    if token.is_empty() {
+        return Err("团队接入码内容为空".to_string());
+    }
+    let decoded = URL_SAFE_NO_PAD
+        .decode(token.as_bytes())
+        .map_err(|_| "团队接入码格式无效（Base64 解码失败）".to_string())?;
+    let mut payload: InvitePayload = serde_json::from_slice(&decoded)
+        .map_err(|_| "团队接入码格式无效（JSON 解析失败）".to_string())?;
+    payload.server_url = normalize_server_url(&payload.server_url)?;
+    decode_key(&payload.vault_key)?;
+    Ok(payload)
+}
+
+#[tauri::command]
+pub(crate) async fn team_create_invite_code(
+    ctx: tauri::State<'_, AppContext>,
+    username: Option<String>,
+    password: Option<String>,
+    server_url_override: Option<String>,
+) -> Result<TeamInviteBundle, String> {
+    let mut cfg = config(&ctx)?;
+    require_login(&cfg)?;
+    if !can_register_profile(&cfg.role) {
+        return Err("仅 Owner 或 Admin 可以生成团队接入码".into());
+    }
+    ensure_vault_key_for_admin(&ctx, &mut cfg)?;
+
+    let resolved_server_url = if let Some(override_url) = server_url_override
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        normalize_server_url(&override_url)?
+    } else if is_localhost_url(&cfg.server_url) {
+        let local_cfg = ctx.read(|state| Ok(state.local_team_server.clone()))?;
+        let local_status = ctx.local_team_server.status(&ctx.data_dir, &local_cfg);
+        local_status
+            .lan_urls
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| cfg.server_url.clone())
+    } else {
+        cfg.server_url.clone()
+    };
+
+    let target_username = username
+        .map(|u| u.trim().to_string())
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| cfg.username.clone());
+    let target_password = password.unwrap_or_default();
+    let has_password = !target_password.is_empty();
+
+    let payload = InvitePayload {
+        server_url: resolved_server_url.clone(),
+        username: target_username.clone(),
+        password: target_password.clone(),
+        vault_key: cfg.vault_key_base64.trim().to_string(),
+    };
+    let invite_code = encode_invite_code(&payload)?;
+    let mut lines = vec![
+        "【Xiya Browser 团队接入邀请】".to_string(),
+        format!("服务器：{resolved_server_url}"),
+        format!("账号：{target_username}"),
+    ];
+    if has_password {
+        lines.push(format!("密码：{target_password}"));
+    } else {
+        lines.push("密码：请联系管理员单独获取".to_string());
+    }
+    lines.push(format!("接入码：{invite_code}"));
+    lines.push("复制整段消息 → 打开 Xiya Browser「团队管理」→ 一键粘贴即可加入并同步全部环境".to_string());
+
+    Ok(TeamInviteBundle {
+        invite_code,
+        server_url: resolved_server_url,
+        username: target_username,
+        has_password,
+        message_text: lines.join("\n"),
+    })
+}
+
+#[tauri::command]
+pub(crate) async fn team_accept_invite_code(
+    app: tauri::AppHandle,
+    ctx: tauri::State<'_, AppContext>,
+    invite_code: String,
+    username_override: Option<String>,
+    password_override: Option<String>,
+) -> Result<TeamSyncAllResult, String> {
+    let payload = parse_invite_code(&invite_code)?;
+    let username = username_override
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| payload.username.trim().to_string());
+    let password = password_override
+        .filter(|s| !s.is_empty())
+        .unwrap_or(payload.password);
+    if username.is_empty() {
+        return Err("接入码未包含账号，请填写成员账号".to_string());
+    }
+    if password.is_empty() {
+        return Err("接入码未包含密码，请填写成员密码".to_string());
+    }
+
+    let device_name = config(&ctx)
+        .ok()
+        .map(|c| c.device_name)
+        .filter(|d| !d.trim().is_empty())
+        .unwrap_or_else(default_device_name);
+    let resp = http_with_device(&payload.server_url, DEFAULT_TIMEOUT_SECS, &device_name)?
+        .post(format!("{}/api/v1/auth/login", payload.server_url))
+        .json(&json!({ "username": username.clone(), "password": password }))
+        .send()
+        .await
+        .map_err(|error| format!("连接 Team Server 失败：{error}"))?;
+    let auth: AuthResponse = decode(resp).await?;
+    apply_auth(&ctx, payload.server_url.clone(), username, auth)?;
+    let mut cfg = config(&ctx)?;
+    cfg.vault_key_base64 = payload.vault_key.trim().to_string();
+    cfg.vault_key_server_url = payload.server_url;
+    save_config(&ctx, cfg)?;
+    ctx.team.push_event("已通过团队接入码登录并配置密钥");
+    crate::relay::restart(&app);
+    team_sync_all_in(&ctx).await
+}
+
+fn collect_applicable_extension_ids(
+    profile: &Profile,
+    target_group: &str,
+    all_extensions: &[crate::models::ExtensionItem],
+) -> Vec<String> {
+    let mut ids = Vec::new();
+    for id in &profile.extension_ids {
+        if all_extensions.iter().any(|ext| &ext.id == id) && !ids.contains(id) {
+            ids.push(id.clone());
+        }
+    }
+    for ext in all_extensions {
+        if !ext.enabled {
+            continue;
+        }
+        let matches_scope = ext.scope.eq_ignore_ascii_case("ALL")
+            || ext
+                .scope
+                .strip_prefix("GROUP:")
+                .is_some_and(|g| !target_group.is_empty() && g == target_group)
+            || (!profile.platform.is_empty()
+                && !ext.scope.eq_ignore_ascii_case("MANUAL")
+                && ext.scope.eq_ignore_ascii_case(&profile.platform));
+        if matches_scope && !ids.contains(&ext.id) {
+            ids.push(ext.id.clone());
+        }
+    }
+    ids
+}
+
+#[tauri::command]
+pub(crate) async fn team_share_profiles(
+    ctx: tauri::State<'_, AppContext>,
+    profile_ids: Vec<String>,
+    group: Option<String>,
+) -> Result<TeamShareResult, String> {
+    let mut cfg = config(&ctx)?;
+    require_login(&cfg)?;
+    if !can_register_profile(&cfg.role) {
+        return Err("仅 Owner 或 Admin 可以共享环境到团队".into());
+    }
+    if profile_ids.is_empty() {
+        return Err("请至少选择一个要共享的环境".into());
+    }
+    let group_override = group
+        .map(|g| g.trim().to_string())
+        .filter(|g| !g.is_empty());
+    if let Some(ref g) = group_override {
+        if g == "*" || g.len() > 128 || g.chars().any(char::is_control) {
+            return Err("目标分组名称无效（不能为 * 或包含控制字符）".into());
+        }
+    }
+
+    ensure_vault_key_for_admin(&ctx, &mut cfg)?;
+    crate::reap_and_finalize_sessions(&ctx).await;
+    let running = crate::launcher::list_running_sessions(&ctx.sessions).await;
+    for pid in &profile_ids {
+        if running.iter().any(|s| &s.profile_id == pid) {
+            let name = ctx
+                .read(|state| {
+                    Ok(state
+                        .profiles
+                        .iter()
+                        .find(|p| &p.id == pid)
+                        .map(|p| p.name.clone())
+                        .unwrap_or_else(|| pid.clone()))
+                })
+                .unwrap_or_else(|_| pid.clone());
+            return Err(format!(
+                "环境「{name}」正在运行，请先关闭浏览器窗口使 Cookie 与浏览历史完整落盘后再共享"
+            ));
+        }
+    }
+
+    let client = http_for_cfg(&cfg, 120)?;
+    let mut catalog = resources::list_resources(&client, &cfg).await?;
+    let mut published_deps: HashSet<(resources::ResourceKind, String)> = HashSet::new();
+    let mut profiles_shared = 0usize;
+    let mut proxies_shared = 0usize;
+    let mut extensions_shared = 0usize;
+    let mut skipped = Vec::new();
+    let mut errors = Vec::new();
+
+    for profile_id in profile_ids {
+        let prepared = ctx.change(|state| {
+            let Some(pos) = state.profiles.iter().position(|p| p.id == profile_id) else {
+                return Err(format!("找不到环境: {profile_id}"));
+            };
+            let existing = state.profiles[pos].clone();
+            let profile_name = existing.name.clone();
+            let target_group = group_override
+                .clone()
+                .or_else(|| {
+                    let g = existing.group.trim();
+                    if g.is_empty() || g == "*" {
+                        None
+                    } else {
+                        Some(g.to_string())
+                    }
+                })
+                .unwrap_or_else(|| "default".to_string());
+            let ext_ids_out =
+                collect_applicable_extension_ids(&existing, &target_group, &state.extensions);
+            let proxy_id_out = existing.proxy_id.clone();
+
+            let profile = &mut state.profiles[pos];
+            profile.group = target_group.clone();
+            profile.extension_ids = ext_ids_out.clone();
+            if !state.groups.iter().any(|g| g == &target_group) {
+                state.groups.push(target_group.clone());
+                state.groups.sort();
+            }
+            resources::clear_profile_template_revision(state, &cfg.server_url, &profile_id);
+            Ok((profile_name, target_group, proxy_id_out, ext_ids_out))
+        });
+
+        let (profile_name, target_group, proxy_id_opt, ext_ids) = match prepared {
+            Ok(v) => v,
+            Err(err) => {
+                errors.push(err);
+                continue;
+            }
+        };
+
+        let mut dep_failed = false;
+        if let Some(ref proxy_id) = proxy_id_opt {
+            let scoped_id = resources::scoped_resource_id(
+                proxy_id,
+                &target_group,
+                &catalog,
+                resources::ResourceKind::Proxy,
+            );
+            if !published_deps.contains(&(resources::ResourceKind::Proxy, scoped_id.clone())) {
+                match resources::publish_scoped_resource(
+                    &ctx,
+                    &cfg,
+                    &client,
+                    resources::ResourceKind::Proxy,
+                    &scoped_id,
+                    &target_group,
+                )
+                .await
+                {
+                    Ok(meta) => {
+                        proxies_shared += 1;
+                        published_deps
+                            .insert((resources::ResourceKind::Proxy, scoped_id.clone()));
+                        if let Some(slot) = catalog.iter_mut().find(|m| {
+                            m.kind == meta.kind && m.resource_id == meta.resource_id
+                        }) {
+                            *slot = meta;
+                        } else {
+                            catalog.push(meta);
+                        }
+                    }
+                    Err(err) => {
+                        errors.push(format!("环境「{profile_name}」依赖代理发布失败：{err}"));
+                        dep_failed = true;
+                    }
+                }
+            }
+        }
+
+        for ext_id in &ext_ids {
+            let scoped_id = resources::scoped_resource_id(
+                ext_id,
+                &target_group,
+                &catalog,
+                resources::ResourceKind::Extension,
+            );
+            if !published_deps.contains(&(resources::ResourceKind::Extension, scoped_id.clone())) {
+                match resources::publish_scoped_resource(
+                    &ctx,
+                    &cfg,
+                    &client,
+                    resources::ResourceKind::Extension,
+                    &scoped_id,
+                    &target_group,
+                )
+                .await
+                {
+                    Ok(meta) => {
+                        extensions_shared += 1;
+                        published_deps
+                            .insert((resources::ResourceKind::Extension, scoped_id.clone()));
+                        if let Some(slot) = catalog.iter_mut().find(|m| {
+                            m.kind == meta.kind && m.resource_id == meta.resource_id
+                        }) {
+                            *slot = meta;
+                        } else {
+                            catalog.push(meta);
+                        }
+                    }
+                    Err(err) => {
+                        errors.push(format!("环境「{profile_name}」依赖扩展发布失败：{err}"));
+                        dep_failed = true;
+                    }
+                }
+            }
+        }
+
+        if dep_failed {
+            continue;
+        }
+
+        match push_profile_snapshot(&ctx, &cfg, &profile_id).await {
+            Ok(msg) => {
+                profiles_shared += 1;
+                if msg.contains("尚未启动") {
+                    skipped.push(format!(
+                        "环境「{profile_name}」已共享完整配置（尚无本地会话目录，启动并关闭一次后自动上传 Cookie/历史快照）"
+                    ));
+                }
+            }
+            Err(err) => errors.push(format!("环境「{profile_name}」共享失败：{err}")),
+        }
+    }
+
+    if let Ok((profiles, locks)) =
+        tokio::join!(fetch_profiles(&client, &cfg), fetch_locks(&client, &cfg))
+            .pipe_or_split()
+    {
+        let _ = with_current_team_session(&ctx, &cfg, || ctx.team.set_sync(profiles, locks));
+    }
+    let latest_cfg = config(&ctx)?;
+    Ok(TeamShareResult {
+        profiles_shared,
+        proxies_shared,
+        extensions_shared,
+        skipped,
+        errors,
+        status: build_status(&ctx, &latest_cfg),
+    })
+}
+
+trait JoinResultsExt<A, B, E> {
+    fn pipe_or_split(self) -> Result<(A, B), E>;
+}
+
+impl<A, B, E> JoinResultsExt<A, B, E> for (Result<A, E>, Result<B, E>) {
+    fn pipe_or_split(self) -> Result<(A, B), E> {
+        match self {
+            (Ok(a), Ok(b)) => Ok((a, b)),
+            (Err(e), _) | (_, Err(e)) => Err(e),
+        }
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn team_unshare_resource(
+    ctx: tauri::State<'_, AppContext>,
+    kind: String,
+    resource_id: String,
+) -> Result<(), String> {
+    let cfg = config(&ctx)?;
+    require_login(&cfg)?;
+    if !can_register_profile(&cfg.role) {
+        return Err("仅 Owner 或 Admin 可以取消团队共享".into());
+    }
+    let kind_trimmed = kind.trim();
+    let id_trimmed = resource_id.trim();
+    if id_trimmed.is_empty() {
+        return Err("资源 ID 不能为空".into());
+    }
+    let client = http_for_cfg(&cfg, DEFAULT_TIMEOUT_SECS)?;
+    if kind_trimmed == "stateful_profile" {
+        let resp = client
+            .delete(format!(
+                "{}/api/v1/sync/profiles/{id_trimmed}",
+                base_url(&cfg.server_url)
+            ))
+            .header("authorization", auth_header(&cfg))
+            .send()
+            .await
+            .map_err(|error| format!("取消共享环境失败：{error}"))?;
+        ensure_ok(resp).await?;
+        ctx.team.forget_lease(id_trimmed);
+        if let Ok((profiles, locks)) =
+            tokio::join!(fetch_profiles(&client, &cfg), fetch_locks(&client, &cfg)).pipe_or_split()
+        {
+            let _ = with_current_team_session(&ctx, &cfg, || ctx.team.set_sync(profiles, locks));
+        }
+        ctx.team.push_event(format!("已取消共享团队环境 {id_trimmed}"));
+        Ok(())
+    } else if matches!(kind_trimmed, "profile" | "proxy" | "extension") {
+        let resp = client
+            .delete(format!(
+                "{}/api/v1/sync/resources/{kind_trimmed}/{id_trimmed}",
+                base_url(&cfg.server_url)
+            ))
+            .header("authorization", auth_header(&cfg))
+            .send()
+            .await
+            .map_err(|error| format!("取消共享团队资源失败：{error}"))?;
+        ensure_ok(resp).await?;
+        let _ = ctx.change(|state| {
+            resources::remove_resource_revision(state, &cfg.server_url, kind_trimmed, id_trimmed);
+            Ok(())
+        });
+        ctx.team
+            .push_event(format!("已从团队目录取消共享 {kind_trimmed} {id_trimmed}"));
+        Ok(())
+    } else {
+        Err(format!("不支持的团队资源类型：{kind_trimmed}"))
+    }
+}
+
+pub(crate) async fn team_sync_all_in(ctx: &AppContext) -> Result<TeamSyncAllResult, String> {
+    let cfg = config(ctx)?;
+    require_login(&cfg)?;
+    let _cfg = devices::sync_device_key(ctx, &cfg).await?;
+
+    let mut synced_resources = Vec::new();
+    let mut resources_imported = 0usize;
+    let mut resources_skipped = 0usize;
+    let mut errors = Vec::new();
+
+    match resources::sync_resources_in(ctx).await {
+        Ok(res) => {
+            synced_resources = res.resources;
+            resources_imported = res.imported;
+            resources_skipped = res.skipped;
+            errors.extend(res.errors);
+        }
+        Err(err) => {
+            errors.push(err);
+        }
+    }
+
+    let cfg = config(ctx)?;
+    let client = http_for_cfg(&cfg, DEFAULT_TIMEOUT_SECS)?;
+    let (profiles, locks) = tokio::join!(fetch_profiles(&client, &cfg), fetch_locks(&client, &cfg));
+    let profiles = profiles?;
+    let locks = locks?;
+    with_current_team_session(ctx, &cfg, || ctx.team.set_sync(profiles.clone(), locks.clone()))?;
+    let running_ids: HashSet<String> = crate::launcher::list_running_sessions(&ctx.sessions)
+        .await
+        .into_iter()
+        .map(|s| s.profile_id)
+        .collect();
+    let profiles_synced = merge_remote_metadata(ctx, &cfg, &profiles, &running_ids);
+
+    // Auto-enable synced extensions bound to any synced team profile.
+    let synced_profile_ids: HashSet<String> = profiles.iter().map(|m| m.profile_id.clone()).collect();
+    let _ = ctx.change(|state| {
+        let mut bound_ext_ids: HashSet<String> = HashSet::new();
+        for p in &state.profiles {
+            if synced_profile_ids.contains(&p.id) || resources::is_shared_configuration(state, &p.id)
+            {
+                for ext_id in &p.extension_ids {
+                    bound_ext_ids.insert(ext_id.clone());
+                }
+            }
+        }
+        for ext in &mut state.extensions {
+            let is_synced_ext = state.team_resource_revisions.iter().any(|r| {
+                r.server_url == cfg.server_url
+                    && r.kind == resources::ResourceKind::Extension
+                    && resources::canonical_local_id(&r.resource_id) == ext.id
+            });
+            if is_synced_ext && bound_ext_ids.contains(&ext.id) && !ext.enabled {
+                ext.enabled = true;
+            }
+        }
+        Ok(())
+    });
+
+    ctx.team.push_event(format!(
+        "全量同步完成：环境配置 {profiles_synced} 个，依赖资源导入 {resources_imported} / 跳过 {resources_skipped}，活跃锁 {} 个",
+        locks.len()
+    ));
+    let latest_cfg = config(ctx)?;
+    Ok(TeamSyncAllResult {
+        status: build_status(ctx, &latest_cfg),
+        resources: synced_resources,
+        profiles_synced,
+        resources_imported,
+        resources_skipped,
+        errors,
+    })
+}
+
+#[tauri::command]
+pub(crate) async fn team_sync_all(
+    ctx: tauri::State<'_, AppContext>,
+) -> Result<TeamSyncAllResult, String> {
+    team_sync_all_in(&ctx).await
 }
 
 /// 把团队事件副本写回各环境的 recent_events，方便在环境详情「活动」页看到团队操作。
@@ -2130,6 +2923,9 @@ mod tests {
             disk_encrypted: false,
             totp_secret: Some("JBSWY3DPEHPK3PXP".to_string()),
             custom_args: "--lang=en-US".to_string(),
+            spoof_focus_visibility: true,
+            guardrails: crate::models::ProfileGuardrails::default(),
+            action_ledger: crate::models::ProfileActionLedger::default(),
             created_at: "2026-01-01T00:00:00Z".to_string(),
             last_launch: None,
             sessions: 0,
@@ -2309,5 +3105,61 @@ mod tests {
         assert!(snapshot.profiles.is_empty());
         assert!(snapshot.last_error.is_none());
         assert!(runtime.lease_for("p1").is_none());
+    }
+
+    #[test]
+    fn whitelist_includes_history_bookmarks_and_extension_settings() {
+        for allowed in [
+            "Default/History",
+            "Default/History-journal",
+            "Default/History-wal",
+            "Default/Bookmarks",
+            "Default/Bookmarks.bak",
+            "Default/Visited Links",
+            "Default/Web Data",
+            "Default/Web Data-journal",
+            "Default/Network/Cookies",
+            "Default/Network/Cookies-wal",
+            "Default/Extension State/000003.log",
+            "Default/Local Extension Settings/ext1/000001.ldb",
+            "Default/Sync Extension Settings/ext1/000001.ldb",
+        ] {
+            assert!(allowed_session_path(allowed), "expected allowed: {allowed}");
+        }
+        assert!(!allowed_session_path("Default/Cache/data_0"));
+        assert!(!allowed_session_path("Default/Code Cache/js/1"));
+    }
+
+    #[test]
+    fn invite_code_parses_from_wechat_message_text() {
+        let key = generate_vault_key();
+        let code = encode_invite_code(&InvitePayload {
+            server_url: "http://100.64.0.12:18900".to_string(),
+            username: "op1".to_string(),
+            password: "pw-secret-123".to_string(),
+            vault_key: key.clone(),
+        })
+        .expect("encode invite");
+
+        let wechat_msg = format!(
+            "【Xiya Browser 团队接入邀请】\n服务器：http://100.64.0.12:18900\n账号：op1\n接入码：{code}  \n请粘贴到客户端！"
+        );
+        let parsed = parse_invite_code(&wechat_msg).expect("parse invite from wechat text");
+        assert_eq!(parsed.server_url, "http://100.64.0.12:18900");
+        assert_eq!(parsed.username, "op1");
+        assert_eq!(parsed.password, "pw-secret-123");
+        assert_eq!(parsed.vault_key, key);
+
+        assert!(parse_invite_code("没有接入码的普通消息").is_err());
+        assert!(parse_invite_code("xiya-team://v1/!!!").is_err());
+    }
+
+    #[test]
+    fn header_percent_encoding_preserves_utf8_device_names() {
+        assert_eq!(
+            percent_encode_header("张三的电脑"),
+            "%E5%BC%A0%E4%B8%89%E7%9A%84%E7%94%B5%E8%84%91"
+        );
+        assert_eq!(percent_encode_header("Office-PC_01"), "Office-PC_01");
     }
 }

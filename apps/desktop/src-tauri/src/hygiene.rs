@@ -491,6 +491,54 @@ pub fn inspect_state_health(
         details: cache_details,
     });
 
+    // 7. 跨平台与内核版本一致性体检
+    let mut consistency_errors = 0usize;
+    let mut consistency_warnings = 0usize;
+    let mut consistency_details = Vec::new();
+    for p in &state.profiles {
+        let rep = crate::consistency::check_profile_snapshot(p, &state.settings.kernel_version);
+        if !rep.errors.is_empty() {
+            consistency_errors += 1;
+            for err in rep.errors {
+                consistency_details.push(format!("环境「{}」冲突：{err}", p.name));
+            }
+        }
+        if !rep.warnings.is_empty() || !rep.auto_fixed.is_empty() {
+            consistency_warnings += 1;
+            for w in rep.warnings {
+                consistency_details.push(format!("环境「{}」建议：{w}", p.name));
+            }
+            for af in rep.auto_fixed {
+                consistency_details.push(format!("环境「{}」可自动对齐：{af}", p.name));
+            }
+        }
+    }
+    let consistency_level = if consistency_errors > 0 {
+        "error"
+    } else if consistency_warnings > 0 {
+        "warn"
+    } else {
+        "ok"
+    };
+    let consistency_summary = if consistency_errors > 0 {
+        format!("发现 {consistency_errors} 个环境存在跨平台/UA 冲突")
+    } else if consistency_warnings > 0 {
+        format!("{consistency_warnings} 个环境存在可对齐的版本或 WebGL 配置建议")
+    } else {
+        format!(
+            "全部 {} 个环境与内核 {} 跨平台一致性良好",
+            state.profiles.len(),
+            state.settings.kernel_version
+        )
+    };
+    items.push(HealthCheckItem {
+        id: "consistency".into(),
+        title: "高熵跨平台与内核一致性".into(),
+        level: consistency_level.into(),
+        summary: consistency_summary,
+        details: consistency_details,
+    });
+
     let overall = if items.iter().any(|i| i.level == "error") {
         "error"
     } else if items.iter().any(|i| i.level == "warn") {
@@ -766,6 +814,9 @@ mod tests {
             disk_encrypted: true,
             totp_secret: None,
             custom_args: String::new(),
+            spoof_focus_visibility: true,
+            guardrails: crate::models::ProfileGuardrails::default(),
+            action_ledger: crate::models::ProfileActionLedger::default(),
             created_at: "2026-12-11 10:00".into(),
             last_launch: None,
             sessions: 0,

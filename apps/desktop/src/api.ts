@@ -4,6 +4,7 @@ import type {
   AppSettings,
   AppStateResponse,
   AppUpdateStatus,
+  ConsistencyReport,
   CookieBotConfig,
   CookieBotStatus,
   CreateProfileInput,
@@ -22,6 +23,8 @@ import type {
   LocalTeamServerStatus,
   NetworkAddress,
   Profile,
+  ProfileGuardrails,
+  ProfileGuardrailsView,
   ProxyView,
   RelayConfig,
   RelayStatus,
@@ -37,11 +40,14 @@ import type {
   TeamDevice,
   TeamDeviceStatus,
   TeamHealth,
+  TeamInviteBundle,
   TeamLease,
   TeamResourceKind,
   TeamResourceMeta,
   TeamResourceSyncResult,
+  TeamShareResult,
   TeamStatus,
+  TeamSyncAllResult,
   TeamUser,
   UpdateDownloadProgress,
   UpdateTeamMemberInput,
@@ -243,7 +249,7 @@ export const api = {
         acceptLang: input.acceptLang || 'en-US,en',
         timezone: input.timezone || 'America/New_York',
         autoTimezoneByIp: input.autoTimezoneByIp ?? true,
-        autoLangByIp: input.autoLangByIp ?? false,
+        autoLangByIp: input.autoLangByIp ?? true,
         geolocationMode: input.geolocationMode || 'prompt',
         screenWidth: input.screenWidth ?? 0,
         screenHeight: input.screenHeight ?? 0,
@@ -264,6 +270,27 @@ export const api = {
         diskEncrypted: false,
         totpSecret: input.totpSecret || null,
         customArgs: '',
+        spoofFocusVisibility: input.spoofFocusVisibility ?? true,
+        guardrails: {
+          enabled: true,
+          maxActionsPerHour: 120,
+          maxActionsPerDay: 600,
+          maxLaunchesPerDay: 24,
+          quietHoursEnabled: false,
+          activeHourStart: 8,
+          activeHourEnd: 23,
+          cooldownMinutesOnLimit: 30,
+          cooldownUntil: null
+        },
+        actionLedger: {
+          hourBucket: '',
+          hourlyActions: 0,
+          hourlyByKind: {},
+          dayBucket: '',
+          dailyActions: 0,
+          dailyLaunches: 0,
+          lastActionAt: null
+        },
         createdAt: localTimestamp(),
         lastLaunch: null,
         sessions: 0,
@@ -351,6 +378,75 @@ export const api = {
   async getProfileCliPreview(profileId: string): Promise<string> {
     if (!isTauriRuntime()) return 'chrome.exe --fingerprint=...';
     return invoke<string>('get_profile_cli_preview', { profileId });
+  },
+
+  async checkProfileConsistency(profileId: string): Promise<ConsistencyReport> {
+    if (!isTauriRuntime()) {
+      return { ok: true, warnings: [], autoFixed: [], errors: [] };
+    }
+    return invoke<ConsistencyReport>('check_profile_consistency', { profileId });
+  },
+
+  async getProfileGuardrails(profileId: string): Promise<ProfileGuardrailsView> {
+    if (!isTauriRuntime()) {
+      const profile = fallbackState.profiles.find((item) => item.id === profileId);
+      return {
+        profileId,
+        guardrails: profile?.guardrails ?? {
+          enabled: true,
+          maxActionsPerHour: 120,
+          maxActionsPerDay: 600,
+          maxLaunchesPerDay: 24,
+          quietHoursEnabled: false,
+          activeHourStart: 8,
+          activeHourEnd: 23,
+          cooldownMinutesOnLimit: 30,
+          cooldownUntil: null
+        },
+        actionLedger: profile?.actionLedger ?? {
+          hourBucket: '',
+          hourlyActions: 0,
+          hourlyByKind: {},
+          dayBucket: '',
+          dailyActions: 0,
+          dailyLaunches: 0,
+          lastActionAt: null
+        }
+      };
+    }
+    return invoke<ProfileGuardrailsView>('get_profile_guardrails', { profileId });
+  },
+
+  async saveProfileGuardrails(profileId: string, guardrails: ProfileGuardrails): Promise<ProfileGuardrails> {
+    if (!isTauriRuntime()) {
+      const profile = fallbackState.profiles.find((item) => item.id === profileId);
+      if (profile) profile.guardrails = guardrails;
+      return guardrails;
+    }
+    return invoke<ProfileGuardrails>('save_profile_guardrails', { profileId, guardrails });
+  },
+
+  async resetProfileCooldown(profileId: string): Promise<ProfileGuardrails> {
+    if (!isTauriRuntime()) {
+      const profile = fallbackState.profiles.find((item) => item.id === profileId);
+      if (profile?.guardrails) profile.guardrails.cooldownUntil = null;
+      if (profile?.actionLedger) {
+        profile.actionLedger.hourlyActions = 0;
+        profile.actionLedger.hourlyByKind = {};
+      }
+      return profile?.guardrails ?? {
+        enabled: true,
+        maxActionsPerHour: 120,
+        maxActionsPerDay: 600,
+        maxLaunchesPerDay: 24,
+        quietHoursEnabled: false,
+        activeHourStart: 8,
+        activeHourEnd: 23,
+        cooldownMinutesOnLimit: 30,
+        cooldownUntil: null
+      };
+    }
+    return invoke<ProfileGuardrails>('reset_profile_cooldown', { profileId });
   },
 
   async createProxy(input: CreateProxyInput): Promise<ProxyView> {
@@ -511,6 +607,47 @@ export const api = {
     return invoke<TeamStatus>('team_sync_pull');
   },
 
+  async teamSyncAll(): Promise<TeamSyncAllResult> {
+    return invoke<TeamSyncAllResult>('team_sync_all');
+  },
+
+  async teamCreateInviteCode(options?: {
+    username?: string;
+    password?: string;
+    serverUrlOverride?: string;
+  }): Promise<TeamInviteBundle> {
+    return invoke<TeamInviteBundle>('team_create_invite_code', {
+      username: options?.username?.trim() ? options.username.trim() : null,
+      password: options?.password ?? null,
+      serverUrlOverride: options?.serverUrlOverride?.trim() ? options.serverUrlOverride.trim() : null
+    });
+  },
+
+  async teamAcceptInviteCode(
+    inviteCode: string,
+    options?: { usernameOverride?: string; passwordOverride?: string }
+  ): Promise<TeamSyncAllResult> {
+    return invoke<TeamSyncAllResult>('team_accept_invite_code', {
+      inviteCode,
+      usernameOverride: options?.usernameOverride?.trim() ? options.usernameOverride.trim() : null,
+      passwordOverride: options?.passwordOverride ?? null
+    });
+  },
+
+  async teamShareProfiles(profileIds: string[], group?: string): Promise<TeamShareResult> {
+    return invoke<TeamShareResult>('team_share_profiles', {
+      profileIds,
+      group: group?.trim() ? group.trim() : null
+    });
+  },
+
+  async teamUnshareResource(
+    kind: TeamResourceKind | 'stateful_profile',
+    resourceId: string
+  ): Promise<void> {
+    return invoke<void>('team_unshare_resource', { kind, resourceId });
+  },
+
   async teamPushProfile(profileId: string): Promise<string> {
     return invoke<string>('team_push_profile', { profileId });
   },
@@ -575,6 +712,7 @@ export const api = {
     return invoke<TeamAuditLog[]>('team_list_audit_logs', {
       action: query?.action ?? null,
       targetId: query?.targetId ?? null,
+      actor: query?.actor ?? null,
       limit: query?.limit ?? null
     });
   },
@@ -593,6 +731,7 @@ export const api = {
         running: false,
         online: 0,
         accessUrl: null,
+        accessUrls: [],
         error: '浏览器预览模式不会启动远程监工服务，请使用 Tauri 桌面端',
         networkAddresses: []
       };
@@ -663,7 +802,7 @@ export const api = {
         running: false,
         bindHost: '0.0.0.0',
         port: 18900,
-        version: '0.3.2',
+        version: '0.4.0',
         localUrl: 'http://127.0.0.1:18900',
         lanUrls: [],
         dataDir: '%LOCALAPPDATA%\\XiyaBrowser\\data\\team-server',

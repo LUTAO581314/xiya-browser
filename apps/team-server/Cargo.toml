@@ -1,6 +1,6 @@
 [package]
 name = "xiya-team-server"
-version = "0.3.2"
+version = "0.4.0"
 edition = "2021"
 license = "AGPL-3.0"
 description = "Self-hosted team collaboration server for Xiya (zero-knowledge metadata + encrypted snapshots)"
@@ -29,4 +29,6 @@ tempfile = "3"
 tokio-tungstenite = "0.24"
 
 [profile.release]
+lto = "thin"
+codegen-units = 1
 strip = true

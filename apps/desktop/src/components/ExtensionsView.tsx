@@ -1,24 +1,35 @@
 import { useState, type FormEvent } from 'react';
-import { FolderOpen, FolderPlus, Trash2 } from 'lucide-react';
+import { CloudUpload, FolderOpen, FolderPlus, Trash2 } from 'lucide-react';
 import { api } from '../api';
-import type { ExtensionItem } from '../types';
+import type { ExtensionItem, TeamStatus } from '../types';
 
 interface Props {
   extensions: ExtensionItem[];
   teamResourceCreators: ReadonlyMap<string, string>;
   groups: string[];
+  teamStatus?: TeamStatus | null;
+  onShareExtension?: (extId: string, group: string) => Promise<void>;
   onImportDir: (dirPath: string, scope: string) => Promise<boolean>;
   onUpdateScope: (extId: string, scope: string, enabled: boolean) => Promise<void>;
   onDeleteExtension: (extId: string) => Promise<void>;
 }
 
-export function ExtensionsView({ extensions, teamResourceCreators, groups, onImportDir, onUpdateScope, onDeleteExtension }: Props) {
+export function ExtensionsView({ extensions, teamResourceCreators, groups, teamStatus, onShareExtension, onImportDir, onUpdateScope, onDeleteExtension }: Props) {
   const [dirPath, setDirPath] = useState('');
   const [scope, setScope] = useState('ALL');
   const [importing, setImporting] = useState(false);
   const [browsing, setBrowsing] = useState(false);
   const [pickerError, setPickerError] = useState('');
+  const [sharingExtId, setSharingExtId] = useState<string | null>(null);
+  const [shareGroup, setShareGroup] = useState('');
+  const [sharingBusy, setSharingBusy] = useState(false);
   const canBrowse = api.isTauri();
+  const teamManager = Boolean(
+    teamStatus?.enabled &&
+      teamStatus.loggedIn &&
+      (teamStatus.role === 'owner' || teamStatus.role === 'admin')
+  );
+  const shareableGroups = groups.filter((g) => g.trim() && g.trim() !== '*');
 
   const scopes: { id: string; label: string }[] = [
     { id: 'ALL', label: '全环境挂载' },
@@ -48,6 +59,28 @@ export function ExtensionsView({ extensions, teamResourceCreators, groups, onImp
       setPickerError(String(error));
     } finally {
       setBrowsing(false);
+    }
+  };
+
+  const openSharePrompt = (ext: ExtensionItem) => {
+    if (sharingExtId === ext.id) {
+      setSharingExtId(null);
+      return;
+    }
+    const scopedGroup = ext.scope.startsWith('GROUP:') ? ext.scope.slice(6) : '';
+    setShareGroup(scopedGroup || shareableGroups[0] || 'default');
+    setSharingExtId(ext.id);
+  };
+
+  const confirmShareExtension = async (extId: string) => {
+    if (!onShareExtension || sharingBusy) return;
+    const targetGroup = shareGroup.trim() || 'default';
+    setSharingBusy(true);
+    try {
+      await onShareExtension(extId, targetGroup);
+      setSharingExtId(null);
+    } finally {
+      setSharingBusy(false);
     }
   };
 
@@ -127,6 +160,19 @@ export function ExtensionsView({ extensions, teamResourceCreators, groups, onImp
                     </span>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
+                    {teamManager && onShareExtension && (
+                      <button
+                        type="button"
+                        disabled={sharingBusy}
+                        onClick={() => openSharePrompt(ext)}
+                        className="xiya-btn inline-flex items-center gap-1 px-2 py-0.5 text-xs border border-[var(--accent)] bg-[var(--accent-soft)] cursor-pointer disabled:opacity-50"
+                        style={{ color: 'var(--accent)' }}
+                        title="加密打包扩展目录并共享到团队"
+                      >
+                        <CloudUpload className="w-3 h-3" />
+                        共享到团队
+                      </button>
+                    )}
                     <input
                       type="checkbox"
                       checked={ext.enabled}
@@ -150,6 +196,53 @@ export function ExtensionsView({ extensions, teamResourceCreators, groups, onImp
                 <div className="xiya-subtle px-2.5 py-1.5 font-mono text-[var(--muted)] break-all">
                   {ext.path}
                 </div>
+                {teamManager && onShareExtension && sharingExtId === ext.id && (
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                    <span className="text-[var(--muted)]">目标分组：</span>
+                    {shareableGroups.length > 0 && (
+                      <select
+                        aria-label="扩展共享分组"
+                        value={shareableGroups.includes(shareGroup) ? shareGroup : '__custom__'}
+                        onChange={(e) => {
+                          if (e.target.value !== '__custom__') setShareGroup(e.target.value);
+                        }}
+                        className="px-2 py-1 rounded border border-[var(--border)] bg-[var(--bg-subtle)] outline-none"
+                      >
+                        {shareableGroups.map((g) => (
+                          <option key={g} value={g} style={{ background: 'var(--bg-surface)', color: 'var(--text)' }}>
+                            {g}
+                          </option>
+                        ))}
+                        <option value="__custom__" style={{ background: 'var(--bg-surface)', color: 'var(--text)' }}>
+                          自定义…
+                        </option>
+                      </select>
+                    )}
+                    <input
+                      type="text"
+                      value={shareGroup}
+                      onChange={(e) => setShareGroup(e.target.value)}
+                      placeholder="分组名（如 default）"
+                      className="w-28 px-2 py-1 rounded border border-[var(--border)] bg-[var(--bg-subtle)] outline-none"
+                    />
+                    <button
+                      type="button"
+                      disabled={sharingBusy}
+                      onClick={() => void confirmShareExtension(ext.id)}
+                      className="xiya-btn px-2.5 py-1 font-medium bg-[var(--accent)] text-[var(--accent-fg)] cursor-pointer disabled:opacity-50"
+                    >
+                      {sharingBusy ? '共享中…' : '确认共享'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={sharingBusy}
+                      onClick={() => setSharingExtId(null)}
+                      className="xiya-btn px-2 py-1 border border-[var(--border)] bg-[var(--bg-subtle)] cursor-pointer"
+                    >
+                      取消
+                    </button>
+                  </div>
+                )}
               </div>
 
               <div className="flex flex-wrap items-center gap-1 pt-1">

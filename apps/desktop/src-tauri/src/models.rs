@@ -1,15 +1,63 @@
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IpCheckResult {
     pub ok: bool,
     pub exit_ip: Option<String>,
     pub country: Option<String>,
     pub timezone: Option<String>,
+    #[serde(default)]
+    pub latitude: Option<f64>,
+    #[serde(default)]
+    pub longitude: Option<f64>,
     pub latency_ms: u64,
     pub checked_at: String,
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ProfileGuardrails {
+    pub enabled: bool,
+    pub max_actions_per_hour: u32,
+    pub max_actions_per_day: u32,
+    pub max_launches_per_day: u32,
+    pub quiet_hours_enabled: bool,
+    pub active_hour_start: u8,
+    pub active_hour_end: u8,
+    pub cooldown_minutes_on_limit: u32,
+    pub cooldown_until: Option<String>,
+}
+
+impl Default for ProfileGuardrails {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_actions_per_hour: 120,
+            max_actions_per_day: 600,
+            max_launches_per_day: 24,
+            quiet_hours_enabled: false,
+            active_hour_start: 8,
+            active_hour_end: 23,
+            cooldown_minutes_on_limit: 30,
+            cooldown_until: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ProfileActionLedger {
+    pub hour_bucket: String,
+    pub hourly_actions: u32,
+    pub hourly_by_kind: HashMap<String, u32>,
+    pub day_bucket: String,
+    pub daily_actions: u32,
+    pub daily_launches: u32,
+    pub last_action_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -153,6 +201,12 @@ pub struct Profile {
     pub totp_secret: Option<String>,
     #[serde(default)]
     pub custom_args: String,
+    #[serde(default = "default_true")]
+    pub spoof_focus_visibility: bool,
+    #[serde(default)]
+    pub guardrails: ProfileGuardrails,
+    #[serde(default)]
+    pub action_ledger: ProfileActionLedger,
     pub created_at: String,
     pub last_launch: Option<String>,
     pub sessions: u32,

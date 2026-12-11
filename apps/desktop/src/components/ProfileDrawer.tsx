@@ -1,19 +1,50 @@
 import { useEffect, useState } from 'react';
 import type { ChangeEvent } from 'react';
-import { Copy, Download, Eye, EyeOff, Play, RefreshCw, Save, Square, Trash2, Upload, Wand2, X } from 'lucide-react';
+import {
+  AlertTriangle,
+  CloudUpload,
+  Copy,
+  Download,
+  Eye,
+  EyeOff,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  ShieldAlert,
+  ShieldCheck,
+  Square,
+  Trash2,
+  Upload,
+  Wand2,
+  X
+} from 'lucide-react';
 import { api } from '../api';
 import { WINDOW_COLORS } from '../theme';
-import type { ExtensionItem, IpCheckResult, Profile, ProxyView, RunningSessionView, TeamStatus } from '../types';
+import type {
+  ConsistencyReport,
+  ExtensionItem,
+  IpCheckResult,
+  Profile,
+  ProfileActionLedger,
+  ProfileGuardrails,
+  ProxyView,
+  RunningSessionView,
+  TeamShareResult,
+  TeamStatus
+} from '../types';
 import { describeCookieText, profileBadgeText } from '../utils/cookieHelper';
 import {
   BRAND_OPTIONS,
   CPU_CORE_OPTIONS,
+  DEFAULT_PROFILE_GUARDRAILS,
   DNT_OPTIONS,
   GEO_OPTIONS,
   OS_OPTIONS,
   RESOLUTION_PRESETS,
   SPOOF_MODULES,
   WEBRTC_OPTIONS,
+  alignCrossPlatformDraft,
   generateFingerprintForProxy,
   isWindowsDesktop
 } from '../utils/fingerprintOptions';
@@ -57,6 +88,7 @@ interface FingerprintDraft {
   webrtcPolicy: string;
   doNotTrack: string;
   portScanProtection: boolean;
+  spoofFocusVisibility: boolean;
 }
 
 function fontFallbackLabel(globallyEnabled: boolean, fontSpoofDisabled: boolean): string {
@@ -89,7 +121,8 @@ function buildFpDraft(p: Profile): FingerprintDraft {
     disableFontSpoof: p.disableFontSpoof ?? true,
     webrtcPolicy: p.webrtcPolicy || 'disable_non_proxied_udp',
     doNotTrack: p.doNotTrack || 'default',
-    portScanProtection: p.portScanProtection ?? true
+    portScanProtection: p.portScanProtection ?? true,
+    spoofFocusVisibility: p.spoofFocusVisibility ?? true
   };
 }
 
@@ -108,6 +141,10 @@ interface Props {
   onCloseSession: (id: string) => Promise<void>;
   onTestProxy?: (id: string) => Promise<IpCheckResult | null>;
   teamStatus?: TeamStatus | null;
+  onRefresh?: () => Promise<void>;
+  onShareProfiles?: (profileIds: string[], group?: string) => Promise<TeamShareResult | null>;
+  onPushProfileSnapshot?: (profileId: string) => Promise<string | null>;
+  onTakeoverChange?: (session: RunningSessionView, needsHuman: boolean) => void;
 }
 
 export function ProfileDrawer({
@@ -124,7 +161,11 @@ export function ProfileDrawer({
   onLaunch,
   onCloseSession,
   onTestProxy,
-  teamStatus
+  teamStatus,
+  onRefresh,
+  onShareProfiles,
+  onPushProfileSnapshot,
+  onTakeoverChange
 }: Props) {
   const [tab, setTab] = useState<DrawerTab>('overview');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -132,6 +173,27 @@ export function ProfileDrawer({
   const [generatingFp, setGeneratingFp] = useState(false);
   const [cookieAction, setCookieAction] = useState<'inject' | 'export' | null>(null);
   const [cookieActionMsg, setCookieActionMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [teamSyncBusy, setTeamSyncBusy] = useState(false);
+  const [consistencyBusy, setConsistencyBusy] = useState(false);
+  const [consistencyReport, setConsistencyReport] = useState<ConsistencyReport | null>(null);
+  const [consistencyError, setConsistencyError] = useState<string | null>(null);
+  const [guardrailsDraft, setGuardrailsDraft] = useState<ProfileGuardrails>(() => ({
+    ...DEFAULT_PROFILE_GUARDRAILS,
+    ...(profile.guardrails ?? {})
+  }));
+  const [actionLedger, setActionLedger] = useState<ProfileActionLedger>(() => ({
+    hourBucket: '',
+    hourlyActions: 0,
+    hourlyByKind: {},
+    dayBucket: '',
+    dailyActions: 0,
+    dailyLaunches: 0,
+    lastActionAt: null,
+    ...(profile.actionLedger ?? {})
+  }));
+  const [guardrailsBusy, setGuardrailsBusy] = useState(false);
+  const [guardrailsNotice, setGuardrailsNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [takeoverBusy, setTakeoverBusy] = useState(false);
 
   const [textDrafts, setTextDrafts] = useState<Partial<Record<TextField, { value: string }>>>({});
   const [showPass, setShowPass] = useState(false);
@@ -166,8 +228,25 @@ export function ProfileDrawer({
     profile.disableFontSpoof,
     profile.webrtcPolicy,
     profile.doNotTrack,
-    profile.portScanProtection
+    profile.portScanProtection,
+    profile.spoofFocusVisibility
   ]);
+
+  useEffect(() => {
+    setGuardrailsDraft({ ...DEFAULT_PROFILE_GUARDRAILS, ...(profile.guardrails ?? {}) });
+    if (profile.actionLedger) setActionLedger(profile.actionLedger);
+  }, [profile.id, profile.guardrails, profile.actionLedger]);
+
+  useEffect(() => {
+    if (tab !== 'security') return;
+    let active = true;
+    api.getProfileGuardrails(profile.id).then((view) => {
+      if (!active) return;
+      setGuardrailsDraft(view.guardrails);
+      setActionLedger(view.actionLedger);
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [tab, profile.id]);
 
   useEffect(() => {
     if (tab !== 'startup' && tab !== 'fingerprint') return;
@@ -274,7 +353,8 @@ export function ProfileDrawer({
     fp.disableFontSpoof !== baselineFp.disableFontSpoof ||
     fp.webrtcPolicy !== baselineFp.webrtcPolicy ||
     fp.doNotTrack !== baselineFp.doNotTrack ||
-    fp.portScanProtection !== baselineFp.portScanProtection;
+    fp.portScanProtection !== baselineFp.portScanProtection ||
+    fp.spoofFocusVisibility !== baselineFp.spoofFocusVisibility;
 
   const toggleExt = (extId: string) => {
     const exists = profile.extensionIds.includes(extId);
@@ -313,6 +393,8 @@ export function ProfileDrawer({
   const agentSession = Boolean(session && session.mode === 'agent' && (session.cdpPort || session.wsEndpoint));
 
   // 团队协作状态：他人持锁时禁止启动；viewer 只读；operator 禁止导出 Cookie。
+  const teamConnected = Boolean(teamStatus?.enabled && teamStatus.loggedIn);
+  const teamManager = Boolean(teamConnected && (teamStatus?.role === 'owner' || teamStatus?.role === 'admin'));
   const teamLock = teamStatus?.locks.find((lock) => lock.profileId === profile.id) ?? null;
   const teamLockedByOther = Boolean(
     teamLock && teamStatus?.username && teamLock.holderUsername !== teamStatus.username
@@ -325,6 +407,86 @@ export function ProfileDrawer({
     : teamViewer
       ? '当前团队角色为 viewer，仅可查看，禁止启动环境'
       : '';
+
+  const handleDrawerTeamSync = async () => {
+    if (teamSyncBusy || session) return;
+    setTeamSyncBusy(true);
+    try {
+      if (teamManager && onShareProfiles) {
+        await onShareProfiles([profile.id]);
+      } else if (teamOperator && onPushProfileSnapshot) {
+        await onPushProfileSnapshot(profile.id);
+      }
+    } finally {
+      setTeamSyncBusy(false);
+    }
+  };
+
+  const handleRunConsistencyCheck = async () => {
+    if (consistencyBusy) return;
+    setConsistencyBusy(true);
+    setConsistencyError(null);
+    try {
+      const report = await api.checkProfileConsistency(profile.id);
+      setConsistencyReport(report);
+      if (report.autoFixed.length > 0) {
+        await onRefresh?.();
+      }
+    } catch (e) {
+      setConsistencyError(String(e));
+    } finally {
+      setConsistencyBusy(false);
+    }
+  };
+
+  const handleSaveGuardrails = async () => {
+    if (guardrailsBusy) return;
+    setGuardrailsBusy(true);
+    setGuardrailsNotice(null);
+    try {
+      const saved = await api.saveProfileGuardrails(profile.id, guardrailsDraft);
+      setGuardrailsDraft(saved);
+      await onRefresh?.();
+      setGuardrailsNotice({ kind: 'ok', text: '防风控护栏配置已保存' });
+    } catch (e) {
+      setGuardrailsNotice({ kind: 'err', text: String(e) });
+    } finally {
+      setGuardrailsBusy(false);
+    }
+  };
+
+  const handleResetCooldown = async () => {
+    if (guardrailsBusy) return;
+    setGuardrailsBusy(true);
+    setGuardrailsNotice(null);
+    try {
+      const saved = await api.resetProfileCooldown(profile.id);
+      setGuardrailsDraft(saved);
+      setActionLedger((prev) => ({ ...prev, hourlyActions: 0, hourlyByKind: {} }));
+      await onRefresh?.();
+      setGuardrailsNotice({ kind: 'ok', text: '已解除限流冷却并清零本小时计数' });
+    } catch (e) {
+      setGuardrailsNotice({ kind: 'err', text: String(e) });
+    } finally {
+      setGuardrailsBusy(false);
+    }
+  };
+
+  const handleClearHumanTakeover = async () => {
+    if (!session || takeoverBusy) return;
+    setTakeoverBusy(true);
+    setGuardrailsNotice(null);
+    try {
+      await api.setSessionTakeover(session, false);
+      onTakeoverChange?.(session, false);
+      await onRefresh?.();
+      setGuardrailsNotice({ kind: 'ok', text: '已解除人工接管状态，AI/自动化可恢复操作' });
+    } catch (e) {
+      setGuardrailsNotice({ kind: 'err', text: String(e) });
+    } finally {
+      setTakeoverBusy(false);
+    }
+  };
 
   const injectCookiesToSession = async () => {
     if (!session || cookieAction !== null) return;
@@ -376,6 +538,7 @@ export function ProfileDrawer({
         userAgent: gen.userAgent,
         autoTimezoneByIp: gen.autoTimezoneByIp,
         autoLangByIp: gen.autoLangByIp,
+        spoofFocusVisibility: gen.spoofFocusVisibility,
         timezone: gen.timezone,
         lang: gen.lang,
         acceptLang: gen.acceptLang,
@@ -424,7 +587,8 @@ export function ProfileDrawer({
       disableFontSpoof: fp.disableFontSpoof,
       webrtcPolicy: fp.webrtcPolicy,
       doNotTrack: fp.doNotTrack,
-      portScanProtection: fp.portScanProtection
+      portScanProtection: fp.portScanProtection,
+      spoofFocusVisibility: fp.spoofFocusVisibility
     });
   };
 
@@ -478,7 +642,7 @@ export function ProfileDrawer({
         </div>
       </div>
 
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         <button
           type="button"
           disabled={launchBlocked || Boolean(session?.needsHuman)}
@@ -487,7 +651,32 @@ export function ProfileDrawer({
         >
           {session?.mode === 'agent' ? '重启为人工模式' : session ? '重启为自动化模式' : '以自动化模式启动'}
         </button>
-        {session?.needsHuman && <span className="text-[var(--muted)]">请先结束人工接管</span>}
+        {teamConnected && !session && ((teamManager && onShareProfiles) || (teamOperator && onPushProfileSnapshot)) && (
+          <button
+            type="button"
+            disabled={teamSyncBusy}
+            onClick={() => void handleDrawerTeamSync()}
+            className="xiya-btn inline-flex items-center gap-1 px-2.5 py-1 text-xs border border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)] cursor-pointer disabled:opacity-50"
+          >
+            <CloudUpload className="w-3.5 h-3.5" aria-hidden="true" />
+            {teamSyncBusy
+              ? '同步中…'
+              : teamManager
+                ? '同步到团队（含 Cookie/历史/代理/插件）'
+                : '回传最新 Cookie/历史'}
+          </button>
+        )}
+        {session?.needsHuman && (
+          <button
+            type="button"
+            disabled={takeoverBusy}
+            onClick={() => void handleClearHumanTakeover()}
+            className="xiya-btn inline-flex items-center gap-1 px-2.5 py-1 text-xs border border-[var(--warning)] text-[var(--warning)] cursor-pointer disabled:opacity-50"
+          >
+            <ShieldAlert className="w-3.5 h-3.5" aria-hidden="true" />
+            {takeoverBusy ? '解除中…' : '人工接管中 · 点击恢复'}
+          </button>
+        )}
       </div>
 
       {/* 7 Inspector Tabs */}
@@ -757,20 +946,80 @@ export function ProfileDrawer({
 
       {tab === 'fingerprint' && (
         <div className="space-y-2.5 text-xs">
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-[var(--muted)]">
               {fpDirty ? '存在未保存修改 · 重启环境后生效' : '当前指纹参数已保存'}
             </span>
-            <button
-              type="button"
-              disabled={!fpDirty}
-              onClick={saveFingerprintFields}
-              className="inline-flex items-center gap-1 px-3 py-1 rounded font-medium bg-[var(--accent)] text-[var(--accent-fg)] cursor-pointer disabled:opacity-40 shrink-0"
-            >
-              <Save className="w-3 h-3" />
-              {fpDirty ? '保存指纹设置' : '已保存'}
-            </button>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                disabled={consistencyBusy}
+                onClick={() => void handleRunConsistencyCheck()}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[var(--border)] bg-[var(--bg-subtle)] cursor-pointer disabled:opacity-50"
+                title="检查跨平台 OS / UA / WebGL / 内核 148 一致性并自动对齐"
+              >
+                <ShieldCheck className="w-3 h-3 text-[var(--accent)]" />
+                {consistencyBusy ? '体检中…' : '高熵跨平台一致性体检'}
+              </button>
+              <button
+                type="button"
+                disabled={!fpDirty}
+                onClick={saveFingerprintFields}
+                className="inline-flex items-center gap-1 px-3 py-1 rounded font-medium bg-[var(--accent)] text-[var(--accent-fg)] cursor-pointer disabled:opacity-40 shrink-0"
+              >
+                <Save className="w-3 h-3" />
+                {fpDirty ? '保存指纹设置' : '已保存'}
+              </button>
+            </div>
           </div>
+
+          {consistencyError && (
+            <div role="alert" className="xiya-subtle p-2.5 text-[var(--danger)] break-words">
+              一致性体检失败：{consistencyError}
+            </div>
+          )}
+
+          {consistencyReport && (
+            <div
+              role="status"
+              className="xiya-subtle p-2.5 space-y-1.5 border"
+              style={{
+                borderColor: !consistencyReport.ok
+                  ? 'var(--danger)'
+                  : consistencyReport.warnings.length > 0
+                    ? 'var(--warning)'
+                    : 'var(--success)'
+              }}
+            >
+              <div className="flex items-center justify-between gap-2 font-medium">
+                <span style={{ color: consistencyReport.ok ? 'var(--success)' : 'var(--danger)' }}>
+                  {consistencyReport.ok ? '✓ 跨平台高熵指纹一致性体检通过' : '✕ 发现高熵参数冲突'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setConsistencyReport(null)}
+                  className="text-[var(--muted)] hover:text-[var(--text)] cursor-pointer"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </div>
+              {consistencyReport.autoFixed.length > 0 && (
+                <ul className="list-disc ps-4 text-[var(--accent)]">
+                  {consistencyReport.autoFixed.map((item, idx) => <li key={idx}>已自动对齐：{item}</li>)}
+                </ul>
+              )}
+              {consistencyReport.warnings.length > 0 && (
+                <ul className="list-disc ps-4 text-[var(--warning)]">
+                  {consistencyReport.warnings.map((item, idx) => <li key={idx}>{item}</li>)}
+                </ul>
+              )}
+              {consistencyReport.errors.length > 0 && (
+                <ul className="list-disc ps-4 text-[var(--danger)]">
+                  {consistencyReport.errors.map((item, idx) => <li key={idx}>{item}</li>)}
+                </ul>
+              )}
+            </div>
+          )}
 
           {/* Card 1: Seed & Browser Identity */}
           <div className="xiya-subtle p-3 space-y-2">
@@ -817,7 +1066,25 @@ export function ProfileDrawer({
                 <span className="text-[var(--muted)]">系统平台</span>
                 <select
                   value={fp.os}
-                  onChange={(e) => setFp((prev) => ({ ...prev, os: e.target.value }))}
+                  onChange={(e) => {
+                    const nextOs = e.target.value;
+                    setFp((prev) => {
+                      const { aligned } = alignCrossPlatformDraft({
+                        os: nextOs,
+                        brand: prev.brand,
+                        osVersion: prev.osVersion,
+                        disableWebglSpoof: prev.disableWebglSpoof,
+                        userAgent: prev.userAgent
+                      });
+                      return {
+                        ...prev,
+                        os: aligned.os,
+                        brand: aligned.brand,
+                        osVersion: aligned.osVersion,
+                        disableWebglSpoof: aligned.disableWebglSpoof
+                      };
+                    });
+                  }}
                   className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--bg-surface)] outline-none cursor-pointer"
                 >
                   {OS_OPTIONS.map((item) => (
@@ -1112,6 +1379,15 @@ export function ProfileDrawer({
                 style={{ accentColor: 'var(--accent)' }}
               />
             </label>
+            <label className="flex items-center justify-between gap-2 cursor-pointer">
+              <span>后台失焦/可见性保活欺骗 (Focus/Visibility Spoof)</span>
+              <input
+                type="checkbox"
+                checked={fp.spoofFocusVisibility}
+                onChange={(e) => setFp((prev) => ({ ...prev, spoofFocusVisibility: e.target.checked }))}
+                style={{ accentColor: 'var(--accent)' }}
+              />
+            </label>
           </div>
         </div>
       )}
@@ -1361,6 +1637,210 @@ export function ProfileDrawer({
             <span style={{ color: profile.diskEncrypted ? 'var(--success)' : 'var(--muted)' }}>
               {profile.diskEncrypted ? 'Windows DPAPI 已启用' : '当前不可用'}
             </span>
+          </div>
+
+          {/* AI 控号防风控护栏与配额 */}
+          <div className="xiya-subtle p-3 space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 font-semibold">
+                <ShieldCheck className="w-3.5 h-3.5 text-[var(--accent)]" />
+                <span>AI 控号防风控护栏与配额</span>
+              </div>
+              <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={guardrailsDraft.enabled}
+                  disabled={guardrailsBusy}
+                  onChange={(e) => setGuardrailsDraft((prev) => ({ ...prev, enabled: e.currentTarget.checked }))}
+                  style={{ accentColor: 'var(--accent)' }}
+                />
+                <span>启用护栏</span>
+              </label>
+            </div>
+
+            {session?.needsHuman && (
+              <div
+                role="alert"
+                className="p-2.5 rounded border flex flex-wrap items-center justify-between gap-2"
+                style={{ borderColor: 'var(--warning)', background: 'rgba(245, 158, 11, 0.1)', color: 'var(--warning)' }}
+              >
+                <span className="inline-flex items-center gap-1.5 font-medium">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                  NEEDS_HUMAN_TAKEOVER：已拦截 AI 自动操作，等待人工处理验证码/风控
+                </span>
+                <button
+                  type="button"
+                  disabled={takeoverBusy}
+                  onClick={() => void handleClearHumanTakeover()}
+                  className="px-2.5 py-1 rounded border border-[var(--warning)] bg-[var(--bg-surface)] cursor-pointer disabled:opacity-50"
+                >
+                  {takeoverBusy ? '解除中…' : '解除人工接管'}
+                </button>
+              </div>
+            )}
+
+            {guardrailsDraft.cooldownUntil && (
+              <div
+                role="alert"
+                className="p-2.5 rounded border flex flex-wrap items-center justify-between gap-2"
+                style={{ borderColor: 'var(--danger)', color: 'var(--danger)' }}
+              >
+                <span>冷却中直至：{new Date(guardrailsDraft.cooldownUntil).toLocaleString('zh-CN', { hour12: false })}</span>
+                <button
+                  type="button"
+                  disabled={guardrailsBusy}
+                  onClick={() => void handleResetCooldown()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[var(--danger)] bg-[var(--bg-surface)] cursor-pointer disabled:opacity-50"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  重置冷却
+                </button>
+              </div>
+            )}
+
+            {/* Live Action Ledger */}
+            <div className="space-y-1.5 p-2 rounded border border-[var(--border)] bg-[var(--bg-surface)]">
+              <div className="flex items-center justify-between text-[var(--muted)]">
+                <span>实时配额消耗台账</span>
+                <span className="font-mono">
+                  {actionLedger.lastActionAt
+                    ? `最近动作 ${new Date(actionLedger.lastActionAt).toLocaleTimeString('zh-CN', { hour12: false })}`
+                    : '暂无自动化动作'}
+                </span>
+              </div>
+              <div className="grid grid-cols-3 gap-2 font-mono">
+                <div>
+                  <div className="text-[var(--muted)]">小时动作</div>
+                  <div>{actionLedger.hourlyActions} / {guardrailsDraft.maxActionsPerHour}</div>
+                </div>
+                <div>
+                  <div className="text-[var(--muted)]">今日动作</div>
+                  <div>{actionLedger.dailyActions} / {guardrailsDraft.maxActionsPerDay}</div>
+                </div>
+                <div>
+                  <div className="text-[var(--muted)]">今日启动</div>
+                  <div>{actionLedger.dailyLaunches} / {guardrailsDraft.maxLaunchesPerDay}</div>
+                </div>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              <label className="space-y-0.5 block">
+                <span className="text-[var(--muted)]">每小时动作上限</span>
+                <input
+                  type="number"
+                  min={1}
+                  value={guardrailsDraft.maxActionsPerHour}
+                  disabled={guardrailsBusy}
+                  onChange={(e) => setGuardrailsDraft((p) => ({ ...p, maxActionsPerHour: Math.max(1, Number(e.target.value) || 1) }))}
+                  className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--bg-surface)] font-mono outline-none"
+                />
+              </label>
+              <label className="space-y-0.5 block">
+                <span className="text-[var(--muted)]">每日动作上限</span>
+                <input
+                  type="number"
+                  min={1}
+                  value={guardrailsDraft.maxActionsPerDay}
+                  disabled={guardrailsBusy}
+                  onChange={(e) => setGuardrailsDraft((p) => ({ ...p, maxActionsPerDay: Math.max(1, Number(e.target.value) || 1) }))}
+                  className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--bg-surface)] font-mono outline-none"
+                />
+              </label>
+              <label className="space-y-0.5 block">
+                <span className="text-[var(--muted)]">每日启动上限</span>
+                <input
+                  type="number"
+                  min={1}
+                  value={guardrailsDraft.maxLaunchesPerDay}
+                  disabled={guardrailsBusy}
+                  onChange={(e) => setGuardrailsDraft((p) => ({ ...p, maxLaunchesPerDay: Math.max(1, Number(e.target.value) || 1) }))}
+                  className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--bg-surface)] font-mono outline-none"
+                />
+              </label>
+              <label className="space-y-0.5 block">
+                <span className="text-[var(--muted)]">超限冷却分钟</span>
+                <input
+                  type="number"
+                  min={1}
+                  value={guardrailsDraft.cooldownMinutesOnLimit}
+                  disabled={guardrailsBusy}
+                  onChange={(e) => setGuardrailsDraft((p) => ({ ...p, cooldownMinutesOnLimit: Math.max(1, Number(e.target.value) || 1) }))}
+                  className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--bg-surface)] font-mono outline-none"
+                />
+              </label>
+            </div>
+
+            <div className="space-y-1.5 pt-1 border-t border-[var(--border)]">
+              <label className="flex items-center justify-between gap-2 cursor-pointer">
+                <span>启用活跃时段门禁（按环境时区静默休息）</span>
+                <input
+                  type="checkbox"
+                  checked={guardrailsDraft.quietHoursEnabled}
+                  disabled={guardrailsBusy}
+                  onChange={(e) => setGuardrailsDraft((p) => ({ ...p, quietHoursEnabled: e.currentTarget.checked }))}
+                  style={{ accentColor: 'var(--accent)' }}
+                />
+              </label>
+              {guardrailsDraft.quietHoursEnabled && (
+                <div className="grid grid-cols-2 gap-2">
+                  <label className="space-y-0.5 block">
+                    <span className="text-[var(--muted)]">活跃起始小时 (0-23)</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={23}
+                      value={guardrailsDraft.activeHourStart}
+                      disabled={guardrailsBusy}
+                      onChange={(e) => setGuardrailsDraft((p) => ({ ...p, activeHourStart: Math.min(23, Math.max(0, Number(e.target.value) || 0)) }))}
+                      className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--bg-surface)] font-mono outline-none"
+                    />
+                  </label>
+                  <label className="space-y-0.5 block">
+                    <span className="text-[var(--muted)]">活跃结束小时 (1-24)</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={24}
+                      value={guardrailsDraft.activeHourEnd}
+                      disabled={guardrailsBusy}
+                      onChange={(e) => setGuardrailsDraft((p) => ({ ...p, activeHourEnd: Math.min(24, Math.max(1, Number(e.target.value) || 1)) }))}
+                      className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--bg-surface)] font-mono outline-none"
+                    />
+                  </label>
+                </div>
+              )}
+            </div>
+
+            {guardrailsNotice && (
+              <p
+                role={guardrailsNotice.kind === 'err' ? 'alert' : 'status'}
+                style={{ color: guardrailsNotice.kind === 'err' ? 'var(--danger)' : 'var(--success)' }}
+              >
+                {guardrailsNotice.text}
+              </p>
+            )}
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={guardrailsBusy}
+                onClick={() => void handleSaveGuardrails()}
+                className="xiya-btn inline-flex items-center gap-1 px-3 py-1 font-medium bg-[var(--accent)] text-[var(--accent-fg)] cursor-pointer disabled:opacity-50"
+              >
+                <Save className="w-3 h-3" />
+                保存护栏配置
+              </button>
+              <button
+                type="button"
+                disabled={guardrailsBusy}
+                onClick={() => void handleResetCooldown()}
+                className="xiya-btn inline-flex items-center gap-1 px-2.5 py-1 border border-[var(--border)] bg-[var(--bg-chip)] cursor-pointer disabled:opacity-50"
+              >
+                <RotateCcw className="w-3 h-3" />
+                重置小时配额/冷却
+              </button>
+            </div>
           </div>
         </div>
       )}

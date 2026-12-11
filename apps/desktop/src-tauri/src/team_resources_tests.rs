@@ -433,3 +433,51 @@ async fn desktop_resource_round_trip_over_team_server() {
     assert!(renewed.errors.is_empty(), "{:?}", renewed.errors);
     assert_eq!(renewed.imported, 3);
 }
+
+#[test]
+fn scoped_resource_id_and_canonical_local_id_handle_cross_group_sharing() {
+    use super::{canonical_local_id, scoped_resource_id, ResourceMeta};
+
+    let empty: Vec<ResourceMeta> = Vec::new();
+    assert_eq!(
+        scoped_resource_id("px-1", "group-a", &empty, ResourceKind::Proxy),
+        "px-1"
+    );
+
+    let mut catalog = vec![ResourceMeta {
+        kind: ResourceKind::Proxy,
+        resource_id: "px-1".into(),
+        group: "group-a".into(),
+        revision: 1,
+        created_by: "owner".into(),
+        updated_by: "owner".into(),
+        updated_at: "2026-01-01T00:00:00Z".into(),
+    }];
+    // Same group reuses the existing resource id.
+    assert_eq!(
+        scoped_resource_id("px-1", "group-a", &catalog, ResourceKind::Proxy),
+        "px-1"
+    );
+
+    // Different group gets deterministic __g_<12-hex> suffix.
+    let scoped_b = scoped_resource_id("px-1", "group-b", &catalog, ResourceKind::Proxy);
+    assert!(scoped_b.starts_with("px-1__g_"), "got {scoped_b}");
+    assert_eq!(scoped_b.len(), "px-1__g_".len() + 12);
+    assert_eq!(canonical_local_id(&scoped_b), "px-1");
+    assert_eq!(canonical_local_id("px-1"), "px-1");
+
+    // Once group-b is in catalog, subsequent calls for group-b reuse the same scoped id.
+    catalog.push(ResourceMeta {
+        kind: ResourceKind::Proxy,
+        resource_id: scoped_b.clone(),
+        group: "group-b".into(),
+        revision: 1,
+        created_by: "owner".into(),
+        updated_by: "owner".into(),
+        updated_at: "2026-01-01T00:00:00Z".into(),
+    });
+    assert_eq!(
+        scoped_resource_id("px-1", "group-b", &catalog, ResourceKind::Proxy),
+        scoped_b
+    );
+}

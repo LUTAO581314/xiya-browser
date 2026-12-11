@@ -1,5 +1,26 @@
 # 更新记录
 
+## 0.2.2（2026-12-12）
+
+- **AI 控号防风控 21 工具 MCP 全闭环**：Local REST API 与 MCP 服务从 7 个工具扩展至 **21 个全闭环工具**（新增 `list_proxies`、`test_proxy`、`create_profile`、`bind_proxy`、`update_profile_tags`、`check_profile_consistency`、`export_storage_state`、`import_storage_state`、`page_navigate`、`page_snapshot`、`page_screenshot`、`human_click`、`human_type`、`human_scroll`、`manage_guardrails`），无 `Runtime.enable` 采集 AXTree 与完整 `StorageState`（含 IndexedDB）。
+- **WindMouse / 高斯采样 / 失焦保活欺骗**：内置物理拟人化引擎（`humanizer.rs` + `tools/local-api/xiya-agent-sdk.mjs`），覆盖 WindMouse 光标轨迹、高斯点击区域采样、对数正态打字节律与惯性滚轮；新增 **后台失焦/可见性保活欺骗 (`spoofFocusVisibility`)** 与 `Emulation.setFocusEmulationEnabled` / 地理位置协同覆盖。
+- **硬代理熔断与高熵跨平台一致性体检**：上游代理不可达或国家不匹配时自动触发 **Proxy Kill-Switch**（阻断启动或返回 `502 X-Xiya-Kill-Switch: engaged`，绝不直连泄漏真实 IP）；新增 `consistency.rs` 与前端 **「高熵跨平台一致性体检」**，自动对齐内核 148 UA/`sec-ch-ua`/macOS WebGL 参数；新建代理对齐环境默认同步开启 IP 语言与时区匹配。
+- **AI 频控护栏与人工接管**：新增环境级每小时/每日动作与启动配额、按环境时区的静默活跃时段门禁、超限自动冷却及 `NEEDS_HUMAN_TAKEOVER` 跨域名风控识别（支持在环境详情「安全」页可视化配置、监控台账与一键重置冷却/解除接管）。
+- **1H1G Linux 静态 Team Server 优化（v0.4.0）**：服务端升级至 **Team Server v0.4.0**，支持 64 KiB 零 OOM 流式快照上传/下载、Argon2id/快照并发信号量限流、SQLite 1C1G 低内存 Pragma、`x86_64-unknown-linux-musl` 静态无依赖二进制及 `deploy/team-server/install-linux-1c1g.sh` 一键部署脚本。
+
+## 0.2.1（2026-12-12）
+
+- **团队管理与全量 Cookie / 历史同步重构**：
+  - 支持将本地环境的 Cookies、浏览历史（`History`）、书签（`Bookmarks`）、`Web Data`、扩展状态、账号凭据、关联代理与扩展一键加密打包共享到团队（`team_share_profiles`），跨分组同名资源自动隔离；登录且配置 Vault Key 后激活即刻及每 30 秒后台静默增量同步。
+  - 新增 **微信一键邀请接入码（`xiya-team://v1/...`）**：管理员新建或为已有成员一键生成包含服务器地址、账号及 Vault Key 的微信邀请卡片；成员在「团队管理」粘贴整段消息即可一键完成登录、配密钥与全量资源同步；成员权限分组全面升级为可视化勾选框。
+  - 在「环境配置」「网络代理」「插件扩展」主列表及详情抽屉直接提供一键共享/同步/回传快照操作及共享状态徽章，同时支持团队环境与资源「取消共享」。
+  - 修复点击浏览器右上角 `[X]` 关闭窗口时未触发快照回传与锁释放的问题。
+- **五维全链路责任追踪中心（Team Server v0.4.0）**：
+  - 审计日志升级为「责任追踪日志」，服务端记录 `actorIp` 与 `deviceName`，新增客户端行为上报接口（`POST /api/v1/audit-logs/events`）与登录失败审计（`auth_login_failed`），覆盖 24 类动作中文标签、风险等级徽章、目标名称解析、详情中文摘要、多维筛选与 UTF-8 BOM CSV 报表导出。
+- **远程控制弱网与虚拟网卡优化**：
+  - 准确识别并降级 `Karing TUN`、`Clash`、`Mihomo`、`WSL`、`Hyper-V`、`VirtualBox` 等虚拟网卡（标注「虚拟网卡，手机不可达」），远程监工优先展示真实 `Tailscale` 与 `局域网 Wi-Fi/有线` 多地址复制胶囊。
+  - 远程投屏升级零膨胀帧背压（`frameAck` + `seq` + `min_frame_interval`）、`TCP_NODELAY` 低延迟传输、移动端 RTT 实时测速、`自适应` 清晰度滞回调节、30 Hz 鼠标节流及指数退避自动重连。
+
 ## 0.1.10（2026-12-12）
 
 - 优化代理节点默认命名规则：新增国家代码前缀自动识别与补全（如 `JP SOCKS5 198.51.100.12`、`US ...`、`VN ...`），覆盖一键批量导入、智能粘贴填充、手动新增/留空回退及测活 GeoIP 结果自动回写；已有默认名称会在加载或测活后无损补齐国家前缀，自定义节点别名始终保持不变。

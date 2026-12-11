@@ -63,6 +63,8 @@ CREATE TABLE IF NOT EXISTS audit_logs (
     actor_username TEXT,
     target_id TEXT,
     detail TEXT,
+    actor_ip TEXT,
+    device_name TEXT,
     created_at TEXT NOT NULL
 );
 
@@ -92,7 +94,34 @@ pub fn open(config: &Config) -> Result<Connection, Box<dyn std::error::Error + S
 
     let conn = Connection::open(config.db_path())?;
     let _journal_mode: String = conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
+    conn.execute_batch(
+        "PRAGMA synchronous = NORMAL;
+         PRAGMA cache_size = -4096;
+         PRAGMA temp_store = FILE;
+         PRAGMA journal_size_limit = 16777216;
+         PRAGMA mmap_size = 0;",
+    )?;
     conn.busy_timeout(Duration::from_millis(5000))?;
     conn.execute_batch(SCHEMA)?;
+    migrate_audit_logs(&conn)?;
     Ok(conn)
+}
+
+fn migrate_audit_logs(conn: &Connection) -> Result<(), rusqlite::Error> {
+    let mut stmt = conn.prepare("PRAGMA table_info(audit_logs)")?;
+    let columns = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+
+    if !columns.iter().any(|col| col == "actor_ip") {
+        conn.execute("ALTER TABLE audit_logs ADD COLUMN actor_ip TEXT", [])?;
+    }
+    if !columns.iter().any(|col| col == "device_name") {
+        conn.execute("ALTER TABLE audit_logs ADD COLUMN device_name TEXT", [])?;
+    }
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_audit_actor ON audit_logs(actor_username)",
+        [],
+    )?;
+    Ok(())
 }

@@ -21,9 +21,46 @@ export interface IpCheckResult {
   exitIp?: string | null;
   country?: string | null;
   timezone?: string | null;
+  latitude?: number | null;
+  longitude?: number | null;
   latencyMs: number;
   checkedAt: string;
   error?: string | null;
+}
+
+export interface ProfileGuardrails {
+  enabled: boolean;
+  maxActionsPerHour: number;
+  maxActionsPerDay: number;
+  maxLaunchesPerDay: number;
+  quietHoursEnabled: boolean;
+  activeHourStart: number;
+  activeHourEnd: number;
+  cooldownMinutesOnLimit: number;
+  cooldownUntil?: string | null;
+}
+
+export interface ProfileActionLedger {
+  hourBucket: string;
+  hourlyActions: number;
+  hourlyByKind: Record<string, number>;
+  dayBucket: string;
+  dailyActions: number;
+  dailyLaunches: number;
+  lastActionAt?: string | null;
+}
+
+export interface ProfileGuardrailsView {
+  profileId: string;
+  guardrails: ProfileGuardrails;
+  actionLedger: ProfileActionLedger;
+}
+
+export interface ConsistencyReport {
+  ok: boolean;
+  warnings: string[];
+  autoFixed: string[];
+  errors: string[];
 }
 
 export interface ProxyView {
@@ -93,6 +130,9 @@ export interface Profile {
   diskEncrypted: boolean;
   totpSecret?: string | null;
   customArgs: string;
+  spoofFocusVisibility?: boolean;
+  guardrails?: ProfileGuardrails;
+  actionLedger?: ProfileActionLedger;
   createdAt: string;
   lastLaunch?: string | null;
   sessions: number;
@@ -220,6 +260,7 @@ export interface CreateProfileInput {
   webrtcPolicy?: string;
   doNotTrack?: string;
   portScanProtection?: boolean;
+  spoofFocusVisibility?: boolean;
 }
 
 export interface CreateProxyInput {
@@ -327,7 +368,35 @@ export interface TeamAuditLog {
   actorUsername: string;
   targetId: string;
   detail: string;
+  actorIp: string;
+  deviceName: string;
   createdAt: string;
+}
+
+export interface TeamInviteBundle {
+  inviteCode: string;
+  serverUrl: string;
+  username: string;
+  hasPassword: boolean;
+  messageText: string;
+}
+
+export interface TeamShareResult {
+  profilesShared: number;
+  proxiesShared: number;
+  extensionsShared: number;
+  skipped: string[];
+  errors: string[];
+  status: TeamStatus;
+}
+
+export interface TeamSyncAllResult {
+  status: TeamStatus;
+  resources: TeamResourceMeta[];
+  profilesSynced: number;
+  resourcesImported: number;
+  resourcesSkipped: number;
+  errors: string[];
 }
 
 export type TeamResourceKind = 'profile' | 'proxy' | 'extension';
@@ -414,12 +483,19 @@ export interface UpdateTeamMemberInput {
 export interface TeamAuditQuery {
   action?: string;
   targetId?: string;
+  actor?: string;
   limit?: number;
 }
 
 // ---- M4 远程监工与手机告警推送 ----
 
-export type RemoteAddressKind = 'loopback' | 'lan' | 'tailscale' | 'other';
+export type RemoteAddressKind = 'loopback' | 'lan' | 'tailscale' | 'other' | 'virtual';
+
+export interface RemoteAccessUrlItem {
+  label: string;
+  kind: RemoteAddressKind | string;
+  url: string;
+}
 
 export interface NetworkAddress {
   address: string;
@@ -441,6 +517,7 @@ export interface RemoteConsoleStatus extends RemoteConsoleConfig {
   running: boolean;
   online: number;
   accessUrl: string | null;
+  accessUrls: RemoteAccessUrlItem[];
   error: string | null;
   networkAddresses: NetworkAddress[];
 }

@@ -1,8 +1,17 @@
 import { useEffect, useState } from 'react';
-import { Copy, Play, Plus, RefreshCw, Search, ShieldCheck, Square, Trash2, X } from 'lucide-react';
+import { CloudUpload, Copy, Play, Plus, RefreshCw, Search, ShieldCheck, Square, Trash2, X } from 'lucide-react';
 import { CookieBotPanel } from './CookieBotPanel';
 import { ProfileDrawer } from './ProfileDrawer';
-import type { DensityMode, ExtensionItem, IpCheckResult, Profile, ProxyView, RunningSessionView, TeamStatus } from '../types';
+import type {
+  DensityMode,
+  ExtensionItem,
+  IpCheckResult,
+  Profile,
+  ProxyView,
+  RunningSessionView,
+  TeamShareResult,
+  TeamStatus
+} from '../types';
 import { profileBadgeText } from '../utils/cookieHelper';
 
 interface Props {
@@ -31,6 +40,11 @@ interface Props {
   onTestProxy?: (id: string) => Promise<IpCheckResult | null>;
   teamStatus?: TeamStatus | null;
   onRefreshTeam?: () => Promise<void> | void;
+  onRefresh?: () => Promise<void>;
+  onSyncAll?: () => Promise<unknown>;
+  onShareProfiles?: (profileIds: string[], group?: string) => Promise<TeamShareResult | null>;
+  onPushProfileSnapshot?: (profileId: string) => Promise<string | null>;
+  onTakeoverChange?: (session: RunningSessionView, needsHuman: boolean) => void;
 }
 
 export function ProfilesView({
@@ -58,7 +72,12 @@ export function ProfilesView({
   onCloseProfile,
   onTestProxy,
   teamStatus,
-  onRefreshTeam
+  onRefreshTeam,
+  onRefresh,
+  onSyncAll,
+  onShareProfiles,
+  onPushProfileSnapshot,
+  onTakeoverChange
 }: Props) {
   const [subTab, setSubTab] = useState<'list' | 'cookiebot'>('list');
   const [selectedId, setSelectedId] = useState<string | null>(profiles[0]?.id ?? null);
@@ -68,6 +87,9 @@ export function ProfilesView({
   const [search, setSearch] = useState('');
   const [onlyRunning, setOnlyRunning] = useState(false);
   const [cloningId, setCloningId] = useState<string | null>(null);
+  const [syncingAll, setSyncingAll] = useState(false);
+  const [sharingProfileId, setSharingProfileId] = useState<string | null>(null);
+  const [batchShareGroup, setBatchShareGroup] = useState('');
 
   useEffect(() => {
     setCheckedIds((current) => {
@@ -80,6 +102,9 @@ export function ProfilesView({
   const sessionsByProfile = new Map(runningSessions.map((session) => [session.profileId, session]));
   const proxiesById = new Map(proxies.map((proxy) => [proxy.id, proxy]));
   const teamLocksByProfile = new Map((teamStatus?.locks ?? []).map((lock) => [lock.profileId, lock]));
+  const teamProfilesById = new Map((teamStatus?.profiles ?? []).map((meta) => [meta.profileId, meta]));
+  const teamConnected = Boolean(teamStatus?.enabled && teamStatus.loggedIn);
+  const teamManager = Boolean(teamConnected && (teamStatus?.role === 'owner' || teamStatus?.role === 'admin'));
   const teamViewer = Boolean(teamStatus?.enabled && teamStatus.role === 'viewer');
   const lockBlocker = (profileId: string) => {
     const lock = teamLocksByProfile.get(profileId);
@@ -159,6 +184,53 @@ export function ProfilesView({
     </button>
   );
 
+  const shareBadge = (profileId: string) => {
+    if (!teamConnected) return null;
+    const meta = teamProfilesById.get(profileId);
+    const hasTemplate = teamResourceCreators.has(profileId);
+    if (!meta && !hasTemplate) return null;
+    if (meta && meta.snapshotRevision > 0) {
+      return (
+        <span
+          className="px-1.5 py-0.5 rounded text-[11px] font-medium shrink-0"
+          style={{ background: 'rgba(16, 185, 129, 0.14)', color: 'var(--success)' }}
+          title={`快照 v${meta.snapshotRevision} · 配置 v${meta.revision}`}
+        >
+          团队共享 · 快照 v{meta.snapshotRevision}
+        </span>
+      );
+    }
+    return (
+      <span
+        className="px-1.5 py-0.5 rounded text-[11px] font-medium shrink-0"
+        style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+        title="已共享配置到团队，关闭一次浏览器后将自动上传快照"
+      >
+        团队共享 · 仅配置
+      </span>
+    );
+  };
+
+  const runSyncAll = async () => {
+    if (!onSyncAll || syncingAll) return;
+    setSyncingAll(true);
+    try {
+      await onSyncAll();
+    } finally {
+      setSyncingAll(false);
+    }
+  };
+
+  const runShareProfiles = async (ids: string[], group?: string) => {
+    if (!onShareProfiles || sharingProfileId !== null || ids.length === 0) return;
+    setSharingProfileId(ids.length === 1 ? ids[0] : '__batch__');
+    try {
+      await onShareProfiles(ids, group);
+    } finally {
+      setSharingProfileId(null);
+    }
+  };
+
   const submitGroup = async () => {
     const trimmed = newGroupName.trim();
     if (trimmed) {
@@ -200,8 +272,19 @@ export function ProfilesView({
           </button>
         </div>
 
-        <div className="flex items-center gap-2">
-          {teamStatus?.enabled ? (
+        <div className="flex flex-wrap items-center gap-2">
+          {teamConnected && onSyncAll ? (
+            <button
+              type="button"
+              disabled={syncingAll}
+              onClick={() => void runSyncAll()}
+              className="xiya-btn inline-flex items-center gap-1.5 px-3 py-1.5 text-xs border border-[var(--border)] bg-[var(--bg-subtle)] cursor-pointer disabled:opacity-50"
+              title="一键同步团队环境、Cookie/历史快照、代理与扩展"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${syncingAll ? 'animate-spin' : ''}`} />
+              {syncingAll ? '同步团队中…' : '同步团队资源'}
+            </button>
+          ) : teamStatus?.enabled ? (
             <button
               type="button"
               onClick={() => void onRefreshTeam?.()}
@@ -390,7 +473,33 @@ export function ProfilesView({
                   {visibleCheckedCount !== selectedForDelete.length && ` · 当前可见 ${visibleCheckedCount} 个`}
                 </span>
               </div>
-              <div className="flex items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {teamManager && onShareProfiles && (
+                  <>
+                    <select
+                      aria-label="共享目标分组"
+                      value={batchShareGroup}
+                      onChange={(e) => setBatchShareGroup(e.currentTarget.value)}
+                      className="rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] px-2 py-1 text-xs cursor-pointer"
+                      title="可选指定共享分组；留空则使用环境原分组"
+                    >
+                      <option value="">按原分组共享</option>
+                      {groups.filter((g) => g && g !== '*').map((g) => (
+                        <option key={g} value={g}>{g}</option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      disabled={selectedForDelete.length === 0 || sharingProfileId !== null}
+                      onClick={() => void runShareProfiles(selectedForDelete.map((profile) => profile.id), batchShareGroup || undefined)}
+                      className="xiya-btn inline-flex items-center gap-1.5 px-2.5 py-1 border border-[var(--accent)] text-[var(--accent)] bg-[var(--accent-soft)] cursor-pointer disabled:opacity-40 disabled:cursor-default"
+                      title="一键共享选中环境及其 Cookie、历史、凭据、代理与扩展到团队"
+                    >
+                      <CloudUpload className="w-3.5 h-3.5" aria-hidden="true" />
+                      {sharingProfileId === '__batch__' ? '共享中…' : '共享到团队'}
+                    </button>
+                  </>
+                )}
                 <button
                   type="button"
                   disabled={selectedForDelete.length === 0}
@@ -480,6 +589,7 @@ export function ProfilesView({
                                   {profileBadgeText(p.platform, p.name, 6)}
                                 </span>
                                 <span className="font-medium">{p.name}</span>
+                                {shareBadge(p.id)}
                                 {teamBlock && (
                                   <span
                                     className="text-xs truncate max-w-[220px]"
@@ -548,6 +658,19 @@ export function ProfilesView({
                                 >
                                   {sess?.mode === 'agent' ? '重启为人工' : sess ? '重启为自动化' : '自动化启动'}
                                 </button>
+                                {teamManager && onShareProfiles && (
+                                  <button
+                                    type="button"
+                                    disabled={sharingProfileId !== null}
+                                    onClick={() => void runShareProfiles([p.id])}
+                                    title="一键共享并同步配置、Cookie、历史、凭据、代理与扩展到团队"
+                                    className="xiya-btn inline-flex items-center gap-1 px-2 py-1 text-xs border border-[var(--border)] bg-[var(--bg-subtle)] cursor-pointer disabled:opacity-40"
+                                    style={{ color: 'var(--accent)' }}
+                                  >
+                                    <CloudUpload className="w-3 h-3" aria-hidden="true" />
+                                    {sharingProfileId === p.id ? '同步中…' : '同步到团队'}
+                                  </button>
+                                )}
                                 {cloneButton(p)}
                                 <button
                                   type="button"
@@ -599,6 +722,7 @@ export function ProfilesView({
                             {profileBadgeText(p.platform, p.name, 6)}
                           </span>
                           <span className="text-xs font-semibold truncate">{p.name}</span>
+                          {shareBadge(p.id)}
                           {teamBlock && (
                             <span
                               className="text-xs shrink-0"
@@ -640,6 +764,19 @@ export function ProfilesView({
                           >
                             {sess?.mode === 'agent' ? '重启为人工' : sess ? '重启为自动化' : '自动化启动'}
                           </button>
+                          {teamManager && onShareProfiles && (
+                            <button
+                              type="button"
+                              disabled={sharingProfileId !== null}
+                              onClick={() => void runShareProfiles([p.id])}
+                              title="一键共享并同步配置、Cookie、历史、凭据、代理与扩展到团队"
+                              className="xiya-btn inline-flex items-center gap-1 px-2 py-1 text-xs border border-[var(--border)] bg-[var(--bg-subtle)] cursor-pointer disabled:opacity-40"
+                              style={{ color: 'var(--accent)' }}
+                            >
+                              <CloudUpload className="w-3 h-3" aria-hidden="true" />
+                              {sharingProfileId === p.id ? '同步中…' : '同步到团队'}
+                            </button>
+                          )}
                           {cloneButton(p)}
                         </div>
                         {sess ? (
@@ -685,6 +822,10 @@ export function ProfilesView({
                 onCloseSession={onCloseProfile}
                 onTestProxy={onTestProxy}
                 teamStatus={teamStatus}
+                onRefresh={onRefresh}
+                onShareProfiles={onShareProfiles}
+                onPushProfileSnapshot={onPushProfileSnapshot}
+                onTakeoverChange={onTakeoverChange}
               />
             )}
           </div>

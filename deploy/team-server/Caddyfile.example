@@ -1,0 +1,17 @@
+# Example Caddy v2 configuration for Xiya Team Server (HTTPS + WSS Reverse Relay)
+# Replace team.example.com with your domain pointing to this VPS.
+# Caddy automatically provisions and renews Let's Encrypt TLS certificates
+# and proxies WebSocket connections (/api/v1/relay/host and /relay/*).
+
+team.example.com {
+    # Match or slightly exceed XIYA_MAX_SNAPSHOT_MB (default 32 MiB on 1C1G)
+    request_body {
+        max_size 40MB
+    }
+
+    reverse_proxy 127.0.0.1:18900 {
+        # Stream large encrypted snapshots without buffering in Caddy RAM
+        flush_interval -1
+        header_up X-Real-IP {remote_host}
+    }
+}

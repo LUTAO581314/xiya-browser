@@ -30,16 +30,66 @@ const selectField = 'xiya-subtle w-full cursor-pointer px-2 py-1.5';
 
 const restEndpoints = [
   ['GET', '/health', '检查服务状态，无需 Token'],
-  ['GET / POST', '/api/v1/profiles', '读取脱敏环境列表或创建环境'],
+  ['GET / POST', '/api/v1/profiles', '读取脱敏环境列表或创建环境（自动指纹一致性与 IP 对齐）'],
   ['PATCH / DELETE', '/api/v1/profiles/:id', '编辑环境资料或永久删除环境'],
-  ['POST', '/api/v1/profiles/:id/launch', '启动或复用环境，restartIfRunning 可切换模式'],
+  ['PUT / POST', '/api/v1/profiles/:id/proxy', '绑定或解绑代理（proxyId 为 null 解绑）'],
+  ['PUT / POST', '/api/v1/profiles/:id/tags', '更新环境标签列表'],
+  ['POST / GET', '/api/v1/profiles/:id/consistency', '高熵跨平台指纹与内核 148 一致性体检及对齐'],
+  ['POST', '/api/v1/profiles/:id/launch', '启动或复用环境，含代理熔断门禁与配额护栏'],
   ['POST', '/api/v1/profiles/:id/close', '关闭环境并释放代理桥'],
   ['POST', '/api/v1/profiles/:id/cookies/inject', '向运行中的 CDP 会话注入 Cookie'],
   ['GET', '/api/v1/profiles/:id/cookies/export', '导出运行中窗口 Cookie，?save=true 写回档案'],
+  ['GET / POST', '/api/v1/profiles/:id/storage-state', '导出/导入完整 Playwright StorageState（含 IndexedDB）'],
+  ['GET / PUT / POST', '/api/v1/profiles/:id/guardrails', '读取或配置防风控护栏、人工接管与冷却重置'],
+  ['POST', '/api/v1/profiles/:id/page/navigate', '隐身导航并实时检测验证码/掉线/限流异常'],
+  ['GET / POST', '/api/v1/profiles/:id/page/snapshot', '无 Runtime.enable 采集 AXTree 交互节点'],
+  ['GET / POST', '/api/v1/profiles/:id/page/screenshot', '采集页面 base64 截图（PNG/JPEG）'],
+  ['POST', '/api/v1/profiles/:id/page/click', 'WindMouse 物理轨迹 + 高斯区域点击'],
+  ['POST', '/api/v1/profiles/:id/page/type', '对数正态人工打字节律输入'],
+  ['POST', '/api/v1/profiles/:id/page/scroll', '惯性衰减曲线模拟滚轮滚动'],
   ['GET', '/api/v1/sessions', '读取活动会话、wsEndpoint 及接管状态'],
   ['GET', '/api/v1/profiles/:id/inspection', '检查运行中的环境登录状态'],
   ['GET', '/api/v1/proxies', '读取脱敏代理列表'],
-  ['POST', '/api/v1/proxies/:id/test', '检测已配置代理的连通性']
+  ['POST', '/api/v1/proxies/:id/test', '检测已配置代理的连通性、出口国家与经纬度']
+];
+
+const mcpToolGroups: { title: string; tools: [string, string][] }[] = [
+  {
+    title: '环境、代理与一致性管理',
+    tools: [
+      ['list_profiles', '读取脱敏环境列表与护栏台账'],
+      ['list_proxies', '读取已配置代理节点列表'],
+      ['test_proxy', '检测代理连通性、国家与经纬度'],
+      ['create_profile', '创建新环境并自动对齐 IP 语言/时区'],
+      ['bind_proxy', '为环境绑定或解绑代理节点'],
+      ['update_profile_tags', '更新环境标签列表'],
+      ['check_profile_consistency', '跨平台高熵指纹一致性体检']
+    ]
+  },
+  {
+    title: '生命周期与 StorageState 迁移',
+    tools: [
+      ['launch_profile', '启动环境（含 Proxy Kill-Switch 熔断）'],
+      ['close_profile', '关闭环境并释放进程与代理桥'],
+      ['list_sessions', '读取运行中会话与 wsEndpoint'],
+      ['inject_cookies', '向运行中会话注入 Cookie'],
+      ['export_cookies', '导出会话 Cookie 并可选写回档案'],
+      ['export_storage_state', '导出 Cookies + Storage + IndexedDB'],
+      ['import_storage_state', '导入 Playwright 兼容 StorageState']
+    ]
+  },
+  {
+    title: '无 Runtime.enable 拟人化控页与护栏',
+    tools: [
+      ['page_navigate', '导航至指定网址并触发异常风控检测'],
+      ['page_snapshot', '采集 AXTree 无障碍交互节点与坐标'],
+      ['page_screenshot', '采集当前运行页面 base64 截图'],
+      ['human_click', 'WindMouse 曲线移动 + 高斯区域点击'],
+      ['human_type', '对数正态打字节律输入文本'],
+      ['human_scroll', '惯性衰减曲线模拟真实滚轮'],
+      ['manage_guardrails', '配额护栏、静默时段、人工接管与冷却重置']
+    ]
+  }
 ];
 
 function SessionTabs({ profileId, pid }: { profileId: string; pid: number }) {
@@ -177,7 +227,16 @@ const response = await fetch('${address}/api/v1/profiles/<profileId>/launch', {
 const session = await response.json();
 const wsEndpoint = session.data.wsEndpoint;
 
-// 2) Playwright / Patchright 直接连接（connectOverCDP）
+// 2) 官方 Node.js Agent SDK（tools/local-api/xiya-agent-sdk.mjs）：
+//    内置自动端口发现、21 工具闭环、WindMouse/高斯点击/对数正态输入物理拟人化工具
+import { createXiyaAgentClient } from './tools/local-api/xiya-agent-sdk.mjs';
+const client = createXiyaAgentClient();
+await client.launchProfile('<profileId>', { mode: 'agent' });
+await client.pageNavigate('<profileId>', 'https://example.com');
+const ax = await client.pageSnapshot('<profileId>');
+await client.humanClick('<profileId>', { backendNodeId: ax.interactiveNodes[0].backendNodeId });
+
+// 3) 或使用 Playwright / Patchright 直接连接（connectOverCDP）
 const browser = await chromium.connectOverCDP(wsEndpoint);
 const context = browser.contexts()[0];
 const page = context.pages()[0] ?? await context.newPage();
@@ -249,12 +308,36 @@ console.log(await page.title());` : '';
           {address && (
             <section className="xiya-card space-y-2 p-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <strong>MCP Streamable HTTP</strong>
+                <strong>MCP Streamable HTTP（21 工具闭环）</strong>
                 <button type="button" className={button} disabled={busy} onClick={() => void copy(mcpConfig, '已复制 MCP 配置')}>复制配置</button>
               </div>
               <pre className="xiya-subtle overflow-x-auto p-3 text-xs">{mcpConfig}</pre>
             </section>
           )}
+          <section className="xiya-card space-y-3 p-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="font-semibold">21 项闭环 MCP 工具目录 &amp; 官方 Agent SDK</h2>
+              <code className="text-xs text-[var(--muted)]">tools/local-api/xiya-agent-sdk.mjs</code>
+            </div>
+            <p className="text-xs text-[var(--muted)]">
+              支持通过 <code>/mcp</code> 或官方零依赖 ES 模块 <code>tools/local-api/xiya-agent-sdk.mjs</code>（<code>createXiyaAgentClient</code> + WindMouse/Gaussian/LogNormal/Inertial 拟人化工具）实现创建、绑代理、物理级拟人操控与护栏全闭环。
+            </p>
+            <div className="grid gap-3 md:grid-cols-3">
+              {mcpToolGroups.map((group) => (
+                <div key={group.title} className="xiya-subtle space-y-1.5 p-3 text-xs">
+                  <div className="font-semibold text-[var(--accent)]">{group.title}</div>
+                  <ul className="space-y-1">
+                    {group.tools.map(([name, desc]) => (
+                      <li key={name} className="leading-snug">
+                        <code className="font-mono font-medium">{name}</code>
+                        <span className="text-[var(--muted)]"> — {desc}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ))}
+            </div>
+          </section>
           {address && (
             <section className="xiya-card space-y-2 p-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -446,7 +529,14 @@ function RemoteMonitoringPanel() {
   function syncConsoleRuntime(next: RemoteConsoleStatus) {
     setStatus((current) =>
       current
-        ? { ...current, running: next.running, online: next.online, accessUrl: next.accessUrl, error: next.error }
+        ? {
+            ...current,
+            running: next.running,
+            online: next.online,
+            accessUrl: next.accessUrl,
+            accessUrls: next.accessUrls,
+            error: next.error
+          }
         : current
     );
   }
@@ -541,6 +631,7 @@ function RemoteMonitoringPanel() {
 
   const token = status?.accessToken ?? '';
   const accessUrl = status?.accessUrl ?? null;
+  const accessUrls = status?.accessUrls ?? [];
   const running = status?.running ?? false;
   const online = status?.online ?? 0;
   const consoleError = status?.error ?? '';
@@ -761,7 +852,9 @@ function RemoteMonitoringPanel() {
               <option value="127.0.0.1" style={{ background: 'var(--bg-surface)', color: 'var(--text)' }}>仅本机 127.0.0.1</option>
               {lanAddresses.map((item) => (
                 <option key={item.address} value={item.address} style={{ background: 'var(--bg-surface)', color: 'var(--text)' }}>
-                  {item.label || item.address}
+                  {item.kind === 'virtual'
+                    ? `${item.label || item.address}（虚拟网卡，手机不可达）`
+                    : item.label || item.address}
                 </option>
               ))}
               <option value="0.0.0.0" style={{ background: 'var(--bg-surface)', color: 'var(--text)' }}>所有网卡 0.0.0.0（谨慎）</option>
@@ -833,16 +926,52 @@ function RemoteMonitoringPanel() {
             style={{ accentColor: 'var(--accent)' }}
           />
         </label>
-        <div className="flex flex-wrap items-center gap-2 border-t border-[var(--border)] pt-3">
-          <span className="text-xs text-[var(--muted)]">访问地址</span>
-          {accessUrl ? (
-            <>
-              <code className="break-all">{accessUrl}</code>
-              <button type="button" className={button} disabled={busy} onClick={() => void copy(accessUrl, '已复制访问地址')}>复制地址</button>
-            </>
-          ) : (
-            <span className="text-xs text-[var(--muted)]">{enabled ? '保存并等待服务监听后生成' : '未启用'}</span>
-          )}
+        <div className="space-y-2 border-t border-[var(--border)] pt-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs text-[var(--muted)]">访问地址</span>
+            {accessUrls.length > 0 ? (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {accessUrls.map((item) => {
+                  const badge =
+                    item.kind === 'tailscale'
+                      ? '异地组网 Tailscale'
+                      : item.kind === 'lan'
+                        ? '局域网 Wi-Fi/有线'
+                        : item.kind === 'public'
+                          ? '公网/自定义前缀'
+                          : '其他地址';
+                  return (
+                    <button
+                      key={`${item.kind}:${item.url}`}
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void copy(item.url, `已复制 ${badge} 地址：${item.url}`)}
+                      className="xiya-subtle inline-flex items-center gap-1.5 px-2.5 py-1 text-xs cursor-pointer hover:border-[var(--accent)]"
+                      title={item.label || item.url}
+                    >
+                      <span
+                        className="rounded px-1.5 py-0.5 text-[11px] font-medium"
+                        style={{
+                          background: item.kind === 'tailscale' ? 'var(--accent-soft)' : 'var(--bg-chip)',
+                          color: item.kind === 'tailscale' ? 'var(--accent)' : 'var(--text)'
+                        }}
+                      >
+                        {badge}
+                      </span>
+                      <code className="font-mono break-all">{item.url}</code>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : accessUrl ? (
+              <>
+                <code className="break-all">{accessUrl}</code>
+                <button type="button" className={button} disabled={busy} onClick={() => void copy(accessUrl, '已复制访问地址')}>复制地址</button>
+              </>
+            ) : (
+              <span className="text-xs text-[var(--muted)]">{enabled ? '保存并等待服务监听后生成' : '未启用'}</span>
+            )}
+          </div>
         </div>
         <PanelMessage notice={consoleNotice} />
         <div className="flex flex-wrap items-center gap-2">

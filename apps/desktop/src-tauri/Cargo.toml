@@ -1,6 +1,6 @@
 [package]
 name = "xiya-browser"
-version = "0.1.10"
+version = "0.2.2"
 description = "Open-source multi-user anti-detect browser desktop client"
 authors = ["Xiya Browser Contributors"]
 edition = "2021"

@@ -2,6 +2,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use rusqlite::Connection;
+use tokio::sync::Semaphore;
 
 use crate::relay::RelayHub;
 use crate::{config::Config, db, error::AppError};
@@ -11,6 +12,8 @@ pub struct AppState {
     pub config: Arc<Config>,
     pub db: Arc<Mutex<Connection>>,
     pub relay: Arc<RelayHub>,
+    pub auth_semaphore: Arc<Semaphore>,
+    pub snapshot_semaphore: Arc<Semaphore>,
 }
 
 impl AppState {
@@ -20,6 +23,8 @@ impl AppState {
             config: Arc::new(config),
             db: Arc::new(Mutex::new(conn)),
             relay: Arc::new(RelayHub::default()),
+            auth_semaphore: Arc::new(Semaphore::new(2)),
+            snapshot_semaphore: Arc::new(Semaphore::new(3)),
         })
     }
 

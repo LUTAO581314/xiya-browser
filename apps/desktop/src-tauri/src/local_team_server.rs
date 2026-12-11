@@ -87,12 +87,19 @@ fn collect_lan_urls(bind_host: &str, port: u16, addresses: &[NetworkAddress]) ->
     let mut urls = Vec::new();
     let host = bind_host.trim();
     if host == "0.0.0.0" {
-        for item in addresses {
-            if item.kind != "loopback" {
-                let url = format!("http://{}:{port}", item.address);
-                if !urls.contains(&url) {
-                    urls.push(url);
-                }
+        let mut sorted: Vec<&NetworkAddress> = addresses
+            .iter()
+            .filter(|item| item.kind != "loopback" && item.kind != "virtual")
+            .collect();
+        sorted.sort_by_key(|item| match item.kind.as_str() {
+            "tailscale" => 0,
+            "lan" => 1,
+            _ => 2,
+        });
+        for item in sorted {
+            let url = format!("http://{}:{port}", item.address);
+            if !urls.contains(&url) {
+                urls.push(url);
             }
         }
     } else if host != "127.0.0.1" && !host.is_empty() {
@@ -370,5 +377,39 @@ mod tests {
         assert!(stopped.error.is_none());
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn collect_lan_urls_excludes_virtual_and_loopback_and_prefers_tailscale() {
+        let addrs = vec![
+            NetworkAddress {
+                address: "127.0.0.1".into(),
+                label: "本机 127.0.0.1".into(),
+                kind: "loopback".into(),
+            },
+            NetworkAddress {
+                address: "10.20.0.1".into(),
+                label: "虚拟网卡 10.20.0.1（Karing TUN Network Adapter）".into(),
+                kind: "virtual".into(),
+            },
+            NetworkAddress {
+                address: "192.168.1.25".into(),
+                label: "局域网 192.168.1.25（WLAN）".into(),
+                kind: "lan".into(),
+            },
+            NetworkAddress {
+                address: "100.64.0.99".into(),
+                label: "Tailscale 100.64.0.99（Tailscale）".into(),
+                kind: "tailscale".into(),
+            },
+        ];
+        let urls = collect_lan_urls("0.0.0.0", 18900, &addrs);
+        assert_eq!(
+            urls,
+            vec![
+                "http://100.64.0.99:18900".to_string(),
+                "http://192.168.1.25:18900".to_string(),
+            ]
+        );
     }
 }

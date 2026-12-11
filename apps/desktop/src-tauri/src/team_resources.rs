@@ -4,14 +4,15 @@ use std::path::{Path, PathBuf};
 
 use reqwest::{Client, Response, StatusCode};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::models::{ExtensionItem, PersistedState, Profile, ProxyConfig};
 use crate::{extensions, team_extension_archive, AppContext, CreateProxyInput};
 
 use super::{
     auth_header, base_url, can_register_profile, config, decode, decrypt_payload, devices,
-    encrypt_payload, fetch_profiles, http, merge_profile_into, require_login, same_team_session,
-    Envelope, TeamConfig,
+    encrypt_payload, fetch_profiles, http_for_cfg, merge_profile_into, require_login,
+    same_team_session, Envelope, TeamConfig,
 };
 
 #[cfg(test)]
@@ -24,7 +25,7 @@ const EXTENSION_LIMIT: usize = 24 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum ResourceKind {
+pub enum ResourceKind {
     Profile,
     Proxy,
     Extension,
@@ -49,23 +50,23 @@ impl ResourceKind {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct ResourceMeta {
-    kind: ResourceKind,
-    resource_id: String,
-    group: String,
-    revision: u64,
-    created_by: String,
-    updated_by: String,
-    updated_at: String,
+pub struct ResourceMeta {
+    pub(crate) kind: ResourceKind,
+    pub(crate) resource_id: String,
+    pub(crate) group: String,
+    pub(crate) revision: u64,
+    pub(crate) created_by: String,
+    pub(crate) updated_by: String,
+    pub(crate) updated_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LocalResourceRevision {
-    server_url: String,
-    kind: ResourceKind,
-    resource_id: String,
-    revision: u64,
+    pub(super) server_url: String,
+    pub(super) kind: ResourceKind,
+    pub(super) resource_id: String,
+    pub(super) revision: u64,
 }
 
 #[derive(Deserialize)]
@@ -76,10 +77,45 @@ struct ResourceList {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SyncResult {
-    resources: Vec<ResourceMeta>,
-    imported: usize,
-    skipped: usize,
-    errors: Vec<String>,
+    pub(crate) resources: Vec<ResourceMeta>,
+    pub(crate) imported: usize,
+    pub(crate) skipped: usize,
+    pub(crate) errors: Vec<String>,
+}
+
+pub(crate) fn canonical_local_id(resource_id: &str) -> &str {
+    match resource_id.split_once("__g_") {
+        Some((local, _)) if !local.is_empty() => local,
+        _ => resource_id,
+    }
+}
+
+pub(crate) fn scoped_resource_id(
+    local_id: &str,
+    group: &str,
+    catalog: &[ResourceMeta],
+    kind: ResourceKind,
+) -> String {
+    if let Some(existing) = catalog.iter().find(|meta| {
+        meta.kind == kind
+            && canonical_local_id(&meta.resource_id) == local_id
+            && meta.group == group
+    }) {
+        return existing.resource_id.clone();
+    }
+    let has_other_group = catalog.iter().any(|meta| {
+        meta.kind == kind
+            && canonical_local_id(&meta.resource_id) == local_id
+            && meta.group != group
+    });
+    if has_other_group {
+        let mut hasher = Sha256::new();
+        hasher.update(group.as_bytes());
+        let digest = hex::encode(hasher.finalize());
+        format!("{local_id}__g_{}", &digest[..12])
+    } else {
+        local_id.to_string()
+    }
 }
 
 fn validate_id(id: &str) -> Result<(), String> {
@@ -121,7 +157,7 @@ fn active_session(state: &PersistedState, cfg: &TeamConfig) -> Result<(), String
     }
 }
 
-async fn list_resources(client: &Client, cfg: &TeamConfig) -> Result<Vec<ResourceMeta>, String> {
+pub(super) async fn list_resources(client: &Client, cfg: &TeamConfig) -> Result<Vec<ResourceMeta>, String> {
     let response = client
         .get(format!("{}{RESOURCE_PATH}", base_url(&cfg.server_url)))
         .header("authorization", auth_header(cfg))
@@ -141,7 +177,7 @@ pub(crate) async fn team_list_resources(
 ) -> Result<Vec<ResourceMeta>, String> {
     let cfg = config(&ctx)?;
     require_login(&cfg)?;
-    let client = http(&cfg.server_url, 20)?;
+    let client = http_for_cfg(&cfg, 20)?;
     let resources = list_resources(&client, &cfg).await?;
     ctx.read(|state| active_session(state, &cfg))?;
     Ok(resources)
@@ -191,16 +227,11 @@ fn record_revision(state: &mut PersistedState, cfg: &TeamConfig, meta: &Resource
 }
 
 fn resource_exists(state: &PersistedState, meta: &ResourceMeta) -> bool {
+    let local_id = canonical_local_id(&meta.resource_id);
     match meta.kind {
-        ResourceKind::Profile => state
-            .profiles
-            .iter()
-            .any(|item| item.id == meta.resource_id),
-        ResourceKind::Proxy => state.proxies.iter().any(|item| item.id == meta.resource_id),
-        ResourceKind::Extension => state
-            .extensions
-            .iter()
-            .any(|item| item.id == meta.resource_id),
+        ResourceKind::Profile => state.profiles.iter().any(|item| item.id == local_id),
+        ResourceKind::Proxy => state.proxies.iter().any(|item| item.id == local_id),
+        ResourceKind::Extension => state.extensions.iter().any(|item| item.id == local_id),
     }
 }
 
@@ -213,6 +244,16 @@ fn skip_or_conflict(
     let origin = matching_revision(state, cfg, meta);
     let exists = resource_exists(state, meta);
     if exists && origin.is_none() {
+        let local_id = canonical_local_id(&meta.resource_id);
+        let synced_from_other_group = local_id != meta.resource_id
+            && state.team_resource_revisions.iter().any(|item| {
+                item.server_url == cfg.server_url
+                    && item.kind == meta.kind
+                    && canonical_local_id(&item.resource_id) == local_id
+            });
+        if synced_from_other_group {
+            return Ok(true);
+        }
         return Err("本机已有同 ID 的独立资源，请保留本地资源或由原创建者发布更新".into());
     }
     Ok(exists && origin.is_some_and(|origin| origin.revision >= meta.revision))
@@ -224,9 +265,11 @@ fn check_shared_dependencies(
     resources: &[ResourceMeta],
 ) -> Result<(), String> {
     let includes = |kind, id: &str| {
-        resources
-            .iter()
-            .any(|meta| meta.kind == kind && meta.resource_id == id && meta.group == group)
+        resources.iter().any(|meta| {
+            meta.kind == kind
+                && canonical_local_id(&meta.resource_id) == id
+                && meta.group == group
+        })
     };
     if profile
         .proxy_id
@@ -253,6 +296,7 @@ async fn publish_payload(
     group: &str,
     resources: &[ResourceMeta],
 ) -> Result<Vec<u8>, String> {
+    let local_id = canonical_local_id(id);
     match kind {
         ResourceKind::Profile => {
             let mut profile = ctx.read(|state| {
@@ -260,7 +304,7 @@ async fn publish_payload(
                 state
                     .profiles
                     .iter()
-                    .find(|item| item.id == id)
+                    .find(|item| item.id == local_id)
                     .cloned()
                     .ok_or_else(|| "找不到要发布的本地环境".to_string())
             })?;
@@ -273,7 +317,7 @@ async fn publish_payload(
             let mut proxy = state
                 .proxies
                 .iter()
-                .find(|item| item.id == id)
+                .find(|item| item.id == local_id)
                 .cloned()
                 .ok_or_else(|| "找不到要发布的本地代理".to_string())?;
             proxy.last_check = None;
@@ -285,7 +329,7 @@ async fn publish_payload(
                 state
                     .extensions
                     .iter()
-                    .find(|item| item.id == id)
+                    .find(|item| item.id == local_id)
                     .map(|item| PathBuf::from(&item.path))
                     .ok_or_else(|| "找不到要发布的本地扩展".to_string())
             })?;
@@ -317,8 +361,44 @@ async fn publish_resource_in(
     if !can_register_profile(&cfg.role) {
         return Err("仅 Owner 或 Admin 可以发布团队资源".into());
     }
-    let client = http(&cfg.server_url, 120)?;
+    let client = http_for_cfg(&cfg, 120)?;
     publish_one(ctx, &cfg, &client, kind, &resource_id, group.trim(), None).await
+}
+
+pub(super) async fn publish_scoped_resource(
+    ctx: &AppContext,
+    cfg: &TeamConfig,
+    client: &Client,
+    kind: ResourceKind,
+    resource_id: &str,
+    group: &str,
+) -> Result<ResourceMeta, String> {
+    publish_one(ctx, cfg, client, kind, resource_id, group, None).await
+}
+
+pub(super) fn clear_profile_template_revision(
+    state: &mut PersistedState,
+    server_url: &str,
+    profile_id: &str,
+) {
+    state.team_resource_revisions.retain(|origin| {
+        !(origin.server_url == server_url
+            && origin.kind == ResourceKind::Profile
+            && canonical_local_id(&origin.resource_id) == profile_id)
+    });
+}
+
+pub(super) fn remove_resource_revision(
+    state: &mut PersistedState,
+    server_url: &str,
+    kind_str: &str,
+    resource_id: &str,
+) {
+    state.team_resource_revisions.retain(|origin| {
+        !(origin.server_url == server_url
+            && origin.kind.as_str() == kind_str
+            && origin.resource_id == resource_id)
+    });
 }
 
 async fn publish_one(
@@ -525,17 +605,18 @@ async fn apply_resource(
     meta: &ResourceMeta,
     payload: Vec<u8>,
 ) -> Result<bool, String> {
+    let local_id = canonical_local_id(&meta.resource_id);
     match meta.kind {
         ResourceKind::Profile => {
             let mut profile: Profile =
                 serde_json::from_slice(&payload).map_err(|_| "环境配置格式无效")?;
-            profile.id.clone_from(&meta.resource_id);
+            profile.id = local_id.to_string();
             sanitize_profile(&mut profile, &meta.group);
             let _lifecycle = ctx.profile_lifecycle.lock().await;
             if crate::launcher::list_running_sessions(&ctx.sessions)
                 .await
                 .iter()
-                .any(|session| session.profile_id == meta.resource_id)
+                .any(|session| session.profile_id == local_id)
             {
                 return Err("环境正在运行，关闭窗口后重新同步".into());
             }
@@ -546,7 +627,7 @@ async fn apply_resource(
                 if let Some(previous) = state
                     .profiles
                     .iter()
-                    .find(|item| item.id == meta.resource_id)
+                    .find(|item| item.id == local_id)
                 {
                     preserve_local_profile_fields(&mut profile, previous);
                 }
@@ -556,21 +637,19 @@ async fn apply_resource(
             })
         }
         ResourceKind::Proxy => {
-            let proxy = decode_proxy(&meta.resource_id, &payload)?;
+            let proxy = decode_proxy(local_id, &payload)?;
             ctx.change(|state| {
                 if skip_or_conflict(state, cfg, meta)? {
                     return Ok(false);
                 }
-                replace_item(&mut state.proxies, proxy, |item| {
-                    item.id == meta.resource_id
-                });
+                replace_item(&mut state.proxies, proxy, |item| item.id == local_id);
                 record_revision(state, cfg, meta);
                 Ok(true)
             })
         }
         ResourceKind::Extension => {
             let parent = ctx.data_dir.clone();
-            let id = meta.resource_id.clone();
+            let id = local_id.to_string();
             let extension =
                 tokio::task::spawn_blocking(move || stage_extension(&parent, &id, &payload))
                     .await
@@ -580,9 +659,7 @@ async fn apply_resource(
                 if skip_or_conflict(state, cfg, meta)? {
                     return Ok(false);
                 }
-                replace_item(&mut state.extensions, extension, |item| {
-                    item.id == meta.resource_id
-                });
+                replace_item(&mut state.extensions, extension, |item| item.id == local_id);
                 record_revision(state, cfg, meta);
                 Ok(true)
             });
@@ -595,10 +672,9 @@ async fn apply_resource(
 }
 
 pub(crate) fn is_shared_configuration(state: &PersistedState, id: &str) -> bool {
-    state
-        .team_resource_revisions
-        .iter()
-        .any(|origin| origin.kind == ResourceKind::Profile && origin.resource_id == id)
+    state.team_resource_revisions.iter().any(|origin| {
+        origin.kind == ResourceKind::Profile && canonical_local_id(&origin.resource_id) == id
+    })
 }
 
 pub(crate) fn check_launch_dependencies(
@@ -625,7 +701,7 @@ pub(crate) async fn team_sync_resources(
     sync_resources_in(&ctx).await
 }
 
-async fn sync_resources_in(ctx: &AppContext) -> Result<SyncResult, String> {
+pub(super) async fn sync_resources_in(ctx: &AppContext) -> Result<SyncResult, String> {
     let cfg = config(ctx)?;
     require_login(&cfg)?;
     let cfg = devices::sync_device_key(ctx, &cfg).await?;
@@ -636,7 +712,7 @@ async fn sync_resources_in(ctx: &AppContext) -> Result<SyncResult, String> {
             error
         }
     })?;
-    let client = http(&cfg.server_url, 120)?;
+    let client = http_for_cfg(&cfg, 120)?;
     let mut resources = list_resources(&client, &cfg).await?;
     resources.sort_by_key(|meta| meta.kind == ResourceKind::Profile);
     let mut result = SyncResult {
@@ -778,7 +854,7 @@ pub(crate) async fn team_preview_batch(
     group: String,
 ) -> Result<Vec<BatchRow>, String> {
     let cfg = config(&ctx)?;
-    batch_preview(&ctx, &cfg, &http(&cfg.server_url, 20)?, group.trim()).await
+    batch_preview(&ctx, &cfg, &http_for_cfg(&cfg, 20)?, group.trim()).await
 }
 
 async fn republish_group_in(
@@ -788,7 +864,7 @@ async fn republish_group_in(
 ) -> Result<BatchResult, String> {
     let cfg = config(ctx)?;
     devices::team_key(&cfg)?;
-    let client = http(&cfg.server_url, 120)?;
+    let client = http_for_cfg(&cfg, 120)?;
     let group = group.trim();
     let rows = batch_preview(ctx, &cfg, &client, group).await?;
     let selected: HashSet<_> = selected.into_iter().collect();

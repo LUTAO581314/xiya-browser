@@ -184,11 +184,89 @@ pub struct RunningSession {
     pub ws_endpoint: Option<String>,
     pub bridge_port: Option<u16>,
     pub started_at: String,
+    pub started_instant: Instant,
     pub needs_human: bool,
     pub clear_on_close: bool,
     pub user_data_dir: PathBuf,
     pub child: Child,
     pub bridge: Option<ProxyBridgeHandle>,
+    pub resolved_geo: Option<(f64, f64)>,
+    pub cursor_pos: (f64, f64),
+    pub spoof_focus: bool,
+}
+
+pub fn deterministic_geo_offset(seed: u32, salt: u32) -> f64 {
+    let mut z = ((seed as u64) << 32) | (salt as u64) ^ 0x9E37_79B9_7F4A_7C15;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    let unit = (z >> 11) as f64 / ((1u64 << 53) as f64); // [0.0, 1.0)
+    (unit * 2.0 - 1.0) * 0.008
+}
+
+pub fn is_fresh_proxy_check(px: &ProxyConfig, now: chrono::DateTime<chrono::Utc>) -> bool {
+    let Some(lc) = px.last_check.as_ref() else {
+        return false;
+    };
+    if !lc.ok {
+        return false;
+    }
+    let Ok(checked_at) = chrono::DateTime::parse_from_rfc3339(&lc.checked_at) else {
+        return false;
+    };
+    let age_secs = now
+        .signed_duration_since(checked_at.with_timezone(&chrono::Utc))
+        .num_seconds();
+    if !(-60..=60).contains(&age_secs) {
+        return false;
+    }
+    let expected = px.expected_country.trim();
+    if !expected.is_empty()
+        && !lc
+            .country
+            .as_deref()
+            .is_some_and(|c| c.eq_ignore_ascii_case(expected))
+    {
+        return false;
+    }
+    true
+}
+
+pub fn validate_launch_proxy_check(px: &ProxyConfig, check: &IpCheckResult) -> Result<(), String> {
+    if !check.ok {
+        let reason = check
+            .error
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("代理不可达");
+        return Err(format!(
+            "代理熔断拦截：上游代理不可达（{reason}），已阻断启动防止真实 IP 泄漏"
+        ));
+    }
+    let expected = px.expected_country.trim();
+    if !expected.is_empty() {
+        match check.country.as_deref() {
+            Some(actual) if actual.eq_ignore_ascii_case(expected) => {}
+            Some(actual) => {
+                return Err(format!(
+                    "出口国家不符：期望 {expected}，实际检测到 {actual}，已拦截启动防止串号"
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "出口国家不符：期望 {expected}，未能识别出口国家，已拦截启动防止串号"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct ReapedSession {
+    pub profile_id: String,
+    pub mode: String,
+    pub duration_secs: u64,
 }
 
 impl RunningSession {
@@ -357,6 +435,13 @@ pub fn build_launch_args(
 
     if let Some(port) = bridge_port {
         args.push(format!("--proxy-server=http://127.0.0.1:{port}"));
+        args.push("--proxy-bypass-list=<-loopback>".to_string());
+    }
+
+    if profile.spoof_focus_visibility {
+        args.push("--disable-background-timer-throttling".to_string());
+        args.push("--disable-backgrounding-occluded-windows".to_string());
+        args.push("--disable-renderer-backgrounding".to_string());
     }
 
     if !extension_paths.is_empty() {
@@ -482,46 +567,29 @@ pub async fn launch_profile_session(
         ));
     }
 
-    // Pre-launch exit IP country verification & IP-based timezone/locale sync
+    // Hard Proxy Kill-Switch: NEVER allow unverified launch when a proxy is bound.
     let mut resolved_check: Option<IpCheckResult> = None;
     if let Some(px) = proxy {
-        if !px.expected_country.trim().is_empty() {
-            let check = check_proxy_ip(px).await;
-            *proxy_check = Some(check.clone());
-            if !check.ok {
-                return Err(format!(
-                    "启动前代理出口校验失败: {}",
-                    check.error.unwrap_or_else(|| "代理不可达".to_string())
-                ));
-            }
-            if let Some(ref actual) = check.country {
-                if !actual.eq_ignore_ascii_case(px.expected_country.trim()) {
-                    return Err(format!(
-                        "出口国家不符：期望 {}，实际检测到 {}，已拦截启动防止串号",
-                        px.expected_country, actual
-                    ));
-                }
-            }
-            resolved_check = Some(check);
-        } else if profile.auto_timezone_by_ip || profile.auto_lang_by_ip {
-            let cached_sufficient = px.last_check.as_ref().is_some_and(|lc| {
-                lc.ok
-                    && (!profile.auto_timezone_by_ip
-                        || lc.timezone.as_ref().is_some_and(|t| !t.trim().is_empty()))
-                    && (!profile.auto_lang_by_ip
-                        || lc.country.as_ref().is_some_and(|c| !c.trim().is_empty()))
-            });
-            if cached_sufficient {
-                resolved_check = px.last_check.clone();
-            } else {
-                let check = check_proxy_ip(px).await;
-                *proxy_check = Some(check.clone());
-                if check.ok {
-                    resolved_check = Some(check);
-                }
-            }
-        }
+        let check = if is_fresh_proxy_check(px, chrono::Utc::now()) {
+            px.last_check.clone().expect("is_fresh_proxy_check ensured Some")
+        } else {
+            let fresh = check_proxy_ip(px).await;
+            *proxy_check = Some(fresh.clone());
+            fresh
+        };
+        validate_launch_proxy_check(px, &check)?;
+        resolved_check = Some(check);
     }
+
+    let resolved_geo = resolved_check
+        .as_ref()
+        .and_then(|chk| chk.latitude.zip(chk.longitude))
+        .map(|(lat, lon)| {
+            (
+                lat + deterministic_geo_offset(profile.seed, 1),
+                lon + deterministic_geo_offset(profile.seed, 2),
+            )
+        });
 
     let effective_profile = resolve_effective_profile(profile, resolved_check.as_ref());
     let kernel_exe = resolve_kernel_executable(&settings.kernel_version)?;
@@ -585,11 +653,15 @@ pub async fn launch_profile_session(
             ws_endpoint: None,
             bridge_port,
             started_at,
+            started_instant: Instant::now(),
             needs_human: false,
             clear_on_close: profile.clear_on_close,
             user_data_dir,
             child,
             bridge,
+            resolved_geo,
+            cursor_pos: (240.0, 180.0),
+            spoof_focus: effective_profile.spoof_focus_visibility,
         },
     );
     // 启动检查与单实例锁已完成：释放会话表，避免 CDP 就绪等待阻塞会话列表/关闭操作。
@@ -604,6 +676,19 @@ pub async fn launch_profile_session(
                     let mut guard = manager.sessions.lock().await;
                     if let Some(session) = guard.get_mut(&profile.id) {
                         session.ws_endpoint = Some(ws_endpoint.clone());
+                    }
+                }
+                if effective_profile.spoof_focus_visibility || resolved_geo.is_some() {
+                    if let Ok(page_ws) = cdp::wait_page_ws(port, cdp::DEFAULT_CDP_TIMEOUT).await {
+                        if let Err(err) = cdp::apply_emulation_overrides(
+                            &page_ws,
+                            effective_profile.spoof_focus_visibility,
+                            resolved_geo,
+                        )
+                        .await
+                        {
+                            notes.push(format!("仿真/焦点保活注入提示：{err}"));
+                        }
                     }
                 }
                 if !profile.cookies.trim().is_empty() {
@@ -702,17 +787,32 @@ fn cleanup_profile_on_close(user_data_dir: &Path) {
 }
 
 pub async fn close_profile_session(manager: &SessionManager, profile_id: &str) -> Result<bool, String> {
+    close_session(manager, profile_id, false)
+        .await
+        .map(|reaped| reaped.is_some())
+}
+
+pub async fn close_profile_session_with_info(
+    manager: &SessionManager,
+    profile_id: &str,
+) -> Result<Option<ReapedSession>, String> {
     close_session(manager, profile_id, false).await
 }
 
 pub async fn close_profile_for_switch(manager: &SessionManager, profile_id: &str) -> Result<bool, String> {
-    close_session(manager, profile_id, true).await
+    close_session(manager, profile_id, true)
+        .await
+        .map(|reaped| reaped.is_some())
 }
 
-async fn close_session(manager: &SessionManager, profile_id: &str, switching: bool) -> Result<bool, String> {
+async fn close_session(
+    manager: &SessionManager,
+    profile_id: &str,
+    switching: bool,
+) -> Result<Option<ReapedSession>, String> {
     let mut sessions = manager.sessions.lock().await;
     let Some(session) = sessions.get_mut(profile_id) else {
-        return Ok(false);
+        return Ok(None);
     };
     if switching && session.needs_human {
         return Err("会话正在等待人工接管，请先解除接管状态".into());
@@ -752,8 +852,13 @@ async fn close_session(manager: &SessionManager, profile_id: &str, switching: bo
         if session.clear_on_close && !switching {
             cleanup_profile_on_close(&session.user_data_dir);
         }
+        return Ok(Some(ReapedSession {
+            profile_id: session.profile_id,
+            mode: session.mode,
+            duration_secs: session.started_instant.elapsed().as_secs(),
+        }));
     }
-    Ok(true)
+    Ok(None)
 }
 
 /// 返回正在运行的 `agent` 会话 CDP 端口；`manual` 会话与已退出进程一律报错。
@@ -790,14 +895,15 @@ pub async fn mark_session_needs_human(
     }
 }
 
-pub async fn list_running_sessions(manager: &SessionManager) -> Vec<RunningSessionView> {
+pub async fn reap_exited_sessions(manager: &SessionManager) -> Vec<ReapedSession> {
     let mut sessions = manager.sessions.lock().await;
     let mut dead_ids = Vec::new();
     for (id, sess) in sessions.iter_mut() {
-        if let Ok(Some(_)) = sess.child.try_wait() {
+        if matches!(sess.child.try_wait(), Ok(Some(_))) {
             dead_ids.push(id.clone());
         }
     }
+    let mut reaped = Vec::with_capacity(dead_ids.len());
     for id in dead_ids {
         if let Some(mut sess) = sessions.remove(&id) {
             if let Some(ref mut br) = sess.bridge {
@@ -806,12 +912,27 @@ pub async fn list_running_sessions(manager: &SessionManager) -> Vec<RunningSessi
             if sess.clear_on_close {
                 cleanup_profile_on_close(&sess.user_data_dir);
             }
+            reaped.push(ReapedSession {
+                profile_id: sess.profile_id,
+                mode: sess.mode,
+                duration_secs: sess.started_instant.elapsed().as_secs(),
+            });
         }
     }
+    reaped
+}
 
+pub async fn list_running_sessions(manager: &SessionManager) -> Vec<RunningSessionView> {
+    let mut sessions = manager.sessions.lock().await;
     sessions
-        .values()
-        .map(RunningSession::view)
+        .values_mut()
+        .filter_map(|sess| {
+            if matches!(sess.child.try_wait(), Ok(None)) {
+                Some(sess.view())
+            } else {
+                None
+            }
+        })
         .collect()
 }
 
@@ -892,6 +1013,9 @@ mod tests {
             disk_encrypted: false,
             totp_secret: None,
             custom_args: "".to_string(),
+            spoof_focus_visibility: true,
+            guardrails: crate::models::ProfileGuardrails::default(),
+            action_ledger: crate::models::ProfileActionLedger::default(),
             created_at: "2026-12-09T00:00:00Z".to_string(),
             last_launch: None,
             sessions: 0,
@@ -967,6 +1091,8 @@ mod tests {
             exit_ip: Some("1.2.3.4".to_string()),
             country: Some("VN".to_string()),
             timezone: Some("Asia/Ho_Chi_Minh".to_string()),
+            latitude: Some(10.8231),
+            longitude: Some(106.6297),
             latency_ms: 120,
             checked_at: "2026-12-09T00:00:00Z".to_string(),
             error: None,
@@ -1115,5 +1241,135 @@ mod tests {
     async fn close_profile_for_switch_returns_false_when_not_running() {
         let manager = SessionManager::default();
         assert_eq!(close_profile_for_switch(&manager, "missing").await.unwrap(), false);
+    }
+
+    #[tokio::test]
+    async fn list_running_sessions_preserves_exited_until_reap_exited_sessions() {
+        let manager = SessionManager::default();
+        #[cfg(windows)]
+        let mut child = Command::new("cmd")
+            .args(["/C", "exit", "0"])
+            .spawn()
+            .expect("spawn short-lived process");
+        #[cfg(not(windows))]
+        let mut child = Command::new("true")
+            .spawn()
+            .expect("spawn short-lived process");
+        let pid = child.id();
+        let _ = child.wait();
+
+        let temp_dir = std::env::temp_dir().join(format!("xiya-reap-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&temp_dir).unwrap();
+        {
+            let mut guard = manager.sessions.lock().await;
+            guard.insert(
+                "p-reap".to_string(),
+                RunningSession {
+                    profile_id: "p-reap".to_string(),
+                    mode: "manual".to_string(),
+                    pid,
+                    cdp_port: None,
+                    ws_endpoint: None,
+                    bridge_port: None,
+                    started_at: "2026-01-01T00:00:00Z".to_string(),
+                    started_instant: Instant::now(),
+                    needs_human: false,
+                    clear_on_close: false,
+                    user_data_dir: temp_dir.clone(),
+                    child,
+                    bridge: None,
+                    resolved_geo: None,
+                    cursor_pos: (240.0, 180.0),
+                    spoof_focus: true,
+                },
+            );
+        }
+
+        // list_running_sessions must hide exited processes without deleting them from the map.
+        assert!(list_running_sessions(&manager).await.is_empty());
+        assert_eq!(manager.sessions.lock().await.len(), 1);
+
+        let reaped = reap_exited_sessions(&manager).await;
+        assert_eq!(reaped.len(), 1);
+        assert_eq!(reaped[0].profile_id, "p-reap");
+        assert_eq!(reaped[0].mode, "manual");
+        assert!(manager.sessions.lock().await.is_empty());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn launch_args_include_proxy_bypass_and_focus_spoof_flags() {
+        let mut prof = sample_profile();
+        prof.spoof_focus_visibility = true;
+        let args = build_launch_args(&prof, &AppSettings::default(), Path::new("data"), Some(18101), None, &[]);
+        assert!(args.contains(&"--proxy-server=http://127.0.0.1:18101".to_string()));
+        assert!(args.contains(&"--proxy-bypass-list=<-loopback>".to_string()));
+        assert!(args.contains(&"--disable-background-timer-throttling".to_string()));
+        assert!(args.contains(&"--disable-backgrounding-occluded-windows".to_string()));
+        assert!(args.contains(&"--disable-renderer-backgrounding".to_string()));
+
+        prof.spoof_focus_visibility = false;
+        let no_spoof = build_launch_args(&prof, &AppSettings::default(), Path::new("data"), None, None, &[]);
+        assert!(!no_spoof.contains(&"--disable-background-timer-throttling".to_string()));
+    }
+
+    #[test]
+    fn kill_switch_validates_proxy_cache_freshness_and_country_mismatch() {
+        let now = chrono::Utc::now();
+        let mut px = ProxyConfig {
+            id: "px-1".into(),
+            label: "US Proxy".into(),
+            proxy_type: "socks5".into(),
+            host: "127.0.0.1".into(),
+            port: 1080,
+            username: String::new(),
+            password: String::new(),
+            expected_country: "US".into(),
+            last_check: None,
+        };
+        assert!(!is_fresh_proxy_check(&px, now));
+
+        px.last_check = Some(IpCheckResult {
+            ok: true,
+            exit_ip: Some("1.2.3.4".into()),
+            country: Some("US".into()),
+            timezone: Some("America/New_York".into()),
+            latitude: Some(40.7),
+            longitude: Some(-74.0),
+            latency_ms: 40,
+            checked_at: (now - chrono::Duration::seconds(30)).to_rfc3339(),
+            error: None,
+        });
+        assert!(is_fresh_proxy_check(&px, now));
+        assert!(validate_launch_proxy_check(&px, px.last_check.as_ref().unwrap()).is_ok());
+
+        // Stale cache (>60s) must not be reused.
+        px.last_check.as_mut().unwrap().checked_at = (now - chrono::Duration::seconds(90)).to_rfc3339();
+        assert!(!is_fresh_proxy_check(&px, now));
+
+        // Country mismatch rejected regardless of cache.
+        px.last_check.as_mut().unwrap().checked_at = now.to_rfc3339();
+        px.last_check.as_mut().unwrap().country = Some("JP".into());
+        assert!(!is_fresh_proxy_check(&px, now));
+        let err = validate_launch_proxy_check(&px, px.last_check.as_ref().unwrap()).unwrap_err();
+        assert!(err.contains("出口国家不符"), "{err}");
+
+        // Failed check triggers kill-switch message.
+        let dead = IpCheckResult {
+            ok: false,
+            error: Some("connection refused".into()),
+            ..Default::default()
+        };
+        let err = validate_launch_proxy_check(&px, &dead).unwrap_err();
+        assert!(err.contains("代理熔断拦截"), "{err}");
+
+        // Deterministic geo offset stays within +-0.008 degrees.
+        for seed in [100001u32, 555555u32, 999999u32] {
+            let dlat = deterministic_geo_offset(seed, 1);
+            let dlon = deterministic_geo_offset(seed, 2);
+            assert!(dlat.abs() <= 0.008);
+            assert!(dlon.abs() <= 0.008);
+        }
     }
 }

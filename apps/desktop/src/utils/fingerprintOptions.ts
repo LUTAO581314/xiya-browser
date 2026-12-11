@@ -1,7 +1,19 @@
 import { api } from '../api';
-import type { IpCheckResult, ProxyView } from '../types';
+import type { IpCheckResult, ProfileGuardrails, ProxyView } from '../types';
 
 export const BRAND_OPTIONS = ['Chrome', 'Edge', 'Opera', 'Vivaldi'] as const;
+
+export const DEFAULT_PROFILE_GUARDRAILS: ProfileGuardrails = {
+  enabled: true,
+  maxActionsPerHour: 120,
+  maxActionsPerDay: 600,
+  maxLaunchesPerDay: 24,
+  quietHoursEnabled: false,
+  activeHourStart: 8,
+  activeHourEnd: 23,
+  cooldownMinutesOnLimit: 30,
+  cooldownUntil: null
+};
 
 export const OS_OPTIONS: Array<{ value: string; label: string; versionPlaceholder: string }> = [
   { value: 'windows', label: 'Windows', versionPlaceholder: '如 11 / 10.0.0（留空自动）' },
@@ -112,6 +124,7 @@ export interface GeneratedFingerprint {
   timezone: string;
   autoTimezoneByIp: boolean;
   autoLangByIp: boolean;
+  spoofFocusVisibility: boolean;
   geolocationMode: string;
   hardwareAcceleration: boolean;
   webrtcPolicy: string;
@@ -130,6 +143,46 @@ function pickRandom<T>(items: readonly T[]): T {
 
 export function isWindowsDesktop(): boolean {
   return api.isTauri() && /\bWindows\b/i.test(window.navigator.userAgent);
+}
+
+/**
+ * Validates and aligns Windows/macOS cross-platform options for UI hints & pre-save normalization.
+ */
+export function alignCrossPlatformDraft<
+  T extends { os: string; brand: string; osVersion: string; disableWebglSpoof: boolean; userAgent: string }
+>(draft: T): { aligned: T; warnings: string[] } {
+  const warnings: string[] = [];
+  const next = { ...draft };
+
+  if (next.os === 'macos') {
+    if (next.brand === 'Edge') {
+      next.brand = 'Chrome';
+      warnings.push('macOS 平台已自动对齐浏览器品牌为 Chrome');
+    }
+    if (isWindowsDesktop() && next.disableWebglSpoof) {
+      next.disableWebglSpoof = false;
+      warnings.push('Windows 宿主模拟 macOS 时必须保持 WebGL 伪装开启，以防暴露 Direct3D 渲染器');
+    }
+    if (!next.osVersion.trim()) {
+      next.osVersion = '15.2.0';
+    }
+  } else if (next.os === 'windows') {
+    if (/^1[345]\.\d+\.\d+$/.test(next.osVersion.trim())) {
+      next.osVersion = '';
+      warnings.push('已清理不匹配的 macOS 版本号，恢复 Windows 默认系统版本');
+    }
+  }
+
+  const ua = next.userAgent.trim();
+  if (ua) {
+    if (next.os === 'windows' && /\b(Macintosh|Mac OS X|Linux)\b/i.test(ua)) {
+      warnings.push('自定义 User-Agent 与当前所选 Windows 平台冲突，保存时将被拦截');
+    } else if (next.os === 'macos' && /\bWindows NT\b/i.test(ua)) {
+      warnings.push('自定义 User-Agent 与当前所选 macOS 平台冲突，保存时将被拦截');
+    }
+  }
+
+  return { aligned: next, warnings };
 }
 
 export function generateFingerprintFromIp(ipInfo?: {
@@ -182,7 +235,8 @@ export function generateFingerprintFromIp(ipInfo?: {
     acceptLang,
     timezone,
     autoTimezoneByIp: true,
-    autoLangByIp: Boolean(country),
+    autoLangByIp: true,
+    spoofFocusVisibility: true,
     geolocationMode: 'prompt',
     hardwareAcceleration: true,
     webrtcPolicy: 'disable_non_proxied_udp',

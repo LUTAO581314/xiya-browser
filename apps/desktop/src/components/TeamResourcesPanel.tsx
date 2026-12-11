@@ -1,20 +1,41 @@
-import { useState, type FormEvent } from 'react';
-import { Download, RefreshCw, Upload } from 'lucide-react';
-import type { ExtensionItem, Profile, ProxyView, TeamResourceMeta, TeamResourceSyncResult, TeamStatus } from '../types';
+import { useState } from 'react';
+import { CloudUpload, Download, RefreshCw, Trash2, Upload } from 'lucide-react';
+import type {
+  ExtensionItem,
+  Profile,
+  ProxyView,
+  TeamResourceKind,
+  TeamResourceMeta,
+  TeamResourceSyncResult,
+  TeamShareResult,
+  TeamStatus,
+  TeamSyncAllResult
+} from '../types';
 import { TeamBatchRepublish } from './TeamBatchRepublish';
 
 type Kind = TeamResourceMeta['kind'];
 
-const TYPES: Record<Kind, string> = { profile: '环境配置', proxy: '代理节点', extension: '浏览器扩展' };
-const SCOPE: Record<Kind, string> = {
-  profile: '共享环境配置。账号凭据、Cookie、自定义启动参数和浏览会话保留在本机。请先发布关联代理和手动绑定的扩展到同一分组，再发布环境。',
-  proxy: '向授权分组加密共享代理节点和连接所需的认证信息。',
-  extension: '向授权分组加密共享扩展。成员收到后可在「插件扩展」手动启用。'
+const TYPES: Record<Kind, string> = {
+  profile: '环境配置（模板）',
+  proxy: '代理节点',
+  extension: '浏览器扩展'
 };
 
-const button = 'xiya-btn inline-flex items-center justify-center gap-1.5 border border-[var(--border)] bg-[var(--bg-subtle)] px-3 py-1.5 text-xs cursor-pointer disabled:opacity-50 disabled:cursor-default';
-const primary = 'xiya-btn inline-flex items-center justify-center gap-1.5 bg-[var(--accent)] text-[var(--accent-fg)] px-3 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50 disabled:cursor-default';
-const field = 'xiya-subtle min-w-0 w-full px-2.5 py-1.5 text-xs outline-none focus:border-[var(--accent)] [&_option]:bg-[var(--bg-surface)]';
+const button =
+  'xiya-btn inline-flex items-center justify-center gap-1.5 border border-[var(--border)] bg-[var(--bg-subtle)] px-3 py-1.5 text-xs cursor-pointer disabled:opacity-50 disabled:cursor-default';
+const primary =
+  'xiya-btn inline-flex items-center justify-center gap-1.5 bg-[var(--accent)] text-[var(--accent-fg)] px-3 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50 disabled:cursor-default';
+
+function canonicalLocalId(resourceId: string): string {
+  return resourceId.split('__g_')[0] || resourceId;
+}
+
+function formatBytes(bytes: number): string {
+  if (!bytes || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
+}
 
 interface Props {
   status: TeamStatus | null;
@@ -27,166 +48,347 @@ interface Props {
   onRefreshCatalog: () => Promise<TeamResourceMeta[]>;
   onPublish: (kind: Kind, resourceId: string, group: string) => Promise<TeamResourceMeta>;
   onSync: () => Promise<TeamResourceSyncResult>;
+  onSyncAll?: () => Promise<TeamSyncAllResult | null>;
+  onShareProfiles?: (profileIds: string[], group?: string) => Promise<TeamShareResult | null>;
+  onPushProfileSnapshot?: (profileId: string) => Promise<string | null>;
+  onUnshareResource?: (kind: TeamResourceKind | 'stateful_profile', resourceId: string) => Promise<void>;
 }
 
-export function TeamResourcesPanel({ status, groups, profiles, proxies, extensions, resources, onConnect, onRefreshCatalog, onPublish, onSync }: Props) {
-  const [kind, setKind] = useState<Kind>('profile');
-  const [selectedId, setSelectedId] = useState('');
-  const [selectedGroup, setSelectedGroup] = useState('');
-  const [busy, setBusy] = useState<'refresh' | 'publish' | 'sync' | null>(null);
-  const [notice, setNotice] = useState<{ text: string; errors?: string[] } | null>(null);
+export function TeamResourcesPanel({
+  status,
+  groups,
+  profiles,
+  proxies,
+  extensions,
+  resources,
+  onConnect,
+  onRefreshCatalog,
+  onSync,
+  onSyncAll,
+  onShareProfiles,
+  onPushProfileSnapshot,
+  onUnshareResource
+}: Props) {
+  const [selectedProfileIds, setSelectedProfileIds] = useState<Set<string>>(() => new Set());
+  const [shareGroup, setShareGroup] = useState('');
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ text: string; errors?: string[]; warnings?: string[] } | null>(null);
 
   const connected = Boolean(status?.enabled && status.loggedIn);
   const canPublish = status?.role === 'owner' || status?.role === 'admin';
   const hasVault = Boolean(status?.vaultKeySet);
   const publishGroups = groups.filter((group) => group.trim() && group.trim() !== '*');
-  const local = {
-    profile: profiles.map(({ id, name }) => ({ id, name })),
-    proxy: proxies.map(({ id, label }) => ({ id, name: label })),
-    extension: extensions.map(({ id, name }) => ({ id, name }))
-  };
-  const selected = local[kind].find(({ id }) => id === selectedId);
 
-  async function run(operation: NonNullable<typeof busy>, action: () => Promise<void>) {
-    setBusy(operation);
+  const profilesById = new Map(profiles.map((p) => [p.id, p]));
+  const proxiesById = new Map(proxies.map((p) => [p.id, p]));
+  const extensionsById = new Map(extensions.map((e) => [e.id, e]));
+
+  const toggleProfileSelection = (id: string, checked: boolean) => {
+    setSelectedProfileIds((prev) => {
+      const next = new Set(prev);
+      if (checked) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  };
+
+  async function runAction(key: string, action: () => Promise<void>) {
+    setBusyKey(key);
     setNotice(null);
     try {
       await action();
     } catch (error) {
-      const title = { publish: '发布失败', refresh: '刷新目录失败', sync: '拉取团队资源失败' }[operation];
-      setNotice({ text: title, errors: [String(error)] });
+      setNotice({ text: '操作失败', errors: [String(error)] });
     } finally {
-      setBusy(null);
+      setBusyKey(null);
     }
   }
 
-  async function publish(event: FormEvent) {
-    event.preventDefault();
-    if (busy || !canPublish || !hasVault || !selected || !publishGroups.includes(selectedGroup)) return;
-    await run('publish', async () => {
-      const resource = await onPublish(kind, selected.id, selectedGroup);
-      setNotice({ text: `已发布「${selected.name}」到「${resource.group}」` });
-      setSelectedId('');
+  async function handleShareSelected() {
+    if (!onShareProfiles || selectedProfileIds.size === 0 || busyKey !== null) return;
+    const ids = [...selectedProfileIds];
+    const targetGroup = shareGroup.trim() || undefined;
+    await runAction('share-batch', async () => {
+      const res = await onShareProfiles(ids, targetGroup);
+      if (!res) return;
+      setNotice({
+        text: `已一键共享：环境 ${res.profilesShared} 个、代理 ${res.proxiesShared} 条、扩展 ${res.extensionsShared} 个`,
+        warnings: res.skipped,
+        errors: res.errors
+      });
+      if (res.errors.length === 0) {
+        setSelectedProfileIds(new Set());
+      }
     });
   }
 
   if (!connected) {
     return (
       <section className="xiya-card space-y-3 p-4">
-        <p>连接 Team Server 并登录后，即可获取授权分组的团队资源。</p>
+        <p>连接 Team Server 并登录后，即可获取授权分组的团队环境、Cookie/历史快照、代理与扩展资源。</p>
         <button type="button" className={button} onClick={onConnect}>前往连接与同步</button>
       </section>
     );
   }
 
+  const teamProfiles = status?.profiles ?? [];
+  const sharedDeps = resources.filter((r) => r.kind === 'proxy' || r.kind === 'extension');
+  const legacyProfileTemplates = resources.filter((r) => r.kind === 'profile');
+
   return (
-    <div className="space-y-3" aria-busy={busy !== null}>
+    <div className="space-y-3" aria-busy={busyKey !== null}>
       {!hasVault && (
         <div className="xiya-subtle p-3 flex flex-wrap items-center justify-between gap-2">
-          <span>在「设备授权」申请并获批后，可直接拉取团队资源。</span>
+          <span>在「设备授权」申请并获批后，或通过团队接入码加入，即可同步与解密团队资源。</span>
           <button type="button" className={button} onClick={onConnect}>前往连接与同步</button>
         </div>
       )}
 
-      {canPublish && hasVault && <TeamBatchRepublish groups={publishGroups} onPublished={onRefreshCatalog} />}
-
-      {canPublish && (
-        <form className="xiya-card space-y-3 p-4" onSubmit={(event) => void publish(event)}>
-          <h2 className="text-sm font-semibold">发布本机资源</h2>
-          <div className="grid gap-2.5 sm:grid-cols-3">
-            <label className="grid gap-1">
-              <span>资源类型</span>
-              <select className={field} value={kind} disabled={busy !== null} onChange={(event) => {
-                setKind(event.currentTarget.value as Kind);
-                setSelectedId('');
-              }}>
-                {Object.entries(TYPES).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-              </select>
-            </label>
-            <label className="grid min-w-0 gap-1">
-              <span>本机资源</span>
-              <select className={field} value={selectedId} required disabled={busy !== null} onChange={(event) => setSelectedId(event.currentTarget.value)}>
-                <option value="">请选择</option>
-                {local[kind].map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
-              </select>
-            </label>
-            <label className="grid min-w-0 gap-1">
-              <span>授权分组</span>
-              <select className={field} value={selectedGroup} required disabled={busy !== null} onChange={(event) => setSelectedGroup(event.currentTarget.value)}>
-                <option value="">请选择已有分组</option>
-                {publishGroups.map((group) => <option key={group} value={group}>{group}</option>)}
-              </select>
-            </label>
-          </div>
-          <p className="text-[var(--muted)]">{SCOPE[kind]}</p>
-          {publishGroups.length === 0 && <p className="text-[var(--muted)]">请先在「环境配置」创建授权分组。</p>}
-          <button type="submit" className={primary} disabled={busy !== null || !hasVault || !selected || !publishGroups.includes(selectedGroup)}>
-            <Upload className="size-3.5" aria-hidden="true" />
-            {busy === 'publish' ? '发布中…' : '发布到团队'}
-          </button>
-        </form>
+      {notice && (
+        <div role={notice.errors?.length ? 'alert' : 'status'} className="xiya-card space-y-1 p-3 text-xs break-words">
+          <p className="font-medium" style={{ color: notice.errors?.length ? 'var(--danger)' : 'var(--success)' }}>
+            {notice.text}
+          </p>
+          {Boolean(notice.warnings?.length) && (
+            <ul className="list-disc ps-5 text-[var(--warning)]">
+              {notice.warnings?.map((message, index) => <li key={index}>{message}</li>)}
+            </ul>
+          )}
+          {Boolean(notice.errors?.length) && (
+            <ul className="list-disc ps-5 text-[var(--danger)]">
+              {notice.errors?.map((message, index) => <li key={index}>{message}</li>)}
+            </ul>
+          )}
+        </div>
       )}
 
-      <section aria-label="团队资源目录" className="xiya-card space-y-3 p-4">
+      {/* Section 1: 勾选环境一键全量共享 */}
+      {canPublish && (
+        <section className="xiya-card space-y-3 p-4" aria-label="勾选环境一键全量共享">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold">1. 勾选环境一键全量共享</h2>
+              <p className="text-[var(--muted)]">
+                自动打包所选环境的配置、账号凭据、Cookie/浏览历史快照及关联代理和扩展，跨分组资源自动隔离命名，无需手动逐项发布。
+              </p>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                className={button}
+                disabled={busyKey !== null || profiles.length === 0}
+                onClick={() => setSelectedProfileIds(new Set(profiles.map((p) => p.id)))}
+              >
+                全选 ({profiles.length})
+              </button>
+              <button
+                type="button"
+                className={button}
+                disabled={busyKey !== null || selectedProfileIds.size === 0}
+                onClick={() => setSelectedProfileIds(new Set())}
+              >
+                清空
+              </button>
+            </div>
+          </div>
+
+          {profiles.length === 0 ? (
+            <p className="text-[var(--muted)]">本机暂无环境，请先在「环境配置」创建环境。</p>
+          ) : (
+            <div className="max-h-56 overflow-y-auto rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] divide-y divide-[var(--border)]">
+              {profiles.map((profile) => {
+                const checked = selectedProfileIds.has(profile.id);
+                const proxy = profile.proxyId ? proxiesById.get(profile.proxyId) : undefined;
+                const sharedMeta = teamProfiles.find((m) => m.profileId === profile.id);
+                return (
+                  <label
+                    key={profile.id}
+                    className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 cursor-pointer hover:bg-[var(--bg-surface)]"
+                  >
+                    <span className="flex items-center gap-2 min-w-0">
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        disabled={busyKey !== null}
+                        onChange={(e) => toggleProfileSelection(profile.id, e.currentTarget.checked)}
+                        style={{ accentColor: 'var(--accent)' }}
+                      />
+                      <span className="font-medium truncate">{profile.name}</span>
+                      <span className="px-1.5 py-0.5 rounded bg-[var(--bg-chip)] text-[11px] text-[var(--muted)]">
+                        {profile.group || 'default'}
+                      </span>
+                      {sharedMeta && (
+                        <span
+                          className="px-1.5 py-0.5 rounded text-[11px]"
+                          style={{ background: 'rgba(16, 185, 129, 0.14)', color: 'var(--success)' }}
+                        >
+                          已共享 · 快照 v{sharedMeta.snapshotRevision}
+                        </span>
+                      )}
+                    </span>
+                    <span className="text-[var(--muted)] font-mono truncate">
+                      {proxy ? `代理: ${proxy.label}` : '直连'} · #{profile.seed}
+                    </span>
+                  </label>
+                );
+              })}
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center gap-2">
+            <label className="inline-flex items-center gap-1.5">
+              <span className="text-[var(--muted)]">目标分组（选填）：</span>
+              <input
+                list="xiya-team-share-groups"
+                value={shareGroup}
+                disabled={busyKey !== null}
+                onChange={(e) => setShareGroup(e.currentTarget.value)}
+                placeholder="留空则沿用环境原分组 / default"
+                className="xiya-subtle w-56 px-2.5 py-1.5 text-xs outline-none focus:border-[var(--accent)]"
+              />
+              <datalist id="xiya-team-share-groups">
+                {publishGroups.map((g) => (
+                  <option key={g} value={g} />
+                ))}
+              </datalist>
+            </label>
+            <button
+              type="button"
+              className={primary}
+              disabled={busyKey !== null || selectedProfileIds.size === 0 || !onShareProfiles}
+              onClick={() => void handleShareSelected()}
+            >
+              <CloudUpload className="size-3.5" aria-hidden="true" />
+              {busyKey === 'share-batch'
+                ? '正在加密打包共享…'
+                : `一键全量共享 (${selectedProfileIds.size})`}
+            </button>
+          </div>
+        </section>
+      )}
+
+      {/* Section 2: 团队共享环境目录 */}
+      <section aria-label="团队共享环境目录" className="xiya-card space-y-3 p-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h2 className="text-sm font-semibold">团队资源目录</h2>
-            <p className="text-[var(--muted)]">已授权的加密资源，可手动拉取到本机。</p>
+            <h2 className="text-sm font-semibold">2. 团队共享环境目录（含 Cookie / 历史快照）</h2>
+            <p className="text-[var(--muted)]">
+              展示服务端所有已授权的共享环境、配置版本、快照版本与占用锁；启动时自动校验锁与同步快照。
+            </p>
           </div>
           <div className="flex flex-wrap gap-1.5">
-            <button type="button" className={button} disabled={busy !== null} onClick={() => void run('refresh', async () => {
-              const next = await onRefreshCatalog();
-              setNotice({ text: `已刷新目录，共 ${next.length} 项资源` });
-            })}>
+            <button
+              type="button"
+              className={button}
+              disabled={busyKey !== null}
+              onClick={() => void runAction('refresh', async () => {
+                await onRefreshCatalog();
+                setNotice({ text: '已刷新团队环境与资源目录' });
+              })}
+            >
               <RefreshCw className="size-3.5" aria-hidden="true" />
-              {busy === 'refresh' ? '刷新中…' : '刷新目录'}
+              刷新目录
             </button>
-            <button type="button" className={primary} disabled={busy !== null} onClick={() => void run('sync', async () => {
-              const result = await onSync();
-              setNotice({ text: `已应用 ${result.imported} 项，跳过 ${result.skipped} 项`, errors: result.errors });
-            })}>
+            <button
+              type="button"
+              className={primary}
+              disabled={busyKey !== null}
+              onClick={() => void runAction('sync-all', async () => {
+                if (onSyncAll) {
+                  const res = await onSyncAll();
+                  if (res) {
+                    setNotice({
+                      text: `全量同步完成：环境配置 ${res.profilesSynced} 个，导入资源 ${res.resourcesImported} 项，跳过 ${res.resourcesSkipped} 项`,
+                      errors: res.errors
+                    });
+                  }
+                } else {
+                  const res = await onSync();
+                  setNotice({ text: `已应用 ${res.imported} 项，跳过 ${res.skipped} 项`, errors: res.errors });
+                }
+              })}
+            >
               <Download className="size-3.5" aria-hidden="true" />
-              {busy === 'sync' ? '拉取中…' : '拉取团队资源'}
+              {busyKey === 'sync-all' ? '同步中…' : '一键同步全部'}
             </button>
           </div>
         </div>
 
-        {notice && (
-          <div role={notice.errors?.length ? 'alert' : 'status'} className="xiya-subtle space-y-1 p-2.5 break-words">
-            <p>{notice.text}</p>
-            {Boolean(notice.errors?.length) && (
-              <ul className="list-disc ps-5 text-[var(--danger)]">
-                {notice.errors?.map((message, index) => <li key={index}>{message}</li>)}
-              </ul>
-            )}
-          </div>
-        )}
-
-        {resources.length > 0 ? (
+        {teamProfiles.length > 0 ? (
           <div className="overflow-x-auto">
-            <table className="w-full text-left">
+            <table className="w-full text-left text-xs">
               <thead>
                 <tr className="border-b border-[var(--border)] text-[var(--muted)]">
-                  <th scope="col" className="px-2.5 py-2 font-medium">资源</th>
+                  <th scope="col" className="px-2.5 py-2 font-medium">环境名称</th>
                   <th scope="col" className="px-2.5 py-2 font-medium">授权分组</th>
-                  <th scope="col" className="px-2.5 py-2 font-medium" title="首次将资源发布到此团队的账号">团队创建者</th>
-                  <th scope="col" className="px-2.5 py-2 font-medium">本机状态</th>
+                  <th scope="col" className="px-2.5 py-2 font-medium">配置 / 快照版本</th>
+                  <th scope="col" className="px-2.5 py-2 font-medium">当前占用锁</th>
+                  <th scope="col" className="px-2.5 py-2 text-right font-medium">操作</th>
                 </tr>
               </thead>
               <tbody>
-                {resources.map((resource) => {
-                  const item = local[resource.kind].find(({ id }) => id === resource.resourceId);
-                  const extension = resource.kind === 'extension' ? extensions.find(({ id }) => id === resource.resourceId) : undefined;
+                {teamProfiles.map((meta) => {
+                  const localProfile = profilesById.get(meta.profileId);
                   return (
-                    <tr key={`${resource.kind}:${resource.resourceId}`} className="border-b border-[var(--border)] last:border-0">
-                      <td className="px-2.5 py-2 break-all">
-                        <span className="font-medium">{item?.name || resource.resourceId}</span>
-                        <span className="block text-[var(--muted)]">{TYPES[resource.kind]}</span>
+                    <tr key={meta.profileId} className="border-b border-[var(--border)] last:border-0">
+                      <td className="px-2.5 py-2">
+                        <div className="font-medium">{localProfile?.name || meta.profileId}</div>
+                        <div className="font-mono text-[11px] text-[var(--muted)]">{meta.profileId}</div>
                       </td>
-                      <td className="px-2.5 py-2">{resource.group}</td>
-                      <td className="px-2.5 py-2 break-all">@{resource.createdBy}</td>
-                      <td className="px-2.5 py-2 text-[var(--muted)]">
-                        {extension ? (extension.enabled ? '已启用' : '待手动启用') : item ? '本机已有' : '待拉取'}
+                      <td className="px-2.5 py-2">{meta.group || 'default'}</td>
+                      <td className="px-2.5 py-2 font-mono">
+                        <div>配置 v{meta.revision} · @{meta.updatedBy}</div>
+                        <div className="text-[var(--muted)]">
+                          {meta.snapshotRevision > 0
+                            ? `快照 v${meta.snapshotRevision} (${formatBytes(meta.snapshotSize)})`
+                            : '暂无会话快照'}
+                        </div>
+                      </td>
+                      <td className="px-2.5 py-2">
+                        {meta.activeLock ? (
+                          <span style={{ color: 'var(--warning)' }}>
+                            @{meta.activeLock.holderUsername || meta.activeLock.holderUserId} · {meta.activeLock.deviceName}
+                          </span>
+                        ) : (
+                          <span className="text-[var(--muted)]">空闲</span>
+                        )}
+                      </td>
+                      <td className="px-2.5 py-2 text-right whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1.5">
+                          {onPushProfileSnapshot && localProfile && (
+                            <button
+                              type="button"
+                              className={button}
+                              disabled={busyKey !== null || !hasVault}
+                              onClick={() => void runAction(`push:${meta.profileId}`, async () => {
+                                const msg = await onPushProfileSnapshot(meta.profileId);
+                                if (msg) setNotice({ text: msg });
+                              })}
+                              title="加密上传最新配置、Cookie 与浏览历史快照到团队"
+                            >
+                              <Upload className="size-3" aria-hidden="true" />
+                              推送快照
+                            </button>
+                          )}
+                          {canPublish && onUnshareResource && (
+                            <button
+                              type="button"
+                              className={button}
+                              style={{ color: 'var(--danger)' }}
+                              disabled={busyKey !== null}
+                              onClick={() => {
+                                if (!window.confirm(`确认从团队取消共享环境「${localProfile?.name || meta.profileId}」？服务端密文快照将移除，本机数据保留。`)) return;
+                                void runAction(`unshare:stateful:${meta.profileId}`, async () => {
+                                  await onUnshareResource('stateful_profile', meta.profileId);
+                                  setNotice({ text: `已取消共享环境「${localProfile?.name || meta.profileId}」` });
+                                });
+                              }}
+                            >
+                              <Trash2 className="size-3" aria-hidden="true" />
+                              取消共享
+                            </button>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   );
@@ -195,9 +397,100 @@ export function TeamResourcesPanel({ status, groups, profiles, proxies, extensio
             </table>
           </div>
         ) : (
-          <p className="py-3 text-[var(--muted)]">当前目录无可见资源。可刷新目录查看最新授权。</p>
+          <p className="py-2 text-[var(--muted)]">暂无团队共享环境，请在上方勾选本机环境一键共享，或等待管理员共享后同步。</p>
         )}
       </section>
+
+      {/* Section 3: 共享代理与扩展目录 */}
+      <section aria-label="共享代理与扩展目录" className="xiya-card space-y-3 p-4">
+        <div>
+          <h2 className="text-sm font-semibold">3. 共享代理与扩展目录</h2>
+          <p className="text-[var(--muted)]">
+            随环境自动加密打包或单独发布的团队代理节点与浏览器扩展（支持跨分组同名资源自动隔离）。
+          </p>
+        </div>
+
+        {sharedDeps.length > 0 || legacyProfileTemplates.length > 0 ? (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="border-b border-[var(--border)] text-[var(--muted)]">
+                  <th scope="col" className="px-2.5 py-2 font-medium">资源</th>
+                  <th scope="col" className="px-2.5 py-2 font-medium">授权分组</th>
+                  <th scope="col" className="px-2.5 py-2 font-medium">团队创建者</th>
+                  <th scope="col" className="px-2.5 py-2 font-medium">本机状态</th>
+                  {canPublish && <th scope="col" className="px-2.5 py-2 text-right font-medium">操作</th>}
+                </tr>
+              </thead>
+              <tbody>
+                {[...sharedDeps, ...legacyProfileTemplates].map((resource) => {
+                  const localId = canonicalLocalId(resource.resourceId);
+                  const proxyItem = resource.kind === 'proxy' ? proxiesById.get(localId) : undefined;
+                  const extItem = resource.kind === 'extension' ? extensionsById.get(localId) : undefined;
+                  const profileItem = resource.kind === 'profile' ? profilesById.get(localId) : undefined;
+                  const displayName = proxyItem?.label || extItem?.name || profileItem?.name || localId;
+                  return (
+                    <tr key={`${resource.kind}:${resource.resourceId}`} className="border-b border-[var(--border)] last:border-0">
+                      <td className="px-2.5 py-2 break-all">
+                        <span className="font-medium">{displayName}</span>
+                        <span className="block text-[var(--muted)]">
+                          {TYPES[resource.kind]} · v{resource.revision}
+                        </span>
+                      </td>
+                      <td className="px-2.5 py-2">{resource.group}</td>
+                      <td className="px-2.5 py-2 break-all">@{resource.createdBy}</td>
+                      <td className="px-2.5 py-2 text-[var(--muted)]">
+                        {extItem
+                          ? extItem.enabled
+                            ? '已启用'
+                            : '待启用'
+                          : proxyItem || profileItem
+                            ? '本机已有'
+                            : '待拉取'}
+                      </td>
+                      {canPublish && (
+                        <td className="px-2.5 py-2 text-right whitespace-nowrap">
+                          {onUnshareResource && (
+                            <button
+                              type="button"
+                              className={button}
+                              style={{ color: 'var(--danger)' }}
+                              disabled={busyKey !== null}
+                              onClick={() => {
+                                if (!window.confirm(`确认从团队取消共享「${displayName}」？本机资源保留。`)) return;
+                                void runAction(`unshare:${resource.kind}:${resource.resourceId}`, async () => {
+                                  await onUnshareResource(resource.kind, resource.resourceId);
+                                  setNotice({ text: `已取消共享「${displayName}」` });
+                                });
+                              }}
+                            >
+                              <Trash2 className="size-3" aria-hidden="true" />
+                              取消共享
+                            </button>
+                          )}
+                        </td>
+                      )}
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <p className="py-2 text-[var(--muted)]">当前目录暂无共享代理或扩展。共享绑定了代理/扩展的环境时会自动同步到这里。</p>
+        )}
+      </section>
+
+      {canPublish && hasVault && (
+        <details className="xiya-card p-4">
+          <summary className="cursor-pointer font-medium text-[var(--muted)]">
+            高级维护：按分组批量重发加密资源（换密钥后使用）
+          </summary>
+          <div className="pt-3">
+            <TeamBatchRepublish groups={publishGroups} onPublished={onRefreshCatalog} />
+          </div>
+        </details>
+      )}
     </div>
   );
 }

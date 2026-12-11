@@ -1,17 +1,22 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Write};
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path as FsPath, PathBuf};
 
-use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::body::{Body, Bytes};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, Query, Request, State};
+use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, patch, post, put};
 use axum::{Json, Router};
+use futures_util::StreamExt;
 use rusqlite::params_from_iter;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 use crate::auth::{self, AuthedUser, User};
 use crate::config::{Config, MAX_METADATA_BYTES};
@@ -67,9 +72,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/sync/resources", get(resources::list))
         .route(
             "/api/v1/sync/resources/:kind/:id",
-            get(resources::download).put(resources::upload),
+            get(resources::download)
+                .put(resources::upload)
+                .delete(resources::delete),
         )
         .route("/api/v1/audit-logs", get(list_audit_logs))
+        .route("/api/v1/audit-logs/events", post(record_client_event))
         // Reverse relay: host tunnel + public HTTP/WebSocket entry points.
         .route("/api/v1/relay/host", get(relay::host_ws))
         .route("/relay/:host_id/remote", any(relay::relay_http))
@@ -182,13 +190,125 @@ struct SnapshotUploadResponse {
     updated_at: String,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ClientMeta {
+    pub actor_ip: Option<String>,
+    pub device_name: Option<String>,
+}
+
+impl ClientMeta {
+    pub fn context(&self) -> audit::RequestContext {
+        audit::RequestContext {
+            actor_ip: self.actor_ip.clone(),
+            device_name: self.device_name.clone(),
+        }
+    }
+}
+
+#[axum::async_trait]
+impl<S> FromRequestParts<S> for ClientMeta
+where
+    S: Send + Sync,
+{
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        _state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(Self {
+            actor_ip: extract_actor_ip(parts),
+            device_name: extract_device_name(&parts.headers),
+        })
+    }
+}
+
+fn extract_actor_ip(parts: &Parts) -> Option<String> {
+    for value in parts.headers.get_all("x-forwarded-for") {
+        if let Ok(raw) = value.to_str() {
+            for part in raw.split(',') {
+                if let Ok(ip) = part.trim().parse::<IpAddr>() {
+                    return Some(ip.to_string());
+                }
+            }
+        }
+    }
+    for value in parts.headers.get_all("x-real-ip") {
+        if let Ok(raw) = value.to_str() {
+            if let Ok(ip) = raw.trim().parse::<IpAddr>() {
+                return Some(ip.to_string());
+            }
+        }
+    }
+    parts
+        .extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip().to_string())
+}
+
+fn extract_device_name(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get("x-xiya-device")?.as_bytes();
+    let decoded = percent_decode_utf8(raw);
+    let cleaned: String = decoded.chars().filter(|ch| !ch.is_control()).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.chars().take(128).collect())
+    }
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_utf8(bytes: &[u8]) -> String {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AuditLogQuery {
     action: Option<String>,
     target_id: Option<String>,
+    actor: Option<String>,
     limit: Option<String>,
 }
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClientAuditEventRequest {
+    action: String,
+    target_id: Option<String>,
+    detail: Option<Value>,
+}
+
+const ALLOWED_CLIENT_AUDIT_ACTIONS: &[&str] = &[
+    "session_opened",
+    "session_closed",
+    "cookie_exported",
+    "cookie_injected",
+    "profile_credentials_updated",
+    "remote_takeover_toggled",
+];
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -268,12 +388,13 @@ async fn health(State(state): State<AppState>) -> Result<Json<HealthResponse>, A
 
 async fn bootstrap(
     State(state): State<AppState>,
+    meta: ClientMeta,
     Json(request): Json<Credentials>,
 ) -> Result<Response, AppError> {
     validate_username(&request.username)?;
     validate_password(&request.password)?;
 
-    let password_hash = auth::hash_password(&request.password)?;
+    let password_hash = auth::hash_password_async(&state, &request.password).await?;
     let conn = state.conn()?;
     let users: i64 = conn.query_row("SELECT COUNT(*) FROM users", [], |row| row.get(0))?;
     if users > 0 {
@@ -292,12 +413,13 @@ async fn bootstrap(
         false,
     )?;
     let token = auth::create_session(&conn, &user.id)?;
-    audit::record(
+    audit::record_ctx(
         &conn,
         "auth_bootstrap",
         Some(&user),
         Some(&user.id),
         Some(json!({ "username": &user.username })),
+        &meta.context(),
     )?;
 
     Ok((StatusCode::CREATED, Json(AuthResponse { token, user })).into_response())
@@ -305,33 +427,69 @@ async fn bootstrap(
 
 async fn login(
     State(state): State<AppState>,
+    meta: ClientMeta,
     Json(request): Json<Credentials>,
 ) -> Result<Json<AuthResponse>, AppError> {
-    let conn = state.conn()?;
-    let found = auth::find_user_by_username(&conn, &request.username)?;
-    let Some((user, password_hash)) = found else {
-        return Err(AppError::unauthorized(
-            "invalid_credentials",
-            "用户名或密码错误",
-        ));
+    let ctx = meta.context();
+    let (user, password_hash) = {
+        let conn = state.conn()?;
+        let found = auth::find_user_by_username(&conn, &request.username)?;
+        match found {
+            Some(pair) => pair,
+            None => {
+                audit::record_ctx(
+                    &conn,
+                    "auth_login_failed",
+                    None,
+                    None,
+                    Some(json!({ "username": &request.username, "reason": "invalid_credentials" })),
+                    &ctx,
+                )?;
+                return Err(AppError::unauthorized(
+                    "invalid_credentials",
+                    "用户名或密码错误",
+                ));
+            }
+        }
     };
-    if !auth::verify_password(&request.password, &password_hash) {
+
+    let verified = auth::verify_password_async(&state, &request.password, &password_hash).await?;
+
+    let conn = state.conn()?;
+    if !verified {
+        audit::record_ctx(
+            &conn,
+            "auth_login_failed",
+            Some(&user),
+            None,
+            Some(json!({ "username": &request.username, "reason": "invalid_credentials" })),
+            &ctx,
+        )?;
         return Err(AppError::unauthorized(
             "invalid_credentials",
             "用户名或密码错误",
         ));
     }
     if user.disabled {
+        audit::record_ctx(
+            &conn,
+            "auth_login_failed",
+            Some(&user),
+            None,
+            Some(json!({ "username": &request.username, "reason": "account_disabled" })),
+            &ctx,
+        )?;
         return Err(AppError::forbidden("account_disabled", "账号已被停用"));
     }
 
     let token = auth::create_session(&conn, &user.id)?;
-    audit::record(
+    audit::record_ctx(
         &conn,
         "auth_login",
         Some(&user),
         None,
         Some(json!({ "username": &user.username })),
+        &ctx,
     )?;
     Ok(Json(AuthResponse { token, user }))
 }
@@ -339,15 +497,17 @@ async fn login(
 async fn logout(
     State(state): State<AppState>,
     authed: AuthedUser,
+    meta: ClientMeta,
 ) -> Result<StatusCode, AppError> {
     let conn = state.conn()?;
     auth::revoke_session(&conn, &authed.token_hash)?;
-    audit::record(
+    audit::record_ctx(
         &conn,
         "auth_logout",
         Some(&authed.user),
         None,
         Some(json!({ "username": &authed.user.username })),
+        &meta.context(),
     )?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -374,6 +534,7 @@ async fn list_members(
 async fn create_member(
     State(state): State<AppState>,
     authed: AuthedUser,
+    meta: ClientMeta,
     Json(request): Json<CreateMemberRequest>,
 ) -> Result<Response, AppError> {
     rbac::require_admin(&authed.user)?;
@@ -388,6 +549,20 @@ async fn create_member(
         ));
     }
 
+    {
+        let conn = state.conn()?;
+        let exists: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM users WHERE username = ?1",
+            [&request.username],
+            |row| row.get(0),
+        )?;
+        if exists > 0 {
+            return Err(AppError::conflict("username_exists", "用户名已存在"));
+        }
+    }
+
+    let password_hash = auth::hash_password_async(&state, &request.password).await?;
+
     let conn = state.conn()?;
     let exists: i64 = conn.query_row(
         "SELECT COUNT(*) FROM users WHERE username = ?1",
@@ -398,7 +573,6 @@ async fn create_member(
         return Err(AppError::conflict("username_exists", "用户名已存在"));
     }
 
-    let password_hash = auth::hash_password(&request.password)?;
     let user = auth::create_user(
         &conn,
         &request.username,
@@ -407,7 +581,7 @@ async fn create_member(
         &request.allowed_groups,
         false,
     )?;
-    audit::record(
+    audit::record_ctx(
         &conn,
         "member_created",
         Some(&authed.user),
@@ -417,30 +591,28 @@ async fn create_member(
             "role": &user.role,
             "allowedGroups": &user.allowed_groups,
         })),
+        &meta.context(),
     )?;
 
     Ok((StatusCode::CREATED, Json(user)).into_response())
 }
 
-async fn update_member(
-    State(state): State<AppState>,
-    authed: AuthedUser,
-    Path(member_id): Path<String>,
-    Json(request): Json<UpdateMemberRequest>,
-) -> Result<Json<User>, AppError> {
-    rbac::require_admin(&authed.user)?;
-
-    let conn = state.conn()?;
-    let target = auth::get_user(&conn, &member_id)?
+fn validate_member_update(
+    conn: &rusqlite::Connection,
+    actor: &User,
+    member_id: &str,
+    request: &UpdateMemberRequest,
+) -> Result<User, AppError> {
+    let target = auth::get_user(conn, member_id)?
         .ok_or_else(|| AppError::not_found("member_not_found", "成员不存在"))?;
 
-    if !rbac::is_owner(&authed.user) && target.role == rbac::ROLE_OWNER {
+    if !rbac::is_owner(actor) && target.role == rbac::ROLE_OWNER {
         return Err(AppError::forbidden("forbidden", "admin 不能修改 owner"));
     }
 
     if let Some(role) = &request.role {
         validate_role(role)?;
-        if !rbac::is_owner(&authed.user) && role == rbac::ROLE_OWNER {
+        if !rbac::is_owner(actor) && role == rbac::ROLE_OWNER {
             return Err(AppError::forbidden(
                 "forbidden",
                 "admin 不能把成员提升为 owner",
@@ -448,7 +620,7 @@ async fn update_member(
         }
     }
 
-    if request.disabled == Some(true) && target.id == authed.user.id {
+    if request.disabled == Some(true) && target.id == actor.id {
         return Err(AppError::bad_request("invalid_request", "不能停用自己"));
     }
 
@@ -467,13 +639,32 @@ async fn update_member(
         }
     }
 
+    Ok(target)
+}
+
+async fn update_member(
+    State(state): State<AppState>,
+    authed: AuthedUser,
+    meta: ClientMeta,
+    Path(member_id): Path<String>,
+    Json(request): Json<UpdateMemberRequest>,
+) -> Result<Json<User>, AppError> {
+    rbac::require_admin(&authed.user)?;
+
     let password_hash = match &request.password {
         Some(password) => {
             validate_password(password)?;
-            Some(auth::hash_password(password)?)
+            {
+                let conn = state.conn()?;
+                validate_member_update(&conn, &authed.user, &member_id, &request)?;
+            }
+            Some(auth::hash_password_async(&state, password).await?)
         }
         None => None,
     };
+
+    let conn = state.conn()?;
+    let target = validate_member_update(&conn, &authed.user, &member_id, &request)?;
 
     let mut sets: Vec<&str> = Vec::new();
     let mut values: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
@@ -514,12 +705,13 @@ async fn update_member(
         if password_hash.is_some() {
             detail.insert("passwordChanged".to_string(), json!(true));
         }
-        audit::record(
+        audit::record_ctx(
             &conn,
             "member_updated",
             Some(&authed.user),
             Some(&target.id),
             Some(serde_json::Value::Object(detail)),
+            &meta.context(),
         )?;
     }
 
@@ -555,6 +747,7 @@ async fn list_locks(
 async fn acquire_lock(
     State(state): State<AppState>,
     authed: AuthedUser,
+    meta: ClientMeta,
     Path(profile_id): Path<String>,
     Json(request): Json<LockRequest>,
 ) -> Result<Json<locks::LeaseDto>, AppError> {
@@ -592,12 +785,17 @@ async fn acquire_lock(
         state.config.lock_ttl,
     )? {
         AcquireOutcome::Acquired(lease) => {
-            audit::record(
+            let mut ctx = meta.context();
+            if ctx.device_name.as_deref().map(str::is_empty).unwrap_or(true) {
+                ctx.device_name = Some(lease.device_name.clone());
+            }
+            audit::record_ctx(
                 &conn,
                 "lock_acquired",
                 Some(&authed.user),
                 Some(&profile_id),
                 Some(json!({ "deviceName": &lease.device_name })),
+                &ctx,
             )?;
             Ok(Json(lease.dto()))
         }
@@ -633,6 +831,7 @@ async fn lock_heartbeat(
 async fn release_lock(
     State(state): State<AppState>,
     authed: AuthedUser,
+    meta: ClientMeta,
     Path(profile_id): Path<String>,
     Query(query): Query<HashMap<String, String>>,
     body: Bytes,
@@ -650,7 +849,7 @@ async fn release_lock(
     if force {
         rbac::require_admin(&authed.user)?;
         if let Some(lease) = locks::force_release(&conn, &profile_id)? {
-            audit::record(
+            audit::record_ctx(
                 &conn,
                 "lock_force_released",
                 Some(&authed.user),
@@ -660,6 +859,7 @@ async fn release_lock(
                     "holderUsername": &lease.holder_username,
                     "deviceName": &lease.device_name,
                 })),
+                &meta.context(),
             )?;
         }
         return Ok(StatusCode::NO_CONTENT);
@@ -679,12 +879,13 @@ async fn release_lock(
     }
 
     let lease = locks::release(&conn, &profile_id, &authed.user, &request.lease_id)?;
-    audit::record(
+    audit::record_ctx(
         &conn,
         "lock_released",
         Some(&authed.user),
         Some(&profile_id),
         Some(json!({ "deviceName": &lease.device_name })),
+        &meta.context(),
     )?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -710,6 +911,7 @@ async fn list_profiles(
 async fn upsert_profile(
     State(state): State<AppState>,
     authed: AuthedUser,
+    meta: ClientMeta,
     Path(profile_id): Path<String>,
     Json(request): Json<UpsertProfileRequest>,
 ) -> Result<Json<sync::ProfileMeta>, AppError> {
@@ -731,7 +933,7 @@ async fn upsert_profile(
         &request.encrypted_metadata,
         &authed.user,
     )?;
-    audit::record(
+    audit::record_ctx(
         &conn,
         "profile_upserted",
         Some(&authed.user),
@@ -740,6 +942,7 @@ async fn upsert_profile(
             "revision": profile.revision,
             "group": &profile.group_name,
         })),
+        &meta.context(),
     )?;
     Ok(Json(sync::meta(&conn, &profile)?))
 }
@@ -747,6 +950,7 @@ async fn upsert_profile(
 async fn delete_profile(
     State(state): State<AppState>,
     authed: AuthedUser,
+    meta: ClientMeta,
     Path(profile_id): Path<String>,
 ) -> Result<StatusCode, AppError> {
     rbac::require_admin(&authed.user)?;
@@ -766,19 +970,48 @@ async fn delete_profile(
         remove_snapshot_file(&staged_snapshot_path(&state.config, &profile_id, revision))?;
     }
 
-    audit::record(
+    audit::record_ctx(
         &conn,
         "profile_deleted",
         Some(&authed.user),
         Some(&profile_id),
         Some(json!({ "group": &profile.group_name })),
+        &meta.context(),
     )?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+const SNAPSHOT_IO_BUFFER_BYTES: usize = 64 * 1024;
+
+async fn verify_file_sha256_streaming(
+    file: &mut tokio::fs::File,
+    expected_sha256: &str,
+) -> Result<u64, AppError> {
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; SNAPSHOT_IO_BUFFER_BYTES];
+    let mut total_size: u64 = 0;
+
+    loop {
+        let n = file.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total_size = total_size.saturating_add(n as u64);
+    }
+
+    if hex::encode(hasher.finalize()) != expected_sha256 {
+        return Err(AppError::internal("已提交快照的校验值不匹配"));
+    }
+
+    file.seek(io::SeekFrom::Start(0)).await?;
+    Ok(total_size)
 }
 
 async fn download_snapshot(
     State(state): State<AppState>,
     authed: AuthedUser,
+    meta: ClientMeta,
     Path(profile_id): Path<String>,
 ) -> Result<Response, AppError> {
     if rbac::is_viewer(&authed.user) {
@@ -786,49 +1019,74 @@ async fn download_snapshot(
     }
     rbac::validate_profile_id(&profile_id)?;
 
-    let conn = state.conn()?;
-    let profile = sync::get(&conn, &profile_id)?
-        .ok_or_else(|| AppError::not_found("profile_not_found", "档案不存在"))?;
-    if !rbac::can_view_group(&authed.user, &profile.group_name) {
-        return Err(AppError::forbidden("forbidden", "无权访问该档案"));
-    }
-    if profile.snapshot_revision <= 0 {
-        return Err(snapshot_missing());
-    }
-    let revision = profile.snapshot_revision;
-    let sha256 = profile.snapshot_sha256.clone().unwrap_or_default();
+    let (revision, sha256) = {
+        let conn = state.conn()?;
+        let profile = sync::get(&conn, &profile_id)?
+            .ok_or_else(|| AppError::not_found("profile_not_found", "档案不存在"))?;
+        if !rbac::can_view_group(&authed.user, &profile.group_name) {
+            return Err(AppError::forbidden("forbidden", "无权访问该档案"));
+        }
+        if profile.snapshot_revision <= 0 {
+            return Err(snapshot_missing());
+        }
+        (
+            profile.snapshot_revision,
+            profile.snapshot_sha256.clone().unwrap_or_default(),
+        )
+    };
+
+    let permit = state
+        .snapshot_semaphore
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| AppError::internal("快照并发控制不可用"))?;
+
     let staged = staged_snapshot_path(&state.config, &profile_id, revision);
-    let bytes = match fs::read(staged) {
-        Ok(bytes) => {
-            if auth::sha256_hex(&bytes) != sha256 {
-                return Err(AppError::internal("已提交快照的校验值不匹配"));
-            }
-            bytes
+    let (file, file_size) = match tokio::fs::File::open(&staged).await {
+        Ok(mut file) => {
+            let size = verify_file_sha256_streaming(&mut file, &sha256).await?;
+            (file, size)
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            match fs::read(state.config.snapshot_path(&profile_id)) {
-                Ok(bytes) => bytes,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(snapshot_missing()),
+            match tokio::fs::File::open(state.config.snapshot_path(&profile_id)).await {
+                Ok(file) => {
+                    let size = file.metadata().await?.len();
+                    (file, size)
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Err(snapshot_missing());
+                }
                 Err(error) => return Err(error.into()),
             }
         }
         Err(error) => return Err(error.into()),
     };
-    audit::record(
-        &conn,
-        "snapshot_downloaded",
-        Some(&authed.user),
-        Some(&profile_id),
-        Some(json!({
-            "snapshotRevision": revision,
-            "size": bytes.len(),
-        })),
-    )?;
+
+    {
+        let conn = state.conn()?;
+        audit::record_ctx(
+            &conn,
+            "snapshot_downloaded",
+            Some(&authed.user),
+            Some(&profile_id),
+            Some(json!({
+                "snapshotRevision": revision,
+                "size": file_size,
+            })),
+            &meta.context(),
+        )?;
+    }
 
     let mut headers = HeaderMap::new();
     headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/octet-stream"),
+    );
+    headers.insert(
+        header::CONTENT_LENGTH,
+        HeaderValue::from_str(&file_size.to_string())
+            .map_err(|_| AppError::internal("生成响应头失败"))?,
     );
     headers.insert(
         HeaderName::from_static("x-snapshot-revision"),
@@ -839,15 +1097,32 @@ async fn download_snapshot(
         HeaderName::from_static("x-snapshot-sha256"),
         HeaderValue::from_str(&sha256).map_err(|_| AppError::internal("生成响应头失败"))?,
     );
-    Ok((StatusCode::OK, headers, bytes).into_response())
+
+    let stream = futures_util::stream::unfold(
+        Some((file, vec![0u8; SNAPSHOT_IO_BUFFER_BYTES], permit)),
+        |state| async move {
+            let (mut file, mut buf, permit) = state?;
+            match file.read(&mut buf).await {
+                Ok(0) => None,
+                Ok(n) => {
+                    let chunk = Bytes::copy_from_slice(&buf[..n]);
+                    Some((Ok::<Bytes, io::Error>(chunk), Some((file, buf, permit))))
+                }
+                Err(err) => Some((Err(err), None)),
+            }
+        },
+    );
+
+    Ok((StatusCode::OK, headers, Body::from_stream(stream)).into_response())
 }
 
 async fn upload_snapshot(
     State(state): State<AppState>,
     authed: AuthedUser,
+    meta: ClientMeta,
     Path(profile_id): Path<String>,
     Query(query): Query<HashMap<String, String>>,
-    body: Bytes,
+    request: Request,
 ) -> Result<Json<SnapshotUploadResponse>, AppError> {
     if rbac::is_viewer(&authed.user) {
         return Err(AppError::forbidden("forbidden", "viewer 不能上传快照"));
@@ -867,65 +1142,105 @@ async fn upload_snapshot(
         .filter(|value| !value.is_empty())
         .ok_or_else(|| AppError::bad_request("invalid_request", "缺少 leaseId"))?;
 
-    let mut conn = state.conn()?;
-    let profile = sync::get(&conn, &profile_id)?
-        .ok_or_else(|| AppError::not_found("profile_not_found", "档案不存在"))?;
-    if !rbac::can_view_group(&authed.user, &profile.group_name) {
-        return Err(AppError::forbidden("forbidden", "无权访问该档案"));
-    }
-    locks::verify_holder(&conn, &profile_id, &authed.user.id, &lease_id).map_err(|error| {
-        if error.code == "lease_lost" {
-            AppError::conflict("lock_lost", "独占锁已失效，请重新获取")
-        } else {
-            error
-        }
-    })?;
-
-    if expected_revision != profile.snapshot_revision {
-        return Err(sync::revision_conflict(profile.snapshot_revision));
-    }
-    if body.len() > state.config.max_snapshot_bytes {
-        return Err(AppError::payload_too_large(
-            "snapshot_too_large",
-            "快照超过服务端大小上限",
-        ));
-    }
-
-    let sha256 = auth::sha256_hex(&body);
-    let snapshot_revision = expected_revision.checked_add(1)
+    let snapshot_revision = expected_revision
+        .checked_add(1)
         .ok_or_else(|| AppError::internal("快照版本号超出范围"))?;
-    let snapshot_size = body.len() as i64;
-    let updated_at = state::now_string();
+
+    {
+        let conn = state.conn()?;
+        let profile = sync::get(&conn, &profile_id)?
+            .ok_or_else(|| AppError::not_found("profile_not_found", "档案不存在"))?;
+        if !rbac::can_view_group(&authed.user, &profile.group_name) {
+            return Err(AppError::forbidden("forbidden", "无权访问该档案"));
+        }
+        locks::verify_holder(&conn, &profile_id, &authed.user.id, &lease_id).map_err(|error| {
+            if error.code == "lease_lost" {
+                AppError::conflict("lock_lost", "独占锁已失效，请重新获取")
+            } else {
+                error
+            }
+        })?;
+
+        if expected_revision != profile.snapshot_revision {
+            return Err(sync::revision_conflict(profile.snapshot_revision));
+        }
+    }
+
+    let max_bytes = state.config.max_snapshot_bytes;
+    if let Some(content_length) = request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+    {
+        if content_length > max_bytes as u64 {
+            return Err(AppError::payload_too_large(
+                "snapshot_too_large",
+                "快照超过服务端大小上限",
+            ));
+        }
+    }
+
+    let _permit = state
+        .snapshot_semaphore
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| AppError::internal("快照并发控制不可用"))?;
 
     // Keep the old canonical file while committing the new revision. The staged file
     // remains readable by revision if we stop between the database commit and rename.
     let staged = staged_snapshot_path(&state.config, &profile_id, snapshot_revision);
-    let transaction = conn.transaction()?;
-    if let Err(error) = persist_staged_snapshot(&staged, &body) {
-        let _ = remove_snapshot_file(&staged);
-        return Err(error.into());
+    let (sha256, snapshot_size) =
+        stream_request_to_staged_file(request, &staged, max_bytes).await?;
+
+    let updated_at = state::now_string();
+    {
+        let mut conn = state.conn()?;
+        let profile = sync::get(&conn, &profile_id)?
+            .ok_or_else(|| {
+                let _ = remove_snapshot_file(&staged);
+                AppError::not_found("profile_not_found", "档案不存在")
+            })?;
+        if let Err(error) = locks::verify_holder(&conn, &profile_id, &authed.user.id, &lease_id) {
+            let _ = remove_snapshot_file(&staged);
+            return Err(if error.code == "lease_lost" {
+                AppError::conflict("lock_lost", "独占锁已失效，请重新获取")
+            } else {
+                error
+            });
+        }
+        if expected_revision != profile.snapshot_revision {
+            let _ = remove_snapshot_file(&staged);
+            return Err(sync::revision_conflict(profile.snapshot_revision));
+        }
+
+        let transaction = conn.transaction().inspect_err(|_| {
+            let _ = remove_snapshot_file(&staged);
+        })?;
+        let update = (|| -> Result<(), AppError> {
+            transaction.execute(
+                "UPDATE profiles
+                 SET snapshot_revision = ?1, snapshot_sha256 = ?2, snapshot_size = ?3, updated_at = ?4
+                 WHERE profile_id = ?5",
+                rusqlite::params![snapshot_revision, sha256, snapshot_size, updated_at, profile_id],
+            )?;
+            audit::record_ctx(
+                &transaction,
+                "snapshot_uploaded",
+                Some(&authed.user),
+                Some(&profile_id),
+                Some(json!({"snapshotRevision": snapshot_revision, "size": snapshot_size})),
+                &meta.context(),
+            )
+        })();
+        if let Err(error) = update {
+            let _ = remove_snapshot_file(&staged);
+            return Err(error);
+        }
+        // Preserve the staged file if the commit outcome is uncertain.
+        transaction.commit()?;
     }
-    let update = (|| -> Result<(), AppError> {
-        transaction.execute(
-            "UPDATE profiles
-             SET snapshot_revision = ?1, snapshot_sha256 = ?2, snapshot_size = ?3, updated_at = ?4
-             WHERE profile_id = ?5",
-            rusqlite::params![snapshot_revision, sha256, snapshot_size, updated_at, profile_id],
-        )?;
-        audit::record(
-            &transaction,
-            "snapshot_uploaded",
-            Some(&authed.user),
-            Some(&profile_id),
-            Some(json!({"snapshotRevision": snapshot_revision, "size": snapshot_size})),
-        )
-    })();
-    if let Err(error) = update {
-        let _ = remove_snapshot_file(&staged);
-        return Err(error);
-    }
-    // Preserve the staged file if the commit outcome is uncertain.
-    transaction.commit()?;
 
     let final_path = state.config.snapshot_path(&profile_id);
     if let Err(error) = fs::rename(&staged, final_path) {
@@ -945,19 +1260,84 @@ async fn upload_snapshot(
     }))
 }
 
-fn staged_snapshot_path(config: &Config, profile_id: &str, revision: i64) -> PathBuf {
-    config.blobs_dir().join(format!(".upload-{profile_id}.{revision}.pending"))
+async fn stream_request_to_staged_file(
+    request: Request,
+    staged: &FsPath,
+    max_bytes: usize,
+) -> Result<(String, i64), AppError> {
+    let file = fs::File::create(staged)?;
+    let mut writer = io::BufWriter::with_capacity(SNAPSHOT_IO_BUFFER_BYTES, file);
+    let mut hasher = Sha256::new();
+    let mut total_bytes: usize = 0;
+    let mut stream = request.into_body().into_data_stream();
+
+    while let Some(chunk_result) = stream.next().await {
+        let chunk = match chunk_result {
+            Ok(chunk) => chunk,
+            Err(error) => {
+                drop(writer);
+                let _ = remove_snapshot_file(staged);
+                eprintln!("[team-server] snapshot upload stream error: {error}");
+                return Err(AppError::bad_request(
+                    "upload_aborted",
+                    "读取快照请求体失败",
+                ));
+            }
+        };
+
+        if total_bytes.saturating_add(chunk.len()) > max_bytes {
+            drop(writer);
+            let _ = remove_snapshot_file(staged);
+            return Err(AppError::payload_too_large(
+                "snapshot_too_large",
+                "快照超过服务端大小上限",
+            ));
+        }
+
+        if let Err(error) = writer.write_all(&chunk) {
+            drop(writer);
+            let _ = remove_snapshot_file(staged);
+            return Err(error.into());
+        }
+        hasher.update(&chunk);
+        total_bytes += chunk.len();
+    }
+
+    if let Err(error) = writer.flush() {
+        drop(writer);
+        let _ = remove_snapshot_file(staged);
+        return Err(error.into());
+    }
+    let file = match writer.into_inner() {
+        Ok(file) => file,
+        Err(error) => {
+            let io_error = error.into_error();
+            let _ = remove_snapshot_file(staged);
+            return Err(io_error.into());
+        }
+    };
+    if let Err(error) = file.sync_all() {
+        drop(file);
+        let _ = remove_snapshot_file(staged);
+        return Err(error.into());
+    }
+    drop(file);
+
+    #[cfg(unix)]
+    if let Some(directory) = staged.parent() {
+        if let Err(error) = fs::File::open(directory).and_then(|dir| dir.sync_all()) {
+            let _ = remove_snapshot_file(staged);
+            return Err(error.into());
+        }
+    }
+
+    let snapshot_size = i64::try_from(total_bytes)
+        .map_err(|_| AppError::payload_too_large("snapshot_too_large", "快照超过服务端大小上限"))?;
+    Ok((hex::encode(hasher.finalize()), snapshot_size))
 }
 
-fn persist_staged_snapshot(path: &FsPath, body: &[u8]) -> io::Result<()> {
-    let mut file = fs::File::create(path)?;
-    file.write_all(body)?;
-    file.sync_all()?;
-    #[cfg(unix)]
-    if let Some(directory) = path.parent() {
-        fs::File::open(directory)?.sync_all()?;
-    }
-    Ok(())
+fn staged_snapshot_path(config: &Config, profile_id: &str, revision: i64) -> PathBuf {
+    config.blobs_dir().join(format!(".upload-{profile_id}.{revision}.pending"))
 }
 
 fn remove_snapshot_file(path: &FsPath) -> io::Result<()> {
@@ -976,19 +1356,122 @@ async fn list_audit_logs(
     authed: AuthedUser,
     Query(query): Query<AuditLogQuery>,
 ) -> Result<Json<AuditLogsResponse>, AppError> {
-    let action = query.action.as_deref().filter(|value| !value.is_empty());
+    let action = query
+        .action
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
     let target_id = query
         .target_id
         .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let actor = query
+        .actor
+        .as_deref()
+        .map(str::trim)
         .filter(|value| !value.is_empty());
     let limit = query
         .limit
         .as_deref()
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(100)
-        .clamp(1, 200);
+        .clamp(1, 500);
 
     let conn = state.conn()?;
-    let logs = audit::list(&conn, &authed.user, action, target_id, limit)?;
+    let logs = audit::list(&conn, &authed.user, action, target_id, actor, limit)?;
     Ok(Json(AuditLogsResponse { logs }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::Request;
+
+    #[tokio::test]
+    async fn client_meta_handles_absent_connect_info_and_decodes_headers() {
+        let req = Request::builder().uri("/").body(()).unwrap();
+        let (mut parts, _) = req.into_parts();
+        let meta = ClientMeta::from_request_parts(&mut parts, &()).await.unwrap();
+        assert_eq!(meta.actor_ip, None);
+        assert_eq!(meta.device_name, None);
+
+        let req = Request::builder()
+            .uri("/")
+            .header("x-forwarded-for", "bad-ip, 203.0.113.9, 10.0.0.1")
+            .header("x-real-ip", "198.51.100.2")
+            .header(
+                "x-xiya-device",
+                "%E5%BC%A0%E4%B8%89%E7%9A%84%E7%94%B5%E8%84%91%0A%07",
+            )
+            .body(())
+            .unwrap();
+        let (mut parts, _) = req.into_parts();
+        let meta = ClientMeta::from_request_parts(&mut parts, &()).await.unwrap();
+        assert_eq!(meta.actor_ip.as_deref(), Some("203.0.113.9"));
+        assert_eq!(meta.device_name.as_deref(), Some("张三的电脑"));
+
+        let long_chinese = "%E8%AE%BE".repeat(140);
+        let req = Request::builder()
+            .uri("/")
+            .header("x-real-ip", " 198.51.100.2 ")
+            .header("x-xiya-device", long_chinese.as_str())
+            .body(())
+            .unwrap();
+        let (mut parts, _) = req.into_parts();
+        let meta = ClientMeta::from_request_parts(&mut parts, &()).await.unwrap();
+        assert_eq!(meta.actor_ip.as_deref(), Some("198.51.100.2"));
+        assert_eq!(meta.device_name.as_deref().map(|s| s.chars().count()), Some(128));
+        assert!(meta.device_name.as_deref().unwrap().chars().all(|c| c == '设'));
+    }
+}
+
+async fn record_client_event(
+    State(state): State<AppState>,
+    authed: AuthedUser,
+    meta: ClientMeta,
+    Json(request): Json<ClientAuditEventRequest>,
+) -> Result<Response, AppError> {
+    if !ALLOWED_CLIENT_AUDIT_ACTIONS.contains(&request.action.as_str()) {
+        return Err(AppError::bad_request(
+            "invalid_audit_action",
+            "不支持的审计事件类型",
+        ));
+    }
+    let target_id = match request.target_id.as_deref() {
+        Some(value) => {
+            if value.len() > 128 || value.chars().any(char::is_control) {
+                return Err(AppError::bad_request(
+                    "invalid_request",
+                    "targetId 长度不能超过 128 且不能包含控制字符",
+                ));
+            }
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        }
+        None => None,
+    };
+    if let Some(detail) = &request.detail {
+        if !detail.is_null() && detail.to_string().len() > 4096 {
+            return Err(AppError::bad_request(
+                "invalid_request",
+                "detail 序列化大小不能超过 4096 字节",
+            ));
+        }
+    }
+
+    let conn = state.conn()?;
+    audit::record_ctx(
+        &conn,
+        &request.action,
+        Some(&authed.user),
+        target_id,
+        request.detail,
+        &meta.context(),
+    )?;
+    Ok((StatusCode::CREATED, Json(json!({ "ok": true }))).into_response())
 }

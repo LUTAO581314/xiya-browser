@@ -1,23 +1,23 @@
 # Xiya Browser（希雅浏览器）
 
 <p>
-  <img src="https://img.shields.io/badge/version-v0.1.10-4f8cff?style=flat-square" alt="Version v0.1.10" />
+  <img src="https://img.shields.io/badge/version-v0.2.2-4f8cff?style=flat-square" alt="Version v0.2.2" />
   <img src="https://img.shields.io/badge/license-AGPL--3.0-22c55e?style=flat-square" alt="License AGPL-3.0" />
-  <img src="https://img.shields.io/badge/platform-Windows%20x64-0078d4?style=flat-square" alt="Platform Windows x64" />
+  <img src="https://img.shields.io/badge/platform-Windows%20x64%20%2B%20Linux%20Server-0078d4?style=flat-square" alt="Platform Windows x64 + Linux Server" />
   <img src="https://img.shields.io/badge/stack-Tauri%202%20%2B%20Rust%20%2B%20React-f59e0b?style=flat-square" alt="Tech Stack" />
   <img src="https://img.shields.io/badge/kernel-FingerprintChromium%20148-38bdf8?style=flat-square" alt="Kernel FingerprintChromium 148" />
 </p>
 
-开源、免费、可商用的多账号指纹浏览器桌面客户端（基于 **Tauri 2 + Rust + React**，底层内核默认锁定经过 M0 全项实测通过的 **FingerprintChromium `148.0.7778.215`**）。支持单机全功能指纹环境、Local REST API / MCP 自动化、自托管 E2EE 团队协作，以及移动端反向中继远程监工。
+开源、免费、可商用的多账号指纹浏览器桌面客户端（基于 **Tauri 2 + Rust + React**，底层内核默认锁定经过 M0 全项实测通过的 **FingerprintChromium `148.0.7778.215`**）。支持单机全功能指纹环境、21 工具闭环 Local REST API / MCP + 物理级 AI 拟人化控号护栏、自托管 E2EE 全量团队协作与五维责任追踪，以及低延迟弱网自适应移动端远程监工。
 
 ## 核心能力总览
 
 | 阶段 | 模块 | 核心能力摘要 |
 |---|---|---|
-| **M1** | 单机指纹桌面端 | 双主题 UI（暗夜 / 日照）、自定义分组、独立用户目录与 `--fingerprint` 种子、Rust 本地代理桥（HTTP/SOCKS5 免密端口映射 + 出口 IP 校验）、MV3 扩展挂载、DPAPI 本地加密 |
-| **M2** | 本地 API / MCP / Cookie Bot | `127.0.0.1` Local REST API + Bearer 鉴权、7 项 MCP 工具集、CDP `wsEndpoint` 接管、Cookie 注入/导出、有头预热与需人工接管告警 |
-| **M3** | 自托管 E2EE 团队协作 | 纯 Rust 单二进制 `team-server`（SQLite + Argon2id + 4 角色 RBAC）、环境独占锁与心跳续租、AES-256-GCM 零知识端到端加密同步、全链路审计日志 |
-| **M4** | 远程监工台与告警推送 | 本机/局域网/Tailscale `/remote` 移动端零客户端投屏（CDP Screencast + 键鼠/触屏透传）、IP 失败限流、5 渠道 Webhook 告警推送 |
+| **M1** | 单机指纹桌面端 | 双主题 UI（暗夜 / 日照）、自定义分组、独立用户目录与 `--fingerprint` 种子、高熵跨平台一致性体检、硬代理熔断转发桥（Kill-Switch）、MV3 扩展挂载、DPAPI 本地加密 |
+| **M2+** | 21 工具闭环 MCP & AI 防风控 | `127.0.0.1` Local REST API / MCP 21 工具闭环、官方 `xiya-agent-sdk.mjs`（WindMouse / 高斯采样 / 对数正态打字 / 惯性滚轮）、无 `Runtime.enable` AXTree 与完整 `StorageState`、失焦保活欺骗与 AI 配额护栏 |
+| **M3+** | 自托管 E2EE 团队协作（Server v0.4.0） | 微信一键接入码（`xiya-team://v1/...`）、全量 Cookie/历史/书签/代理/扩展打包共享与 30s 静默同步、Argon2id + 4 角色 RBAC、环境独占锁、24 类操作五维责任追踪与 CSV 导出、1H1G Linux 静态服务端 |
+| **M4** | 远程监工台与告警推送 | Tailscale / 局域网多地址分类与虚拟网卡自动过滤、零膨胀 `frameAck` 投屏 + 弱网自适应清晰度 + `TCP_NODELAY`、IP 失败限流、5 渠道 Webhook 告警推送 |
 | **M5** | Team Server 反向中继 | 桌面端主动外连 `/api/v1/relay/host`，公网零端口暴露；手机/笔记本免装 VPN 直接通过 `/relay/<hostId>/remote` 远程控屏接管 |
 
 ## 系统架构
@@ -36,9 +36,10 @@ flowchart LR
 
 前往 [GitHub Releases 最新版本](https://github.com/LUTAO581314/xiya-browser/releases/latest) 下载开箱即用安装包：
 
-- **`Xiya-Browser-0.1.10-windows-x64.msi`**：Windows x64 一体化桌面安装包，已内置 `FingerprintChromium 148.0.7778.215` 内核与许可证声明，安装后可从开始菜单直接启动。
-- **`Xiya-Team-Server-0.3.2-windows-x64.exe`**：Windows x64 独立服务端，支持团队资源同步、设备审批和反向中继（Linux/VPS 推荐配合 Docker Compose 部署）。
-- **`SHA256SUMS.txt`**：发行包 SHA-256 校验文件，安装前可用 `Get-FileHash -Algorithm SHA256` 核对完整性。
+- **`Xiya-Browser-0.2.2-windows-x64.msi`**：Windows x64 一体化桌面安装包，已内置 `FingerprintChromium 148.0.7778.215` 内核与许可证声明，安装后可从开始菜单直接启动。
+- **`Xiya-Team-Server-0.4.0-linux-x86_64`** & **`install-linux-1c1g.sh`**：静态编译的 `x86_64-unknown-linux-musl` 服务端与 1 核 1G Linux VPS 一键部署脚本（自动配置 Swap、`systemd` 内存上限与流式零 OOM 快照）。
+- **`Xiya-Team-Server-0.4.0-windows-x64.exe`**：Windows x64 独立服务端（桌面端「团队管理」亦内置免命令行一键开服）。
+- **`SHA256SUMS.txt`**：发行包 SHA-256 校验文件，安装前可用 `Get-FileHash -Algorithm SHA256` 或 `sha256sum -c` 核对完整性。
 
 ## 核心特性
 
@@ -52,14 +53,15 @@ flowchart LR
 - **DPAPI 本地加密**：环境档案、代理账密与 Cookie 经 Windows DPAPI 加密后持久化（`state.json`）。
 - **环境清洗与自检**（「环境配置」/「团队管理」入口）：支持内核防泄露门禁、DPAPI 加密、重复指纹种子防关联、失效引用、残留锁与缓存空间六项自检，以及保留 Cookie / 登录态的无损一键清洗。
 
-### M2 自动化与本地 API
+### M2+ 21 工具闭环 MCP、物理级 AI 拟人化与防风控护栏（v0.2.2）
 
 [本地 REST / MCP API 文档与独立客户端用法](docs/local-api.md)
 
-- **本机 CDP 客户端**：`agent`（自动化）模式启动时自动等待 CDP 就绪、记录 `wsEndpoint`，并把环境已存 Cookie 自动注入到运行中的浏览器；`manual` 模式绝不开调试端口。
-- **Cookie 解析 / 注入 / 导出**：支持 EditThisCookie / Cookie-Editor / Playwright JSON 数组与 `k=v; k2=v2` Header 字符串，按 Cookie 分层（Storage / 页面 Network）自动回退。
-- **Local REST API / MCP**：仅绑定 `127.0.0.1`，Host / Origin 防护 + 常量时间 Bearer Token + 请求体限流；提供环境/会话/启动/Cookie/代理测活接口与 MCP 工具集，供 Playwright / Patchright 通过 `chromium.connectOverCDP(wsEndpoint)` 接管。
-- **Cookie Bot**：站点预热（有头浏览 + 平滑滚动）与登录态巡检（命中验证码/登录关键词即标记 `needs_human` 保留窗口供人工接管），绝不使用 `--headless`。
+- **官方零依赖 Agent SDK（`tools/local-api/xiya-agent-sdk.mjs`）**：提供 `createXiyaAgentClient` 与独立物理拟人化工具（`generateWindMousePath`、`gaussianPointInBox`、`logNormalTypingPlan`、`inertialWheelFrames`、`attachHumanizerToCdpSession`），覆盖自动发现、端口漂移恢复、`NEEDS_HUMAN_TAKEOVER` 与 `RATE_LIMIT_COOLDOWN` 异常透传。
+- **21 项闭环 MCP 工具 & 无 `Runtime.enable` 控页**：支持 `list_profiles`、`list_proxies`、`test_proxy`、`create_profile`、`bind_proxy`、`update_profile_tags`、`check_profile_consistency`、`launch_profile`、`close_profile`、`list_sessions`、`inject_cookies`、`export_cookies`、`export_storage_state`、`import_storage_state`（含 IndexedDB）、`page_navigate`、`page_snapshot`（AXTree）、`page_screenshot`、`human_click`、`human_type`、`human_scroll`、`manage_guardrails`。
+- **硬代理熔断（Proxy Kill-Switch）与高熵一致性体检**：代理启动前强制校验连通性与国家锁定，失败即阻断启动且转发桥返回 `502 X-Xiya-Kill-Switch: engaged`，绝不回退直连；自动对齐内核 148 UA/`sec-ch-ua`/macOS WebGL、默认开启 IP 语言+时区双同步与后台失焦保活欺骗（`spoofFocusVisibility`）。
+- **AI 频控护栏与跨域名风控接管**：每个环境支持每小时/每日动作上限、每日启动上限、按环境时区计算的静默时段与超限自动冷却；导航或采集遇到掉线、2FA/SMS、CAPTCHA/Turnstile 或限流弹窗时立即触发 `NEEDS_HUMAN_TAKEOVER` 并推送手机 Webhook。
+- **Cookie Bot 与物理 CDP 接管**：站点预热与登录态巡检绝不使用 `--headless`，亦支持 Patchright / Playwright 通过 `chromium.connectOverCDP(wsEndpoint)` 接管。
 
 ### M3 团队协作（自托管）
 
@@ -102,7 +104,21 @@ pnpm tauri build  # 构建 Windows x64 MSI，输出至 src-tauri/target/release/
 
 Windows x64 构建使用仓库 `kernel/148.0.7778.215` 下已解压的内核。安装后从开始菜单启动，应用会在安装目录的 `kernel` 子目录查找随附内核。可将清单中列出的其他版本解压至 `%LOCALAPPDATA%\XiyaBrowser\kernel\<版本>`，再在应用设置中选择。开发时也可用 `XIYA_KERNEL_DIR` 指定内核根目录。
 
-## M3：一键自托管 Team Server
+## M3：一键自托管 Team Server（1H1G Linux / Docker / 本机）
+
+### 方式一：1 核 1G Linux 服务器一键安装（推荐，Team Server v0.4.0）
+
+适用于 Ubuntu / Debian / CentOS / Rocky / AlmaLinux / AlibabaCloud / OpenCloudOS，服务端采用 `x86_64-unknown-linux-musl` 静态编译与 64 KiB 零 OOM 流式快照，默认受限于 `MemoryMax=512M` 并自动按需补齐 1 GiB Swap：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/LUTAO581314/xiya-browser/main/deploy/team-server/install-linux-1c1g.sh -o install-linux-1c1g.sh
+chmod +x install-linux-1c1g.sh
+sudo ./install-linux-1c1g.sh
+```
+
+如需配置 HTTPS 与反向中继 `wss://`，请参考 [deploy/team-server/README.md](deploy/team-server/README.md) 与 [Caddyfile.example](deploy/team-server/Caddyfile.example)。
+
+### 方式二：Docker Compose 部署
 
 ```powershell
 cd deploy
@@ -116,21 +132,12 @@ curl http://127.0.0.1:18900/health
 - 不使用 Docker 时也可直接运行：`cargo run --release --manifest-path apps/team-server/Cargo.toml`（首次启动自动创建 SQLite）。
 - 单独构建镜像（构建上下文为 `apps/team-server`，`Dockerfile` 中的 `COPY` 均相对该目录）：`docker build -t xiya-team-server apps/team-server`。
 
-### 桌面端接入步骤
+### 桌面端接入步骤（v0.2.1+ 一键接入与全量同步）
 
-1. 打开「团队管理 → 连接与同步」，填写服务器地址（如 `http://127.0.0.1:18900`），点击「检测」。
-2. 若服务端尚未初始化，按提示创建首个 `owner`；否则用已有账号登录。
-3. 生成或导入 **Team Vault Key**（团队内共享同一把；服务端不保存，丢失后无法解密云端快照）。
-4. 团队成员登录后可在「成员与权限」「环境独占锁」「审计日志」子页管理授权与排查冲突。
-5. 启动使用会话快照的团队环境时，桌面端会自动申请独占锁，按需拉取并解密云端快照。关闭环境后回传加密快照并释放锁。
-
-桌面端 0.1.3 与 Team Server 0.3.1 起可通过「团队管理 → 团队资源」同步环境配置、代理节点和扩展。Owner 或 Admin 选择本机资源及授权分组后发布，成员导入既有 Vault Key 后点击「立即同步团队环境」。目录和三个本机列表显示由服务端记录的团队创建者。绑定到环境的代理和手动扩展应先发布到同一分组。
-
-新发布的环境配置让各设备保留独立浏览会话，账号凭据、Cookie 和自定义启动参数留在本机。代理节点的连接凭据随节点加密分发。团队扩展下载后需在本机手动启用。旧版团队会话快照和独占锁仍按原有方式同步。
-
-桌面端 0.1.5 搭配 Team Server 0.3.2 时，成员登录后可在「设备授权」申请，私下把设备配对码交给管理员。管理员批准对应账号和设备后，成员点击「立即同步团队环境」即可自动领取团队密钥。设备私钥和配对码由客户端保管，服务器转发加密的交付记录。
-
-换密钥后，管理员在「团队资源 › 按分组批量重发」预览并勾选资源。客户端先发布代理和扩展，再发布依赖它们的环境，并逐项报告结果。已经批准过的设备可在「设备授权」重新批准，成员下次同步时领取新密钥。
+1. **管理员初始化与分享**：在「团队管理 → 连接与同步」启动本机 Team 服务或连接云端服务端，创建首个 `owner`；在「成员与权限」可视化勾选成员授权分组并创建成员，自动生成包含服务器地址、账号与 Vault Key 的 **微信一键接入码（`xiya-team://v1/...`）**。
+2. **成员一键加入**：成员在「团队管理 → 连接与同步」顶部「收到团队接入码？一键粘贴加入」直接粘贴整段微信消息，点击「一键连接并同步全部资源」，自动完成登录、导入密钥与全量拉取。
+3. **一键共享环境与静默同步**：在「环境配置」或「团队资源」勾选环境点击「同步到团队 / 共享到团队」，自动打包环境配置、凭据、Cookies、浏览历史、书签及关联代理与扩展；已登录并配置密钥后每 30 秒后台静默增量同步。
+4. **全链路五维责任追踪**：「团队管理 → 责任追踪日志」按责任人、目标环境、24 类操作动作与条数检索（显示设备名与来源 IP），并支持一键导出 UTF-8 BOM CSV 报表。
 
 ## M4：远程监工台使用步骤
 
@@ -152,9 +159,11 @@ curl http://127.0.0.1:18900/health
 ## 测试
 
 ```powershell
-cd apps/team-server && cargo test        # 服务端 RBAC / 锁 / 快照 / 审计 / M5 中继（隧道、Set-Cookie Path 改写、真实 WebSocket 双端桥接）
-cd apps/desktop/src-tauri && cargo test  # 桌面端单测（含 M4 远程鉴权/限流/坐标 clamp/帧 Ack/Webhook 五渠道，M5 中继 hostId/URL/退避/告警链接）
-cd apps/desktop && pnpm run build        # tsc + vite build
+cd apps/team-server; cargo test --locked        # 服务端 RBAC / 锁 / 流式快照 / 审计 / M5 中继
+cd apps/desktop/src-tauri; cargo test --locked  # 桌面端单测（含 AI 护栏/一致性/WindMouse/Kill-Switch/弱网远程控制）
+cd apps/desktop; pnpm run build                 # tsc + vite build
+node tools/local-api/xiya-client.test.mjs       # Local API 客户端测试
+node tools/local-api/xiya-agent-sdk.test.mjs    # Agent SDK + 物理拟人化测试
 ```
 
 ## 开源协议

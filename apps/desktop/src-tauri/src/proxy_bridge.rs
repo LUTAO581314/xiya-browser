@@ -1,4 +1,6 @@
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -16,10 +18,15 @@ const MAX_HEADER_BYTES: u64 = 65536;
 
 pub struct ProxyBridgeHandle {
     pub local_port: u16,
+    pub upstream_failures: Arc<AtomicU32>,
     shutdown_tx: Option<oneshot::Sender<()>>,
 }
 
 impl ProxyBridgeHandle {
+    pub fn upstream_failure_count(&self) -> u32 {
+        self.upstream_failures.load(Ordering::Relaxed)
+    }
+
     pub fn stop(&mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
@@ -42,6 +49,8 @@ pub async fn start_proxy_bridge(proxy: ProxyConfig) -> Result<ProxyBridgeHandle,
         .map_err(|e| format!("读取本地代理桥端口失败: {e}"))?
         .port();
 
+    let upstream_failures = Arc::new(AtomicU32::new(0));
+    let failures_loop = Arc::clone(&upstream_failures);
     let (tx, mut rx) = oneshot::channel::<()>();
     tokio::spawn(async move {
         loop {
@@ -53,8 +62,9 @@ pub async fn start_proxy_bridge(proxy: ProxyConfig) -> Result<ProxyBridgeHandle,
                     match accepted {
                         Ok((stream, _peer)) => {
                             let cfg = proxy.clone();
+                            let failures = Arc::clone(&failures_loop);
                             tokio::spawn(async move {
-                                let _ = handle_client_connection(stream, cfg).await;
+                                let _ = handle_client_connection(stream, cfg, failures).await;
                             });
                         }
                         Err(_) => break,
@@ -66,6 +76,7 @@ pub async fn start_proxy_bridge(proxy: ProxyConfig) -> Result<ProxyBridgeHandle,
 
     Ok(ProxyBridgeHandle {
         local_port,
+        upstream_failures,
         shutdown_tx: Some(tx),
     })
 }
@@ -448,7 +459,27 @@ async fn relay_http_exchange(
     }
 }
 
-async fn handle_client_connection(mut client: TcpStream, proxy: ProxyConfig) -> Result<(), String> {
+async fn write_kill_switch_502(
+    client: &mut TcpStream,
+    failures: &AtomicU32,
+    detail: &str,
+) {
+    failures.fetch_add(1, Ordering::Relaxed);
+    let body = format!("Xiya Proxy Kill-Switch engaged: {detail}");
+    let resp = format!(
+        "HTTP/1.1 502 Bad Gateway\r\nX-Xiya-Kill-Switch: engaged\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let _ = client.write_all(resp.as_bytes()).await;
+    let _ = client.shutdown().await;
+}
+
+async fn handle_client_connection(
+    mut client: TcpStream,
+    proxy: ProxyConfig,
+    upstream_failures: Arc<AtomicU32>,
+) -> Result<(), String> {
     let (raw_buf, hdr_end) = read_until_header_end(&mut client).await?;
     let header_str = String::from_utf8_lossy(&raw_buf[..hdr_end]);
     let mut lines = header_str.split("\r\n");
@@ -464,7 +495,13 @@ async fn handle_client_connection(mut client: TcpStream, proxy: ProxyConfig) -> 
     if method.eq_ignore_ascii_case("CONNECT") {
         let (host, port) = parse_host_port(target, 443)?;
         if is_socks5 {
-            let mut upstream = connect_socks5(&proxy, &host, port).await?;
+            let mut upstream = match connect_socks5(&proxy, &host, port).await {
+                Ok(stream) => stream,
+                Err(err) => {
+                    write_kill_switch_502(&mut client, &upstream_failures, &err).await;
+                    return Err(err);
+                }
+            };
             client
                 .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 .await
@@ -478,21 +515,39 @@ async fn handle_client_connection(mut client: TcpStream, proxy: ProxyConfig) -> 
             let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
             return Ok(());
         } else {
-            let mut upstream = connect_http_proxy(&proxy).await?;
+            let mut upstream = match connect_http_proxy(&proxy).await {
+                Ok(stream) => stream,
+                Err(err) => {
+                    write_kill_switch_502(&mut client, &upstream_failures, &err).await;
+                    return Err(err);
+                }
+            };
             let authority = format_authority(&host, port);
             let mut out = format!("CONNECT {authority} {version}\r\nHost: {authority}\r\n");
             if let Some(auth) = build_basic_auth_header(&proxy) {
                 out.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
             }
             out.push_str("\r\n");
-            upstream
-                .write_all(out.as_bytes())
-                .await
-                .map_err(|e| format!("发送上游 HTTP CONNECT 失败: {e}"))?;
+            if let Err(e) = upstream.write_all(out.as_bytes()).await {
+                let err = format!("发送上游 HTTP CONNECT 失败: {e}");
+                write_kill_switch_502(&mut client, &upstream_failures, &err).await;
+                return Err(err);
+            }
 
-            let (up_buf, up_end) = timeout(UPSTREAM_TIMEOUT, read_until_header_end(&mut upstream))
+            let (up_buf, up_end) = match timeout(UPSTREAM_TIMEOUT, read_until_header_end(&mut upstream))
                 .await
-                .map_err(|_| "等待上游 HTTP CONNECT 响应超时".to_string())??;
+            {
+                Ok(Ok(res)) => res,
+                Ok(Err(err)) => {
+                    write_kill_switch_502(&mut client, &upstream_failures, &err).await;
+                    return Err(err);
+                }
+                Err(_) => {
+                    let err = "等待上游 HTTP CONNECT 响应超时".to_string();
+                    write_kill_switch_502(&mut client, &upstream_failures, &err).await;
+                    return Err(err);
+                }
+            };
             let up_hdr = String::from_utf8_lossy(&up_buf[..up_end]);
             let status_ok = up_hdr
                 .lines()
@@ -501,9 +556,7 @@ async fn handle_client_connection(mut client: TcpStream, proxy: ProxyConfig) -> 
                 .unwrap_or(false);
             if !status_ok {
                 let first_line = up_hdr.lines().next().unwrap_or("HTTP Error");
-                let _ = client
-                    .write_all(format!("HTTP/1.1 502 Bad Gateway\r\n\r\n{first_line}").as_bytes())
-                    .await;
+                write_kill_switch_502(&mut client, &upstream_failures, first_line).await;
                 return Err(format!("上游 HTTP 代理 CONNECT 失败: {first_line}"));
             }
             client
@@ -561,16 +614,29 @@ async fn handle_client_connection(mut client: TcpStream, proxy: ProxyConfig) -> 
             rebuilt.push_str("\r\n");
         }
         rebuilt.push_str("\r\n");
-        let mut upstream = connect_socks5(&proxy, host.trim_matches(['[', ']']), port).await?;
-        upstream
-            .write_all(rebuilt.as_bytes())
-            .await
-            .map_err(|e| format!("发送明文 HTTP 请求到 SOCKS5 失败: {e}"))?;
+        let mut upstream = match connect_socks5(&proxy, host.trim_matches(['[', ']']), port).await {
+            Ok(stream) => stream,
+            Err(err) => {
+                write_kill_switch_502(&mut client, &upstream_failures, &err).await;
+                return Err(err);
+            }
+        };
+        if let Err(e) = upstream.write_all(rebuilt.as_bytes()).await {
+            let err = format!("发送明文 HTTP 请求到 SOCKS5 失败: {e}");
+            write_kill_switch_502(&mut client, &upstream_failures, &err).await;
+            return Err(err);
+        }
         relay_http_exchange(&mut client, &mut upstream, remaining, body)
             .await
             .map_err(|e| format!("转发明文 HTTP 请求失败: {e}"))
     } else {
-        let mut upstream = connect_http_proxy(&proxy).await?;
+        let mut upstream = match connect_http_proxy(&proxy).await {
+            Ok(stream) => stream,
+            Err(err) => {
+                write_kill_switch_502(&mut client, &upstream_failures, &err).await;
+                return Err(err);
+            }
+        };
         let mut rebuilt = format!("{request_line}\r\n");
         for line in lines {
             if line.is_empty() {
@@ -586,10 +652,11 @@ async fn handle_client_connection(mut client: TcpStream, proxy: ProxyConfig) -> 
             rebuilt.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
         }
         rebuilt.push_str("\r\n");
-        upstream
-            .write_all(rebuilt.as_bytes())
-            .await
-            .map_err(|e| format!("转发请求到上游 HTTP 代理失败: {e}"))?;
+        if let Err(e) = upstream.write_all(rebuilt.as_bytes()).await {
+            let err = format!("转发请求到上游 HTTP 代理失败: {e}");
+            write_kill_switch_502(&mut client, &upstream_failures, &err).await;
+            return Err(err);
+        }
         if !remaining.is_empty() {
             upstream
                 .write_all(remaining)
@@ -607,6 +674,8 @@ struct IpApiResponse {
     #[serde(rename = "countryCode")]
     country_code: Option<String>,
     timezone: Option<String>,
+    lat: Option<f64>,
+    lon: Option<f64>,
     query: Option<String>,
 }
 
@@ -615,6 +684,8 @@ struct IpWhoIsResponse {
     success: Option<bool>,
     country_code: Option<String>,
     ip: Option<String>,
+    latitude: Option<f64>,
+    longitude: Option<f64>,
     timezone: Option<IpWhoTz>,
 }
 
@@ -640,6 +711,8 @@ pub async fn check_proxy_ip(proxy: &ProxyConfig) -> IpCheckResult {
                 exit_ip: None,
                 country: None,
                 timezone: None,
+                latitude: None,
+                longitude: None,
                 latency_ms: started.elapsed().as_millis() as u64,
                 checked_at,
                 error: Some(format!("代理地址格式错误: {e}")),
@@ -662,6 +735,8 @@ pub async fn check_proxy_ip(proxy: &ProxyConfig) -> IpCheckResult {
                 exit_ip: None,
                 country: None,
                 timezone: None,
+                latitude: None,
+                longitude: None,
                 latency_ms: started.elapsed().as_millis() as u64,
                 checked_at,
                 error: Some(format!("创建 HTTP 客户端失败: {e}")),
@@ -671,7 +746,7 @@ pub async fn check_proxy_ip(proxy: &ProxyConfig) -> IpCheckResult {
 
     // Primary: ip-api.com
     if let Ok(resp) = client
-        .get("http://ip-api.com/json/?fields=status,countryCode,timezone,query")
+        .get("http://ip-api.com/json/?fields=status,countryCode,timezone,lat,lon,query")
         .send()
         .await
     {
@@ -682,6 +757,8 @@ pub async fn check_proxy_ip(proxy: &ProxyConfig) -> IpCheckResult {
                     exit_ip: body.query,
                     country: body.country_code,
                     timezone: body.timezone,
+                    latitude: body.lat,
+                    longitude: body.lon,
                     latency_ms: started.elapsed().as_millis() as u64,
                     checked_at,
                     error: None,
@@ -698,6 +775,8 @@ pub async fn check_proxy_ip(proxy: &ProxyConfig) -> IpCheckResult {
                 exit_ip: body.ip,
                 country: body.country_code,
                 timezone: body.timezone.and_then(|t| t.id),
+                latitude: body.latitude,
+                longitude: body.longitude,
                 latency_ms: started.elapsed().as_millis() as u64,
                 checked_at,
                 error: None,
@@ -707,6 +786,8 @@ pub async fn check_proxy_ip(proxy: &ProxyConfig) -> IpCheckResult {
                 exit_ip: None,
                 country: None,
                 timezone: None,
+                latitude: None,
+                longitude: None,
                 latency_ms: started.elapsed().as_millis() as u64,
                 checked_at,
                 error: Some("IP 归属地接口返回失败状态".to_string()),
@@ -716,6 +797,8 @@ pub async fn check_proxy_ip(proxy: &ProxyConfig) -> IpCheckResult {
                 exit_ip: None,
                 country: None,
                 timezone: None,
+                latitude: None,
+                longitude: None,
                 latency_ms: started.elapsed().as_millis() as u64,
                 checked_at,
                 error: Some(format!("解析出口 IP 响应失败: {e}")),
@@ -726,6 +809,8 @@ pub async fn check_proxy_ip(proxy: &ProxyConfig) -> IpCheckResult {
             exit_ip: None,
             country: None,
             timezone: None,
+            latitude: None,
+            longitude: None,
             latency_ms: started.elapsed().as_millis() as u64,
             checked_at,
             error: Some(format!("请求代理出口 IP 失败: {e}")),
@@ -864,6 +949,44 @@ mod tests {
         browser_sim.read_to_end(&mut resp_buf).await.unwrap();
         let resp_str = String::from_utf8_lossy(&resp_buf);
         assert!(resp_str.ends_with("hello-socks"));
+
+        bridge.stop();
+    }
+
+    #[tokio::test]
+    async fn kill_switch_returns_502_with_header_and_counts_upstream_failure() {
+        // Bind and immediately close an upstream port so connection fails reliably.
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_port = dead_listener.local_addr().unwrap().port();
+        drop(dead_listener);
+
+        let proxy_cfg = ProxyConfig {
+            id: "px-dead".to_string(),
+            label: "Dead Proxy".to_string(),
+            proxy_type: "socks5".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: dead_port,
+            username: String::new(),
+            password: String::new(),
+            expected_country: String::new(),
+            last_check: None,
+        };
+        let mut bridge = start_proxy_bridge(proxy_cfg).await.unwrap();
+        assert_eq!(bridge.upstream_failure_count(), 0);
+
+        let mut client = TcpStream::connect(local_socket_addr(bridge.local_port))
+            .await
+            .unwrap();
+        client
+            .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+            .await
+            .unwrap();
+
+        let (hdr_buf, hdr_end) = read_until_header_end(&mut client).await.unwrap();
+        let hdr = String::from_utf8_lossy(&hdr_buf[..hdr_end]);
+        assert!(hdr.starts_with("HTTP/1.1 502 Bad Gateway"), "{hdr}");
+        assert!(hdr.contains("X-Xiya-Kill-Switch: engaged"), "{hdr}");
+        assert_eq!(bridge.upstream_failure_count(), 1);
 
         bridge.stop();
     }

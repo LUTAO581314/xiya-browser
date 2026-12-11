@@ -785,9 +785,10 @@
       <div class="vt-group">
         <label class="vt-label" for="v-quality">清晰度</label>
         <select id="v-quality" class="input-select" aria-label="投屏清晰度">
-          <option value="45">省流 45</option>
-          <option value="65" selected>标准 65</option>
-          <option value="85">清晰 85</option>
+          <option value="auto" selected>自适应</option>
+          <option value="eco">省流极速</option>
+          <option value="balanced">均衡</option>
+          <option value="hd">高清</option>
         </select>
       </div>
       <button id="btn-keyboard" class="btn" type="button" title="聚焦隐藏输入框，打开软键盘并向远程页面输入">⌨ 键盘</button>
@@ -865,7 +866,20 @@
     overview: REMOTE_BASE + '/api/overview',
     cookieBotStop: REMOTE_BASE + '/api/cookie-bot/stop'
   };
-  var QUALITY_VALUES = [45, 65, 85];
+  var QUALITY_PRESETS = {
+    eco: { label: '省流极速', quality: 42, maxWidth: 860, maxFps: 8 },
+    balanced: { label: '均衡', quality: 65, maxWidth: 1280, maxFps: 12 },
+    hd: { label: '高清', quality: 85, maxWidth: 1600, maxFps: 20 }
+  };
+  var AUTO_TIERS = {
+    init: { label: '自适应', quality: 65, maxWidth: 1280, maxFps: 12 },
+    low: { label: '自适应·省流', quality: 42, maxWidth: 860, maxFps: 8 },
+    high: { label: '自适应·高清', quality: 68, maxWidth: 1280, maxFps: 15 }
+  };
+  var RECONNECT_DELAYS = [800, 1600, 3200, 5000, 5000, 5000];
+  var MAX_RECONNECT_RETRIES = 6;
+  var POINTER_THROTTLE_MS = 33;
+  var PING_INTERVAL_MS = 5000;
   var VIEWER_KEYS = ['Enter', 'Backspace', 'Tab', 'Escape', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'];
 
   var state = {
@@ -877,7 +891,7 @@
     viewer: null,
     routeSeq: 0,
     sessionSeq: 0,
-    quality: 65,
+    quality: 'auto',
     mode: 'scroll',
     loginBusy: false,
     loginRetryAt: 0,
@@ -936,15 +950,24 @@
     return value || '未知';
   }
 
-  function qualityLabel(quality) {
-    if (quality === 45) return '省流 45';
-    if (quality === 85) return '清晰 85';
-    return '标准 65';
+  function normalizeQualityMode(value) {
+    var mode = safeString(value);
+    if (mode === 'eco' || mode === 'balanced' || mode === 'hd') return mode;
+    return 'auto';
   }
 
-  function normalizeQuality(value) {
-    var q = numOr(value, 65);
-    return QUALITY_VALUES.indexOf(q) >= 0 ? q : 65;
+  function qualityLabel(mode) {
+    if (mode === 'auto') return '自适应';
+    return QUALITY_PRESETS[mode] ? QUALITY_PRESETS[mode].label : '自适应';
+  }
+
+  function currentQualityParams(view) {
+    var mode = view ? view.qualityMode : normalizeQualityMode(state.quality);
+    if (mode === 'auto') {
+      var tier = view && AUTO_TIERS[view.autoTier] ? view.autoTier : 'init';
+      return AUTO_TIERS[tier];
+    }
+    return QUALITY_PRESETS[mode] || AUTO_TIERS.init;
   }
 
   function showToast(message, kind) {
@@ -1639,7 +1662,15 @@
       ws: null,
       wsSeq: 0,
       closing: false,
-      quality: normalizeQuality(state.quality),
+      qualityMode: normalizeQualityMode(state.quality),
+      autoTier: 'init',
+      autoHighStreak: 0,
+      autoLowStreak: 0,
+      autoLastSwitchAt: 0,
+      rttMs: null,
+      pingTimer: 0,
+      reconnectTimer: 0,
+      reconnectAttempts: 0,
       mode: state.mode,
       deviceWidth: 1280,
       deviceHeight: 800,
@@ -1656,7 +1687,7 @@
     setText(ui.vName, profile.name);
     setText(ui.vMeta, profileViewerMeta(profile));
     ui.vUrl.value = profile.startUrl || '';
-    ui.vQuality.value = String(view.quality);
+    ui.vQuality.value = view.qualityMode;
     ui.credentialPanel.hidden = true;
     ui.credUser.value = '';
     ui.credPass.value = '';
@@ -1716,6 +1747,58 @@
     ui.vConnChip.textContent = label;
     ui.vConnChip.className = 'chip conn-chip conn-' + kind;
     ui.vConnChip.dataset.state = kind;
+  }
+
+  function refreshReadyConnUI(view) {
+    if (!view || state.viewer !== view) return;
+    var label = view.rttMs !== null ? '已连接 · ' + view.rttMs + 'ms' : '已连接';
+    updateConnUI('ready', label);
+  }
+
+  function sendPing(view) {
+    if (!view || state.viewer !== view || !view.ws || view.ws.readyState !== WebSocket.OPEN) return;
+    sendRemote({ type: 'ping', ts: Date.now() }, true);
+  }
+
+  function maybeAdaptQuality(view, rtt) {
+    if (!view || view.qualityMode !== 'auto' || !view.ws || view.ws.readyState !== WebSocket.OPEN) return;
+    var now = Date.now();
+    if (rtt > 240) {
+      view.autoLowStreak += 1;
+      view.autoHighStreak = 0;
+    } else if (rtt < 110) {
+      view.autoHighStreak += 1;
+      view.autoLowStreak = 0;
+    } else {
+      view.autoHighStreak = 0;
+      view.autoLowStreak = 0;
+      return;
+    }
+
+    var cooldownOk = !view.autoLastSwitchAt || now - view.autoLastSwitchAt >= 10000;
+    if (view.autoTier !== 'low' && view.autoLowStreak >= 2 && (cooldownOk || rtt > 360)) {
+      view.autoTier = 'low';
+      view.autoLowStreak = 0;
+      view.autoLastSwitchAt = now;
+      var low = AUTO_TIERS.low;
+      sendRemote({
+        type: 'configure',
+        quality: low.quality,
+        maxWidth: low.maxWidth,
+        maxFps: low.maxFps
+      }, true);
+    } else if (view.autoTier !== 'high' && view.autoHighStreak >= 2 && cooldownOk) {
+      view.autoTier = 'high';
+      view.autoHighStreak = 0;
+      view.autoLastSwitchAt = now;
+      var high = AUTO_TIERS.high;
+      sendRemote({
+        type: 'configure',
+        quality: high.quality,
+        maxWidth: high.maxWidth,
+        maxFps: high.maxFps
+      }, true);
+    }
   }
 
   function updateTakeoverUI() {
@@ -1855,21 +1938,75 @@
     connectScreencast();
   }
 
+  function clearViewerTimers(view) {
+    if (!view) return;
+    if (view.pingTimer) {
+      clearInterval(view.pingTimer);
+      view.pingTimer = 0;
+    }
+    if (view.reconnectTimer) {
+      clearTimeout(view.reconnectTimer);
+      view.reconnectTimer = 0;
+    }
+  }
+
+  function scheduleReconnect(view) {
+    if (!view || view.closing || state.viewer !== view) return;
+    if (view.reconnectTimer) {
+      clearTimeout(view.reconnectTimer);
+      view.reconnectTimer = 0;
+    }
+    if (view.reconnectAttempts >= MAX_RECONNECT_RETRIES) {
+      updateConnUI('off', '已断开');
+      showViewerOverlay(
+        '连接已断开',
+        '已自动重连 ' + MAX_RECONNECT_RETRIES + ' 次仍未恢复，请检查网络或主机状态后重试。',
+        '点击重连',
+        function () {
+          view.reconnectAttempts = 0;
+          connectScreencast();
+        }
+      );
+      return;
+    }
+    var delay = RECONNECT_DELAYS[Math.min(view.reconnectAttempts, RECONNECT_DELAYS.length - 1)];
+    view.reconnectAttempts += 1;
+    var attempt = view.reconnectAttempts;
+    updateConnUI('connecting', '重连中 (' + attempt + '/' + MAX_RECONNECT_RETRIES + ')…');
+    showViewerOverlay(
+      '连接已断开，正在自动重连…',
+      '第 ' + attempt + '/' + MAX_RECONNECT_RETRIES + ' 次重连（' + (delay / 1000).toFixed(1) + 's 后）',
+      '立即重连',
+      function () {
+        view.reconnectAttempts = 0;
+        connectScreencast();
+      }
+    );
+    view.reconnectTimer = window.setTimeout(function () {
+      view.reconnectTimer = 0;
+      if (state.viewer === view && !view.closing) connectScreencast();
+    }, delay);
+  }
+
   function connectScreencast() {
     var view = state.viewer;
     if (!view || !view.targetId) return;
     closeSocket(view);
     view.closing = false;
+    view.serverClosed = false;
     view.gotFrame = false;
     view.latestFrame = null;
+    view.rttMs = null;
     var seq = ++view.wsSeq;
     updateConnUI('connecting', '连接中…');
     showViewerOverlay('正在连接投屏…', '正在建立 WebSocket 通道', '', null);
 
+    var params = currentQualityParams(view);
     var proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     var query = '?targetId=' + encodeURIComponent(view.targetId) +
-      '&quality=' + encodeURIComponent(view.quality) +
-      '&maxWidth=1280';
+      '&quality=' + encodeURIComponent(params.quality) +
+      '&maxWidth=' + encodeURIComponent(params.maxWidth) +
+      '&maxFps=' + encodeURIComponent(params.maxFps);
     var url = proto + '//' + location.host + REMOTE_BASE + '/ws/screencast/' +
       encodeURIComponent(view.profileId) + query;
 
@@ -1877,8 +2014,7 @@
     try {
       socket = new WebSocket(url);
     } catch (err) {
-      updateConnUI('off', '连接失败');
-      showViewerOverlay('无法建立投屏连接', err.message || 'WebSocket 初始化失败', '重试', function () { connectScreencast(); });
+      scheduleReconnect(view);
       return;
     }
     view.ws = socket;
@@ -1887,6 +2023,11 @@
       if (state.viewer !== view || view.wsSeq !== seq) return;
       updateConnUI('waiting', '等待画面…');
       showViewerOverlay('等待首帧画面…', '投屏通道已连接', '', null);
+      sendPing(view);
+      if (view.pingTimer) clearInterval(view.pingTimer);
+      view.pingTimer = window.setInterval(function () {
+        sendPing(view);
+      }, PING_INTERVAL_MS);
     };
     socket.onmessage = function (event) {
       if (state.viewer !== view || view.wsSeq !== seq) return;
@@ -1898,15 +2039,17 @@
     };
     socket.onclose = function () {
       if (state.viewer !== view || view.wsSeq !== seq) return;
+      clearViewerTimers(view);
       view.ws = null;
-      if (view.closing) return;
-      updateConnUI('off', '已断开');
-      showViewerOverlay('连接已断开', '投屏通道已关闭。为避免反复重连，请手动重试。', '点击重连', function () { connectScreencast(); });
+      if (view.closing || view.serverClosed) return;
+      scheduleReconnect(view);
     };
   }
 
   function closeSocket(view) {
-    if (!view || !view.ws) return;
+    if (!view) return;
+    clearViewerTimers(view);
+    if (!view.ws) return;
     var socket = view.ws;
     view.ws = null;
     socket.onopen = null;
@@ -1928,17 +2071,38 @@
       var height = Math.floor(numOr(msg.deviceHeight, view.deviceHeight));
       if (width > 0) view.deviceWidth = Math.min(width, 10000);
       if (height > 0) view.deviceHeight = Math.min(height, 10000);
-      view.latestFrame = { data: msg.data, width: view.deviceWidth, height: view.deviceHeight };
+      view.latestFrame = {
+        seq: numOr(msg.seq, 0),
+        data: msg.data,
+        width: view.deviceWidth,
+        height: view.deviceHeight
+      };
       if (!view.gotFrame) showViewerOverlay('正在接收画面…', '首帧即将到达', '', null);
       decodeNextFrame(view);
+    } else if (msg.type === 'pong') {
+      var ts = numOr(msg.ts, 0);
+      if (ts > 0) {
+        var rtt = Math.max(1, Math.round(Date.now() - ts));
+        view.rttMs = rtt;
+        if (view.gotFrame || ui.vConnChip.dataset.state === 'ready') refreshReadyConnUI(view);
+        maybeAdaptQuality(view, rtt);
+      }
     } else if (msg.type === 'ready') {
-      updateConnUI('ready', '已连接');
+      view.reconnectAttempts = 0;
+      refreshReadyConnUI(view);
     } else if (msg.type === 'error') {
       updateConnUI('off', '投屏异常');
-      showViewerOverlay('投屏出错', safeString(msg.message) || '未知错误', '重试', function () { connectScreencast(); });
+      showViewerOverlay('投屏出错', safeString(msg.message) || '未知错误', '重试', function () {
+        view.reconnectAttempts = 0;
+        connectScreencast();
+      });
     } else if (msg.type === 'closed') {
+      view.serverClosed = true;
       updateConnUI('off', '已结束');
-      showViewerOverlay('投屏会话已结束', '服务端已关闭投屏通道。', '点击重连', function () { connectScreencast(); });
+      showViewerOverlay('投屏会话已结束', '服务端已关闭投屏通道。', '点击重连', function () {
+        view.reconnectAttempts = 0;
+        connectScreencast();
+      });
     }
   }
 
@@ -1954,11 +2118,14 @@
       view.decoding = false;
       if (state.viewer !== view) return;
       drawFrame(view, img, frame);
+      if (frame.seq > 0) sendRemote({ type: 'frameAck', seq: frame.seq }, true);
       if (view.latestFrame) decodeNextFrame(view);
     };
     img.onerror = function () {
       view.decoding = false;
-      if (state.viewer === view && view.latestFrame) decodeNextFrame(view);
+      if (state.viewer !== view) return;
+      if (frame.seq > 0) sendRemote({ type: 'frameAck', seq: frame.seq }, true);
+      if (view.latestFrame) decodeNextFrame(view);
     };
     img.src = 'data:image/jpeg;base64,' + frame.data;
   }
@@ -1982,12 +2149,13 @@
       return;
     }
     view.gotFrame = true;
+    view.reconnectAttempts = 0;
     view.lastFrameAt = Date.now();
     if (!ui.viewerOverlay.hidden && view.ws && view.ws.readyState === WebSocket.OPEN) {
       hideViewerOverlay();
     }
     if (ui.vConnChip.dataset.state !== 'ready' && view.ws && view.ws.readyState === WebSocket.OPEN) {
-      updateConnUI('ready', '已连接');
+      refreshReadyConnUI(view);
     }
   }
 
@@ -2118,15 +2286,25 @@
   function handleQualityChange() {
     var view = state.viewer;
     if (!view) return;
-    var quality = normalizeQuality(ui.vQuality.value);
-    state.quality = quality;
-    view.quality = quality;
-    ui.vQuality.value = String(quality);
+    var mode = normalizeQualityMode(ui.vQuality.value);
+    state.quality = mode;
+    view.qualityMode = mode;
+    view.autoTier = 'init';
+    view.autoHighStreak = 0;
+    view.autoLowStreak = 0;
+    view.autoLastSwitchAt = 0;
+    ui.vQuality.value = mode;
+    var params = currentQualityParams(view);
     if (view.ws && view.ws.readyState === WebSocket.OPEN) {
-      var sent = sendRemote({ type: 'quality', quality: quality, maxWidth: 1280 }, false);
-      if (sent) showToast('清晰度已切换为 ' + qualityLabel(quality), 'ok');
+      var sent = sendRemote({
+        type: 'configure',
+        quality: params.quality,
+        maxWidth: params.maxWidth,
+        maxFps: params.maxFps
+      }, false);
+      if (sent) showToast('清晰度已切换为 ' + qualityLabel(mode), 'ok');
     } else {
-      showToast('将在连接建立后使用 ' + qualityLabel(quality), 'info');
+      showToast('将在连接建立后使用 ' + qualityLabel(mode), 'info');
     }
   }
 
@@ -2268,7 +2446,7 @@
     ui.canvas.addEventListener('mousemove', function (event) {
       if (!state.viewer || !pointerState.down) return;
       var now = Date.now();
-      if (now - pointerState.lastMoveAt < 25) return;
+      if (now - pointerState.lastMoveAt < POINTER_THROTTLE_MS) return;
       pointerState.lastMoveAt = now;
       var point = pointFromClient(event.clientX, event.clientY);
       if (!point) return;
@@ -2336,6 +2514,7 @@
         startY: touch.clientY,
         lastX: touch.clientX,
         lastY: touch.clientY,
+        lastMoveAt: 0,
         startTime: Date.now(),
         point: point,
         pressed: false,
@@ -2369,6 +2548,9 @@
       var point = pointFromClient(touch.clientX, touch.clientY);
       if (!point) return;
       touchState.point = point;
+      var now = Date.now();
+      if (now - touchState.lastMoveAt < POINTER_THROTTLE_MS) return;
+      touchState.lastMoveAt = now;
       if (view.mode === 'touch') {
         sendRemote({
           type: 'mouse', action: 'move', x: point.x, y: point.y,
@@ -2679,6 +2861,25 @@
     }
     window.addEventListener('beforeunload', function () {
       if (state.viewer) closeSocket(state.viewer);
+    });
+    document.addEventListener('visibilitychange', function () {
+      if (document.visibilityState !== 'visible') return;
+      var view = state.viewer;
+      if (!view || view.closing) return;
+      if (!view.ws || view.ws.readyState !== WebSocket.OPEN) {
+        view.reconnectAttempts = 0;
+        connectScreencast();
+      } else {
+        sendPing(view);
+      }
+    });
+    window.addEventListener('online', function () {
+      var view = state.viewer;
+      if (!view || view.closing) return;
+      if (!view.ws || view.ws.readyState !== WebSocket.OPEN) {
+        view.reconnectAttempts = 0;
+        connectScreencast();
+      }
     });
     document.addEventListener('keydown', handleGlobalKeydown);
   }

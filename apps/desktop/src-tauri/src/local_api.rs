@@ -31,6 +31,8 @@ const MCP_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
 const REQUEST_LIMIT: usize = 64 * 1024;
 /// Cookie 注入请求体单独放宽到 512 KiB，其余端点仍为 64 KiB。
 const COOKIE_REQUEST_LIMIT: usize = 512 * 1024;
+/// 完整 StorageState（含 IndexedDB / LocalStorage）及 /mcp 放宽到 4 MiB。
+const STORAGE_STATE_LIMIT: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -362,7 +364,7 @@ async fn serve(app: AppHandle, listener: TcpListener, port: u16) {
                     let ctx = app.state::<AppContext>();
                     let mutation = request.method() != Method::GET
                         && request.uri().path().starts_with("/api/v1/");
-                    let response = handle(&ctx, request, port).await;
+                    let response = handle_with_app(&ctx, Some(&app), request, port).await;
                     if (mutation && response.status().is_success())
                         || response.extensions().get::<ApiStateChanged>().is_some()
                     {
@@ -474,7 +476,21 @@ fn trusted_authority(headers: &HeaderMap, authority: &str, config: &Settings) ->
     host_allowed && origin_allowed
 }
 
+#[cfg(test)]
 async fn handle<B>(ctx: &AppContext, request: Request<B>, port: u16) -> HttpResponse
+where
+    B: hyper::body::Body<Data = Bytes>,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    handle_with_app(ctx, None, request, port).await
+}
+
+async fn handle_with_app<B>(
+    ctx: &AppContext,
+    app_opt: Option<&AppHandle>,
+    request: Request<B>,
+    port: u16,
+) -> HttpResponse
 where
     B: hyper::body::Body<Data = Bytes>,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
@@ -517,7 +533,11 @@ where
             .insert(hyper::header::ALLOW, "POST".parse().unwrap());
         return response;
     }
-    let body_limit = if path.starts_with("/api/v1/") && path.ends_with("/cookies/inject") {
+    let body_limit = if path == "/mcp"
+        || (path.starts_with("/api/v1/") && path.ends_with("/storage-state"))
+    {
+        STORAGE_STATE_LIMIT
+    } else if path.starts_with("/api/v1/") && path.ends_with("/cookies/inject") {
         COOKIE_REQUEST_LIMIT
     } else {
         REQUEST_LIMIT
@@ -538,7 +558,7 @@ where
         Err(_) => return error(StatusCode::REQUEST_TIMEOUT, "读取请求超时"),
     };
     if path == "/mcp" {
-        return mcp(ctx, &parts.headers, &bytes).await;
+        return mcp(ctx, app_opt, &parts.headers, &bytes).await;
     }
     let body = if bytes.is_empty() {
         json!({})
@@ -548,12 +568,51 @@ where
             Err(_) => return error(StatusCode::BAD_REQUEST, "请求体必须是 JSON"),
         }
     };
-    rest(ctx, &parts.method, path, parts.uri.query(), body).await
+    rest(ctx, app_opt, &parts.method, path, parts.uri.query(), body).await
 }
 
 fn profile_summary(profile: &Profile) -> Value {
-    json!({"id":profile.id,"name":profile.name,"group":profile.group,"platform":profile.platform,
-        "tags":profile.tags,"createdAt":profile.created_at,"lastLaunch":profile.last_launch})
+    json!({
+        "id": profile.id,
+        "name": profile.name,
+        "group": profile.group,
+        "platform": profile.platform,
+        "tags": profile.tags,
+        "proxyId": profile.proxy_id,
+        "os": profile.os,
+        "brand": profile.brand,
+        "brandVersion": profile.brand_version,
+        "timezone": profile.timezone,
+        "lang": profile.lang,
+        "startUrl": profile.start_url,
+        "spoofFocusVisibility": profile.spoof_focus_visibility,
+        "guardrails": profile.guardrails,
+        "actionLedger": profile.action_ledger,
+        "createdAt": profile.created_at,
+        "lastLaunch": profile.last_launch,
+    })
+}
+
+fn proxies_list(ctx: &AppContext) -> Result<Value, String> {
+    ctx.read(|state| {
+        Ok(Value::Array(
+            state
+                .proxies
+                .iter()
+                .map(|p| {
+                    json!({
+                        "id": p.id,
+                        "label": p.label,
+                        "proxyType": p.proxy_type,
+                        "host": p.host,
+                        "port": p.port,
+                        "expectedCountry": p.expected_country,
+                        "lastCheck": p.last_check,
+                    })
+                })
+                .collect(),
+        ))
+    })
 }
 
 fn profiles(ctx: &AppContext) -> Result<Value, String> {
@@ -614,10 +673,23 @@ fn metadata(body: Value) -> Result<Map<String, Value>, String> {
     if attrs.keys().any(|key| {
         !matches!(
             key.as_str(),
-            "name" | "group" | "tags" | "platform" | "note"
+            "name"
+                | "group"
+                | "tags"
+                | "platform"
+                | "note"
+                | "os"
+                | "proxyId"
+                | "startUrl"
+                | "timezone"
+                | "lang"
+                | "acceptLang"
+                | "autoTimezoneByIp"
+                | "autoLangByIp"
+                | "spoofFocusVisibility"
         )
     }) {
-        return Err("仅支持 name、group、tags、platform 和 note".into());
+        return Err("包含不支持的环境资料字段".into());
     }
     Ok(attrs)
 }
@@ -657,8 +729,183 @@ fn only_fields(body: &Value, allowed: &[&str]) -> Result<(), String> {
     }
 }
 
+async fn check_live_anomaly_and_block(
+    app_opt: Option<&AppHandle>,
+    ctx: &AppContext,
+    profile_id: &str,
+    snapshot: &Value,
+) -> Result<(), String> {
+    let url = snapshot.get("url").and_then(Value::as_str).unwrap_or_default();
+    let title = snapshot.get("title").and_then(Value::as_str).unwrap_or_default();
+    let text_sample = snapshot
+        .get("textSample")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if let Some((_status, reason)) = crate::inspection::classify_live_anomaly(url, title, text_sample) {
+        let msg = crate::guardrails::trigger_human_takeover(app_opt, ctx, profile_id, &reason).await?;
+        return Err(msg);
+    }
+    Ok(())
+}
+
+async fn export_storage_state_action(
+    ctx: &AppContext,
+    profile_id: &str,
+    include_indexed_db: bool,
+) -> Result<Value, String> {
+    crate::guardrails::check_and_record(ctx, profile_id, "export_storage", 1).await?;
+    let port = crate::launcher::active_agent_port(&ctx.sessions, profile_id).await?;
+    crate::cdp::export_storage_state(port, include_indexed_db).await
+}
+
+async fn import_storage_state_action(
+    ctx: &AppContext,
+    profile_id: &str,
+    storage_state: &Value,
+    navigate_origin: bool,
+) -> Result<Value, String> {
+    crate::guardrails::check_and_record(ctx, profile_id, "import_storage", 1).await?;
+    let port = crate::launcher::active_agent_port(&ctx.sessions, profile_id).await?;
+    crate::cdp::import_storage_state(port, storage_state, navigate_origin).await
+}
+
+async fn page_navigate_action(
+    app_opt: Option<&AppHandle>,
+    ctx: &AppContext,
+    profile_id: &str,
+    url: &str,
+    timeout_ms: u64,
+) -> Result<Value, String> {
+    crate::guardrails::check_and_record(ctx, profile_id, "navigate", 1).await?;
+    let meta = crate::cdp::navigate_stealth(&ctx.sessions, profile_id, url, timeout_ms).await?;
+    check_live_anomaly_and_block(app_opt, ctx, profile_id, &meta).await?;
+    Ok(meta)
+}
+
+async fn page_snapshot_action(
+    app_opt: Option<&AppHandle>,
+    ctx: &AppContext,
+    profile_id: &str,
+    max_nodes: usize,
+) -> Result<Value, String> {
+    crate::guardrails::check_and_record(ctx, profile_id, "snapshot", 1).await?;
+    let port = crate::launcher::active_agent_port(&ctx.sessions, profile_id).await?;
+    let snap = crate::cdp::capture_ax_snapshot(port, max_nodes).await?;
+    check_live_anomaly_and_block(app_opt, ctx, profile_id, &snap).await?;
+    Ok(snap)
+}
+
+async fn page_screenshot_action(
+    ctx: &AppContext,
+    profile_id: &str,
+    format: &str,
+    quality: u8,
+) -> Result<Value, String> {
+    crate::guardrails::check_and_record(ctx, profile_id, "screenshot", 1).await?;
+    let port = crate::launcher::active_agent_port(&ctx.sessions, profile_id).await?;
+    let fmt = if format.eq_ignore_ascii_case("jpeg") || format.eq_ignore_ascii_case("jpg") {
+        "jpeg"
+    } else {
+        "png"
+    };
+    let data = crate::cdp::capture_screenshot(port, fmt, quality).await?;
+    Ok(json!({ "profileId": profile_id, "format": fmt, "data": data }))
+}
+
+async fn human_click_action(
+    ctx: &AppContext,
+    profile_id: &str,
+    backend_node_id: Option<i64>,
+    selector: Option<&str>,
+    button: &str,
+    click_count: i64,
+) -> Result<Value, String> {
+    crate::guardrails::check_and_record(ctx, profile_id, "click", 1).await?;
+    crate::cdp::human_click_in_session(
+        &ctx.sessions,
+        profile_id,
+        backend_node_id,
+        selector,
+        button,
+        click_count,
+    )
+    .await
+}
+
+async fn human_type_action(
+    ctx: &AppContext,
+    profile_id: &str,
+    text: &str,
+    backend_node_id: Option<i64>,
+    selector: Option<&str>,
+    clear_first: bool,
+) -> Result<Value, String> {
+    crate::guardrails::check_and_record(ctx, profile_id, "type", 1).await?;
+    crate::cdp::human_type_in_session(
+        &ctx.sessions,
+        profile_id,
+        text,
+        backend_node_id,
+        selector,
+        clear_first,
+    )
+    .await
+}
+
+async fn human_scroll_action(
+    ctx: &AppContext,
+    profile_id: &str,
+    delta_y: f64,
+    delta_x: f64,
+) -> Result<Value, String> {
+    crate::guardrails::check_and_record(ctx, profile_id, "scroll", 1).await?;
+    crate::cdp::human_scroll_in_session(&ctx.sessions, profile_id, delta_y, delta_x).await
+}
+
+async fn manage_guardrails_action(
+    app_opt: Option<&AppHandle>,
+    ctx: &AppContext,
+    profile_id: &str,
+    action: &str,
+    guardrails_val: Option<&Value>,
+    reason: Option<&str>,
+) -> Result<(Value, bool), String> {
+    match action {
+        "get" => crate::guardrails::get_profile_guardrails_in(ctx, profile_id).map(|v| (v, false)),
+        "configure" => {
+            let val = guardrails_val
+                .cloned()
+                .ok_or_else(|| "configure 操作需要提供 guardrails 对象".to_string())?;
+            let cfg: crate::models::ProfileGuardrails =
+                serde_json::from_value(val).map_err(|_| "guardrails 配置格式无效".to_string())?;
+            let saved = crate::guardrails::save_profile_guardrails_in(ctx, profile_id, cfg)?;
+            Ok((json!({ "profileId": profile_id, "guardrails": saved }), true))
+        }
+        "request_takeover" => {
+            let msg = crate::guardrails::trigger_human_takeover(
+                app_opt,
+                ctx,
+                profile_id,
+                reason.unwrap_or_default(),
+            )
+            .await?;
+            Ok((
+                json!({ "profileId": profile_id, "needsHuman": true, "message": msg }),
+                true,
+            ))
+        }
+        "clear_takeover" => crate::guardrails::clear_human_takeover(app_opt, ctx, profile_id)
+            .await
+            .map(|v| (v, true)),
+        "reset_cooldown" => crate::guardrails::reset_profile_cooldown_in(ctx, profile_id)
+            .map(|g| (json!({ "profileId": profile_id, "guardrails": g }), true)),
+        _ => Err("不支持的 manage_guardrails 操作".to_string()),
+    }
+}
+
 async fn rest(
     ctx: &AppContext,
+    app_opt: Option<&AppHandle>,
     method: &Method,
     path: &str,
     query: Option<&str>,
@@ -671,12 +918,7 @@ async fn rest(
         (&Method::GET, ["", "api", "v1", "profiles", id, "inspection"]) => {
             inspect_profile(ctx, id, query).await
         }
-        (&Method::GET, ["", "api", "v1", "proxies"]) => ctx.read(|state| {
-            Ok(Value::Array(state.proxies.iter().map(|p|
-            json!({"id":p.id,"label":p.label,"proxyType":p.proxy_type,"host":p.host,"port":p.port,
-                "expectedCountry":p.expected_country,"lastCheck":p.last_check})
-        ).collect()))
-        }),
+        (&Method::GET, ["", "api", "v1", "proxies"]) => proxies_list(ctx),
         (&Method::POST, ["", "api", "v1", "profiles"]) => metadata(body).and_then(|attrs| {
             let input = serde_json::from_value(Value::Object(attrs))
                 .map_err(|_| "环境资料格式无效".to_string())?;
@@ -690,6 +932,29 @@ async fn rest(
             crate::delete_profiles_in(ctx, vec![(*id).into()])
                 .await
                 .map(|_| json!({"deleted":true}))
+        }
+        (&Method::POST, ["", "api", "v1", "profiles", id, "proxy"]) => {
+            if let Err(message) = only_fields(&body, &["proxyId"]) {
+                return error(StatusCode::BAD_REQUEST, message);
+            }
+            let proxy_id = match optional_string(&body, "proxyId") {
+                Ok(v) => v,
+                Err(message) => return error(StatusCode::BAD_REQUEST, message),
+            };
+            crate::bind_proxy_in(ctx, id, proxy_id).map(|p| profile_summary(&p))
+        }
+        (&Method::PUT | &Method::POST, ["", "api", "v1", "profiles", id, "tags"]) => {
+            if let Err(message) = only_fields(&body, &["tags"]) {
+                return error(StatusCode::BAD_REQUEST, message);
+            }
+            let tags: Vec<String> = match body.get("tags").cloned().map(serde_json::from_value) {
+                Some(Ok(list)) => list,
+                _ => return error(StatusCode::BAD_REQUEST, "tags 必须是字符串数组"),
+            };
+            crate::update_profile_tags_in(ctx, id, tags).map(|p| profile_summary(&p))
+        }
+        (&Method::GET | &Method::POST, ["", "api", "v1", "profiles", id, "consistency"]) => {
+            crate::check_profile_consistency_in(ctx, id).map(|rep| json!(rep))
         }
         (&Method::POST, ["", "api", "v1", "profiles", id, "launch"]) => {
             if let Err(message) = only_fields(&body, &["mode", "restartIfRunning"]) {
@@ -724,9 +989,12 @@ async fn rest(
                 Ok(value) => value,
                 Err(message) => return error(StatusCode::BAD_REQUEST, message),
             };
-            crate::inject_profile_cookies_in(ctx, id, cookies.as_deref(), url.as_deref())
-                .await
-                .map(|injected| json!({"profileId":id,"injected":injected}))
+            match crate::guardrails::check_and_record(ctx, id, "inject_cookies", 1).await {
+                Ok(()) => crate::inject_profile_cookies_in(ctx, id, cookies.as_deref(), url.as_deref())
+                    .await
+                    .map(|injected| json!({"profileId":id,"injected":injected})),
+                Err(err) => Err(err),
+            }
         }
         (&Method::GET, ["", "api", "v1", "profiles", id, "cookies", "export"]) => {
             let save = match query_param(query, "save") {
@@ -734,7 +1002,98 @@ async fn rest(
                 Some("true") | Some("1") => true,
                 Some(_) => return error(StatusCode::BAD_REQUEST, "save 仅接受 true 或 false"),
             };
-            crate::export_profile_cookies_in(ctx, id, save).await
+            match crate::guardrails::check_and_record(ctx, id, "export_cookies", 1).await {
+                Ok(()) => crate::export_profile_cookies_in(ctx, id, save).await,
+                Err(err) => Err(err),
+            }
+        }
+        (&Method::GET, ["", "api", "v1", "profiles", id, "storage-state"]) => {
+            let include_idb = match query_param(query, "includeIndexedDb") {
+                None | Some("true") | Some("1") => true,
+                Some("false") | Some("0") => false,
+                Some(_) => return error(StatusCode::BAD_REQUEST, "includeIndexedDb 仅接受 true 或 false"),
+            };
+            export_storage_state_action(ctx, id, include_idb).await
+        }
+        (&Method::POST, ["", "api", "v1", "profiles", id, "storage-state"]) => {
+            let (state_val, nav) = if body.get("storageState").is_some() {
+                let nav = body.get("navigateOrigin").and_then(Value::as_bool).unwrap_or(true);
+                (body.get("storageState").cloned().unwrap_or(Value::Null), nav)
+            } else {
+                let nav = query_param(query, "navigateOrigin") != Some("false");
+                (body, nav)
+            };
+            import_storage_state_action(ctx, id, &state_val, nav).await
+        }
+        (&Method::GET, ["", "api", "v1", "profiles", id, "guardrails"]) => {
+            crate::guardrails::get_profile_guardrails_in(ctx, id)
+        }
+        (&Method::PUT | &Method::POST, ["", "api", "v1", "profiles", id, "guardrails"]) => {
+            if let Some(action) = body.get("action").and_then(Value::as_str) {
+                let reason = body.get("reason").and_then(Value::as_str);
+                manage_guardrails_action(
+                    app_opt,
+                    ctx,
+                    id,
+                    action,
+                    body.get("guardrails"),
+                    reason,
+                )
+                .await
+                .map(|(v, _)| v)
+            } else {
+                let g_val = body.get("guardrails").cloned().unwrap_or(body);
+                manage_guardrails_action(app_opt, ctx, id, "configure", Some(&g_val), None)
+                    .await
+                    .map(|(v, _)| v)
+            }
+        }
+        (&Method::POST, ["", "api", "v1", "profiles", id, "page", "navigate"]) => {
+            let Some(url) = body.get("url").and_then(Value::as_str) else {
+                return error(StatusCode::BAD_REQUEST, "缺少 url 参数");
+            };
+            let timeout_ms = body.get("timeoutMs").and_then(Value::as_u64).unwrap_or(15_000);
+            page_navigate_action(app_opt, ctx, id, url, timeout_ms).await
+        }
+        (&Method::GET | &Method::POST, ["", "api", "v1", "profiles", id, "page", "snapshot"]) => {
+            let max_nodes = query_param(query, "maxNodes")
+                .and_then(|v| v.parse::<usize>().ok())
+                .or_else(|| body.get("maxNodes").and_then(Value::as_u64).map(|n| n as usize))
+                .unwrap_or(80);
+            page_snapshot_action(app_opt, ctx, id, max_nodes).await
+        }
+        (&Method::GET | &Method::POST, ["", "api", "v1", "profiles", id, "page", "screenshot"]) => {
+            let format = query_param(query, "format")
+                .or_else(|| body.get("format").and_then(Value::as_str))
+                .unwrap_or("png");
+            let quality = query_param(query, "quality")
+                .and_then(|v| v.parse::<u8>().ok())
+                .or_else(|| body.get("quality").and_then(Value::as_u64).map(|n| n as u8))
+                .unwrap_or(85);
+            page_screenshot_action(ctx, id, format, quality).await
+        }
+        (&Method::POST, ["", "api", "v1", "profiles", id, "page", "click"]) => {
+            let backend_node_id = body.get("backendNodeId").and_then(Value::as_i64);
+            let selector = body.get("selector").and_then(Value::as_str);
+            let button = body.get("button").and_then(Value::as_str).unwrap_or("left");
+            let click_count = body.get("clickCount").and_then(Value::as_i64).unwrap_or(1);
+            human_click_action(ctx, id, backend_node_id, selector, button, click_count).await
+        }
+        (&Method::POST, ["", "api", "v1", "profiles", id, "page", "type"]) => {
+            let Some(text) = body.get("text").and_then(Value::as_str) else {
+                return error(StatusCode::BAD_REQUEST, "缺少 text 参数");
+            };
+            let backend_node_id = body.get("backendNodeId").and_then(Value::as_i64);
+            let selector = body.get("selector").and_then(Value::as_str);
+            let clear_first = body.get("clearFirst").and_then(Value::as_bool).unwrap_or(false);
+            human_type_action(ctx, id, text, backend_node_id, selector, clear_first).await
+        }
+        (&Method::POST, ["", "api", "v1", "profiles", id, "page", "scroll"]) => {
+            let Some(delta_y) = body.get("deltaY").and_then(Value::as_f64) else {
+                return error(StatusCode::BAD_REQUEST, "缺少 deltaY 参数");
+            };
+            let delta_x = body.get("deltaX").and_then(Value::as_f64).unwrap_or(0.0);
+            human_scroll_action(ctx, id, delta_y, delta_x).await
         }
         (&Method::POST, ["", "api", "v1", "proxies", id, "test"]) => {
             crate::test_proxy_in(ctx, (*id).into())
@@ -745,6 +1104,12 @@ async fn rest(
     };
     match result {
         Ok(data) => success(data),
+        Err(message) if message.starts_with("RATE_LIMIT_COOLDOWN:") => {
+            error(StatusCode::TOO_MANY_REQUESTS, message)
+        }
+        Err(message) if message.starts_with("NEEDS_HUMAN_TAKEOVER:") => {
+            error(StatusCode::CONFLICT, message)
+        }
         Err(message) => error(StatusCode::BAD_REQUEST, message),
     }
 }
@@ -766,18 +1131,36 @@ fn rpc_error(id: Value, code: i32, message: &str) -> HttpResponse {
 #[derive(Clone)]
 struct ApiStateChanged;
 
-const TOOL_NAMES: [&str; 7] = [
+const TOOL_NAMES: [&str; 21] = [
     "list_profiles",
-    "list_sessions",
-    "close_profile",
+    "list_proxies",
     "test_proxy",
+    "create_profile",
+    "bind_proxy",
+    "update_profile_tags",
+    "check_profile_consistency",
     "launch_profile",
+    "close_profile",
+    "list_sessions",
     "inject_cookies",
     "export_cookies",
+    "export_storage_state",
+    "import_storage_state",
+    "page_navigate",
+    "page_snapshot",
+    "page_screenshot",
+    "human_click",
+    "human_type",
+    "human_scroll",
+    "manage_guardrails",
 ];
 
 fn profile_id_schema() -> Value {
     json!({"type":"string","pattern":"^prof-[A-Za-z0-9-]+$","maxLength":128})
+}
+
+fn proxy_id_schema() -> Value {
+    json!({"type":"string","pattern":"^px-[A-Za-z0-9-]+$","maxLength":128})
 }
 
 fn tool(name: &str, description: &str, schema: Value) -> Value {
@@ -788,13 +1171,90 @@ fn tools() -> Vec<Value> {
     vec![
         tool(
             "list_profiles",
-            "读取脱敏环境列表",
+            "读取脱敏环境列表（含代理、系统、时区、语言、护栏与配额台账）",
             json!({"type":"object","additionalProperties":false}),
         ),
         tool(
-            "list_sessions",
-            "读取本地会话状态（含 cdpPort / wsEndpoint / bridgePort）",
+            "list_proxies",
+            "读取已配置代理节点列表（脱敏，不含代理密码）",
             json!({"type":"object","additionalProperties":false}),
+        ),
+        tool(
+            "test_proxy",
+            "检测已配置代理的连通性、出口 IP、国家与经纬度",
+            json!({"type":"object","additionalProperties":false,
+                "properties":{"proxyId":proxy_id_schema()},
+                "required":["proxyId"]}),
+        ),
+        tool(
+            "create_profile",
+            "创建新浏览器指纹环境并自动执行跨平台一致性与 IP 语言/时区对齐",
+            json!({
+                "type":"object",
+                "additionalProperties":false,
+                "properties":{
+                    "name":{"type":"string","minLength":1,"maxLength":128},
+                    "group":{"type":"string","maxLength":128},
+                    "platform":{"type":"string","maxLength":64},
+                    "tags":{"type":"array","items":{"type":"string","maxLength":64},"maxItems":32},
+                    "note":{"type":"string","maxLength":2048},
+                    "os":{"type":"string","enum":["windows","macos","linux"]},
+                    "proxyId":{"type":["string","null"],"maxLength":128},
+                    "startUrl":{"type":"string","maxLength":2048},
+                    "timezone":{"type":"string","maxLength":64},
+                    "lang":{"type":"string","maxLength":32},
+                    "acceptLang":{"type":"string","maxLength":128},
+                    "autoTimezoneByIp":{"type":"boolean"},
+                    "autoLangByIp":{"type":"boolean"},
+                    "spoofFocusVisibility":{"type":"boolean"}
+                },
+                "required":["name"]
+            }),
+        ),
+        tool(
+            "bind_proxy",
+            "为指定环境绑定或解绑代理（proxyId 为 null 表示解绑）",
+            json!({
+                "type":"object",
+                "additionalProperties":false,
+                "properties":{
+                    "profileId":profile_id_schema(),
+                    "proxyId":{"type":["string","null"],"maxLength":128}
+                },
+                "required":["profileId"]
+            }),
+        ),
+        tool(
+            "update_profile_tags",
+            "更新指定环境的标签列表",
+            json!({
+                "type":"object",
+                "additionalProperties":false,
+                "properties":{
+                    "profileId":profile_id_schema(),
+                    "tags":{"type":"array","items":{"type":"string","maxLength":64},"maxItems":32}
+                },
+                "required":["profileId","tags"]
+            }),
+        ),
+        tool(
+            "check_profile_consistency",
+            "执行跨平台高熵指纹与内核 148 版本一致性体检与自动对齐",
+            json!({
+                "type":"object",
+                "additionalProperties":false,
+                "properties":{"profileId":profile_id_schema()},
+                "required":["profileId"]
+            }),
+        ),
+        tool(
+            "launch_profile",
+            "以 manual 或 agent（CDP）模式启动环境；含代理熔断门禁与护栏配额检查",
+            json!({"type":"object","additionalProperties":false,
+                "properties":{"profileId":profile_id_schema(),
+                    "mode":{"type":"string","enum":["manual","agent"]},
+                    "restartIfRunning":{"type":"boolean","default":false}},
+                "required":["profileId"]}),
         ),
         tool(
             "close_profile",
@@ -803,20 +1263,9 @@ fn tools() -> Vec<Value> {
                 "properties":{"profileId":profile_id_schema()},"required":["profileId"]}),
         ),
         tool(
-            "test_proxy",
-            "检测已配置代理的连通性",
-            json!({"type":"object","additionalProperties":false,
-                "properties":{"proxyId":{"type":"string","pattern":"^px-[A-Za-z0-9-]+$","maxLength":128}},
-                "required":["proxyId"]}),
-        ),
-        tool(
-            "launch_profile",
-            "以 manual 或 agent（CDP）模式启动环境；agent 模式返回 cdpPort 与 wsEndpoint",
-            json!({"type":"object","additionalProperties":false,
-                "properties":{"profileId":profile_id_schema(),
-                    "mode":{"type":"string","enum":["manual","agent"]},
-                    "restartIfRunning":{"type":"boolean","default":false}},
-                "required":["profileId"]}),
+            "list_sessions",
+            "读取本地会话状态（含 cdpPort / wsEndpoint / bridgePort）",
+            json!({"type":"object","additionalProperties":false}),
         ),
         tool(
             "inject_cookies",
@@ -833,6 +1282,135 @@ fn tools() -> Vec<Value> {
             json!({"type":"object","additionalProperties":false,
                 "properties":{"profileId":profile_id_schema(),"save":{"type":"boolean"}},
                 "required":["profileId"]}),
+        ),
+        tool(
+            "export_storage_state",
+            "导出 Playwright 兼容的完整 StorageState（Cookies + localStorage/sessionStorage/IndexedDB）",
+            json!({
+                "type":"object",
+                "additionalProperties":false,
+                "properties":{
+                    "profileId":profile_id_schema(),
+                    "includeIndexedDb":{"type":"boolean","default":true}
+                },
+                "required":["profileId"]
+            }),
+        ),
+        tool(
+            "import_storage_state",
+            "导入 Playwright 兼容的 StorageState（Cookies + origins）到运行中会话",
+            json!({
+                "type":"object",
+                "additionalProperties":false,
+                "properties":{
+                    "profileId":profile_id_schema(),
+                    "storageState":{"type":"object"},
+                    "navigateOrigin":{"type":"boolean","default":true}
+                },
+                "required":["profileId","storageState"]
+            }),
+        ),
+        tool(
+            "page_navigate",
+            "控制运行中会话导航至指定 HTTP(S) 页面，并执行实时风控/验证码/掉线检测",
+            json!({
+                "type":"object",
+                "additionalProperties":false,
+                "properties":{
+                    "profileId":profile_id_schema(),
+                    "url":{"type":"string","maxLength":4096},
+                    "timeoutMs":{"type":"integer","minimum":1000,"maximum":60000}
+                },
+                "required":["profileId","url"]
+            }),
+        ),
+        tool(
+            "page_snapshot",
+            "无 Runtime.enable 采集页面无障碍语义树（AXTree）交互节点与坐标",
+            json!({
+                "type":"object",
+                "additionalProperties":false,
+                "properties":{
+                    "profileId":profile_id_schema(),
+                    "maxNodes":{"type":"integer","minimum":1,"maximum":300}
+                },
+                "required":["profileId"]
+            }),
+        ),
+        tool(
+            "page_screenshot",
+            "采集当前运行中页面的 base64 截图（png 或 jpeg）",
+            json!({
+                "type":"object",
+                "additionalProperties":false,
+                "properties":{
+                    "profileId":profile_id_schema(),
+                    "format":{"type":"string","enum":["png","jpeg"]},
+                    "quality":{"type":"integer","minimum":10,"maximum":100}
+                },
+                "required":["profileId"]
+            }),
+        ),
+        tool(
+            "human_click",
+            "使用 WindMouse 物理轨迹与高斯区域采样点击指定元素（backendNodeId 或 selector）",
+            json!({
+                "type":"object",
+                "additionalProperties":false,
+                "properties":{
+                    "profileId":profile_id_schema(),
+                    "backendNodeId":{"type":"integer"},
+                    "selector":{"type":"string","maxLength":1024},
+                    "button":{"type":"string","enum":["left","right","middle"]},
+                    "clickCount":{"type":"integer","minimum":1,"maximum":3}
+                },
+                "required":["profileId"]
+            }),
+        ),
+        tool(
+            "human_type",
+            "使用对数正态人工打字节律输入文本（可选先点击定位与清空输入框）",
+            json!({
+                "type":"object",
+                "additionalProperties":false,
+                "properties":{
+                    "profileId":profile_id_schema(),
+                    "text":{"type":"string","maxLength":16384},
+                    "backendNodeId":{"type":"integer"},
+                    "selector":{"type":"string","maxLength":1024},
+                    "clearFirst":{"type":"boolean"}
+                },
+                "required":["profileId","text"]
+            }),
+        ),
+        tool(
+            "human_scroll",
+            "使用惯性衰减曲线模拟真实滚轮滚动",
+            json!({
+                "type":"object",
+                "additionalProperties":false,
+                "properties":{
+                    "profileId":profile_id_schema(),
+                    "deltaY":{"type":"number"},
+                    "deltaX":{"type":"number"}
+                },
+                "required":["profileId","deltaY"]
+            }),
+        ),
+        tool(
+            "manage_guardrails",
+            "读取或配置 AI 防风控护栏（配额、静默时段、人工接管与冷却重置）",
+            json!({
+                "type":"object",
+                "additionalProperties":false,
+                "properties":{
+                    "profileId":profile_id_schema(),
+                    "action":{"type":"string","enum":["get","configure","request_takeover","clear_takeover","reset_cooldown"]},
+                    "guardrails":{"type":"object"},
+                    "reason":{"type":"string","maxLength":512}
+                },
+                "required":["profileId","action"]
+            }),
         ),
     ]
 }
@@ -884,7 +1462,12 @@ fn args_optional_string(
     }
 }
 
-async fn mcp(ctx: &AppContext, headers: &HeaderMap, bytes: &[u8]) -> HttpResponse {
+async fn mcp(
+    ctx: &AppContext,
+    app_opt: Option<&AppHandle>,
+    headers: &HeaderMap,
+    bytes: &[u8],
+) -> HttpResponse {
     if headers.get("mcp-protocol-version").is_some_and(|header| {
         header
             .to_str()
@@ -948,11 +1531,111 @@ async fn mcp(ctx: &AppContext, headers: &HeaderMap, bytes: &[u8]) -> HttpRespons
                     }
                     profiles(ctx)
                 }
+                "list_proxies" => {
+                    if let Err(reason) = args_allow(&args, &[]) {
+                        return rpc_error(id, -32602, reason);
+                    }
+                    proxies_list(ctx)
+                }
                 "list_sessions" => {
                     if let Err(reason) = args_allow(&args, &[]) {
                         return rpc_error(id, -32602, reason);
                     }
                     Ok(sessions(ctx).await)
+                }
+                "create_profile" => {
+                    if let Err(reason) = args_allow(
+                        &args,
+                        &[
+                            "name",
+                            "group",
+                            "platform",
+                            "tags",
+                            "note",
+                            "os",
+                            "proxyId",
+                            "startUrl",
+                            "timezone",
+                            "lang",
+                            "acceptLang",
+                            "autoTimezoneByIp",
+                            "autoLangByIp",
+                            "spoofFocusVisibility",
+                        ],
+                    ) {
+                        return rpc_error(id, -32602, reason);
+                    }
+                    let Ok(input) =
+                        serde_json::from_value::<crate::CreateProfileInput>(Value::Object(args))
+                    else {
+                        return rpc_error(id, -32602, "环境资料格式无效");
+                    };
+                    crate::create_profile_in(ctx, input).map(|profile| {
+                        changed = true;
+                        profile_summary(&profile)
+                    })
+                }
+                "bind_proxy" => {
+                    if let Err(reason) = args_allow(&args, &["profileId", "proxyId"]) {
+                        return rpc_error(id, -32602, reason);
+                    }
+                    let profile_id = match args_profile_id(&args) {
+                        Ok(profile_id) => profile_id,
+                        Err(reason) => return rpc_error(id, -32602, reason),
+                    };
+                    let proxy_id = match args_optional_string(&args, "proxyId", 128) {
+                        Ok(v) => v,
+                        Err(reason) => return rpc_error(id, -32602, reason),
+                    };
+                    if let Some(ref pid) = proxy_id {
+                        let valid_px = pid.strip_prefix("px-").is_some_and(|suffix| {
+                            !suffix.is_empty()
+                                && suffix
+                                    .bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                        });
+                        if !valid_px {
+                            return rpc_error(id, -32602, "proxyId 格式无效");
+                        }
+                    }
+                    crate::bind_proxy_in(ctx, &profile_id, proxy_id).map(|profile| {
+                        changed = true;
+                        profile_summary(&profile)
+                    })
+                }
+                "update_profile_tags" => {
+                    if let Err(reason) = args_allow(&args, &["profileId", "tags"]) {
+                        return rpc_error(id, -32602, reason);
+                    }
+                    let profile_id = match args_profile_id(&args) {
+                        Ok(profile_id) => profile_id,
+                        Err(reason) => return rpc_error(id, -32602, reason),
+                    };
+                    let Some(tags_val) = args.get("tags") else {
+                        return rpc_error(id, -32602, "tags 必须是字符串数组");
+                    };
+                    let Ok(tags) = serde_json::from_value::<Vec<String>>(tags_val.clone()) else {
+                        return rpc_error(id, -32602, "tags 必须是字符串数组");
+                    };
+                    crate::update_profile_tags_in(ctx, &profile_id, tags).map(|profile| {
+                        changed = true;
+                        profile_summary(&profile)
+                    })
+                }
+                "check_profile_consistency" => {
+                    if let Err(reason) = args_allow(&args, &["profileId"]) {
+                        return rpc_error(id, -32602, reason);
+                    }
+                    let profile_id = match args_profile_id(&args) {
+                        Ok(profile_id) => profile_id,
+                        Err(reason) => return rpc_error(id, -32602, reason),
+                    };
+                    crate::check_profile_consistency_in(ctx, &profile_id).map(|rep| {
+                        if !rep.auto_fixed.is_empty() {
+                            changed = true;
+                        }
+                        json!(rep)
+                    })
                 }
                 "close_profile" => {
                     if let Err(reason) = args_allow(&args, &["profileId"]) {
@@ -1031,17 +1714,27 @@ async fn mcp(ctx: &AppContext, headers: &HeaderMap, bytes: &[u8]) -> HttpRespons
                         Ok(value) => value,
                         Err(reason) => return rpc_error(id, -32602, reason),
                     };
-                    crate::inject_profile_cookies_in(
+                    match crate::guardrails::check_and_record(
                         ctx,
                         &profile_id,
-                        cookies.as_deref(),
-                        url.as_deref(),
+                        "inject_cookies",
+                        1,
                     )
                     .await
-                    .map(|injected| {
-                        changed = true;
-                        json!({"profileId":profile_id,"injected":injected})
-                    })
+                    {
+                        Ok(()) => crate::inject_profile_cookies_in(
+                            ctx,
+                            &profile_id,
+                            cookies.as_deref(),
+                            url.as_deref(),
+                        )
+                        .await
+                        .map(|injected| {
+                            changed = true;
+                            json!({"profileId":profile_id,"injected":injected})
+                        }),
+                        Err(err) => Err(err),
+                    }
                 }
                 "export_cookies" => {
                     if let Err(reason) = args_allow(&args, &["profileId", "save"]) {
@@ -1056,12 +1749,280 @@ async fn mcp(ctx: &AppContext, headers: &HeaderMap, bytes: &[u8]) -> HttpRespons
                         Some(Value::Bool(save)) => *save,
                         Some(_) => return rpc_error(id, -32602, "save 必须是布尔值"),
                     };
-                    crate::export_profile_cookies_in(ctx, &profile_id, save)
-                        .await
-                        .map(|value| {
-                            changed = value["saved"].as_bool().unwrap_or(false);
-                            value
-                        })
+                    match crate::guardrails::check_and_record(
+                        ctx,
+                        &profile_id,
+                        "export_cookies",
+                        1,
+                    )
+                    .await
+                    {
+                        Ok(()) => crate::export_profile_cookies_in(ctx, &profile_id, save)
+                            .await
+                            .map(|value| {
+                                changed = value["saved"].as_bool().unwrap_or(false);
+                                value
+                            }),
+                        Err(err) => Err(err),
+                    }
+                }
+                "export_storage_state" => {
+                    if let Err(reason) = args_allow(&args, &["profileId", "includeIndexedDb"]) {
+                        return rpc_error(id, -32602, reason);
+                    }
+                    let profile_id = match args_profile_id(&args) {
+                        Ok(profile_id) => profile_id,
+                        Err(reason) => return rpc_error(id, -32602, reason),
+                    };
+                    let include_idb = match args.get("includeIndexedDb") {
+                        None | Some(Value::Null) => true,
+                        Some(Value::Bool(v)) => *v,
+                        Some(_) => return rpc_error(id, -32602, "includeIndexedDb 必须是布尔值"),
+                    };
+                    export_storage_state_action(ctx, &profile_id, include_idb).await
+                }
+                "import_storage_state" => {
+                    if let Err(reason) =
+                        args_allow(&args, &["profileId", "storageState", "navigateOrigin"])
+                    {
+                        return rpc_error(id, -32602, reason);
+                    }
+                    let profile_id = match args_profile_id(&args) {
+                        Ok(profile_id) => profile_id,
+                        Err(reason) => return rpc_error(id, -32602, reason),
+                    };
+                    let Some(storage_state) = args.get("storageState").filter(|v| v.is_object())
+                    else {
+                        return rpc_error(id, -32602, "storageState 必须是 JSON 对象");
+                    };
+                    let nav = match args.get("navigateOrigin") {
+                        None | Some(Value::Null) => true,
+                        Some(Value::Bool(v)) => *v,
+                        Some(_) => return rpc_error(id, -32602, "navigateOrigin 必须是布尔值"),
+                    };
+                    import_storage_state_action(ctx, &profile_id, storage_state, nav).await
+                }
+                "page_navigate" => {
+                    if let Err(reason) = args_allow(&args, &["profileId", "url", "timeoutMs"]) {
+                        return rpc_error(id, -32602, reason);
+                    }
+                    let profile_id = match args_profile_id(&args) {
+                        Ok(profile_id) => profile_id,
+                        Err(reason) => return rpc_error(id, -32602, reason),
+                    };
+                    let Some(url) = args.get("url").and_then(Value::as_str) else {
+                        return rpc_error(id, -32602, "url 必须是字符串");
+                    };
+                    let timeout_ms = match args.get("timeoutMs") {
+                        None | Some(Value::Null) => 15_000,
+                        Some(Value::Number(n)) if n.as_u64().is_some() => n.as_u64().unwrap(),
+                        Some(_) => return rpc_error(id, -32602, "timeoutMs 必须是整数"),
+                    };
+                    page_navigate_action(app_opt, ctx, &profile_id, url, timeout_ms).await
+                }
+                "page_snapshot" => {
+                    if let Err(reason) = args_allow(&args, &["profileId", "maxNodes"]) {
+                        return rpc_error(id, -32602, reason);
+                    }
+                    let profile_id = match args_profile_id(&args) {
+                        Ok(profile_id) => profile_id,
+                        Err(reason) => return rpc_error(id, -32602, reason),
+                    };
+                    let max_nodes = match args.get("maxNodes") {
+                        None | Some(Value::Null) => 80,
+                        Some(Value::Number(n)) if n.as_u64().is_some() => {
+                            n.as_u64().unwrap() as usize
+                        }
+                        Some(_) => return rpc_error(id, -32602, "maxNodes 必须是整数"),
+                    };
+                    page_snapshot_action(app_opt, ctx, &profile_id, max_nodes).await
+                }
+                "page_screenshot" => {
+                    if let Err(reason) = args_allow(&args, &["profileId", "format", "quality"]) {
+                        return rpc_error(id, -32602, reason);
+                    }
+                    let profile_id = match args_profile_id(&args) {
+                        Ok(profile_id) => profile_id,
+                        Err(reason) => return rpc_error(id, -32602, reason),
+                    };
+                    let format = match args_optional_string(&args, "format", 16) {
+                        Ok(Some(f)) if matches!(f.as_str(), "png" | "jpeg") => f,
+                        Ok(None) => "png".to_string(),
+                        _ => return rpc_error(id, -32602, "format 仅支持 png 或 jpeg"),
+                    };
+                    let quality = match args.get("quality") {
+                        None | Some(Value::Null) => 85,
+                        Some(Value::Number(n))
+                            if n.as_u64().is_some_and(|q| (10..=100).contains(&q)) =>
+                        {
+                            n.as_u64().unwrap() as u8
+                        }
+                        Some(_) => return rpc_error(id, -32602, "quality 必须是 10-100 整数"),
+                    };
+                    page_screenshot_action(ctx, &profile_id, &format, quality).await
+                }
+                "human_click" => {
+                    if let Err(reason) = args_allow(
+                        &args,
+                        &[
+                            "profileId",
+                            "backendNodeId",
+                            "selector",
+                            "button",
+                            "clickCount",
+                        ],
+                    ) {
+                        return rpc_error(id, -32602, reason);
+                    }
+                    let profile_id = match args_profile_id(&args) {
+                        Ok(profile_id) => profile_id,
+                        Err(reason) => return rpc_error(id, -32602, reason),
+                    };
+                    let backend_node_id = match args.get("backendNodeId") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::Number(n)) if n.as_i64().is_some() => n.as_i64(),
+                        Some(_) => return rpc_error(id, -32602, "backendNodeId 必须是整数"),
+                    };
+                    let selector = match args_optional_string(&args, "selector", 1024) {
+                        Ok(v) => v,
+                        Err(reason) => return rpc_error(id, -32602, reason),
+                    };
+                    if backend_node_id.is_none()
+                        && selector.as_deref().map(str::trim).is_none_or(str::is_empty)
+                    {
+                        return rpc_error(id, -32602, "必须提供 backendNodeId 或 selector");
+                    }
+                    let button = match args_optional_string(&args, "button", 16) {
+                        Ok(Some(b)) if matches!(b.as_str(), "left" | "right" | "middle") => b,
+                        Ok(None) => "left".to_string(),
+                        _ => return rpc_error(id, -32602, "button 仅支持 left / right / middle"),
+                    };
+                    let click_count = match args.get("clickCount") {
+                        None | Some(Value::Null) => 1,
+                        Some(Value::Number(n))
+                            if n.as_i64().is_some_and(|c| (1..=3).contains(&c)) =>
+                        {
+                            n.as_i64().unwrap()
+                        }
+                        Some(_) => return rpc_error(id, -32602, "clickCount 必须是 1-3 整数"),
+                    };
+                    human_click_action(
+                        ctx,
+                        &profile_id,
+                        backend_node_id,
+                        selector.as_deref(),
+                        &button,
+                        click_count,
+                    )
+                    .await
+                }
+                "human_type" => {
+                    if let Err(reason) = args_allow(
+                        &args,
+                        &[
+                            "profileId",
+                            "text",
+                            "backendNodeId",
+                            "selector",
+                            "clearFirst",
+                        ],
+                    ) {
+                        return rpc_error(id, -32602, reason);
+                    }
+                    let profile_id = match args_profile_id(&args) {
+                        Ok(profile_id) => profile_id,
+                        Err(reason) => return rpc_error(id, -32602, reason),
+                    };
+                    let Some(text) = args.get("text").and_then(Value::as_str) else {
+                        return rpc_error(id, -32602, "text 必须是字符串");
+                    };
+                    let backend_node_id = match args.get("backendNodeId") {
+                        None | Some(Value::Null) => None,
+                        Some(Value::Number(n)) if n.as_i64().is_some() => n.as_i64(),
+                        Some(_) => return rpc_error(id, -32602, "backendNodeId 必须是整数"),
+                    };
+                    let selector = match args_optional_string(&args, "selector", 1024) {
+                        Ok(v) => v,
+                        Err(reason) => return rpc_error(id, -32602, reason),
+                    };
+                    let clear_first = match args.get("clearFirst") {
+                        None | Some(Value::Null) => false,
+                        Some(Value::Bool(v)) => *v,
+                        Some(_) => return rpc_error(id, -32602, "clearFirst 必须是布尔值"),
+                    };
+                    human_type_action(
+                        ctx,
+                        &profile_id,
+                        text,
+                        backend_node_id,
+                        selector.as_deref(),
+                        clear_first,
+                    )
+                    .await
+                }
+                "human_scroll" => {
+                    if let Err(reason) = args_allow(&args, &["profileId", "deltaY", "deltaX"]) {
+                        return rpc_error(id, -32602, reason);
+                    }
+                    let profile_id = match args_profile_id(&args) {
+                        Ok(profile_id) => profile_id,
+                        Err(reason) => return rpc_error(id, -32602, reason),
+                    };
+                    let Some(delta_y) = args.get("deltaY").and_then(Value::as_f64) else {
+                        return rpc_error(id, -32602, "deltaY 必须是数字");
+                    };
+                    let delta_x = match args.get("deltaX") {
+                        None | Some(Value::Null) => 0.0,
+                        Some(Value::Number(n)) if n.as_f64().is_some() => n.as_f64().unwrap(),
+                        Some(_) => return rpc_error(id, -32602, "deltaX 必须是数字"),
+                    };
+                    human_scroll_action(ctx, &profile_id, delta_y, delta_x).await
+                }
+                "manage_guardrails" => {
+                    if let Err(reason) =
+                        args_allow(&args, &["profileId", "action", "guardrails", "reason"])
+                    {
+                        return rpc_error(id, -32602, reason);
+                    }
+                    let profile_id = match args_profile_id(&args) {
+                        Ok(profile_id) => profile_id,
+                        Err(reason) => return rpc_error(id, -32602, reason),
+                    };
+                    let Some(action) = args.get("action").and_then(Value::as_str) else {
+                        return rpc_error(id, -32602, "action 必须是字符串");
+                    };
+                    if !matches!(
+                        action,
+                        "get"
+                            | "configure"
+                            | "request_takeover"
+                            | "clear_takeover"
+                            | "reset_cooldown"
+                    ) {
+                        return rpc_error(id, -32602, "action 值无效");
+                    }
+                    let reason = match args_optional_string(&args, "reason", 512) {
+                        Ok(v) => v,
+                        Err(reason) => return rpc_error(id, -32602, reason),
+                    };
+                    match manage_guardrails_action(
+                        app_opt,
+                        ctx,
+                        &profile_id,
+                        action,
+                        args.get("guardrails"),
+                        reason.as_deref(),
+                    )
+                    .await
+                    {
+                        Ok((val, did_change)) => {
+                            if did_change {
+                                changed = true;
+                            }
+                            Ok(val)
+                        }
+                        Err(e) => Err(e),
+                    }
                 }
                 _ => return rpc_error(id, -32602, "Unknown tool"),
             };
@@ -1407,14 +2368,29 @@ mod tests {
             names,
             [
                 "list_profiles",
-                "list_sessions",
-                "close_profile",
+                "list_proxies",
                 "test_proxy",
+                "create_profile",
+                "bind_proxy",
+                "update_profile_tags",
+                "check_profile_consistency",
                 "launch_profile",
+                "close_profile",
+                "list_sessions",
                 "inject_cookies",
                 "export_cookies",
+                "export_storage_state",
+                "import_storage_state",
+                "page_navigate",
+                "page_snapshot",
+                "page_screenshot",
+                "human_click",
+                "human_type",
+                "human_scroll",
+                "manage_guardrails",
             ]
         );
+        assert_eq!(names.len(), 21);
         let definitions = result["result"]["tools"].as_array().unwrap().clone();
         for schema in &definitions {
             assert_eq!(schema["inputSchema"]["additionalProperties"], false);
@@ -1774,5 +2750,283 @@ mod tests {
             listener.local_addr().unwrap().ip(),
             std::net::Ipv4Addr::LOCALHOST
         );
+    }
+
+    #[tokio::test]
+    async fn mcp_and_rest_closed_loop_management_and_guardrail_blocking() {
+        let ctx = context();
+        fs::create_dir_all(&ctx.data_dir).unwrap();
+        let token = settings(&ctx).unwrap().api_token;
+
+        // Seed a proxy in state (with password that must NOT leak in list_proxies).
+        ctx.change(|state| {
+            state.proxies.push(crate::models::ProxyConfig {
+                id: "px-us-1".into(),
+                label: "US SOCKS5 1.1.1.1".into(),
+                proxy_type: "socks5".into(),
+                host: "1.1.1.1".into(),
+                port: 1080,
+                username: "u".into(),
+                password: "secret-password".into(),
+                expected_country: "US".into(),
+                last_check: None,
+            });
+            Ok(())
+        })
+        .unwrap();
+
+        let call_tool = |id: u64, name: &str, args: Value| {
+            let req = request(
+                Method::POST,
+                "/mcp",
+                Some(&token),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": { "name": name, "arguments": args }
+                }),
+            );
+            handle(&ctx, req, 18801)
+        };
+
+        // 1. list_proxies
+        let res = json_body(call_tool(1, "list_proxies", json!({})).await).await;
+        assert_eq!(res["result"]["isError"], false);
+        let proxies: Value =
+            serde_json::from_str(res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(proxies.as_array().unwrap().len(), 1);
+        assert_eq!(proxies[0]["id"], "px-us-1");
+        assert!(proxies[0].get("password").is_none());
+
+        // 2. create_profile (verifies autoTimezoneByIp + autoLangByIp default true + enriched summary)
+        let res = json_body(
+            call_tool(
+                2,
+                "create_profile",
+                json!({
+                    "name": "AI Agent US",
+                    "group": "US",
+                    "tags": ["warm"],
+                    "platform": "tiktok"
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(res["result"]["isError"], false, "{res}");
+        let created: Value =
+            serde_json::from_str(res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let pid = created["id"].as_str().unwrap().to_string();
+        assert!(pid.starts_with("prof-"));
+        assert_eq!(created["spoofFocusVisibility"], true);
+        assert_eq!(created["guardrails"]["maxActionsPerHour"], 120);
+
+        // Verify create_profile_in defaults both auto_timezone_by_ip & auto_lang_by_ip to true.
+        let stored_prof = ctx
+            .read(|state| {
+                Ok(state
+                    .profiles
+                    .iter()
+                    .find(|p| p.id == pid)
+                    .cloned()
+                    .unwrap())
+            })
+            .unwrap();
+        assert!(stored_prof.auto_timezone_by_ip);
+        assert!(stored_prof.auto_lang_by_ip);
+
+        // 3. bind_proxy (bind then unbind null)
+        let res = json_body(
+            call_tool(3, "bind_proxy", json!({ "profileId": pid, "proxyId": "px-us-1" })).await,
+        )
+        .await;
+        assert_eq!(res["result"]["isError"], false, "{res}");
+        let bound: Value =
+            serde_json::from_str(res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(bound["proxyId"], "px-us-1");
+
+        let res = json_body(
+            call_tool(4, "bind_proxy", json!({ "profileId": pid, "proxyId": null })).await,
+        )
+        .await;
+        assert_eq!(res["result"]["isError"], false, "{res}");
+        let unbound: Value =
+            serde_json::from_str(res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(unbound["proxyId"].is_null());
+
+        // 4. update_profile_tags & check_profile_consistency
+        let res = json_body(
+            call_tool(
+                5,
+                "update_profile_tags",
+                json!({ "profileId": pid, "tags": ["vip", "verified", "vip"] }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(res["result"]["isError"], false, "{res}");
+        let tagged: Value =
+            serde_json::from_str(res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(tagged["tags"], json!(["vip", "verified"]));
+
+        let res = json_body(
+            call_tool(6, "check_profile_consistency", json!({ "profileId": pid })).await,
+        )
+        .await;
+        assert_eq!(res["result"]["isError"], false, "{res}");
+        let consistency: Value =
+            serde_json::from_str(res["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(consistency["ok"], true);
+
+        // 5. manage_guardrails rate-limit/cooldown blocking + REST 429 propagation
+        let res = json_body(
+            call_tool(
+                7,
+                "manage_guardrails",
+                json!({
+                    "profileId": pid,
+                    "action": "configure",
+                    "guardrails": {
+                        "enabled": true,
+                        "maxActionsPerHour": 1,
+                        "maxActionsPerDay": 10,
+                        "maxLaunchesPerDay": 5,
+                        "quietHoursEnabled": false,
+                        "activeHourStart": 8,
+                        "activeHourEnd": 23,
+                        "cooldownMinutesOnLimit": 15
+                    }
+                }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(res["result"]["isError"], false, "{res}");
+
+        // First action consumes the single allowed hourly budget (even if CDP isn't running, budget recorded first).
+        let _ = call_tool(8, "page_snapshot", json!({ "profileId": pid })).await;
+        // Second action hits RATE_LIMIT_COOLDOWN.
+        let blocked = json_body(
+            call_tool(9, "page_navigate", json!({ "profileId": pid, "url": "https://example.com" }))
+                .await,
+        )
+        .await;
+        assert_eq!(blocked["result"]["isError"], true);
+        assert!(blocked["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("RATE_LIMIT_COOLDOWN:"));
+
+        // REST returns 429 during cooldown.
+        let rest_blocked = handle(
+            &ctx,
+            request(
+                Method::POST,
+                &format!("/api/v1/profiles/{pid}/page/scroll"),
+                Some(&token),
+                json!({ "deltaY": 200 }),
+            ),
+            18801,
+        )
+        .await;
+        assert_eq!(rest_blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // Reset cooldown, then trigger human takeover -> blocks with NEEDS_HUMAN_TAKEOVER (REST 409).
+        let reset = json_body(
+            call_tool(
+                10,
+                "manage_guardrails",
+                json!({ "profileId": pid, "action": "reset_cooldown" }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(reset["result"]["isError"], false);
+
+        // Insert a dummy running session to verify needs_human blocking on running sessions.
+        #[cfg(windows)]
+        let child = std::process::Command::new("cmd")
+            .args(["/C", "timeout", "/T", "5", "/NOBREAK"])
+            .spawn()
+            .unwrap();
+        #[cfg(not(windows))]
+        let child = std::process::Command::new("sleep")
+            .arg("5")
+            .spawn()
+            .unwrap();
+        {
+            let mut sessions = ctx.sessions.sessions.lock().await;
+            sessions.insert(
+                pid.clone(),
+                crate::launcher::RunningSession {
+                    profile_id: pid.clone(),
+                    mode: "agent".into(),
+                    pid: child.id(),
+                    cdp_port: Some(19999),
+                    ws_endpoint: None,
+                    bridge_port: None,
+                    started_at: "2026-12-12T00:00:00Z".into(),
+                    started_instant: std::time::Instant::now(),
+                    needs_human: false,
+                    clear_on_close: false,
+                    user_data_dir: ctx.data_dir.join("profiles").join(&pid),
+                    child,
+                    bridge: None,
+                    resolved_geo: None,
+                    cursor_pos: (240.0, 180.0),
+                    spoof_focus: true,
+                },
+            );
+        }
+
+        let takeover = json_body(
+            call_tool(
+                11,
+                "manage_guardrails",
+                json!({ "profileId": pid, "action": "request_takeover", "reason": "Turnstile" }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(takeover["result"]["isError"], false, "{takeover}");
+
+        let blocked_human = json_body(
+            call_tool(12, "human_click", json!({ "profileId": pid, "selector": "#btn" })).await,
+        )
+        .await;
+        assert_eq!(blocked_human["result"]["isError"], true);
+        assert!(blocked_human["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("NEEDS_HUMAN_TAKEOVER:"));
+
+        let rest_human = handle(
+            &ctx,
+            request(
+                Method::POST,
+                &format!("/api/v1/profiles/{pid}/page/navigate"),
+                Some(&token),
+                json!({ "url": "https://example.com" }),
+            ),
+            18801,
+        )
+        .await;
+        assert_eq!(rest_human.status(), StatusCode::CONFLICT);
+
+        let cleared = json_body(
+            call_tool(
+                13,
+                "manage_guardrails",
+                json!({ "profileId": pid, "action": "clear_takeover" }),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(cleared["result"]["isError"], false);
+
+        // Clean up dummy process.
+        let _ = crate::launcher::close_profile_session(&ctx.sessions, &pid).await;
+        let _ = fs::remove_dir_all(&ctx.data_dir);
     }
 }

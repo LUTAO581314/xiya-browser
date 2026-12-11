@@ -401,7 +401,7 @@ async fn connect_host(endpoint: &str, token: &str) -> Result<WsStream, String> {
     let header = HeaderValue::from_str(&format!("Bearer {token}"))
         .map_err(|_| "团队登录令牌格式无效".to_string())?;
     request.headers_mut().insert("authorization", header);
-    let (stream, _response) = tokio_tungstenite::connect_async(request)
+    let (stream, _response) = tokio_tungstenite::connect_async_with_config(request, None, true)
         .await
         .map_err(|error| error.to_string())?;
     Ok(stream)
@@ -624,6 +624,7 @@ async fn proxy_http(app: &AppHandle, frame: &Value) -> Value {
     }
     let client = match reqwest::Client::builder()
         .no_proxy()
+        .tcp_nodelay(true)
         .timeout(std::time::Duration::from_secs(REQUEST_TIMEOUT_SECS))
         .build()
     {
@@ -729,7 +730,7 @@ async fn open_local_ws(
             request.headers_mut().insert("authorization", value);
         }
     }
-    match tokio_tungstenite::connect_async(request).await {
+    match tokio_tungstenite::connect_async_with_config(request, None, true).await {
         Ok((stream, _response)) => {
             let _ = out.send(json!({ "type": "ws_open_result", "id": id, "ok": true }));
             let (mut sink, mut incoming) = stream.split();

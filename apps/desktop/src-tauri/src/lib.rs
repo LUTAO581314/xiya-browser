@@ -1,7 +1,10 @@
 pub mod cdp;
+pub mod consistency;
 pub mod cookie_bot;
 pub mod extensions;
 mod folder_picker;
+pub mod guardrails;
+pub mod humanizer;
 pub mod hygiene;
 pub mod kernel;
 pub mod launcher;
@@ -207,6 +210,10 @@ pub struct CreateProfileInput {
     pub webrtc_policy: Option<String>,
     pub do_not_track: Option<String>,
     pub port_scan_protection: Option<bool>,
+    #[serde(default)]
+    pub spoof_focus_visibility: Option<bool>,
+    #[serde(default)]
+    pub custom_args: Option<String>,
 }
 
 #[tauri::command]
@@ -249,7 +256,7 @@ fn create_profile_in(ctx: &AppContext, input: CreateProfileInput) -> Result<Prof
             Some(seed) => seed,
             None => fresh_profile_seed(&state.profiles)?,
         };
-        let profile = Profile {
+        let mut profile = Profile {
             id,
             uuid,
             name,
@@ -280,7 +287,7 @@ fn create_profile_in(ctx: &AppContext, input: CreateProfileInput) -> Result<Prof
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "America/New_York".to_string()),
             auto_timezone_by_ip: input.auto_timezone_by_ip.unwrap_or(true),
-            auto_lang_by_ip: input.auto_lang_by_ip.unwrap_or(false),
+            auto_lang_by_ip: input.auto_lang_by_ip.unwrap_or(true),
             geolocation_mode: input
                 .geolocation_mode
                 .filter(|s| !s.trim().is_empty())
@@ -311,13 +318,28 @@ fn create_profile_in(ctx: &AppContext, input: CreateProfileInput) -> Result<Prof
             port_scan_protection: input.port_scan_protection.unwrap_or(true),
             disk_encrypted: crate::storage::uses_dpapi(),
             totp_secret: input.totp_secret.filter(|s| !s.trim().is_empty()),
-            custom_args: String::new(),
+            custom_args: input.custom_args.unwrap_or_default(),
+            spoof_focus_visibility: input.spoof_focus_visibility.unwrap_or(true),
+            guardrails: crate::models::ProfileGuardrails::default(),
+            action_ledger: crate::models::ProfileActionLedger::default(),
             created_at: now.clone(),
             last_launch: None,
             sessions: 0,
             runtime_min: 0,
             recent_events: vec![format!("{now} 创建环境档案")],
         };
+        if let Some(ref pid) = profile.proxy_id {
+            if !pid.trim().is_empty() && !state.proxies.iter().any(|p| &p.id == pid) {
+                return Err("所选代理不存在，请重新选择".to_string());
+            }
+        }
+        let report = consistency::validate_and_align_profile(
+            &mut profile,
+            &state.settings.kernel_version,
+        )?;
+        if !report.ok {
+            return Err(report.errors.join("；"));
+        }
 
         state.profiles.insert(0, profile.clone());
         Ok(profile)
@@ -338,7 +360,7 @@ fn update_profile_in(
     profile_id: String,
     updates: serde_json::Map<String, serde_json::Value>,
 ) -> Result<Profile, String> {
-    ctx.change(|state| {
+    let (updated, changed_fields) = ctx.change(|state| {
         let slot = state
             .profiles
             .iter_mut()
@@ -359,6 +381,7 @@ fn update_profile_in(
                         | "runtimeMin"
                         | "recentEvents"
                         | "diskEncrypted"
+                        | "actionLedger"
                 )
             {
                 fields.insert(key, value);
@@ -378,10 +401,137 @@ fn update_profile_in(
         {
             return Err("所选代理已删除，请重新选择".to_string());
         }
+        let report = consistency::validate_and_align_profile(
+            &mut updated,
+            &state.settings.kernel_version,
+        )?;
+        if !report.ok {
+            return Err(report.errors.join("；"));
+        }
+        let mut changed_fields: Vec<&'static str> = Vec::new();
+        if updated.account_username != slot.account_username {
+            changed_fields.push("accountUsername");
+        }
+        if updated.account_password != slot.account_password {
+            changed_fields.push("accountPassword");
+        }
+        if updated.cookies != slot.cookies {
+            changed_fields.push("cookies");
+        }
+        if updated.totp_secret != slot.totp_secret {
+            changed_fields.push("totpSecret");
+        }
         updated.disk_encrypted = crate::storage::uses_dpapi();
         *slot = updated.clone();
-        Ok(updated)
+        Ok((updated, changed_fields))
+    })?;
+    if !changed_fields.is_empty() {
+        team_sync::report_audit_event(
+            ctx,
+            "profile_credentials_updated",
+            Some(&updated.id),
+            serde_json::json!({
+                "profileName": updated.name,
+                "changedFields": changed_fields,
+            }),
+        );
+    }
+    Ok(updated)
+}
+
+pub(crate) fn bind_proxy_in(
+    ctx: &AppContext,
+    profile_id: &str,
+    proxy_id: Option<String>,
+) -> Result<Profile, String> {
+    let cleaned = proxy_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    ctx.change(|state| {
+        if let Some(ref pid) = cleaned {
+            if !state.proxies.iter().any(|proxy| &proxy.id == pid) {
+                return Err(format!("找不到代理: {pid}"));
+            }
+        }
+        let slot = state
+            .profiles
+            .iter_mut()
+            .find(|p| p.id == profile_id)
+            .ok_or_else(|| format!("找不到环境: {profile_id}"))?;
+        slot.proxy_id = cleaned;
+        Ok(slot.clone())
     })
+}
+
+pub(crate) fn update_profile_tags_in(
+    ctx: &AppContext,
+    profile_id: &str,
+    tags: Vec<String>,
+) -> Result<Profile, String> {
+    let mut normalized = Vec::new();
+    for tag in tags {
+        let trimmed = tag.trim().to_string();
+        if !trimmed.is_empty() && !normalized.contains(&trimmed) {
+            normalized.push(trimmed);
+        }
+    }
+    ctx.change(|state| {
+        let slot = state
+            .profiles
+            .iter_mut()
+            .find(|p| p.id == profile_id)
+            .ok_or_else(|| format!("找不到环境: {profile_id}"))?;
+        slot.tags = normalized;
+        Ok(slot.clone())
+    })
+}
+
+pub(crate) fn check_profile_consistency_in(
+    ctx: &AppContext,
+    profile_id: &str,
+) -> Result<consistency::ConsistencyReport, String> {
+    ctx.change(|state| {
+        let kernel_version = state.settings.kernel_version.clone();
+        let slot = state
+            .profiles
+            .iter_mut()
+            .find(|p| p.id == profile_id)
+            .ok_or_else(|| format!("找不到环境: {profile_id}"))?;
+        consistency::validate_and_align_profile(slot, &kernel_version)
+    })
+}
+
+#[tauri::command]
+async fn check_profile_consistency(
+    ctx: State<'_, AppContext>,
+    profile_id: String,
+) -> Result<consistency::ConsistencyReport, String> {
+    check_profile_consistency_in(&ctx, &profile_id)
+}
+
+#[tauri::command]
+async fn get_profile_guardrails(
+    ctx: State<'_, AppContext>,
+    profile_id: String,
+) -> Result<serde_json::Value, String> {
+    guardrails::get_profile_guardrails_in(&ctx, &profile_id)
+}
+
+#[tauri::command]
+async fn save_profile_guardrails(
+    ctx: State<'_, AppContext>,
+    profile_id: String,
+    guardrails: models::ProfileGuardrails,
+) -> Result<models::ProfileGuardrails, String> {
+    crate::guardrails::save_profile_guardrails_in(&ctx, &profile_id, guardrails)
+}
+
+#[tauri::command]
+async fn reset_profile_cooldown(
+    ctx: State<'_, AppContext>,
+    profile_id: String,
+) -> Result<models::ProfileGuardrails, String> {
+    guardrails::reset_profile_cooldown_in(&ctx, &profile_id)
 }
 
 fn clone_profile_config(profiles: &[Profile], profile_id: &str) -> Result<Profile, String> {
@@ -647,6 +797,7 @@ async fn launch_profile_inner(
         }
     }
     let _lifecycle = ctx.profile_lifecycle.lock().await;
+    reap_and_finalize_sessions_locked(ctx).await;
     let (mut profile, proxy, extensions, settings) = ctx.read(|state| {
         let prof = state
             .profiles
@@ -694,6 +845,10 @@ async fn launch_profile_inner(
         }
     }
 
+    guardrails::check_and_record(ctx, &profile_id, "launch", 1)
+        .await
+        .map_err(LaunchError::Other)?;
+
     let mut proxy_check = None;
     // Switching a running profile stays within its existing team lease and local data.
     let team_lease = if switched { None } else { team_sync::prepare_launch(ctx, &profile).await? };
@@ -716,6 +871,18 @@ async fn launch_profile_inner(
     } else if let Some(lease) = &team_lease {
         team_sync::spawn_heartbeat_for(ctx, &profile.id, &lease.lease_id);
     }
+
+    let (exit_ip, exit_country) = proxy_check
+        .as_ref()
+        .filter(|c| c.ok)
+        .or_else(|| {
+            proxy
+                .as_ref()
+                .and_then(|p| p.last_check.as_ref())
+                .filter(|c| c.ok)
+        })
+        .map(|c| (c.exit_ip.clone(), c.country.clone()))
+        .unwrap_or((None, None));
 
     if launch.is_ok() || proxy_check.is_some() {
         let saved = ctx.change(|state| {
@@ -756,6 +923,18 @@ async fn launch_profile_inner(
 
     let (view, _) = launch?;
     drop(_lifecycle);
+    team_sync::report_audit_event(
+        ctx,
+        "session_opened",
+        Some(&profile.id),
+        serde_json::json!({
+            "profileName": profile.name,
+            "mode": view.mode,
+            "proxyLabel": proxy.as_ref().map(|p| p.label.as_str()).unwrap_or(""),
+            "exitIp": exit_ip,
+            "exitCountry": exit_country,
+        }),
+    );
     if initialize_search {
         start_search_initialization(ctx, &view);
     }
@@ -873,6 +1052,47 @@ pub(crate) async fn close_profile_in(ctx: &AppContext, profile_id: String) -> Re
     close_profile_if_current(ctx, profile_id, None).await
 }
 
+async fn finalize_reaped_session_locked(
+    ctx: &AppContext,
+    reaped: &launcher::ReapedSession,
+    event_label: &str,
+) -> Result<(), String> {
+    let duration_secs = reaped.duration_secs;
+    let added_min = ((duration_secs + 30) / 60).max(if duration_secs > 0 { 1 } else { 0 });
+    let updated_profile = ctx.change(|state| {
+        if let Some(p) = state.profiles.iter_mut().find(|p| p.id == reaped.profile_id) {
+            let now = local_timestamp();
+            p.runtime_min = p.runtime_min.saturating_add(added_min);
+            p.recent_events.insert(0, format!("{now} {event_label}"));
+            p.recent_events.truncate(20);
+            Ok(Some(p.clone()))
+        } else {
+            Ok(None)
+        }
+    })?;
+    if let Some(profile) = updated_profile {
+        team_sync::finalize_close_with_report(ctx, &profile, &reaped.mode, duration_secs).await;
+    }
+    Ok(())
+}
+
+pub(crate) async fn reap_and_finalize_sessions_locked(ctx: &AppContext) {
+    let reaped_list = launcher::reap_exited_sessions(&ctx.sessions).await;
+    for reaped in reaped_list {
+        let _ = finalize_reaped_session_locked(
+            ctx,
+            &reaped,
+            "检测到浏览器窗口已关闭，已释放进程与代理桥",
+        )
+        .await;
+    }
+}
+
+pub(crate) async fn reap_and_finalize_sessions(ctx: &AppContext) {
+    let _lifecycle = ctx.profile_lifecycle.lock().await;
+    reap_and_finalize_sessions_locked(ctx).await;
+}
+
 pub(crate) async fn close_profile_if_current(
     ctx: &AppContext,
     profile_id: String,
@@ -886,35 +1106,19 @@ pub(crate) async fn close_profile_if_current(
             return Ok(false);
         }
     }
-    let team_profile = ctx.read(|state| {
-        state
-            .profiles
-            .iter()
-            .find(|profile| profile.id == profile_id)
-            .cloned()
-            .ok_or_else(|| format!("找不到环境: {profile_id}"))
-    });
-    let closed = close_profile_session(&ctx.sessions, &profile_id).await?;
-    if closed {
-        ctx.change(|state| {
-            if let Some(p) = state.profiles.iter_mut().find(|p| p.id == profile_id) {
-                let now = local_timestamp();
-                p.recent_events
-                    .insert(0, format!("{now} 已关闭并释放进程与代理桥"));
-                p.recent_events.truncate(20);
-            }
-            Ok(())
-        })
-        .map_err(|error| format!("环境已关闭，保存关闭记录失败：{error}"))?;
-        if let Ok(profile) = team_profile {
-            team_sync::finalize_close(ctx, &profile).await;
-        }
+    if let Some(reaped) = launcher::close_profile_session_with_info(&ctx.sessions, &profile_id).await? {
+        finalize_reaped_session_locked(ctx, &reaped, "已关闭并释放进程与代理桥")
+            .await
+            .map_err(|error| format!("环境已关闭，保存关闭记录失败：{error}"))?;
+        Ok(true)
+    } else {
+        Ok(false)
     }
-    Ok(closed)
 }
 
 #[tauri::command]
 async fn list_running(ctx: State<'_, AppContext>) -> Result<Vec<RunningSessionView>, String> {
+    reap_and_finalize_sessions(&ctx).await;
     Ok(list_running_sessions(&ctx.sessions).await)
 }
 
@@ -966,6 +1170,25 @@ pub(crate) async fn set_session_takeover_in(
         },
     );
     let _ = app.emit("local-api-state-changed", ());
+    let profile_name = ctx
+        .read(|state| {
+            Ok(state
+                .profiles
+                .iter()
+                .find(|profile| profile.id == profile_id)
+                .map(|profile| profile.name.clone())
+                .unwrap_or_else(|| profile_id.to_string()))
+        })
+        .unwrap_or_else(|_| profile_id.to_string());
+    team_sync::report_audit_event(
+        ctx,
+        "remote_takeover_toggled",
+        Some(profile_id),
+        serde_json::json!({
+            "profileName": profile_name,
+            "needsHuman": needs_human,
+        }),
+    );
     if needs_human {
         let alert = ctx
             .read(|state| {
@@ -1019,7 +1242,7 @@ pub(crate) async fn inject_profile_cookies_in(
     url: Option<&str>,
 ) -> Result<usize, String> {
     let _lifecycle = ctx.profile_lifecycle.lock().await;
-    let (raw, default_url) = ctx.read(|state| {
+    let (raw, default_url, profile_name) = ctx.read(|state| {
         let profile = state
             .profiles
             .iter()
@@ -1038,7 +1261,7 @@ pub(crate) async fn inject_profile_cookies_in(
             .filter(|value| !value.is_empty())
             .map(str::to_string)
             .unwrap_or_else(|| profile.start_url.clone());
-        Ok((raw, default_url))
+        Ok((raw, default_url, profile.name.clone()))
     })?;
     let port = launcher::active_agent_port(&ctx.sessions, profile_id).await?;
     let count = cdp::inject_cookies_text(port, &raw, &default_url).await?;
@@ -1046,6 +1269,15 @@ pub(crate) async fn inject_profile_cookies_in(
         ctx,
         profile_id,
         format!("已向运行中窗口注入 {count} 条 Cookie"),
+    );
+    team_sync::report_audit_event(
+        ctx,
+        "cookie_injected",
+        Some(profile_id),
+        serde_json::json!({
+            "profileName": profile_name,
+            "count": count,
+        }),
     );
     Ok(count)
 }
@@ -1058,12 +1290,12 @@ pub(crate) async fn export_profile_cookies_in(
 ) -> Result<serde_json::Value, String> {
     let _lifecycle = ctx.profile_lifecycle.lock().await;
     team_sync::ensure_cookie_export_allowed(ctx)?;
-    ctx.read(|state| {
+    let profile_name = ctx.read(|state| {
         state
             .profiles
             .iter()
             .find(|p| p.id == profile_id)
-            .map(|_| ())
+            .map(|p| p.name.clone())
             .ok_or_else(|| format!("找不到环境: {profile_id}"))
     })?;
     let port = launcher::active_agent_port(&ctx.sessions, profile_id).await?;
@@ -1090,6 +1322,16 @@ pub(crate) async fn export_profile_cookies_in(
             format!("已从运行中窗口导出并保存 {count} 条 Cookie"),
         );
     }
+    team_sync::report_audit_event(
+        ctx,
+        "cookie_exported",
+        Some(profile_id),
+        serde_json::json!({
+            "profileName": profile_name,
+            "savedToProfile": saved,
+            "count": count,
+        }),
+    );
     Ok(serde_json::json!({
         "profileId": profile_id,
         "count": count,
@@ -1519,6 +1761,14 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 local_team_server::start_if_enabled(local_team_handle).await
             });
+            let reap_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    let ctx = reap_handle.state::<AppContext>();
+                    reap_and_finalize_sessions(&ctx).await;
+                }
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1569,6 +1819,11 @@ pub fn run() {
             team_sync::team_generate_vault_key,
             team_sync::team_set_vault_key,
             team_sync::team_sync_pull,
+            team_sync::team_sync_all,
+            team_sync::team_create_invite_code,
+            team_sync::team_accept_invite_code,
+            team_sync::team_share_profiles,
+            team_sync::team_unshare_resource,
             team_sync::team_push_profile,
             team_sync::resources::team_list_resources,
             team_sync::resources::team_publish_resource,
@@ -1598,6 +1853,10 @@ pub fn run() {
             local_team_server::save_local_team_server,
             hygiene::inspect_environment_health,
             hygiene::clean_environment_hygiene,
+            check_profile_consistency,
+            get_profile_guardrails,
+            save_profile_guardrails,
+            reset_profile_cooldown,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Xiya Browser tauri application");
@@ -1669,6 +1928,8 @@ mod tests {
             exit_ip: Some("192.0.2.1".into()),
             country: Some("JP".into()),
             timezone: Some("Asia/Tokyo".into()),
+            latitude: None,
+            longitude: None,
             latency_ms: 10,
             checked_at: checked_at.into(),
             error: None,
@@ -1735,6 +1996,8 @@ mod tests {
             exit_ip: Some("192.0.2.1".into()),
             country: country.map(String::from),
             timezone: Some("Asia/Tokyo".into()),
+            latitude: None,
+            longitude: None,
             latency_ms: 12,
             checked_at: checked_at.into(),
             error: None,

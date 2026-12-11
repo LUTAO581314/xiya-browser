@@ -98,6 +98,41 @@ pub fn verify_password(password: &str, password_hash: &str) -> bool {
         .is_ok()
 }
 
+pub async fn hash_password_async(state: &AppState, password: &str) -> Result<String, AppError> {
+    let _permit = state
+        .auth_semaphore
+        .acquire()
+        .await
+        .map_err(|_| AppError::internal("认证并发控制不可用"))?;
+    let password = password.to_string();
+    tokio::task::spawn_blocking(move || hash_password(&password))
+        .await
+        .map_err(|error| {
+            eprintln!("[team-server] password hash task error: {error}");
+            AppError::internal("密码哈希失败")
+        })?
+}
+
+pub async fn verify_password_async(
+    state: &AppState,
+    password: &str,
+    password_hash: &str,
+) -> Result<bool, AppError> {
+    let _permit = state
+        .auth_semaphore
+        .acquire()
+        .await
+        .map_err(|_| AppError::internal("认证并发控制不可用"))?;
+    let password = password.to_string();
+    let password_hash = password_hash.to_string();
+    tokio::task::spawn_blocking(move || verify_password(&password, &password_hash))
+        .await
+        .map_err(|error| {
+            eprintln!("[team-server] password verify task error: {error}");
+            AppError::internal("密码校验失败")
+        })
+}
+
 /// 32 random bytes rendered as 64 lowercase hex characters.
 pub fn generate_token() -> String {
     let mut bytes = [0u8; 32];
