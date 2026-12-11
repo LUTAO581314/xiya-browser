@@ -124,32 +124,26 @@ const RESOURCE_KIND_LABELS: Record<string, string> = {
   extension: '浏览器扩展'
 };
 
-const button =
-  'xiya-btn inline-flex items-center justify-center gap-1.5 border border-[var(--border)] bg-[var(--bg-subtle)] px-3 py-1.5 text-xs cursor-pointer disabled:opacity-50 disabled:cursor-default';
-const primaryButton =
-  'xiya-btn inline-flex items-center justify-center gap-1.5 bg-[var(--accent)] text-[var(--accent-fg)] px-3 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50 disabled:cursor-default';
-const field = 'xiya-subtle w-full px-2.5 py-1.5 text-xs outline-none focus:border-[var(--accent)]';
-
-function tabClass(active: boolean): string {
-  return `xiya-btn inline-flex items-center gap-1.5 border px-3 py-1.5 text-xs font-medium cursor-pointer transition ${
-    active
-      ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
-      : 'border-[var(--border)] bg-[var(--bg-subtle)] text-[var(--muted)]'
-  }`;
-}
+const button = 'xiya-btn-secondary inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs';
+const primaryButton = 'xiya-btn-primary inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium';
+const field = 'xiya-input w-full px-2.5 py-1.5 text-xs';
 
 function roleMeta(role: string): { label: string; bg: string; fg: string } {
   if (role === 'owner') return { label: 'Owner', bg: 'rgba(139, 92, 246, 0.16)', fg: '#a78bfa' };
   if (role === 'admin') return { label: 'Admin', bg: 'rgba(59, 130, 246, 0.16)', fg: '#60a5fa' };
-  if (role === 'operator') return { label: 'Operator', bg: 'rgba(16, 185, 129, 0.16)', fg: '#34d399' };
-  if (role === 'viewer') return { label: 'Viewer', bg: 'rgba(148, 163, 184, 0.16)', fg: '#94a3b8' };
+  if (role === 'operator') return { label: 'Operator', bg: 'var(--success-soft)', fg: 'var(--success)' };
+  if (role === 'viewer') return { label: 'Viewer', bg: 'var(--bg-chip)', fg: 'var(--muted)' };
   return { label: role || '未知', bg: 'var(--bg-chip)', fg: 'var(--muted)' };
 }
 
-function severityStyle(severity: AuditSeverity): { bg: string; fg: string } {
-  if (severity === 'danger') return { bg: 'rgba(239, 68, 68, 0.14)', fg: 'var(--danger)' };
-  if (severity === 'warn') return { bg: 'rgba(245, 158, 11, 0.14)', fg: 'var(--warning)' };
-  return { bg: 'rgba(59, 130, 246, 0.14)', fg: '#60a5fa' };
+function severityStyle(severity: AuditSeverity): { bg: string; fg: string; border: string } {
+  if (severity === 'danger') {
+    return { bg: 'var(--danger-soft)', fg: 'var(--danger)', border: 'rgba(239, 68, 68, 0.35)' };
+  }
+  if (severity === 'warn') {
+    return { bg: 'var(--warning-soft)', fg: 'var(--warning)', border: 'rgba(245, 158, 11, 0.35)' };
+  }
+  return { bg: 'var(--accent-soft)', fg: 'var(--accent)', border: 'var(--accent-border)' };
 }
 
 function isManager(status: TeamStatus | null): boolean {
@@ -354,9 +348,9 @@ function GroupCheckboxPicker({ selected, knownGroups, disabled, onChange, onAddK
     <div className="space-y-1.5">
       <div className="flex flex-wrap items-center gap-1.5">
         <label
-          className="inline-flex items-center gap-1 rounded border px-2 py-1 text-xs cursor-pointer"
+          className="inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs cursor-pointer transition"
           style={{
-            borderColor: allGranted ? 'var(--accent)' : 'var(--border)',
+            borderColor: allGranted ? 'var(--accent-border)' : 'var(--border)',
             background: allGranted ? 'var(--accent-soft)' : 'var(--bg-subtle)',
             color: allGranted ? 'var(--accent)' : 'var(--text)'
           }}
@@ -375,9 +369,9 @@ function GroupCheckboxPicker({ selected, knownGroups, disabled, onChange, onAddK
           return (
             <label
               key={g}
-              className="inline-flex items-center gap-1 rounded border px-2 py-1 text-xs cursor-pointer"
+              className="inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs cursor-pointer transition"
               style={{
-                borderColor: checked ? 'var(--accent)' : 'var(--border)',
+                borderColor: checked ? 'var(--accent-border)' : 'var(--border)',
                 background: checked ? 'var(--accent-soft)' : 'var(--bg-subtle)',
                 color: checked ? 'var(--accent)' : 'var(--muted)'
               }}
@@ -399,7 +393,7 @@ function GroupCheckboxPicker({ selected, knownGroups, disabled, onChange, onAddK
           type="text"
           value={customGroup}
           disabled={disabled}
-          onChange={(e) => setCustomGroup(e.currentTarget.value)}
+          onChange={(e) => setCustomGroup(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === 'Enter') {
               e.preventDefault();
@@ -407,13 +401,13 @@ function GroupCheckboxPicker({ selected, knownGroups, disabled, onChange, onAddK
             }
           }}
           placeholder="输入新分组名快速添加（如 TK / FB）"
-          className="xiya-subtle w-48 px-2 py-1 text-xs outline-none focus:border-[var(--accent)]"
+          className="xiya-input w-48 px-2 py-1 text-xs"
         />
         <button
           type="button"
           disabled={disabled || !customGroup.trim() || customGroup.trim() === '*'}
           onClick={addCustom}
-          className="xiya-btn px-2 py-1 text-xs border border-[var(--border)] bg-[var(--bg-subtle)] cursor-pointer disabled:opacity-40"
+          className="xiya-btn-secondary px-2 py-1 text-xs"
         >
           + 添加分组
         </button>
@@ -501,6 +495,10 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
       : 'bootstrap'
     : authModeOverride ?? 'login';
   const locks = localLocks ?? status?.locks ?? [];
+
+  const step1Done = Boolean(connected || localServer?.running || healthKnown);
+  const step2Done = connected;
+  const step3Done = Boolean(status?.vaultKeySet);
 
   const knownGroups = useMemo(() => {
     const set = new Set<string>();
@@ -1067,15 +1065,26 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
     <>
       <div className="space-y-3 text-xs" aria-busy={busy}>
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border)] pb-2.5">
-          <nav aria-label="团队管理" className="flex flex-wrap items-center gap-1.5">
-            {TABS.map(({ id, label, icon: Icon }) => (
-              <button key={id} type="button" aria-pressed={tab === id} className={tabClass(tab === id)} onClick={() => changeTab(id)}>
-                <Icon className="h-3.5 w-3.5" aria-hidden="true" />
-                {label}
-              </button>
-            ))}
+          <nav aria-label="团队管理" className="xiya-segmented flex flex-wrap items-center">
+            {TABS.map(({ id, label, icon: Icon }) => {
+              const active = tab === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  aria-pressed={active}
+                  data-active={active}
+                  className="xiya-segmented-item inline-flex items-center gap-1.5 text-xs cursor-pointer"
+                  onClick={() => changeTab(id)}
+                >
+                  <Icon className="h-3.5 w-3.5" aria-hidden="true" />
+                  {label}
+                </button>
+              );
+            })}
           </nav>
-          <span className="text-xs text-[var(--muted)]">
+          <span className="xiya-badge inline-flex items-center gap-1.5 bg-[var(--bg-elevated)] border border-[var(--border)] text-[var(--text-secondary)]">
+            <span className={connected ? 'xiya-status-dot-live' : 'xiya-status-dot'} />
             {connected && status ? `@${status.username} · ${roleMeta(status.role).label}` : '单机模式'}
           </span>
         </div>
@@ -1095,19 +1104,117 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
         {/* ------------------------------ 连接与同步 ------------------------------ */}
         {tab === 'connection' && (
           <div className="space-y-3">
+            {/* Visual 3-Step Setup Summary Indicator */}
+            <section className="xiya-card-elevated p-3.5" aria-label="团队接入向导进度">
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+                <div
+                  className="xiya-subtle p-2.5 flex items-center justify-between gap-2 border"
+                  style={{
+                    borderColor: step1Done ? 'rgba(34, 197, 94, 0.35)' : 'var(--accent-border)',
+                    background: step1Done ? 'var(--success-soft)' : 'var(--accent-soft)'
+                  }}
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span
+                      className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[11px] font-bold tabular-nums"
+                      style={{
+                        background: step1Done ? 'var(--success)' : 'var(--accent)',
+                        color: 'var(--accent-fg)'
+                      }}
+                    >
+                      {step1Done ? '✓' : '1'}
+                    </span>
+                    <span className="font-semibold truncate">1. 服务连接与本机开服</span>
+                  </div>
+                  <span
+                    className="xiya-badge shrink-0 border"
+                    style={
+                      step1Done
+                        ? { background: 'var(--bg-surface)', borderColor: 'rgba(34, 197, 94, 0.35)', color: 'var(--success)' }
+                        : { background: 'var(--bg-surface)', borderColor: 'var(--accent-border)', color: 'var(--accent)' }
+                    }
+                  >
+                    {connected ? '已连接服务' : localServer?.running ? '本机已开服' : healthKnown ? '服务可用' : '待配置'}
+                  </span>
+                </div>
+
+                <div
+                  className="xiya-subtle p-2.5 flex items-center justify-between gap-2 border"
+                  style={{
+                    borderColor: step2Done ? 'rgba(34, 197, 94, 0.35)' : step1Done ? 'var(--accent-border)' : 'var(--border)',
+                    background: step2Done ? 'var(--success-soft)' : step1Done ? 'var(--accent-soft)' : 'var(--bg-subtle)'
+                  }}
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span
+                      className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[11px] font-bold tabular-nums"
+                      style={{
+                        background: step2Done ? 'var(--success)' : step1Done ? 'var(--accent)' : 'var(--bg-chip)',
+                        color: step2Done || step1Done ? 'var(--accent-fg)' : 'var(--muted)'
+                      }}
+                    >
+                      {step2Done ? '✓' : '2'}
+                    </span>
+                    <span className="font-semibold truncate">2. 成员认证与微信邀请码接入</span>
+                  </div>
+                  <span
+                    className="xiya-badge shrink-0 border"
+                    style={
+                      step2Done
+                        ? { background: 'var(--bg-surface)', borderColor: 'rgba(34, 197, 94, 0.35)', color: 'var(--success)' }
+                        : { background: 'var(--bg-surface)', borderColor: 'var(--border)', color: 'var(--muted)' }
+                    }
+                  >
+                    {connected && status ? `@${status.username}` : '待登录 / 邀请码'}
+                  </span>
+                </div>
+
+                <div
+                  className="xiya-subtle p-2.5 flex items-center justify-between gap-2 border"
+                  style={{
+                    borderColor: step3Done ? 'rgba(34, 197, 94, 0.35)' : step2Done ? 'var(--warning)' : 'var(--border)',
+                    background: step3Done ? 'var(--success-soft)' : step2Done ? 'var(--warning-soft)' : 'var(--bg-subtle)'
+                  }}
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span
+                      className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[11px] font-bold tabular-nums"
+                      style={{
+                        background: step3Done ? 'var(--success)' : step2Done ? 'var(--warning)' : 'var(--bg-chip)',
+                        color: step3Done || step2Done ? 'var(--accent-fg)' : 'var(--muted)'
+                      }}
+                    >
+                      {step3Done ? '✓' : '3'}
+                    </span>
+                    <span className="font-semibold truncate">3. Team Vault 零知识密钥</span>
+                  </div>
+                  <span
+                    className="xiya-badge shrink-0 border"
+                    style={
+                      step3Done
+                        ? { background: 'var(--bg-surface)', borderColor: 'rgba(34, 197, 94, 0.35)', color: 'var(--success)' }
+                        : { background: 'var(--bg-surface)', borderColor: 'var(--border)', color: step2Done ? 'var(--warning)' : 'var(--muted)' }
+                    }
+                  >
+                    {step3Done ? '密钥已就绪' : '待配置密钥'}
+                  </span>
+                </div>
+              </div>
+            </section>
+
             {/* Hero Card for Unconnected Members */}
             {!connected && (
               <form
                 onSubmit={(e) => void acceptInviteJoin(e)}
-                className="xiya-card space-y-3 p-4 border-2"
-                style={{ borderColor: 'var(--accent)' }}
+                className="xiya-card-elevated space-y-3 p-4 border-2"
+                style={{ borderColor: 'var(--accent-border)' }}
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
                     <Ticket className="h-4 w-4 text-[var(--accent)]" aria-hidden="true" />
-                    <strong className="text-sm">收到团队接入码？一键粘贴加入</strong>
+                    <strong className="text-sm">2. 成员认证与微信邀请码接入 — 收到接入码？一键粘贴加入</strong>
                   </div>
-                  <span className="px-2 py-0.5 rounded-full text-[11px] font-medium" style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}>
+                  <span className="xiya-badge border" style={{ background: 'var(--accent-soft)', borderColor: 'var(--accent-border)', color: 'var(--accent)' }}>
                     推荐成员使用 · 自动登录 + 配密钥 + 全量同步
                   </span>
                 </div>
@@ -1120,7 +1227,7 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
                   disabled={busy}
                   onChange={(e) => setInviteText(e.currentTarget.value)}
                   placeholder={'粘贴整段微信消息或 xiya-team://v1/... 接入码'}
-                  className="xiya-subtle w-full p-2.5 text-xs font-mono outline-none focus:border-[var(--accent)] resize-y"
+                  className="xiya-textarea w-full p-2.5 text-xs font-mono resize-y"
                 />
                 <details className="text-xs">
                   <summary className="cursor-pointer text-[var(--muted)]">
@@ -1154,7 +1261,7 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
               </form>
             )}
 
-            <section className="xiya-card space-y-3 p-4">
+            <section className="xiya-card-interactive space-y-3 p-4">
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div className="space-y-1">
                   <div className="flex flex-wrap items-center gap-2">
@@ -1164,7 +1271,7 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
                     </strong>
                     {connectedRole && (
                       <span
-                        className="rounded-full px-2 py-0.5 text-xs font-semibold"
+                        className="xiya-badge font-semibold"
                         style={{ background: connectedRole.bg, color: connectedRole.fg }}
                       >
                         {connectedRole.label}
@@ -1175,7 +1282,7 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
                     {connected && status ? (
                       <>
                         当前账号 <span className="font-mono">@{status.username}</span>
-                        ，已激活每 30 秒后台静默增量同步；所有敏感操作均写入服务端责任追踪日志。
+                        ，已激活每 <span className="tabular-nums">30</span> 秒后台静默增量同步；所有敏感操作均写入服务端责任追踪日志。
                       </>
                     ) : (
                       '所有环境数据保存在本机；连接 Team Server 后可共享 Cookie/历史快照、独占锁与全链路审计追踪。'
@@ -1183,10 +1290,15 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
                   </p>
                 </div>
                 <span
-                  className="rounded-full px-2.5 py-1 text-xs"
-                  style={{ background: 'var(--bg-chip)', color: connected ? 'var(--success)' : 'var(--muted)' }}
+                  className="xiya-badge inline-flex items-center gap-1.5 border"
+                  style={
+                    connected
+                      ? { background: 'var(--success-soft)', borderColor: 'rgba(34, 197, 94, 0.35)', color: 'var(--success)' }
+                      : { background: 'var(--bg-chip)', borderColor: 'var(--border)', color: 'var(--muted)' }
+                  }
                 >
-                  {connected ? '● 已连接' : '○ 未连接'}
+                  <span className={connected ? 'xiya-status-dot-live' : 'xiya-status-dot'} />
+                  {connected ? '已连接' : '未连接'}
                 </span>
               </div>
               {connected && status && (
@@ -1218,27 +1330,31 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
                 </div>
               )}
               {connected && syncSummary && (
-                <p className="text-xs text-[var(--muted)]">
+                <p className="text-xs text-[var(--muted)] tabular-nums">
                   最近一次同步：环境配置 {syncSummary.profilesSynced} 个 · 导入资源 {syncSummary.resourcesImported} 项 · 跳过 {syncSummary.resourcesSkipped} 项 · 活跃独占锁 {syncSummary.locks} 个
                 </p>
               )}
             </section>
 
             {/* Local Team Server Card */}
-            <section className="xiya-card space-y-3 p-4" data-testid="local-team-server-card">
+            <section className="xiya-card-interactive space-y-3 p-4" data-testid="local-team-server-card">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-2">
+                  <span className="xiya-badge font-mono bg-[var(--accent-soft)] border border-[var(--accent-border)] text-[var(--accent)]">
+                    步骤 1
+                  </span>
                   <Server className="h-4 w-4 text-[var(--accent)]" aria-hidden="true" />
-                  <strong className="text-sm">本机 Team 服务（免命令行一键开服）</strong>
+                  <strong className="text-sm">1. 服务连接与本机开服（免命令行一键开服）</strong>
                   <span
-                    className="rounded-full px-2 py-0.5 text-xs font-medium"
+                    className="xiya-badge inline-flex items-center gap-1.5 font-medium border"
                     style={
                       localServer?.running
-                        ? { background: 'rgba(16, 185, 129, 0.14)', color: 'var(--success)' }
-                        : { background: 'var(--bg-chip)', color: 'var(--muted)' }
+                        ? { background: 'var(--success-soft)', borderColor: 'rgba(34, 197, 94, 0.35)', color: 'var(--success)' }
+                        : { background: 'var(--bg-chip)', borderColor: 'var(--border)', color: 'var(--muted)' }
                     }
                   >
-                    {localServer?.running ? `● 本机运行中 · v${localServer.version}` : '○ 未运行'}
+                    <span className={localServer?.running ? 'xiya-status-dot-live' : 'xiya-status-dot'} />
+                    {localServer?.running ? `本机运行中 · v${localServer.version}` : '未运行'}
                   </span>
                 </div>
                 {onOpenHygiene && (
@@ -1253,7 +1369,7 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
                 <label className="grid min-w-[200px] gap-1 text-xs">
                   <span className="text-[var(--muted)]">监听范围</span>
                   <select
-                    className="xiya-subtle cursor-pointer px-2.5 py-1.5 text-xs outline-none focus:border-[var(--accent)]"
+                    className="xiya-select px-2.5 py-1.5 text-xs"
                     value={localBindHost}
                     disabled={localBusy}
                     onChange={(event) => setLocalBindHost(event.currentTarget.value)}
@@ -1273,7 +1389,7 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
                     type="number"
                     min={1024}
                     max={65535}
-                    className="xiya-subtle w-24 px-2.5 py-1.5 text-xs outline-none focus:border-[var(--accent)]"
+                    className="xiya-input w-24 px-2.5 py-1.5 text-xs tabular-nums"
                     value={localPort}
                     disabled={localBusy}
                     onChange={(event) => setLocalPort(Number(event.currentTarget.value))}
@@ -1284,8 +1400,7 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
                   <button
                     type="button"
                     data-testid="stop-local-team-btn"
-                    className={button}
-                    style={{ borderColor: 'var(--danger)', color: 'var(--danger)' }}
+                    className="xiya-btn-danger inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium"
                     disabled={localBusy}
                     onClick={() => void toggleLocalServer(false)}
                   >
@@ -1338,11 +1453,11 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
                         <button
                           key={item.url}
                           type="button"
-                          className="xiya-subtle inline-flex cursor-pointer items-center gap-1.5 px-2 py-0.5 font-mono text-xs hover:border-[var(--accent)]"
+                          className="xiya-subtle inline-flex cursor-pointer items-center gap-1.5 px-2 py-0.5 font-mono text-xs transition hover:border-[var(--accent)]"
                           title={item.label}
                           onClick={() => void copyServerUrl(item.url)}
                         >
-                          <span className="px-1 rounded text-[10px]" style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}>
+                          <span className="xiya-badge text-[10px]" style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}>
                             {item.kind === 'tailscale' ? 'Tailscale' : '局域网'}
                           </span>
                           {item.url}
@@ -1366,13 +1481,16 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
             </section>
 
             {/* Owner Bootstrap / Login Card */}
-            <section className="xiya-card space-y-3 p-4">
+            <section className="xiya-card-interactive space-y-3 p-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
+                  <span className="xiya-badge font-mono bg-[var(--accent-soft)] border border-[var(--accent-border)] text-[var(--accent)]">
+                    步骤 2
+                  </span>
                   <Server className="h-4 w-4 text-[var(--accent)]" aria-hidden="true" />
                   <strong className="text-sm">Team Server 连接（Owner 初始化 / 账号密码登录）</strong>
                 </div>
-                {status?.deviceName && <span className="text-xs text-[var(--muted)]">本机设备：{status.deviceName}</span>}
+                {status?.deviceName && <span className="xiya-badge bg-[var(--bg-chip)] border border-[var(--border)] text-[var(--muted)] font-mono">本机设备：{status.deviceName}</span>}
               </div>
 
               <div className="flex flex-wrap items-end gap-2">
@@ -1477,18 +1595,22 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
             </section>
 
             {/* Vault Key Card */}
-            <section className="xiya-card space-y-3 p-4">
+            <section className="xiya-card-interactive space-y-3 p-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
+                  <span className="xiya-badge font-mono bg-[var(--accent-soft)] border border-[var(--accent-border)] text-[var(--accent)]">
+                    步骤 3
+                  </span>
                   <KeyRound className="h-4 w-4 text-[var(--accent)]" aria-hidden="true" />
-                  <strong className="text-sm">Team Vault Key（端到端加密密钥）</strong>
+                  <strong className="text-sm">3. Team Vault 零知识密钥（端到端加密密钥）</strong>
                 </div>
                 <span
-                  className="rounded-full px-2 py-0.5 text-xs font-medium"
-                  style={{
-                    background: status?.vaultKeySet ? 'rgba(16, 185, 129, 0.14)' : 'var(--bg-chip)',
-                    color: status?.vaultKeySet ? 'var(--success)' : 'var(--muted)'
-                  }}
+                  className="xiya-badge font-medium border"
+                  style={
+                    status?.vaultKeySet
+                      ? { background: 'var(--success-soft)', borderColor: 'rgba(34, 197, 94, 0.35)', color: 'var(--success)' }
+                      : { background: 'var(--bg-chip)', borderColor: 'var(--border)', color: 'var(--muted)' }
+                  }
                 >
                   {status?.vaultKeySet ? '已配置' : '未配置'}
                 </span>
@@ -1589,7 +1711,7 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
         {tab === 'members' && connected && (
           <div className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
-              <p className="text-xs text-[var(--muted)]">
+              <p className="text-xs text-[var(--muted)] tabular-nums">
                 共 {members.length} 位成员
                 {!manager && ` · 当前角色 ${roleMeta(status?.role ?? '').label}，仅 owner / admin 可管理成员`}
               </p>
@@ -1610,7 +1732,7 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
             {/* Copyable WeChat Invite Card */}
             {generatedInvite && (
               <section
-                className="xiya-card space-y-2.5 p-4 border"
+                className="xiya-card-elevated space-y-2.5 p-4 border"
                 style={{ borderColor: 'var(--success)' }}
                 aria-label="微信邀请接入卡片"
               >
@@ -1622,7 +1744,7 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
                   <button
                     type="button"
                     onClick={() => setGeneratedInvite(null)}
-                    className="text-[var(--muted)] hover:text-[var(--text)] cursor-pointer"
+                    className="xiya-btn-ghost p-1 text-[var(--muted)] hover:text-[var(--text)]"
                   >
                     <X className="w-4 h-4" />
                   </button>
@@ -1655,8 +1777,8 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
             {inviteTargetMember && manager && (
               <form
                 onSubmit={(e) => void generateInviteForExistingMember(e)}
-                className="xiya-card space-y-2.5 p-3.5 border"
-                style={{ borderColor: 'var(--accent)' }}
+                className="xiya-card-elevated space-y-2.5 p-3.5 border"
+                style={{ borderColor: 'var(--accent-border)' }}
               >
                 <div className="flex items-center justify-between gap-2">
                   <strong className="text-sm">为 @{inviteTargetMember.username} 生成一键接入码</strong>
@@ -1704,7 +1826,7 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
             )}
 
             {creatingOpen && manager && (
-              <form className="xiya-card space-y-3 p-3.5" onSubmit={(event) => void createMember(event)}>
+              <form className="xiya-card-elevated space-y-3 p-3.5" onSubmit={(event) => void createMember(event)}>
                 <div className="flex items-center justify-between gap-2">
                   <strong className="text-sm">新建成员（创建后自动生成一键接入码）</strong>
                   <button type="button" className={button} disabled={busy} onClick={() => setCreatingOpen(false)}>
@@ -1739,7 +1861,7 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
                   <label className="grid gap-1 text-xs">
                     <span className="text-[var(--muted)]">角色</span>
                     <select
-                      className="xiya-subtle cursor-pointer px-2 py-1.5 text-xs"
+                      className="xiya-select px-2 py-1.5 text-xs"
                       value={newRole}
                       disabled={busy}
                       onChange={(event) => setNewRole(event.currentTarget.value as Role)}
@@ -1771,9 +1893,9 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
 
             <div className="xiya-card overflow-hidden">
               <div className="overflow-x-auto">
-                <table className="w-full border-collapse text-left text-xs">
+                <table className="xiya-table w-full border-collapse text-left text-xs">
                   <thead>
-                    <tr className="border-b border-[var(--border)] text-[var(--muted)]">
+                    <tr>
                       <th scope="col" className="px-3 py-2.5 font-medium">用户名</th>
                       <th scope="col" className="px-3 py-2.5 font-medium">角色</th>
                       <th scope="col" className="px-3 py-2.5 font-medium">授权分组</th>
@@ -1788,16 +1910,16 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
                       const dirty = roleValue !== member.role || !sameStringArray(groupsValue, member.allowedGroups);
                       const saving = savingMemberId === member.id;
                       return (
-                        <tr key={member.id} className="border-b border-[var(--border)] align-top last:border-0">
+                        <tr key={member.id} className="align-top">
                           <td className="whitespace-nowrap px-3 py-2.5">
-                            <div className="font-medium">{member.username}</div>
-                            <div className="text-[var(--muted)]">创建于 {formatTime(member.createdAt)}</div>
+                            <div className="font-medium">@{member.username}</div>
+                            <div className="text-[var(--muted)] tabular-nums">创建于 {formatTime(member.createdAt)}</div>
                           </td>
                           <td className="whitespace-nowrap px-3 py-2.5">
                             {manager ? (
                               <select
                                 aria-label={`角色 ${member.username}`}
-                                className="xiya-subtle cursor-pointer px-2 py-1.5 text-xs"
+                                className="xiya-select px-2 py-1.5 text-xs"
                                 value={roleValue}
                                 disabled={busy}
                                 onChange={(event) => {
@@ -1813,7 +1935,7 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
                               </select>
                             ) : (
                               <span
-                                className="rounded-full px-2 py-0.5 text-xs font-semibold"
+                                className="xiya-badge font-semibold"
                                 style={{ background: roleMeta(member.role).bg, color: roleMeta(member.role).fg }}
                               >
                                 {roleMeta(member.role).label}
@@ -1836,7 +1958,14 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
                             )}
                           </td>
                           <td className="whitespace-nowrap px-3 py-2.5">
-                            <span style={{ color: member.disabled ? 'var(--danger)' : 'var(--success)' }}>
+                            <span
+                              className="xiya-badge border"
+                              style={
+                                member.disabled
+                                  ? { background: 'var(--danger-soft)', borderColor: 'rgba(239, 68, 68, 0.35)', color: 'var(--danger)' }
+                                  : { background: 'var(--success-soft)', borderColor: 'rgba(34, 197, 94, 0.35)', color: 'var(--success)' }
+                              }
+                            >
                               {member.disabled ? '已停用' : '正常'}
                             </span>
                           </td>
@@ -1845,7 +1974,7 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
                               <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
                                 <button
                                   type="button"
-                                  className={button}
+                                  className={dirty ? primaryButton : button}
                                   disabled={busy || !dirty}
                                   onClick={() => void saveMember(member)}
                                 >
@@ -1864,7 +1993,12 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
                                   <Ticket className="h-3 w-3" aria-hidden="true" />
                                   生成接入码
                                 </button>
-                                <button type="button" className={button} disabled={busy} onClick={() => void toggleMember(member)}>
+                                <button
+                                  type="button"
+                                  className={member.disabled ? button : 'xiya-btn-danger px-3 py-1.5 text-xs'}
+                                  disabled={busy}
+                                  onClick={() => void toggleMember(member)}
+                                >
                                   {member.disabled ? '启用' : '停用'}
                                 </button>
                               </div>
@@ -1907,11 +2041,14 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
 
         {tab === 'locks' && connected && (
           <div className="space-y-3">
-            <section className="xiya-card space-y-2 p-4">
+            <section className="xiya-card-interactive space-y-2 p-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <Lock className="h-4 w-4 text-[var(--accent)]" aria-hidden="true" />
                   <strong className="text-sm">环境独占锁</strong>
+                  <span className="xiya-badge tabular-nums bg-[var(--bg-chip)] border border-[var(--border)] text-[var(--muted)]">
+                    {locks.length} 个活跃
+                  </span>
                 </div>
                 <button type="button" className={button} disabled={busy} onClick={() => void loadLocks(true)}>
                   <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1919,15 +2056,15 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
                 </button>
               </div>
               <p className="text-xs text-[var(--muted)]">
-                同一环境同一时间只允许一人启动。锁 TTL 默认 90 秒，客户端每 30 秒心跳续租；持有者断线后到期自动释放。
+                同一环境同一时间只允许一人启动。锁 TTL 默认 <span className="tabular-nums">90</span> 秒，客户端每 <span className="tabular-nums">30</span> 秒心跳续租；持有者断线后到期自动释放。
               </p>
             </section>
 
             <div className="xiya-card overflow-hidden">
               <div className="overflow-x-auto">
-                <table className="w-full border-collapse text-left text-xs">
+                <table className="xiya-table w-full border-collapse text-left text-xs">
                   <thead>
-                    <tr className="border-b border-[var(--border)] text-[var(--muted)]">
+                    <tr>
                       <th scope="col" className="px-3 py-2.5 font-medium">环境</th>
                       <th scope="col" className="px-3 py-2.5 font-medium">持有成员</th>
                       <th scope="col" className="px-3 py-2.5 font-medium">设备</th>
@@ -1948,22 +2085,26 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
                             ? 'var(--success)'
                             : 'var(--danger)';
                       return (
-                        <tr key={lease.leaseId} className="border-b border-[var(--border)] align-top last:border-0">
+                        <tr key={lease.leaseId} className="align-top">
                           <td className="px-3 py-2.5">
                             <div className="font-medium">{localName || lease.profileId}</div>
                             <div className="text-[var(--muted)] font-mono">
                               {localName ? `${lease.profileId} · ` : ''}{group || '未分组'}
                             </div>
                           </td>
-                          <td className="whitespace-nowrap px-3 py-2.5">@{lease.holderUsername || lease.holderUserId}</td>
-                          <td className="whitespace-nowrap px-3 py-2.5 text-[var(--muted)]">{lease.deviceName || '—'}</td>
-                          <td className="whitespace-nowrap px-3 py-2.5 text-[var(--muted)]">{formatTime(lease.expiresAt)}</td>
-                          <td className="whitespace-nowrap px-3 py-2.5 font-mono" style={{ color: countdownColor }}>
+                          <td className="whitespace-nowrap px-3 py-2.5 font-mono">@{lease.holderUsername || lease.holderUserId}</td>
+                          <td className="whitespace-nowrap px-3 py-2.5">
+                            <span className="xiya-badge font-mono bg-[var(--bg-chip)] border border-[var(--border)] text-[var(--text-secondary)]">
+                              {lease.deviceName || '—'}
+                            </span>
+                          </td>
+                          <td className="whitespace-nowrap px-3 py-2.5 text-[var(--muted)] font-mono tabular-nums">{formatTime(lease.expiresAt)}</td>
+                          <td className="whitespace-nowrap px-3 py-2.5 font-mono tabular-nums font-semibold" style={{ color: countdownColor }}>
                             {remaining === null ? '—' : remaining > 0 ? `${remaining} 秒` : '已到期'}
                           </td>
                           {manager && (
                             <td className="whitespace-nowrap px-3 py-2.5 text-right">
-                              <button type="button" className={button} disabled={busy} onClick={() => void forceUnlock(lease)}>
+                              <button type="button" className="xiya-btn-danger inline-flex items-center gap-1.5 px-2.5 py-1 text-xs" disabled={busy} onClick={() => void forceUnlock(lease)}>
                                 <Unlock className="h-3.5 w-3.5" aria-hidden="true" />
                                 强制解锁
                               </button>
@@ -2001,7 +2142,7 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
         {tab === 'audit' && connected && (
           <div className="space-y-3">
             <form
-              className="xiya-card space-y-2.5 p-3.5"
+              className="xiya-card-elevated space-y-2.5 p-3.5"
               onSubmit={(event) => {
                 event.preventDefault();
                 void loadAudit(auditActor, auditAction, auditTarget, auditLimit, true);
@@ -2052,7 +2193,7 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
                 <label className="grid gap-1 text-xs">
                   <span className="text-[var(--muted)]">操作动作</span>
                   <select
-                    className="xiya-subtle cursor-pointer px-2 py-1.5 text-xs"
+                    className="xiya-select px-2 py-1.5 text-xs"
                     value={auditAction}
                     disabled={busy}
                     onChange={(event) => setAuditAction(event.currentTarget.value)}
@@ -2069,7 +2210,7 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
                 <label className="grid gap-1 text-xs">
                   <span className="text-[var(--muted)]">条数</span>
                   <select
-                    className="xiya-subtle cursor-pointer px-2 py-1.5 text-xs"
+                    className="xiya-select px-2 py-1.5 text-xs tabular-nums"
                     value={String(auditLimit)}
                     disabled={busy}
                     onChange={(event) => setAuditLimit(Number(event.currentTarget.value))}
@@ -2097,14 +2238,14 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
             </form>
 
             <div className="xiya-card overflow-hidden">
-              <div className="overflow-x-auto">
-                <table className="w-full border-collapse text-left text-xs">
+              <div className="max-h-[560px] overflow-auto">
+                <table className="xiya-table w-full border-collapse text-left text-xs">
                   <thead>
-                    <tr className="border-b border-[var(--border)] text-[var(--muted)]">
+                    <tr>
                       <th scope="col" className="whitespace-nowrap px-3 py-2.5 font-medium">时间</th>
                       <th scope="col" className="whitespace-nowrap px-3 py-2.5 font-medium">责任人</th>
                       <th scope="col" className="whitespace-nowrap px-3 py-2.5 font-medium">操作设备 &amp; 来源 IP</th>
-                      <th scope="col" className="whitespace-nowrap px-3 py-2.5 font-medium">操作动作</th>
+                      <th scope="col" className="whitespace-nowrap px-3 py-2.5 font-medium">操作动作 &amp; 风险等级</th>
                       <th scope="col" className="px-3 py-2.5 font-medium">目标与审计详情</th>
                     </tr>
                   </thead>
@@ -2115,25 +2256,31 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
                       const target = resolveAuditTarget(log);
                       const summary = formatAuditDetail(log.action, log.detail);
                       return (
-                        <tr key={log.id} className="border-b border-[var(--border)] align-top last:border-0">
-                          <td className="whitespace-nowrap px-3 py-2.5 text-[var(--muted)] font-mono">
+                        <tr key={log.id} className="align-top">
+                          <td className="whitespace-nowrap px-3 py-2.5 text-[var(--muted)] font-mono tabular-nums">
                             {formatTime(log.createdAt)}
                           </td>
                           <td className="whitespace-nowrap px-3 py-2.5 font-medium">
                             @{log.actorUsername || log.actorId || '系统'}
                           </td>
                           <td className="whitespace-nowrap px-3 py-2.5">
-                            <div>{log.deviceName || '—'}</div>
-                            <div className="font-mono text-[11px] text-[var(--muted)]">{log.actorIp || '—'}</div>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="xiya-badge font-mono bg-[var(--bg-chip)] border border-[var(--border)] text-[var(--text-secondary)]">
+                                {log.deviceName || '—'}
+                              </span>
+                              <span className="xiya-badge font-mono tabular-nums bg-[var(--bg-subtle)] border border-[var(--border)] text-[var(--muted)]">
+                                {log.actorIp || '—'}
+                              </span>
+                            </div>
                           </td>
                           <td className="whitespace-nowrap px-3 py-2.5">
                             <span
-                              className="inline-block rounded-full px-2 py-0.5 text-[11px] font-medium"
-                              style={{ background: badge.bg, color: badge.fg }}
+                              className="xiya-badge inline-block border font-medium"
+                              style={{ background: badge.bg, color: badge.fg, borderColor: badge.border }}
                             >
                               {meta.label}
                             </span>
-                            <div className="mt-0.5 font-mono text-[10px] text-[var(--muted)]">{log.action}</div>
+                            <div className="mt-1 font-mono text-[10px] text-[var(--muted)]">{log.action}</div>
                           </td>
                           <td className="min-w-[240px] break-words px-3 py-2.5">
                             <div className="font-medium">
@@ -2163,7 +2310,7 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
               </div>
             </div>
 
-            {audit.length > 0 && <p className="text-xs text-[var(--muted)]">共 {audit.length} 条记录。</p>}
+            {audit.length > 0 && <p className="text-xs text-[var(--muted)] tabular-nums">共 {audit.length} 条记录。</p>}
           </div>
         )}
       </div>
@@ -2178,7 +2325,7 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
               backdropFilter: 'blur(12px)',
               borderColor: message.tone === 'error' ? 'var(--danger)' : 'var(--success)',
               color: message.tone === 'error' ? 'var(--danger)' : 'var(--success)',
-              boxShadow: '0 10px 28px rgba(0, 0, 0, 0.38)'
+              boxShadow: 'var(--shadow-elevated)'
             }}
           >
             {message.tone === 'error' ? (

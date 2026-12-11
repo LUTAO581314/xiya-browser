@@ -600,120 +600,160 @@ export function ProfileDrawer({
     : 'custom';
 
   return (
-    <aside className="xiya-card w-full lg:w-[390px] xl:w-[420px] shrink-0 p-4 space-y-3">
-      {/* Header */}
-      <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-[var(--border)]">
-        <div className="min-w-0">
-          <div className="text-sm font-semibold truncate">{profile.name}</div>
-          <div className="text-xs text-[var(--muted)] font-mono">
-            {session ? `运行中 · PID ${session.pid}${session.cdpPort ? ` · CDP :${session.cdpPort}` : ''}` : '已停止'}
+    <aside className="xiya-card-elevated xiya-drawer-enter w-full lg:w-[400px] xl:w-[430px] shrink-0 flex flex-col overflow-hidden lg:sticky lg:top-0 lg:max-h-[calc(100vh-9.5rem)]">
+      {/* Pinned Header */}
+      <div className="shrink-0 p-4 pb-3 space-y-2.5 border-b border-[var(--border)] bg-[var(--bg-elevated)]">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div
+              className="w-8 h-8 rounded-lg flex items-center justify-center text-[11px] font-bold text-white shrink-0 shadow-sm"
+              style={{ background: profile.windowColor }}
+            >
+              {profileBadgeText(profile.platform, profile.name, 4)}
+            </div>
+            <div className="min-w-0">
+              <div className="text-sm font-semibold truncate">{profile.name}</div>
+              <div className="flex items-center gap-1.5 text-[11px] text-[var(--muted)] font-mono tabular-nums">
+                {session ? (
+                  <span
+                    className="xiya-badge"
+                    style={{ background: 'var(--success-soft)', color: 'var(--success)' }}
+                  >
+                    <span className="xiya-status-dot xiya-status-dot-live" style={{ background: 'var(--success)' }} />
+                    PID {session.pid}{session.cdpPort ? ` · CDP :${session.cdpPort}` : ''}
+                  </span>
+                ) : (
+                  <span className="xiya-badge bg-[var(--bg-chip)] text-[var(--muted)]">
+                    <span className="xiya-status-dot" style={{ background: 'var(--muted)' }} />
+                    已停止
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {session ? (
+              <button
+                type="button"
+                onClick={() => onCloseSession(profile.id)}
+                className="xiya-btn xiya-btn-secondary inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium cursor-pointer"
+              >
+                <Square className="w-3.5 h-3.5" />
+                停止
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={launchBlocked}
+                onClick={() => onLaunch(profile.id)}
+                className="xiya-btn xiya-btn-primary inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-40 disabled:cursor-default"
+                title={launchBlockedText || '启动环境'}
+              >
+                <Play className="w-3.5 h-3.5" />
+                启动
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onCloseDrawer}
+              aria-label="关闭详情抽屉"
+              className="xiya-btn xiya-btn-ghost p-1.5 text-[var(--muted)] hover:text-[var(--text)] cursor-pointer"
+              title="关闭详情抽屉"
+            >
+              <X className="w-4 h-4" />
+            </button>
           </div>
         </div>
-        <div className="flex items-center gap-1.5 shrink-0">
-          {session ? (
-            <button
-              type="button"
-              onClick={() => onCloseSession(profile.id)}
-              className="xiya-btn inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium bg-[var(--bg-chip)] text-[var(--text)] border border-[var(--border)] cursor-pointer"
-            >
-              <Square className="w-3.5 h-3.5" />
-              停止
-            </button>
-          ) : (
-            <button
-              type="button"
-              disabled={launchBlocked}
-              onClick={() => onLaunch(profile.id)}
-              className="xiya-btn inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium bg-[var(--accent)] text-[var(--accent-fg)] cursor-pointer disabled:opacity-40 disabled:cursor-default"
-              title={launchBlockedText || '启动环境'}
-            >
-              <Play className="w-3.5 h-3.5" />
-              启动
-            </button>
-          )}
+
+        {/* Pinned Quick Bar */}
+        <div className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
-            onClick={onCloseDrawer}
-            className="p-1.5 text-[var(--muted)] hover:text-[var(--text)] cursor-pointer"
-            title="关闭详情抽屉"
+            disabled={launchBlocked || Boolean(session?.needsHuman)}
+            className="xiya-btn xiya-btn-secondary px-2.5 py-1 text-xs cursor-pointer disabled:opacity-40"
+            onClick={() => void onLaunch(profile.id, session?.mode === 'agent' ? 'manual' : 'agent', Boolean(session))}
           >
-            <X className="w-4 h-4" />
+            {session?.mode === 'agent' ? '重启为人工模式' : session ? '重启为自动化模式' : '以自动化模式启动'}
           </button>
+          {teamConnected && !session && ((teamManager && onShareProfiles) || (teamOperator && onPushProfileSnapshot)) && (
+            <button
+              type="button"
+              disabled={teamSyncBusy}
+              onClick={() => void handleDrawerTeamSync()}
+              className="xiya-btn inline-flex items-center gap-1 px-2.5 py-1 text-xs border border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent)] cursor-pointer disabled:opacity-50"
+            >
+              <CloudUpload className="w-3.5 h-3.5" aria-hidden="true" />
+              {teamSyncBusy
+                ? '同步中…'
+                : teamManager
+                  ? '同步到团队（含 Cookie/历史/代理/插件）'
+                  : '回传最新 Cookie/历史'}
+            </button>
+          )}
+        </div>
+
+        {session?.needsHuman && (
+          <div
+            role="alert"
+            className="rounded-lg px-2.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs border"
+            style={{
+              background: 'var(--warning-soft)',
+              borderColor: 'var(--warning)',
+              color: 'var(--warning)'
+            }}
+          >
+            <span className="inline-flex items-center gap-1.5 font-medium">
+              <ShieldAlert className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              人工接管中 · 自动化已暂停
+            </span>
+            <button
+              type="button"
+              disabled={takeoverBusy}
+              onClick={() => void handleClearHumanTakeover()}
+              className="xiya-btn px-2 py-0.5 text-xs font-medium border border-[var(--warning)] bg-[var(--bg-elevated)] text-[var(--warning)] cursor-pointer disabled:opacity-50"
+            >
+              {takeoverBusy ? '解除中…' : '点击恢复'}
+            </button>
+          </div>
+        )}
+
+        {/* Pinned 7 Inspector Tabs */}
+        <div className="xiya-segmented w-full overflow-x-auto no-scrollbar" role="tablist" aria-label="环境详情标签">
+          {DRAWER_TABS.map((dt) => {
+            const active = tab === dt.id;
+            const showDot = (dt.id === 'overview' && accountDirty) || (dt.id === 'fingerprint' && fpDirty);
+            return (
+              <button
+                key={dt.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                data-active={active}
+                onClick={() => setTab(dt.id)}
+                className="xiya-segmented-item inline-flex items-center gap-1 cursor-pointer shrink-0"
+              >
+                <span>{dt.label}</span>
+                {showDot && (
+                  <span
+                    className="w-1.5 h-1.5 rounded-full shrink-0"
+                    style={{ background: 'var(--warning)' }}
+                    title="存在未保存修改"
+                  />
+                )}
+              </button>
+            );
+          })}
         </div>
       </div>
 
-      <div className="flex flex-wrap items-center gap-2">
-        <button
-          type="button"
-          disabled={launchBlocked || Boolean(session?.needsHuman)}
-          className="xiya-btn px-2.5 py-1 text-xs border border-[var(--border)] disabled:opacity-40"
-          onClick={() => void onLaunch(profile.id, session?.mode === 'agent' ? 'manual' : 'agent', Boolean(session))}
-        >
-          {session?.mode === 'agent' ? '重启为人工模式' : session ? '重启为自动化模式' : '以自动化模式启动'}
-        </button>
-        {teamConnected && !session && ((teamManager && onShareProfiles) || (teamOperator && onPushProfileSnapshot)) && (
-          <button
-            type="button"
-            disabled={teamSyncBusy}
-            onClick={() => void handleDrawerTeamSync()}
-            className="xiya-btn inline-flex items-center gap-1 px-2.5 py-1 text-xs border border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)] cursor-pointer disabled:opacity-50"
-          >
-            <CloudUpload className="w-3.5 h-3.5" aria-hidden="true" />
-            {teamSyncBusy
-              ? '同步中…'
-              : teamManager
-                ? '同步到团队（含 Cookie/历史/代理/插件）'
-                : '回传最新 Cookie/历史'}
-          </button>
-        )}
-        {session?.needsHuman && (
-          <button
-            type="button"
-            disabled={takeoverBusy}
-            onClick={() => void handleClearHumanTakeover()}
-            className="xiya-btn inline-flex items-center gap-1 px-2.5 py-1 text-xs border border-[var(--warning)] text-[var(--warning)] cursor-pointer disabled:opacity-50"
-          >
-            <ShieldAlert className="w-3.5 h-3.5" aria-hidden="true" />
-            {takeoverBusy ? '解除中…' : '人工接管中 · 点击恢复'}
-          </button>
-        )}
-      </div>
-
-      {/* 7 Inspector Tabs */}
-      <div className="flex items-center gap-1 overflow-x-auto whitespace-nowrap no-scrollbar pb-1.5 border-b border-[var(--border)]">
-        {DRAWER_TABS.map((dt) => {
-          const active = tab === dt.id;
-          return (
-            <button
-              key={dt.id}
-              type="button"
-              onClick={() => setTab(dt.id)}
-              className="px-2.5 py-1 rounded-md text-xs font-medium transition cursor-pointer shrink-0"
-              style={{
-                background: active ? 'var(--accent-soft)' : 'transparent',
-                color: active ? 'var(--accent)' : 'var(--muted)'
-              }}
-            >
-              {dt.label}
-            </button>
-          );
-        })}
-      </div>
-
+      {/* Scrollable Tab Body */}
+      <div className="flex-1 overflow-y-auto p-4 space-y-3">
       {tab === 'overview' && (
         <div className="space-y-3 text-xs">
-          <div className="flex items-start justify-between gap-2">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <div
-                className="w-9 h-9 rounded-lg flex items-center justify-center font-semibold text-white shrink-0 px-1 truncate"
-                style={{ background: profile.windowColor }}
-              >
-                {profileBadgeText(profile.platform, profile.name, 4)}
-              </div>
-              <div className="min-w-0">
-                <div className="text-sm font-semibold truncate">{profile.name}</div>
-                <div className="font-mono text-[var(--muted)]">{kernelVersion}</div>
-              </div>
+          <div className="xiya-subtle p-3 flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <div className="text-xs font-semibold truncate">{profile.name}</div>
+              <div className="font-mono text-[11px] text-[var(--muted)]">{kernelVersion}</div>
             </div>
             <div className="text-right shrink-0 space-y-1">
               <div className="flex items-center justify-end gap-1">
@@ -722,7 +762,7 @@ export function ProfileDrawer({
                     key={col}
                     type="button"
                     onClick={() => void saveUpdates({ windowColor: col })}
-                    className="w-4 h-4 rounded cursor-pointer"
+                    className="w-4 h-4 rounded cursor-pointer transition-transform hover:scale-110"
                     style={{
                       background: col,
                       border: profile.windowColor === col ? '2px solid var(--text)' : '2px solid transparent'
@@ -731,7 +771,7 @@ export function ProfileDrawer({
                   />
                 ))}
               </div>
-              <div className="text-[var(--muted)]">窗口颜色</div>
+              <div className="text-[11px] text-[var(--muted)]">窗口颜色</div>
             </div>
           </div>
 
@@ -740,7 +780,7 @@ export function ProfileDrawer({
             <button
               type="button"
               onClick={() => copyValue('uuid', profile.uuid)}
-              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[var(--bg-chip)] text-[var(--text)] cursor-pointer shrink-0"
+              className="xiya-btn xiya-btn-secondary inline-flex items-center gap-1 px-2 py-0.5 text-[var(--text)] cursor-pointer shrink-0"
             >
               <Copy className="w-3 h-3" />
               {copiedKey === 'uuid' ? '已复制' : '复制'}
@@ -754,7 +794,7 @@ export function ProfileDrawer({
                 type="text"
                 required
                 {...autosaveProps('name')}
-                className="w-full bg-transparent text-xs font-medium focus-visible:outline-[var(--accent)]"
+                className="xiya-input w-full px-2.5 py-1.5 text-xs font-medium"
               />
             </label>
             <div className="xiya-subtle p-2.5 space-y-1">
@@ -762,7 +802,7 @@ export function ProfileDrawer({
               <select
                 value={profile.group}
                 onChange={(e) => void saveUpdates({ group: e.target.value })}
-                className="w-full bg-transparent text-xs font-medium outline-none cursor-pointer"
+                className="xiya-select w-full px-2.5 py-1.5 text-xs font-medium cursor-pointer"
               >
                 <option value="" style={{ background: 'var(--bg-surface)', color: 'var(--text)' }}>
                   未分组
@@ -776,7 +816,7 @@ export function ProfileDrawer({
             </div>
             <div className="xiya-subtle p-2.5 space-y-1">
               <div className="text-[var(--muted)]">绑定代理</div>
-              <div className="font-medium truncate">
+              <div className="font-medium truncate pt-1">
                 {boundProxy ? `${boundProxy.label} (${boundProxy.expectedCountry || boundProxy.proxyType})` : '未绑定'}
               </div>
             </div>
@@ -786,7 +826,7 @@ export function ProfileDrawer({
                 type="text"
                 {...autosaveProps('tags')}
                 placeholder="以逗号分隔"
-                className="w-full bg-transparent text-xs focus-visible:outline-[var(--accent)]"
+                className="xiya-input w-full px-2.5 py-1.5 text-xs"
               />
             </label>
             <label className="xiya-subtle p-2.5 block space-y-1">
@@ -795,7 +835,7 @@ export function ProfileDrawer({
                 type="text"
                 {...autosaveProps('note')}
                 placeholder="输入备注..."
-                className="w-full bg-transparent text-xs focus-visible:outline-[var(--accent)]"
+                className="xiya-input w-full px-2.5 py-1.5 text-xs"
               />
             </label>
           </div>
@@ -808,7 +848,7 @@ export function ProfileDrawer({
                 type="button"
                 disabled={!accountDirty}
                 onClick={saveAccountFields}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-xs font-medium bg-[var(--accent)] text-[var(--accent-fg)] cursor-pointer disabled:opacity-40"
+                className="xiya-btn xiya-btn-primary inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium cursor-pointer disabled:opacity-40"
               >
                 <Save className="w-3 h-3" />
                 {accountDirty ? '保存账号信息' : '已保存'}
@@ -822,7 +862,7 @@ export function ProfileDrawer({
                   type="text"
                   {...textProps('platform')}
                   placeholder="选填，如站点或业务名称"
-                  className="w-full px-2.5 py-1.5 rounded border border-[var(--border)] bg-[var(--bg-surface)] outline-none"
+                  className="xiya-input w-full px-2.5 py-1.5 text-xs"
                 />
               </label>
 
@@ -833,13 +873,13 @@ export function ProfileDrawer({
                     type="text"
                     {...textProps('accountUsername')}
                     placeholder="邮箱 / 手机号 / 用户名"
-                    className="flex-1 px-2.5 py-1.5 rounded border border-[var(--border)] bg-[var(--bg-surface)] font-mono outline-none min-w-0"
+                    className="xiya-input flex-1 px-2.5 py-1.5 font-mono text-xs min-w-0"
                   />
                   <button
                     type="button"
                     disabled={!draftUsername}
                     onClick={() => copyValue('username', draftUsername)}
-                    className="px-2 py-1.5 rounded bg-[var(--bg-chip)] border border-[var(--border)] cursor-pointer disabled:opacity-40 shrink-0"
+                    className="xiya-btn xiya-btn-secondary px-2 py-1.5 cursor-pointer disabled:opacity-40 shrink-0"
                     title="复制账号"
                   >
                     {copiedKey === 'username' ? '已复制' : <Copy className="w-3 h-3" />}
@@ -850,7 +890,7 @@ export function ProfileDrawer({
               <label className="space-y-1 block">
                 <span className="text-[var(--muted)]">平台密码</span>
                 <div className="flex items-center gap-1.5">
-                  <div className="flex-1 flex items-center rounded border border-[var(--border)] bg-[var(--bg-surface)] min-w-0">
+                  <div className="flex-1 flex items-center rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] min-w-0">
                     <input
                       type={showPass ? 'text' : 'password'}
                       {...textProps('accountPassword')}
@@ -870,7 +910,7 @@ export function ProfileDrawer({
                     type="button"
                     disabled={!draftPassword}
                     onClick={() => copyValue('password', draftPassword)}
-                    className="px-2 py-1.5 rounded bg-[var(--bg-chip)] border border-[var(--border)] cursor-pointer disabled:opacity-40 shrink-0"
+                    className="xiya-btn xiya-btn-secondary px-2 py-1.5 cursor-pointer disabled:opacity-40 shrink-0"
                     title="复制密码"
                   >
                     {copiedKey === 'password' ? '已复制' : <Copy className="w-3 h-3" />}
@@ -879,7 +919,7 @@ export function ProfileDrawer({
               </label>
             </div>
 
-            <div className="flex items-center justify-between gap-2 pt-1 border-t border-[var(--border)]">
+            <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-[var(--border)]">
               <span className="text-[var(--muted)] font-mono truncate">
                 Cookie: {cookieSummary.label}
               </span>
@@ -888,14 +928,14 @@ export function ProfileDrawer({
                   type="button"
                   disabled={cookieSummary.empty}
                   onClick={() => copyValue('cookies', draftCookies)}
-                  className="px-2 py-0.5 rounded bg-[var(--bg-chip)] border border-[var(--border)] cursor-pointer disabled:opacity-40"
+                  className="xiya-btn xiya-btn-secondary px-2 py-0.5 cursor-pointer disabled:opacity-40"
                 >
                   {copiedKey === 'cookies' ? '已复制' : '复制 Cookie'}
                 </button>
                 <button
                   type="button"
                   onClick={() => setTab('data')}
-                  className="px-2 py-0.5 rounded border border-[var(--border)] cursor-pointer"
+                  className="xiya-btn px-2 py-0.5 border border-[var(--accent-border)] cursor-pointer"
                   style={{ color: 'var(--accent)', background: 'var(--accent-soft)' }}
                 >
                   编辑 Cookie
@@ -909,19 +949,19 @@ export function ProfileDrawer({
             <div className="grid grid-cols-2 gap-2">
               <div className="xiya-subtle p-2.5">
                 <div className="text-[var(--muted)]">创建时间</div>
-                <div className="font-medium">{profile.createdAt}</div>
+                <div className="font-medium tabular-nums">{profile.createdAt}</div>
               </div>
               <div className="xiya-subtle p-2.5">
                 <div className="text-[var(--muted)]">上次启动</div>
-                <div className="font-medium">{profile.lastLaunch || '从未启动'}</div>
+                <div className="font-medium tabular-nums">{profile.lastLaunch || '从未启动'}</div>
               </div>
               <div className="xiya-subtle p-2.5">
                 <div className="text-[var(--muted)]">总会话</div>
-                <div className="font-mono font-medium">{profile.sessions}</div>
+                <div className="font-mono font-medium tabular-nums">{profile.sessions}</div>
               </div>
               <div className="xiya-subtle p-2.5">
                 <div className="text-[var(--muted)]">本地代理桥端口</div>
-                <div className="font-mono font-medium">{session?.bridgePort ? `:${session.bridgePort}` : '待分配'}</div>
+                <div className="font-mono font-medium tabular-nums">{session?.bridgePort ? `:${session.bridgePort}` : '待分配'}</div>
               </div>
             </div>
           </div>
@@ -955,7 +995,7 @@ export function ProfileDrawer({
                 type="button"
                 disabled={consistencyBusy}
                 onClick={() => void handleRunConsistencyCheck()}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[var(--border)] bg-[var(--bg-subtle)] cursor-pointer disabled:opacity-50"
+                className="xiya-btn xiya-btn-secondary inline-flex items-center gap-1 px-2.5 py-1 cursor-pointer disabled:opacity-50"
                 title="检查跨平台 OS / UA / WebGL / 内核 148 一致性并自动对齐"
               >
                 <ShieldCheck className="w-3 h-3 text-[var(--accent)]" />
@@ -965,7 +1005,7 @@ export function ProfileDrawer({
                 type="button"
                 disabled={!fpDirty}
                 onClick={saveFingerprintFields}
-                className="inline-flex items-center gap-1 px-3 py-1 rounded font-medium bg-[var(--accent)] text-[var(--accent-fg)] cursor-pointer disabled:opacity-40 shrink-0"
+                className="xiya-btn xiya-btn-primary inline-flex items-center gap-1 px-3 py-1 font-medium cursor-pointer disabled:opacity-40 shrink-0"
               >
                 <Save className="w-3 h-3" />
                 {fpDirty ? '保存指纹设置' : '已保存'}
@@ -1031,7 +1071,7 @@ export function ProfileDrawer({
                   type="number"
                   value={fp.seed}
                   onChange={(e) => setFp((prev) => ({ ...prev, seed: Number(e.target.value) || prev.seed }))}
-                  className="w-full px-2 py-1 mt-0.5 rounded border border-[var(--border)] bg-[var(--bg-surface)] font-mono font-semibold outline-none"
+                  className="xiya-input w-full mt-0.5 px-2.5 py-1.5 font-mono font-semibold text-xs tabular-nums"
                 />
               </div>
               <div className="flex items-center gap-1.5 mt-4 shrink-0">
@@ -1043,7 +1083,7 @@ export function ProfileDrawer({
                       seed: Math.floor(100000 + Math.random() * 899999)
                     }))
                   }
-                  className="inline-flex items-center gap-1 px-2 py-1.5 rounded bg-[var(--bg-chip)] border border-[var(--border)] cursor-pointer"
+                  className="xiya-btn xiya-btn-secondary inline-flex items-center gap-1 px-2 py-1.5 cursor-pointer"
                 >
                   <RefreshCw className="w-3 h-3" />
                   重新随机
@@ -1052,8 +1092,8 @@ export function ProfileDrawer({
                   type="button"
                   disabled={generatingFp}
                   onClick={handleGenerateByProxy}
-                  className="inline-flex items-center gap-1 px-2 py-1.5 rounded font-medium cursor-pointer disabled:opacity-50"
-                  style={{ background: 'var(--accent-soft)', color: 'var(--accent)', border: '1px solid var(--accent)' }}
+                  className="xiya-btn inline-flex items-center gap-1 px-2 py-1.5 font-medium cursor-pointer disabled:opacity-50"
+                  style={{ background: 'var(--accent-soft)', color: 'var(--accent)', border: '1px solid var(--accent-border)' }}
                 >
                   <Wand2 className="w-3 h-3" />
                   {generatingFp ? '生成中...' : '按代理 IP 随机生成'}
@@ -1085,7 +1125,7 @@ export function ProfileDrawer({
                       };
                     });
                   }}
-                  className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--bg-surface)] outline-none cursor-pointer"
+                  className="xiya-select w-full px-2 py-1 text-xs cursor-pointer"
                 >
                   {OS_OPTIONS.map((item) => (
                     <option key={item.value} value={item.value} style={{ background: 'var(--bg-surface)', color: 'var(--text)' }}>
@@ -1104,7 +1144,7 @@ export function ProfileDrawer({
                   value={fp.osVersion}
                   placeholder={osMeta.versionPlaceholder}
                   onChange={(e) => setFp((prev) => ({ ...prev, osVersion: e.target.value }))}
-                  className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--bg-surface)] font-mono outline-none"
+                  className="xiya-input w-full px-2 py-1 font-mono text-xs"
                 />
               </label>
               <label className="space-y-0.5 block">
@@ -1112,7 +1152,7 @@ export function ProfileDrawer({
                 <select
                   value={fp.brand}
                   onChange={(e) => setFp((prev) => ({ ...prev, brand: e.target.value }))}
-                  className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--bg-surface)] outline-none cursor-pointer"
+                  className="xiya-select w-full px-2 py-1 text-xs cursor-pointer"
                 >
                   {BRAND_OPTIONS.map((b) => (
                     <option key={b} value={b} style={{ background: 'var(--bg-surface)', color: 'var(--text)' }}>
@@ -1128,7 +1168,7 @@ export function ProfileDrawer({
                   value={fp.brandVersion}
                   placeholder="留空匹配当前内核"
                   onChange={(e) => setFp((prev) => ({ ...prev, brandVersion: e.target.value }))}
-                  className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--bg-surface)] font-mono outline-none"
+                  className="xiya-input w-full px-2 py-1 font-mono text-xs"
                 />
               </label>
             </div>
@@ -1140,7 +1180,7 @@ export function ProfileDrawer({
                 value={fp.userAgent}
                 placeholder="Mozilla/5.0 ..."
                 onChange={(e) => setFp((prev) => ({ ...prev, userAgent: e.target.value }))}
-                className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--bg-surface)] font-mono outline-none"
+                className="xiya-input w-full px-2 py-1 font-mono text-xs"
               />
             </label>
           </div>
@@ -1174,7 +1214,7 @@ export function ProfileDrawer({
                   type="text"
                   value={fp.timezone}
                   onChange={(e) => setFp((prev) => ({ ...prev, timezone: e.target.value }))}
-                  className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--bg-surface)] font-mono outline-none"
+                  className="xiya-input w-full px-2 py-1 font-mono text-xs"
                 />
               </label>
               <label className="space-y-0.5 block">
@@ -1182,7 +1222,7 @@ export function ProfileDrawer({
                 <select
                   value={fp.geolocationMode}
                   onChange={(e) => setFp((prev) => ({ ...prev, geolocationMode: e.target.value }))}
-                  className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--bg-surface)] outline-none cursor-pointer"
+                  className="xiya-select w-full px-2 py-1 text-xs cursor-pointer"
                 >
                   {GEO_OPTIONS.map((opt) => (
                     <option key={opt.value} value={opt.value} style={{ background: 'var(--bg-surface)', color: 'var(--text)' }}>
@@ -1197,7 +1237,7 @@ export function ProfileDrawer({
                   type="text"
                   value={fp.lang}
                   onChange={(e) => setFp((prev) => ({ ...prev, lang: e.target.value }))}
-                  className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--bg-surface)] font-mono outline-none"
+                  className="xiya-input w-full px-2 py-1 font-mono text-xs"
                 />
               </label>
               <label className="space-y-0.5 block">
@@ -1207,7 +1247,7 @@ export function ProfileDrawer({
                   value={fp.acceptLang}
                   placeholder="vi-VN,en-US,en"
                   onChange={(e) => setFp((prev) => ({ ...prev, acceptLang: e.target.value }))}
-                  className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--bg-surface)] font-mono outline-none"
+                  className="xiya-input w-full px-2 py-1 font-mono text-xs"
                 />
               </label>
             </div>
@@ -1226,7 +1266,7 @@ export function ProfileDrawer({
                     const [w, h] = e.target.value.split('x').map(Number);
                     setFp((prev) => ({ ...prev, screenWidth: w || 0, screenHeight: h || 0 }));
                   }}
-                  className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--bg-surface)] outline-none cursor-pointer"
+                  className="xiya-select w-full px-2 py-1 text-xs cursor-pointer"
                 >
                   {RESOLUTION_PRESETS.map((r) => (
                     <option
@@ -1249,7 +1289,7 @@ export function ProfileDrawer({
                 <select
                   value={fp.cpuCores}
                   onChange={(e) => setFp((prev) => ({ ...prev, cpuCores: Number(e.target.value) }))}
-                  className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--bg-surface)] outline-none cursor-pointer"
+                  className="xiya-select w-full px-2 py-1 text-xs cursor-pointer"
                 >
                   {CPU_CORE_OPTIONS.map((opt) => (
                     <option key={opt.value} value={opt.value} style={{ background: 'var(--bg-surface)', color: 'var(--text)' }}>
@@ -1265,7 +1305,7 @@ export function ProfileDrawer({
                   min={0}
                   value={fp.screenWidth}
                   onChange={(e) => setFp((prev) => ({ ...prev, screenWidth: Number(e.target.value) || 0 }))}
-                  className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--bg-surface)] font-mono outline-none"
+                  className="xiya-input w-full px-2 py-1 font-mono text-xs tabular-nums"
                 />
               </label>
               <label className="space-y-0.5 block">
@@ -1275,7 +1315,7 @@ export function ProfileDrawer({
                   min={0}
                   value={fp.screenHeight}
                   onChange={(e) => setFp((prev) => ({ ...prev, screenHeight: Number(e.target.value) || 0 }))}
-                  className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--bg-surface)] font-mono outline-none"
+                  className="xiya-input w-full px-2 py-1 font-mono text-xs tabular-nums"
                 />
               </label>
             </div>
@@ -1345,7 +1385,7 @@ export function ProfileDrawer({
                 <select
                   value={fp.webrtcPolicy}
                   onChange={(e) => setFp((prev) => ({ ...prev, webrtcPolicy: e.target.value }))}
-                  className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--bg-surface)] outline-none cursor-pointer"
+                  className="xiya-select w-full px-2 py-1 text-xs cursor-pointer"
                 >
                   {WEBRTC_OPTIONS.map((opt) => (
                     <option key={opt.value} value={opt.value} style={{ background: 'var(--bg-surface)', color: 'var(--text)' }}>
@@ -1359,7 +1399,7 @@ export function ProfileDrawer({
                 <select
                   value={fp.doNotTrack}
                   onChange={(e) => setFp((prev) => ({ ...prev, doNotTrack: e.target.value }))}
-                  className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--bg-surface)] outline-none cursor-pointer"
+                  className="xiya-select w-full px-2 py-1 text-xs cursor-pointer"
                 >
                   {DNT_OPTIONS.map((opt) => (
                     <option key={opt.value} value={opt.value} style={{ background: 'var(--bg-surface)', color: 'var(--text)' }}>
@@ -1399,7 +1439,7 @@ export function ProfileDrawer({
             <select
               value={profile.proxyId || ''}
               onChange={(e) => void saveUpdates({ proxyId: e.target.value || null })}
-              className="w-full px-2.5 py-1.5 rounded border border-[var(--border)] bg-[var(--bg-surface)] text-xs outline-none cursor-pointer"
+              className="xiya-select w-full px-2 py-1 text-xs cursor-pointer"
             >
               <option value="" style={{ background: 'var(--bg-surface)', color: 'var(--text)' }}>
                 直连（无代理）
@@ -1431,7 +1471,7 @@ export function ProfileDrawer({
               type="text"
               {...autosaveProps('startUrl')}
               placeholder="留空则使用全局默认启动页（如 https://pingip.co/）"
-              className="w-full bg-transparent font-mono focus-visible:outline-[var(--accent)]"
+              className="xiya-input w-full px-2 py-1 font-mono text-xs"
             />
           </label>
           <label className="xiya-subtle p-3 block space-y-1">
@@ -1441,7 +1481,7 @@ export function ProfileDrawer({
               {...autosaveProps('customArgs')}
               placeholder="--start-maximized"
               spellCheck={false}
-              className="w-full bg-transparent font-mono resize-y focus-visible:outline-[var(--accent)]"
+              className="xiya-textarea w-full p-2.5 font-mono text-xs resize-y"
             />
             <span className="block text-[var(--muted)]">参数以空白分隔，含空格的值用引号括起。</span>
           </label>
@@ -1495,7 +1535,7 @@ export function ProfileDrawer({
               rows={5}
               {...textProps('cookies')}
               placeholder="粘贴 JSON Cookie 数组（如插件导出格式）或 k=v; k2=v2 字符串"
-              className="w-full p-2.5 rounded border border-[var(--border)] bg-[var(--bg-surface)] font-mono outline-none resize-y"
+              className="xiya-textarea w-full p-2.5 font-mono text-xs resize-y"
             />
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-[var(--muted)]">
@@ -1506,7 +1546,7 @@ export function ProfileDrawer({
                   type="button"
                   disabled={!draftCookies}
                   onClick={() => copyValue('cookies_tab', draftCookies)}
-                  className="px-2 py-1 rounded bg-[var(--bg-chip)] border border-[var(--border)] cursor-pointer disabled:opacity-40"
+                  className="xiya-btn xiya-btn-secondary px-2 py-1 cursor-pointer disabled:opacity-40"
                 >
                   {copiedKey === 'cookies_tab' ? '已复制' : '复制'}
                 </button>
@@ -1514,7 +1554,7 @@ export function ProfileDrawer({
                   type="button"
                   disabled={!draftCookies}
                   onClick={() => changeText('cookies', '')}
-                  className="px-2 py-1 rounded bg-[var(--bg-chip)] border border-[var(--border)] cursor-pointer disabled:opacity-40"
+                  className="xiya-btn xiya-btn-secondary px-2 py-1 cursor-pointer disabled:opacity-40"
                 >
                   清空
                 </button>
@@ -1522,7 +1562,7 @@ export function ProfileDrawer({
                   type="button"
                   disabled={!cookiesDirty}
                   onClick={saveCookiesField}
-                  className="px-2.5 py-1 rounded font-medium bg-[var(--accent)] text-[var(--accent-fg)] cursor-pointer disabled:opacity-40"
+                  className="xiya-btn xiya-btn-primary px-2.5 py-1 font-medium cursor-pointer disabled:opacity-40"
                 >
                   {cookiesDirty ? '保存 Cookie' : '已保存'}
                 </button>
@@ -1629,12 +1669,15 @@ export function ProfileDrawer({
               autoComplete="off"
               {...autosaveProps('totpSecret')}
               placeholder="输入 Base32 密钥（选填）"
-              className="w-full px-2.5 py-1.5 rounded border border-[var(--border)] bg-[var(--bg-surface)] font-mono focus-visible:outline-[var(--accent)]"
+              className="xiya-input w-full px-2 py-1 font-mono text-xs"
             />
           </label>
           <div className="xiya-subtle p-3 flex items-center justify-between gap-2">
             <span>配置文件中的凭据加密</span>
-            <span style={{ color: profile.diskEncrypted ? 'var(--success)' : 'var(--muted)' }}>
+            <span className="xiya-badge" style={{
+              background: profile.diskEncrypted ? 'var(--success-soft)' : 'var(--bg-chip)',
+              color: profile.diskEncrypted ? 'var(--success)' : 'var(--muted)'
+            }}>
               {profile.diskEncrypted ? 'Windows DPAPI 已启用' : '当前不可用'}
             </span>
           </div>
@@ -1661,8 +1704,8 @@ export function ProfileDrawer({
             {session?.needsHuman && (
               <div
                 role="alert"
-                className="p-2.5 rounded border flex flex-wrap items-center justify-between gap-2"
-                style={{ borderColor: 'var(--warning)', background: 'rgba(245, 158, 11, 0.1)', color: 'var(--warning)' }}
+                className="p-2.5 rounded-lg border flex flex-wrap items-center justify-between gap-2"
+                style={{ borderColor: 'var(--warning)', background: 'var(--warning-soft)', color: 'var(--warning)' }}
               >
                 <span className="inline-flex items-center gap-1.5 font-medium">
                   <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
@@ -1672,7 +1715,7 @@ export function ProfileDrawer({
                   type="button"
                   disabled={takeoverBusy}
                   onClick={() => void handleClearHumanTakeover()}
-                  className="px-2.5 py-1 rounded border border-[var(--warning)] bg-[var(--bg-surface)] cursor-pointer disabled:opacity-50"
+                  className="xiya-btn px-2.5 py-1 border border-[var(--warning)] bg-[var(--bg-elevated)] cursor-pointer disabled:opacity-50"
                 >
                   {takeoverBusy ? '解除中…' : '解除人工接管'}
                 </button>
@@ -1682,15 +1725,15 @@ export function ProfileDrawer({
             {guardrailsDraft.cooldownUntil && (
               <div
                 role="alert"
-                className="p-2.5 rounded border flex flex-wrap items-center justify-between gap-2"
-                style={{ borderColor: 'var(--danger)', color: 'var(--danger)' }}
+                className="p-2.5 rounded-lg border flex flex-wrap items-center justify-between gap-2"
+                style={{ borderColor: 'var(--danger)', background: 'var(--danger-soft)', color: 'var(--danger)' }}
               >
-                <span>冷却中直至：{new Date(guardrailsDraft.cooldownUntil).toLocaleString('zh-CN', { hour12: false })}</span>
+                <span className="tabular-nums">冷却中直至：{new Date(guardrailsDraft.cooldownUntil).toLocaleString('zh-CN', { hour12: false })}</span>
                 <button
                   type="button"
                   disabled={guardrailsBusy}
                   onClick={() => void handleResetCooldown()}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[var(--danger)] bg-[var(--bg-surface)] cursor-pointer disabled:opacity-50"
+                  className="xiya-btn inline-flex items-center gap-1 px-2.5 py-1 border border-[var(--danger)] bg-[var(--bg-elevated)] cursor-pointer disabled:opacity-50"
                 >
                   <RotateCcw className="w-3 h-3" />
                   重置冷却
@@ -1698,29 +1741,54 @@ export function ProfileDrawer({
               </div>
             )}
 
-            {/* Live Action Ledger */}
-            <div className="space-y-1.5 p-2 rounded border border-[var(--border)] bg-[var(--bg-surface)]">
+            {/* Live Action Ledger with Quota Progress Bars */}
+            <div className="space-y-2.5 p-2.5 rounded-lg border border-[var(--border)] bg-[var(--bg-surface)]">
               <div className="flex items-center justify-between text-[var(--muted)]">
-                <span>实时配额消耗台账</span>
-                <span className="font-mono">
+                <span className="font-medium text-[var(--text-secondary)]">实时配额消耗台账</span>
+                <span className="font-mono tabular-nums text-[11px]">
                   {actionLedger.lastActionAt
                     ? `最近动作 ${new Date(actionLedger.lastActionAt).toLocaleTimeString('zh-CN', { hour12: false })}`
                     : '暂无自动化动作'}
                 </span>
               </div>
-              <div className="grid grid-cols-3 gap-2 font-mono">
-                <div>
-                  <div className="text-[var(--muted)]">小时动作</div>
-                  <div>{actionLedger.hourlyActions} / {guardrailsDraft.maxActionsPerHour}</div>
-                </div>
-                <div>
-                  <div className="text-[var(--muted)]">今日动作</div>
-                  <div>{actionLedger.dailyActions} / {guardrailsDraft.maxActionsPerDay}</div>
-                </div>
-                <div>
-                  <div className="text-[var(--muted)]">今日启动</div>
-                  <div>{actionLedger.dailyLaunches} / {guardrailsDraft.maxLaunchesPerDay}</div>
-                </div>
+              <div className="space-y-2">
+                {[
+                  {
+                    label: '小时动作配额',
+                    used: actionLedger.hourlyActions,
+                    limit: Math.max(1, guardrailsDraft.maxActionsPerHour)
+                  },
+                  {
+                    label: '今日动作配额',
+                    used: actionLedger.dailyActions,
+                    limit: Math.max(1, guardrailsDraft.maxActionsPerDay)
+                  },
+                  {
+                    label: '今日启动配额',
+                    used: actionLedger.dailyLaunches,
+                    limit: Math.max(1, guardrailsDraft.maxLaunchesPerDay)
+                  }
+                ].map((q) => {
+                  const pct = Math.min(100, Math.round((q.used / q.limit) * 100));
+                  const barColor =
+                    pct >= 90 ? 'var(--danger)' : pct >= 70 ? 'var(--warning)' : 'var(--success)';
+                  return (
+                    <div key={q.label} className="space-y-1">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="text-[var(--muted)]">{q.label}</span>
+                        <span className="font-mono tabular-nums font-medium">
+                          {q.used} / {q.limit} <span className="text-[var(--muted)]">({pct}%)</span>
+                        </span>
+                      </div>
+                      <div className="h-1.5 w-full rounded-full bg-[var(--bg-chip)] overflow-hidden">
+                        <div
+                          className="h-full rounded-full transition-all duration-300"
+                          style={{ width: `${pct}%`, background: barColor }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             </div>
 
@@ -1733,7 +1801,7 @@ export function ProfileDrawer({
                   value={guardrailsDraft.maxActionsPerHour}
                   disabled={guardrailsBusy}
                   onChange={(e) => setGuardrailsDraft((p) => ({ ...p, maxActionsPerHour: Math.max(1, Number(e.target.value) || 1) }))}
-                  className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--bg-surface)] font-mono outline-none"
+                  className="xiya-input w-full px-2 py-1 font-mono text-xs tabular-nums"
                 />
               </label>
               <label className="space-y-0.5 block">
@@ -1744,7 +1812,7 @@ export function ProfileDrawer({
                   value={guardrailsDraft.maxActionsPerDay}
                   disabled={guardrailsBusy}
                   onChange={(e) => setGuardrailsDraft((p) => ({ ...p, maxActionsPerDay: Math.max(1, Number(e.target.value) || 1) }))}
-                  className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--bg-surface)] font-mono outline-none"
+                  className="xiya-input w-full px-2 py-1 font-mono text-xs tabular-nums"
                 />
               </label>
               <label className="space-y-0.5 block">
@@ -1755,7 +1823,7 @@ export function ProfileDrawer({
                   value={guardrailsDraft.maxLaunchesPerDay}
                   disabled={guardrailsBusy}
                   onChange={(e) => setGuardrailsDraft((p) => ({ ...p, maxLaunchesPerDay: Math.max(1, Number(e.target.value) || 1) }))}
-                  className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--bg-surface)] font-mono outline-none"
+                  className="xiya-input w-full px-2 py-1 font-mono text-xs tabular-nums"
                 />
               </label>
               <label className="space-y-0.5 block">
@@ -1766,7 +1834,7 @@ export function ProfileDrawer({
                   value={guardrailsDraft.cooldownMinutesOnLimit}
                   disabled={guardrailsBusy}
                   onChange={(e) => setGuardrailsDraft((p) => ({ ...p, cooldownMinutesOnLimit: Math.max(1, Number(e.target.value) || 1) }))}
-                  className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--bg-surface)] font-mono outline-none"
+                  className="xiya-input w-full px-2 py-1 font-mono text-xs tabular-nums"
                 />
               </label>
             </div>
@@ -1793,7 +1861,7 @@ export function ProfileDrawer({
                       value={guardrailsDraft.activeHourStart}
                       disabled={guardrailsBusy}
                       onChange={(e) => setGuardrailsDraft((p) => ({ ...p, activeHourStart: Math.min(23, Math.max(0, Number(e.target.value) || 0)) }))}
-                      className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--bg-surface)] font-mono outline-none"
+                      className="xiya-input w-full px-2 py-1 font-mono text-xs tabular-nums"
                     />
                   </label>
                   <label className="space-y-0.5 block">
@@ -1805,7 +1873,7 @@ export function ProfileDrawer({
                       value={guardrailsDraft.activeHourEnd}
                       disabled={guardrailsBusy}
                       onChange={(e) => setGuardrailsDraft((p) => ({ ...p, activeHourEnd: Math.min(24, Math.max(1, Number(e.target.value) || 1)) }))}
-                      className="w-full px-2 py-1 rounded border border-[var(--border)] bg-[var(--bg-surface)] font-mono outline-none"
+                      className="xiya-input w-full px-2 py-1 font-mono text-xs tabular-nums"
                     />
                   </label>
                 </div>
@@ -1826,7 +1894,7 @@ export function ProfileDrawer({
                 type="button"
                 disabled={guardrailsBusy}
                 onClick={() => void handleSaveGuardrails()}
-                className="xiya-btn inline-flex items-center gap-1 px-3 py-1 font-medium bg-[var(--accent)] text-[var(--accent-fg)] cursor-pointer disabled:opacity-50"
+                className="xiya-btn xiya-btn-primary inline-flex items-center gap-1 px-3 py-1 font-medium cursor-pointer disabled:opacity-50"
               >
                 <Save className="w-3 h-3" />
                 保存护栏配置
@@ -1835,7 +1903,7 @@ export function ProfileDrawer({
                 type="button"
                 disabled={guardrailsBusy}
                 onClick={() => void handleResetCooldown()}
-                className="xiya-btn inline-flex items-center gap-1 px-2.5 py-1 border border-[var(--border)] bg-[var(--bg-chip)] cursor-pointer disabled:opacity-50"
+                className="xiya-btn xiya-btn-secondary inline-flex items-center gap-1 px-2.5 py-1 cursor-pointer disabled:opacity-50"
               >
                 <RotateCcw className="w-3 h-3" />
                 重置小时配额/冷却
@@ -1858,6 +1926,7 @@ export function ProfileDrawer({
           )}
         </div>
       )}
+      </div>
     </aside>
   );
 }

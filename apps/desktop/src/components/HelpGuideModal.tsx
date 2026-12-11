@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   BookOpen,
   Check,
@@ -122,6 +122,19 @@ export function HelpGuideModal({ onClose }: Props) {
   const [activeStepId, setActiveStepId] = useState<string>('about');
   const [zoomImage, setZoomImage] = useState<{ src: string; alt: string } | null>(null);
 
+  useEffect(() => {
+    if (!zoomImage) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        setZoomImage(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [zoomImage]);
+
   const handleCopyEmail = async () => {
     try {
       await copyEmail(CONTACT_EMAIL);
@@ -140,7 +153,7 @@ export function HelpGuideModal({ onClose }: Props) {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-3 sm:p-5"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-sm p-3 sm:p-5"
       role="dialog"
       aria-modal="true"
       aria-labelledby="help-guide-title"
@@ -148,9 +161,9 @@ export function HelpGuideModal({ onClose }: Props) {
         if (event.target === event.currentTarget) onClose();
       }}
     >
-      <div className="xiya-card flex max-h-[90vh] w-full max-w-5xl flex-col overflow-hidden text-xs text-[var(--text)]">
+      <div className="xiya-card-elevated xiya-modal-enter flex max-h-[90vh] w-full max-w-5xl flex-col overflow-hidden text-xs text-[var(--text)]">
         {/* Header */}
-        <div className="flex items-center justify-between gap-3 border-b border-[var(--border)] px-5 py-3.5 shrink-0">
+        <div className="flex items-center justify-between gap-3 border-b border-[var(--border)] bg-[var(--bg-elevated)] px-5 py-3.5 shrink-0">
           <div className="flex items-center gap-2.5 min-w-0">
             <div
               className="flex h-8 w-8 items-center justify-center rounded-lg shrink-0"
@@ -171,41 +184,35 @@ export function HelpGuideModal({ onClose }: Props) {
             type="button"
             onClick={onClose}
             aria-label="关闭使用说明"
-            className="xiya-btn border border-[var(--border)] bg-[var(--bg-subtle)] p-1.5 text-[var(--muted)] cursor-pointer"
+            className="xiya-btn-secondary p-1.5 text-[var(--muted)]"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
         {/* Quick Section Nav */}
-        <div className="flex items-center gap-1.5 overflow-x-auto whitespace-nowrap border-b border-[var(--border)] px-5 py-2 shrink-0">
-          <button
-            type="button"
-            onClick={() => scrollToSection('about')}
-            className="rounded-full px-3 py-1 text-xs font-medium cursor-pointer transition shrink-0"
-            style={{
-              background: activeStepId === 'about' ? 'var(--accent-soft)' : 'transparent',
-              color: activeStepId === 'about' ? 'var(--accent)' : 'var(--muted)',
-              border: activeStepId === 'about' ? '1px solid var(--accent)' : '1px solid var(--border)'
-            }}
-          >
-            关于卢涛团队
-          </button>
-          {GUIDE_STEPS.map((step) => (
+        <div className="flex items-center gap-1.5 overflow-x-auto whitespace-nowrap no-scrollbar border-b border-[var(--border)] px-5 py-2 shrink-0">
+          <div className="xiya-segmented">
             <button
-              key={step.id}
               type="button"
-              onClick={() => scrollToSection(step.id)}
-              className="rounded-full px-3 py-1 text-xs font-medium cursor-pointer transition shrink-0"
-              style={{
-                background: activeStepId === step.id ? 'var(--accent-soft)' : 'transparent',
-                color: activeStepId === step.id ? 'var(--accent)' : 'var(--muted)',
-                border: activeStepId === step.id ? '1px solid var(--accent)' : '1px solid var(--border)'
-              }}
+              data-active={activeStepId === 'about'}
+              onClick={() => scrollToSection('about')}
+              className="xiya-segmented-item"
             >
-              {step.badge} · {step.title.slice(0, 8)}
+              关于卢涛团队
             </button>
-          ))}
+            {GUIDE_STEPS.map((step) => (
+              <button
+                key={step.id}
+                type="button"
+                data-active={activeStepId === step.id}
+                onClick={() => scrollToSection(step.id)}
+                className="xiya-segmented-item"
+              >
+                {step.badge} · {step.title.slice(0, 8)}
+              </button>
+            ))}
+          </div>
         </div>
 
         {/* Scrollable Content */}
@@ -275,7 +282,7 @@ export function HelpGuideModal({ onClose }: Props) {
                 <button
                   type="button"
                   onClick={() => void handleCopyEmail()}
-                  className="xiya-btn inline-flex items-center gap-1.5 border border-[var(--border)] bg-[var(--bg-subtle)] px-3 py-1.5 text-xs font-medium cursor-pointer"
+                  className="xiya-btn-secondary px-3 py-1.5 text-xs"
                 >
                   {copied ? (
                     <>
@@ -291,7 +298,7 @@ export function HelpGuideModal({ onClose }: Props) {
                 </button>
                 <a
                   href={`mailto:${CONTACT_EMAIL}?subject=${encodeURIComponent('Xiya Browser 使用建议与反馈')}`}
-                  className="xiya-btn inline-flex items-center gap-1.5 bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-[var(--accent-fg)] no-underline"
+                  className="xiya-btn-primary px-3 py-1.5 text-xs no-underline"
                 >
                   <Mail className="h-3.5 w-3.5" aria-hidden="true" />
                   发邮件提建议
@@ -369,7 +376,7 @@ export function HelpGuideModal({ onClose }: Props) {
         </div>
 
         {/* Footer */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border)] px-5 py-3 shrink-0 text-[var(--muted)]">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border)] bg-[var(--bg-elevated)] px-5 py-3 shrink-0 text-[var(--muted)]">
           <span>
             Xiya Browser · 卢涛团队开源外贸指纹浏览器 · 建议反馈：
             <span className="font-mono text-[var(--text)]">{CONTACT_EMAIL}</span>
@@ -377,7 +384,7 @@ export function HelpGuideModal({ onClose }: Props) {
           <button
             type="button"
             onClick={onClose}
-            className="xiya-btn bg-[var(--accent)] px-4 py-1.5 text-xs font-medium text-[var(--accent-fg)] cursor-pointer"
+            className="xiya-btn-primary px-4 py-1.5 text-xs"
           >
             我知道了
           </button>

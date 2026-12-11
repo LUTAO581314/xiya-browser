@@ -2,15 +2,19 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import {
   AlertCircle,
+  AlertTriangle,
   BookOpen,
   CheckCircle2,
   Code2,
+  Cpu,
   Globe,
   MessageSquareShare,
   Monitor,
   Moon,
+  Plus,
   Puzzle,
   Settings,
+  ShieldCheck,
   Sun,
   Users,
   X
@@ -48,13 +52,47 @@ function canonicalResourceId(resourceId: string): string {
   return resourceId.split('__g_')[0] || resourceId;
 }
 
-const NAV_TABS: { id: MainTabId; label: string; icon: typeof Monitor }[] = [
+const CORE_NAV_TABS: { id: MainTabId; label: string; icon: typeof Monitor }[] = [
   { id: 'profiles', label: '环境配置', icon: Monitor },
   { id: 'proxies', label: '网络代理', icon: Globe },
-  { id: 'extensions', label: '插件扩展', icon: Puzzle },
-  { id: 'api', label: 'API', icon: Code2 },
-  { id: 'team', label: '团队管理', icon: Users }
+  { id: 'extensions', label: '插件扩展', icon: Puzzle }
 ];
+
+const COLLAB_NAV_TABS: { id: MainTabId; label: string; icon: typeof Monitor }[] = [
+  { id: 'team', label: '团队管理', icon: Users },
+  { id: 'api', label: 'API', icon: Code2 }
+];
+
+const TAB_HEADERS: Record<MainTabId, { title: string; subtitle: string }> = {
+  profiles: {
+    title: '环境配置',
+    subtitle: '独立指纹种子、本地隔离目录与代理绑定，一环境一账号防关联运行'
+  },
+  proxies: {
+    title: '网络代理',
+    subtitle: '集中管理 HTTP / SOCKS5 节点、批量导入与出口 IP 归属测活'
+  },
+  extensions: {
+    title: '插件扩展',
+    subtitle: '按业务分组或全局范围分发 Chromium 扩展目录，启动自动挂载'
+  },
+  'team-hub': {
+    title: '团队协同',
+    subtitle: '1H1G 媒体池素材流转、AI 发布指令生成与团队频道实时协同'
+  },
+  team: {
+    title: '团队管理',
+    subtitle: '本机一键 Team 服务、零知识 Vault 加密同步与独占防撞锁'
+  },
+  api: {
+    title: 'API',
+    subtitle: '本地 REST API、25 工具 MCP 接入、运行会话人工接管与远程监工'
+  },
+  settings: {
+    title: '设置',
+    subtitle: '主题外观、FingerprintChromium 内核管理、启动门禁与本地隐私策略'
+  }
+};
 
 interface DeleteConfirmation {
   title: string;
@@ -264,6 +302,56 @@ export default function App() {
       void unlisten.then((remove) => remove?.());
     };
   }, [refresh]);
+
+  // Global keyboard shortcuts: Ctrl/Cmd+N, Ctrl/Cmd+K, Escape
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      const tag = target?.tagName;
+      const isEditing =
+        Boolean(target?.isContentEditable) ||
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT';
+
+      if (event.key === 'Escape') {
+        if (showHelp) {
+          event.preventDefault();
+          setShowHelp(false);
+        } else if (showHygiene) {
+          event.preventDefault();
+          setShowHygiene(false);
+        } else if (showNewProfile) {
+          event.preventDefault();
+          setShowNewProfile(false);
+        }
+        return;
+      }
+
+      if (isEditing) return;
+
+      const mod = event.ctrlKey || event.metaKey;
+      if (!mod || event.altKey || event.shiftKey) return;
+      const key = event.key.toLowerCase();
+
+      if (key === 'n') {
+        if (confirmation) return;
+        event.preventDefault();
+        setShowNewProfile(true);
+      } else if (key === 'k') {
+        event.preventDefault();
+        if (activeTab !== 'profiles' && activeTab !== 'proxies') {
+          setActiveTab('profiles');
+        }
+        setTimeout(() => {
+          document.querySelector<HTMLInputElement>('[data-xiya-search="true"]')?.focus();
+        }, 0);
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeTab, confirmation, showHelp, showHygiene, showNewProfile]);
 
   // Periodically poll running sessions so window closes by user are reflected
   useEffect(() => {
@@ -641,14 +729,86 @@ export default function App() {
     }
   };
 
-  const navTabs = teamLoggedIn
-    ? [...NAV_TABS, { id: 'team-hub' as MainTabId, label: '团队协同', icon: MessageSquareShare }]
-    : NAV_TABS;
+  const collabTabs = teamLoggedIn
+    ? [{ id: 'team-hub' as MainTabId, label: '团队协同', icon: MessageSquareShare }, ...COLLAB_NAV_TABS]
+    : COLLAB_NAV_TABS;
 
-  const currentTabTitle =
-    activeTab === 'settings'
-      ? '设置'
-      : navTabs.find((t) => t.id === activeTab)?.label || '环境配置';
+  const activeHeader = TAB_HEADERS[activeTab] || TAB_HEADERS.profiles;
+  const activeKernelInfo = kernels.find((k) => k.version === settings.kernelVersion);
+  const needsHumanCount = runningSessions.filter((s) => s.needsHuman).length;
+
+  const renderNavItem = (tab: { id: MainTabId; label: string; icon: typeof Monitor }) => {
+    const Icon = tab.icon;
+    const active = activeTab === tab.id;
+    let countChip: string | number | null = null;
+    if (tab.id === 'profiles') countChip = profiles.length;
+    else if (tab.id === 'proxies') countChip = proxies.length;
+    else if (tab.id === 'extensions') countChip = extensions.length;
+    else if (tab.id === 'api') countChip = '25 MCP';
+
+    return (
+      <button
+        key={tab.id}
+        type="button"
+        onClick={() => setActiveTab(tab.id)}
+        className="xiya-btn group relative w-full flex items-center justify-between gap-2 px-2.5 py-2 text-xs font-medium cursor-pointer hover:bg-[var(--bg-hover)]"
+        style={{
+          background: active ? 'var(--accent-soft)' : undefined,
+          color: active ? 'var(--text)' : 'var(--muted)'
+        }}
+      >
+        <span className="flex items-center gap-2 min-w-0">
+          <span
+            className="w-1 h-4 rounded-full shrink-0 transition-opacity"
+            style={{
+              background: active ? 'var(--accent)' : 'transparent',
+              opacity: active ? 1 : 0
+            }}
+            aria-hidden="true"
+          />
+          <Icon
+            className="w-4 h-4 shrink-0 transition-colors"
+            style={{ color: active ? 'var(--accent)' : undefined }}
+          />
+          <span className="truncate">{tab.label}</span>
+        </span>
+
+        <span className="flex items-center gap-1.5 shrink-0">
+          {tab.id === 'team' && teamLoggedIn && (
+            <span
+              className="xiya-status-dot-live"
+              title={`已登录团队：${teamStatus?.username || teamStatus?.userId || ''}`}
+            />
+          )}
+          {tab.id === 'team-hub' && hubPendingCount > 0 && (
+            <span
+              className="px-1.5 py-0.5 rounded-full text-[10px] font-mono font-semibold leading-none tabular-nums"
+              style={{
+                background: 'var(--warning-soft)',
+                color: 'var(--warning)',
+                border: '1px solid rgba(245, 158, 11, 0.38)'
+              }}
+              title={`当前有 ${hubPendingCount} 个待发布协同作品`}
+            >
+              {hubPendingCount}
+            </span>
+          )}
+          {countChip !== null && (
+            <span
+              className="px-1.5 py-0.5 rounded-md text-[10px] font-mono leading-none tabular-nums"
+              style={{
+                background: active ? 'var(--bg-elevated)' : 'var(--bg-chip)',
+                color: active ? 'var(--accent)' : 'var(--muted)',
+                border: '1px solid var(--border)'
+              }}
+            >
+              {countChip}
+            </span>
+          )}
+        </span>
+      </button>
+    );
+  };
 
   return (
     <div
@@ -657,7 +817,7 @@ export default function App() {
     >
       {/* Top Bar */}
       <header
-        className="px-4 py-2.5 flex items-center justify-between gap-3 border-b border-[var(--border)] shrink-0"
+        className="px-4 py-2 flex items-center justify-between gap-3 border-b border-[var(--border)] shrink-0"
         style={{ background: 'var(--bg-titlebar)', backdropFilter: 'var(--blur)' }}
       >
         <div className="flex items-center gap-2.5 min-w-0">
@@ -665,12 +825,19 @@ export default function App() {
             <rect x="2" y="2" width="20" height="20" rx="6" fill="var(--accent)" />
             <path d="M7 8l10 8M17 8l-10 8" stroke="var(--accent-fg)" strokeWidth="2.2" strokeLinecap="round" />
           </svg>
-          <span className="text-sm font-semibold tracking-tight">Xiya Browser</span>
-          <span className="px-2 py-0.5 rounded-full text-xs font-mono bg-[var(--bg-chip)] border border-[var(--border)] text-[var(--muted)]">
-            {settings.kernelVersion}
+          <span className="text-sm font-semibold tracking-tight whitespace-nowrap">Xiya Browser</span>
+          <span className="xiya-badge font-mono text-[11px]" title={activeKernelInfo?.installed ? '本地内核已就绪' : '内核未解压'}>
+            <span
+              className="xiya-status-dot"
+              style={{ background: activeKernelInfo?.installed ? 'var(--success)' : 'var(--warning)' }}
+            />
+            内核 {settings.kernelVersion}
           </span>
           {!api.isTauri() && (
-            <span className="px-2 py-0.5 rounded text-xs bg-[var(--bg-chip)] text-[var(--warning)]">
+            <span
+              className="xiya-badge text-[11px]"
+              style={{ background: 'var(--warning-soft)', color: 'var(--warning)', borderColor: 'rgba(245, 158, 11, 0.35)' }}
+            >
               Web 预览模式
             </span>
           )}
@@ -679,93 +846,157 @@ export default function App() {
         <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
+            onClick={() => setShowNewProfile(true)}
+            className="xiya-btn-primary px-2.5 py-1 text-xs"
+            title="新建独立指纹环境 (Ctrl+N)"
+          >
+            <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+            <span>新建环境</span>
+            <kbd className="xiya-kbd ml-0.5 hidden sm:inline-flex" style={{ background: 'rgba(0,0,0,0.22)', color: 'var(--accent-fg)', borderColor: 'rgba(255,255,255,0.2)' }}>
+              Ctrl+N
+            </kbd>
+          </button>
+
+          {teamStatus?.enabled && (
+            <button
+              type="button"
+              onClick={() => setActiveTab('team')}
+              className="xiya-btn-secondary px-2.5 py-1 text-xs"
+              title="查看团队连接与同步状态"
+            >
+              <span className={teamLoggedIn ? 'xiya-status-dot-live' : 'xiya-status-dot'} style={teamLoggedIn ? undefined : { background: 'var(--warning)' }} />
+              <span className="hidden md:inline">
+                {teamLoggedIn ? (teamStatus.username || '团队已连接') : '团队未登录'}
+              </span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setActiveTab(needsHumanCount > 0 ? 'api' : 'profiles')}
+            className="xiya-badge px-2.5 py-1 text-xs cursor-pointer transition hover:border-[var(--border-strong)]"
+            style={{
+              background: runningSessions.length > 0 ? 'var(--accent-soft)' : 'var(--bg-chip)',
+              color: runningSessions.length > 0 ? 'var(--accent)' : 'var(--text-secondary)',
+              borderColor: runningSessions.length > 0 ? 'var(--accent-border)' : 'var(--border)'
+            }}
+            title={needsHumanCount > 0 ? `${needsHumanCount} 个会话需要人工接管` : `当前 ${runningSessions.length} 个浏览器会话运行中`}
+          >
+            <span className={runningSessions.length > 0 ? 'xiya-status-dot-live' : 'xiya-status-dot'} />
+            <span className="tabular-nums font-medium">{runningSessions.length} 运行中</span>
+            {needsHumanCount > 0 && (
+              <span
+                className="ml-1 inline-flex items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[10px] font-semibold leading-none tabular-nums"
+                style={{ background: 'var(--warning-soft)', color: 'var(--warning)' }}
+              >
+                <AlertTriangle className="w-2.5 h-2.5" aria-hidden="true" />
+                {needsHumanCount} 待接管
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
             data-testid="open-help-btn"
             onClick={() => setShowHelp(true)}
-            className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-[var(--bg-chip)] border border-[var(--border)] cursor-pointer"
+            className="xiya-btn-secondary px-2.5 py-1 text-xs"
             title="查看希雅指纹浏览器使用说明与作者联系邮箱"
           >
             <BookOpen className="w-3.5 h-3.5 text-[var(--accent)]" aria-hidden="true" />
-            帮助说明
+            <span className="hidden sm:inline">帮助说明</span>
           </button>
+
           <button
             type="button"
             onClick={() => updateSettings({ ...settings, theme: settings.theme === 'darkA' ? 'lightD' : 'darkA' })}
-            className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-[var(--bg-chip)] border border-[var(--border)] cursor-pointer"
+            className="xiya-btn-secondary px-2.5 py-1 text-xs"
+            title={settings.theme === 'darkA' ? '切换到日照 D 浅色主题' : '切换到暗夜 A 深色主题'}
           >
-            {settings.theme === 'darkA' ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
-            {settings.theme === 'darkA' ? '切到日照 D' : '切到暗夜 A'}
+            {settings.theme === 'darkA' ? <Sun className="w-3.5 h-3.5 text-[var(--warning)]" /> : <Moon className="w-3.5 h-3.5 text-[var(--accent)]" />}
+            <span className="hidden lg:inline">{settings.theme === 'darkA' ? '日照 D' : '暗夜 A'}</span>
           </button>
-          <span
-            className="px-2.5 py-1 rounded-full text-xs font-medium"
-            style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
-          >
-            {runningSessions.length} 运行中
-          </span>
         </div>
       </header>
 
-      {/* Main Split: 5-Tab + Bottom-Left Settings Sidebar + Workspace */}
+      {/* Main Split: Grouped Sidebar (w-52) + Workspace */}
       <div className="flex-1 flex min-h-0">
         <aside
-          className="w-48 border-r border-[var(--border)] p-3 flex flex-col gap-1 shrink-0"
+          className="w-52 border-r border-[var(--border)] p-3 flex flex-col gap-3 shrink-0"
           style={{ background: 'var(--bg-sidebar)', backdropFilter: 'var(--blur)' }}
         >
           <div className="space-y-1">
-            {navTabs.map((tab) => {
-              const Icon = tab.icon;
-              const active = activeTab === tab.id;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => setActiveTab(tab.id)}
-                  className="xiya-btn w-full flex items-center justify-between gap-2 px-3 py-2 text-xs font-medium transition cursor-pointer"
-                  style={{
-                    background: active ? 'var(--accent-soft)' : 'transparent',
-                    color: active ? 'var(--accent)' : 'var(--muted)'
-                  }}
-                >
-                  <span className="flex items-center gap-2.5 min-w-0">
-                    <Icon className="w-4 h-4 shrink-0" />
-                    <span className="truncate">{tab.label}</span>
-                  </span>
-                  {tab.id === 'team-hub' && hubPendingCount > 0 && (
-                    <span
-                      className="px-1.5 py-0.5 rounded-full text-[10px] font-mono font-semibold leading-none shrink-0"
-                      style={{
-                        background: 'rgba(245, 158, 11, 0.18)',
-                        color: 'var(--warning)',
-                        border: '1px solid rgba(245, 158, 11, 0.38)'
-                      }}
-                      title={`当前有 ${hubPendingCount} 个待发布协同作品`}
-                    >
-                      {hubPendingCount}
-                    </span>
-                  )}
-                </button>
-              );
-            })}
+            <div className="px-2.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--muted)]">
+              核心工作台
+            </div>
+            {CORE_NAV_TABS.map(renderNavItem)}
           </div>
 
-          <div className="mt-auto pt-3 border-t border-[var(--border)] space-y-1">
+          <div className="space-y-1">
+            <div className="px-2.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--muted)]">
+              协同与自动化
+            </div>
+            {collabTabs.map(renderNavItem)}
+          </div>
+
+          <div className="mt-auto pt-3 border-t border-[var(--border)] space-y-2">
+            <div className="xiya-subtle p-2.5 space-y-1.5 text-[11px]">
+              <div className="flex items-center justify-between gap-1.5">
+                <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text-secondary)]">
+                  <ShieldCheck className="w-3.5 h-3.5 text-[var(--success)]" aria-hidden="true" />
+                  {dpapiProtected ? 'DPAPI 加密 · 零遥测' : '零遥测 · 本地存储'}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-1.5 text-[var(--muted)] font-mono">
+                <span className="inline-flex items-center gap-1 truncate">
+                  <Cpu className="w-3 h-3 shrink-0" aria-hidden="true" />
+                  Chromium {settings.kernelVersion}
+                </span>
+                <span style={{ color: activeKernelInfo?.installed ? 'var(--success)' : 'var(--warning)' }}>
+                  {activeKernelInfo?.installed ? '就绪' : '未安装'}
+                </span>
+              </div>
+            </div>
+
             <button
               type="button"
               onClick={() => setActiveTab('settings')}
-              className="xiya-btn w-full flex items-center gap-2.5 px-3 py-2 text-xs font-medium transition cursor-pointer"
+              className="xiya-btn relative w-full flex items-center justify-between gap-2 px-2.5 py-2 text-xs font-medium cursor-pointer hover:bg-[var(--bg-hover)]"
               style={{
-                background: activeTab === 'settings' ? 'var(--accent-soft)' : 'transparent',
-                color: activeTab === 'settings' ? 'var(--accent)' : 'var(--muted)'
+                background: activeTab === 'settings' ? 'var(--accent-soft)' : undefined,
+                color: activeTab === 'settings' ? 'var(--text)' : 'var(--muted)'
               }}
             >
-              <Settings className="w-4 h-4 shrink-0" />
-              <span>设置</span>
+              <span className="flex items-center gap-2">
+                <span
+                  className="w-1 h-4 rounded-full shrink-0"
+                  style={{
+                    background: activeTab === 'settings' ? 'var(--accent)' : 'transparent',
+                    opacity: activeTab === 'settings' ? 1 : 0
+                  }}
+                  aria-hidden="true"
+                />
+                <Settings
+                  className="w-4 h-4 shrink-0"
+                  style={{ color: activeTab === 'settings' ? 'var(--accent)' : undefined }}
+                />
+                <span>设置</span>
+              </span>
             </button>
           </div>
         </aside>
 
-        <main className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-3 min-w-0">
-          <div className="flex items-center justify-between">
-            <h1 className="text-base font-semibold">{currentTabTitle}</h1>
+        <main className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-3.5 min-w-0">
+          <div className="flex flex-wrap items-end justify-between gap-2 pb-2.5 border-b border-[var(--border)]">
+            <div className="min-w-0 space-y-0.5">
+              <h1 className="text-base font-semibold tracking-tight">{activeHeader.title}</h1>
+              <p className="text-xs text-[var(--muted)] truncate">{activeHeader.subtitle}</p>
+            </div>
+            {(activeTab === 'profiles' || activeTab === 'proxies') && (
+              <div className="hidden md:flex items-center gap-1.5 text-[11px] text-[var(--muted)]">
+                <span>快捷搜索</span>
+                <kbd className="xiya-kbd">Ctrl+K</kbd>
+              </div>
+            )}
           </div>
 
           {activeTab === 'profiles' && (
@@ -900,14 +1131,24 @@ export default function App() {
 
       {/* Bottom Telemetry Bar */}
       <footer
-        className="px-4 py-1.5 border-t border-[var(--border)] flex flex-wrap items-center justify-between gap-2 text-xs font-mono text-[var(--muted)] shrink-0"
-        style={{ background: 'var(--bg-titlebar)' }}
+        className="px-4 py-1.5 border-t border-[var(--border)] flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-[var(--muted)] shrink-0"
+        style={{ background: 'var(--bg-titlebar)', backdropFilter: 'var(--blur)' }}
       >
-        <span>主题：{settings.theme === 'darkA' ? '暗夜 A' : '日照 D'}</span>
-        <span>
-          内核：{settings.kernelVersion} ({kernels.find((k) => k.version === settings.kernelVersion)?.installed ? '本地就绪' : '未安装'})
-        </span>
-        <span>代理桥：按需动态分配端口 · AGPL-3.0 开源版</span>
+        <div className="flex items-center gap-3">
+          <span className="inline-flex items-center gap-1.5">
+            <span className="xiya-status-dot" style={{ background: 'var(--accent)' }} />
+            主题：{settings.theme === 'darkA' ? '暗夜 A · Obsidian' : '日照 D · Aura'}
+          </span>
+          <span className="hidden sm:inline text-[var(--border-strong)]">|</span>
+          <span className="hidden sm:inline">
+            内核：{settings.kernelVersion} ({activeKernelInfo?.installed ? '本地就绪' : '未安装'})
+          </span>
+        </div>
+        <div className="flex items-center gap-3">
+          <span>代理桥：按需动态分配端口</span>
+          <span className="hidden sm:inline text-[var(--border-strong)]">|</span>
+          <span className="hidden sm:inline">AGPL-3.0 开源版</span>
+        </div>
       </footer>
 
       {showNewProfile && (
@@ -945,30 +1186,30 @@ export default function App() {
             event.preventDefault();
             if (!deleting) setConfirmation(null);
           }}
-          className="xiya-card w-[calc(100%-2rem)] max-w-md p-5 text-[var(--text)] backdrop:bg-black/60"
+          className="xiya-card-elevated xiya-modal-enter w-[calc(100%-2rem)] max-w-md p-5 text-[var(--text)] backdrop:bg-black/60 backdrop:backdrop-blur-sm"
         >
           <form onSubmit={(event) => { event.preventDefault(); void confirmDeletion(); }}>
             <h2 id="delete-confirm-title" className="text-base font-semibold break-words">{confirmation.title}</h2>
-            <p id="delete-confirm-detail" className="mt-2 text-sm text-[var(--muted)]">{confirmation.detail}</p>
+            <p id="delete-confirm-detail" className="mt-2 text-sm text-[var(--muted)] leading-relaxed">{confirmation.detail}</p>
             {confirmation.items && (
-              <ul aria-label="待删除环境" className="mt-3 max-h-36 overflow-auto list-disc ps-6 text-sm">
+              <ul aria-label="待删除环境" className="mt-3 max-h-36 overflow-auto xiya-subtle p-2.5 ps-7 list-disc text-xs space-y-1 text-[var(--text-secondary)]">
                 {confirmation.items.map((name, index) => <li key={index} className="break-words">{name}</li>)}
               </ul>
             )}
-            <div className="mt-5 flex justify-end gap-2 text-sm">
+            <div className="mt-5 flex justify-end gap-2 text-xs">
               <button
                 type="button"
                 autoFocus
                 disabled={deleting}
                 onClick={() => setConfirmation(null)}
-                className="xiya-btn px-4 py-2 border border-[var(--border)] bg-[var(--bg-chip)]"
+                className="xiya-btn-secondary px-4 py-2"
               >
                 取消
               </button>
               <button
                 type="submit"
                 disabled={deleting}
-                className="xiya-btn px-4 py-2 font-medium border border-[var(--danger)] text-[var(--danger)]"
+                className="xiya-btn-danger px-4 py-2"
               >
                 {deleting ? '删除中…' : '确认删除'}
               </button>
@@ -980,13 +1221,11 @@ export default function App() {
         <div className="pointer-events-none fixed inset-x-0 top-3 z-[70] flex justify-center px-4">
           <div
             role={toast.kind === 'err' ? 'alert' : 'status'}
-            className="pointer-events-auto max-w-lg rounded-xl px-3.5 py-2 text-xs font-medium border shadow-2xl flex items-center gap-2.5"
+            className="xiya-card-elevated xiya-modal-enter pointer-events-auto max-w-lg px-3.5 py-2 text-xs font-medium flex items-center gap-2.5"
             style={{
-              background: 'var(--bg-surface)',
-              backdropFilter: 'blur(12px)',
               borderColor: toast.kind === 'err' ? 'var(--danger)' : 'var(--success)',
               color: toast.kind === 'err' ? 'var(--danger)' : 'var(--success)',
-              boxShadow: '0 10px 28px rgba(0, 0, 0, 0.38)'
+              background: 'var(--bg-elevated)'
             }}
           >
             {toast.kind === 'err' ? (
@@ -994,12 +1233,12 @@ export default function App() {
             ) : (
               <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
             )}
-            <span className="break-words">{toast.msg}</span>
+            <span className="break-words text-[var(--text)]">{toast.msg}</span>
             <button
               type="button"
               onClick={() => setToast(null)}
               aria-label="关闭提示"
-              className="ml-1 rounded p-0.5 opacity-70 hover:opacity-100 transition cursor-pointer shrink-0"
+              className="xiya-btn-ghost ml-1 p-0.5 text-[var(--muted)] shrink-0"
             >
               <X className="w-3.5 h-3.5" aria-hidden="true" />
             </button>

@@ -5,11 +5,14 @@ import {
   ClipboardPaste,
   CloudUpload,
   FileUp,
+  Globe,
   Pencil,
   Plus,
+  Search,
   Sparkles,
   Trash2,
   Upload,
+  X,
   XCircle
 } from 'lucide-react';
 import type { CreateProxyInput, Profile, ProxyView, TeamStatus } from '../types';
@@ -24,6 +27,8 @@ import {
   type ProxyFormatMode,
   type ProxyProtocol
 } from '../utils/proxyParser';
+
+type ProxyStatusFilter = 'all' | 'ok' | 'failed' | 'untested';
 
 interface Props {
   proxies: ProxyView[];
@@ -57,6 +62,12 @@ function proxyDedupKey(proxyType: string, host: string, port: number, username: 
   return `${proxyType.toLowerCase()}|${host.trim().toLowerCase()}|${port}|${username.trim()}`;
 }
 
+function latencyBadgeStyle(latencyMs: number): { color: string; background: string } {
+  if (latencyMs < 300) return { color: 'var(--success)', background: 'var(--success-soft)' };
+  if (latencyMs < 1000) return { color: 'var(--warning)', background: 'var(--warning-soft)' };
+  return { color: 'var(--danger)', background: 'var(--danger-soft)' };
+}
+
 export function ProxiesView({
   proxies,
   teamResourceCreators,
@@ -80,6 +91,10 @@ export function ProxiesView({
   const [sharingProxyId, setSharingProxyId] = useState<string | null>(null);
   const [shareGroup, setShareGroup] = useState('');
   const [sharingBusy, setSharingBusy] = useState(false);
+
+  // Search & status filters
+  const [search, setSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState<ProxyStatusFilter>('all');
 
   const teamManager = Boolean(
     teamStatus?.enabled &&
@@ -119,6 +134,59 @@ export function ProxiesView({
     }
     return counts;
   }, [profiles]);
+
+  const kpis = useMemo(() => {
+    let okCount = 0;
+    let failedCount = 0;
+    let untestedCount = 0;
+    let latencySum = 0;
+    const countries = new Set<string>();
+
+    for (const px of proxies) {
+      const countryCode =
+        normalizeCountryCode(px.lastCheck?.country) ||
+        normalizeCountryCode(px.expectedCountry) ||
+        inferProxyCountry({ host: px.host, username: px.username, expectedCountry: px.expectedCountry });
+      if (countryCode) countries.add(countryCode);
+
+      if (!px.lastCheck) {
+        untestedCount += 1;
+      } else if (px.lastCheck.ok) {
+        okCount += 1;
+        latencySum += px.lastCheck.latencyMs;
+      } else {
+        failedCount += 1;
+      }
+    }
+    return {
+      total: proxies.length,
+      okCount,
+      failedCount,
+      untestedCount,
+      avgLatency: okCount > 0 ? Math.round(latencySum / okCount) : null,
+      countryCount: countries.size
+    };
+  }, [proxies]);
+
+  const filteredProxies = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return proxies.filter((px) => {
+      if (statusFilter === 'ok' && !px.lastCheck?.ok) return false;
+      if (statusFilter === 'failed' && (!px.lastCheck || px.lastCheck.ok)) return false;
+      if (statusFilter === 'untested' && Boolean(px.lastCheck)) return false;
+      if (!q) return true;
+      return [
+        px.label,
+        px.host,
+        `${px.host}:${px.port}`,
+        px.proxyType,
+        px.username,
+        px.expectedCountry,
+        px.lastCheck?.country ?? '',
+        px.lastCheck?.exitIp ?? ''
+      ].some((v) => v.toLowerCase().includes(q));
+    });
+  }, [proxies, search, statusFilter]);
 
   useEffect(() => {
     if (showAdd && editing) {
@@ -371,9 +439,51 @@ export function ProxiesView({
     }
   };
 
+  const filterTabs: { id: ProxyStatusFilter; label: string; count: number }[] = [
+    { id: 'all', label: '全部', count: kpis.total },
+    { id: 'ok', label: '可用', count: kpis.okCount },
+    { id: 'failed', label: '失败', count: kpis.failedCount },
+    { id: 'untested', label: '未测', count: kpis.untestedCount }
+  ];
+
   return (
     <div className="space-y-3 text-xs">
-      <div className="xiya-card p-4 flex flex-wrap items-center justify-between gap-2">
+      {/* 4-Card KPI Summary Strip */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
+        <div className="xiya-card p-3.5 space-y-1">
+          <div className="text-[var(--muted)]">节点总数</div>
+          <div className="text-lg font-semibold font-mono tabular-nums">{kpis.total}</div>
+        </div>
+        <div className="xiya-card p-3.5 space-y-1">
+          <div className="text-[var(--muted)]">已测活可用</div>
+          <div className="flex items-baseline gap-2">
+            <span className="text-lg font-semibold font-mono tabular-nums" style={{ color: kpis.okCount > 0 ? 'var(--success)' : undefined }}>
+              {kpis.okCount}
+            </span>
+            {kpis.failedCount > 0 && (
+              <span className="text-[11px] font-mono tabular-nums" style={{ color: 'var(--danger)' }}>
+                {kpis.failedCount} 异常
+              </span>
+            )}
+          </div>
+        </div>
+        <div className="xiya-card p-3.5 space-y-1">
+          <div className="text-[var(--muted)]">平均延迟</div>
+          <div className="text-lg font-semibold font-mono tabular-nums">
+            {kpis.avgLatency !== null ? `${kpis.avgLatency}ms` : '—'}
+          </div>
+        </div>
+        <div className="xiya-card p-3.5 space-y-1">
+          <div className="text-[var(--muted)]">覆盖国家/地区</div>
+          <div className="flex items-center gap-1.5 text-lg font-semibold font-mono tabular-nums">
+            <Globe className="w-4 h-4 text-[var(--accent)]" aria-hidden="true" />
+            <span>{kpis.countryCount}</span>
+          </div>
+        </div>
+      </div>
+
+      {/* Header Action Bar */}
+      <div className="xiya-card-elevated p-4 flex flex-wrap items-center justify-between gap-2">
         <div className="space-y-0.5">
           <div className="text-sm font-semibold">网络代理与 Rust 本地转发桥</div>
           <div className="text-[var(--muted)]">
@@ -385,15 +495,15 @@ export function ProxiesView({
             type="button"
             disabled={proxies.length === 0 || testingAll || Boolean(testingId)}
             onClick={onTestAll}
-            className="xiya-btn inline-flex items-center gap-1.5 px-3.5 py-1.5 font-medium border border-[var(--border)] bg-[var(--bg-subtle)] cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+            className="xiya-btn xiya-btn-secondary inline-flex items-center gap-1.5 px-3.5 py-1.5 font-medium cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
           >
-            <Activity className="w-3.5 h-3.5" />
+            <Activity className="w-3.5 h-3.5 text-[var(--accent)]" />
             {testingAll ? '批量测活中…' : '全部一键测活'}
           </button>
           <button
             type="button"
             onClick={toggleImportPanel}
-            className="xiya-btn inline-flex items-center gap-1.5 px-3.5 py-1.5 font-medium bg-[var(--accent)] text-[var(--accent-fg)] cursor-pointer"
+            className="xiya-btn xiya-btn-primary inline-flex items-center gap-1.5 px-3.5 py-1.5 font-medium cursor-pointer"
           >
             <Upload className="w-3.5 h-3.5" />
             一键导入
@@ -401,7 +511,7 @@ export function ProxiesView({
           <button
             type="button"
             onClick={() => openProxyForm(null)}
-            className="xiya-btn inline-flex items-center gap-1.5 px-3.5 py-1.5 font-medium border border-[var(--border)] bg-[var(--bg-subtle)] cursor-pointer"
+            className="xiya-btn xiya-btn-secondary inline-flex items-center gap-1.5 px-3.5 py-1.5 font-medium cursor-pointer"
           >
             <Plus className="w-3.5 h-3.5" />
             手动添加
@@ -410,7 +520,7 @@ export function ProxiesView({
       </div>
 
       {showImport && (
-        <div className="xiya-card p-4 space-y-3">
+        <div className="xiya-card-elevated p-4 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-1.5 font-semibold text-sm">
               <Sparkles className="w-4 h-4" style={{ color: 'var(--accent)' }} />
@@ -427,7 +537,7 @@ export function ProxiesView({
               <select
                 value={formatMode}
                 onChange={(e) => setFormatMode(e.target.value as ProxyFormatMode)}
-                className="w-full px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] font-mono outline-none"
+                className="xiya-select w-full px-3 py-2 font-mono text-xs"
               >
                 {PROXY_FORMAT_OPTIONS.map((opt) => (
                   <option
@@ -446,7 +556,7 @@ export function ProxiesView({
               <select
                 value={defaultProtocol}
                 onChange={(e) => setDefaultProtocol(e.target.value as ProxyProtocol)}
-                className="w-full px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] outline-none"
+                className="xiya-select w-full px-3 py-2 text-xs"
               >
                 <option value="socks5" style={{ background: 'var(--bg-surface)', color: 'var(--text)' }}>
                   SOCKS5（默认）
@@ -463,7 +573,7 @@ export function ProxiesView({
                 value={batchPrefix}
                 onChange={(e) => setBatchPrefix(e.target.value)}
                 placeholder="如 JP住宅"
-                className="w-full px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] outline-none"
+                className="xiya-input w-full px-3 py-2 text-xs"
               />
             </label>
 
@@ -473,7 +583,7 @@ export function ProxiesView({
                 value={batchCountry}
                 onChange={(e) => setBatchCountry(e.target.value)}
                 placeholder="如 JP / US / VN"
-                className="w-full px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] font-mono uppercase outline-none"
+                className="xiya-input w-full px-3 py-2 font-mono uppercase text-xs"
               />
             </label>
           </div>
@@ -483,7 +593,7 @@ export function ProxiesView({
               <button
                 type="button"
                 onClick={handlePasteClipboard}
-                className="xiya-btn inline-flex items-center gap-1 px-2.5 py-1.5 border border-[var(--border)] bg-[var(--bg-subtle)] cursor-pointer"
+                className="xiya-btn xiya-btn-secondary inline-flex items-center gap-1 px-2.5 py-1.5 cursor-pointer"
               >
                 <ClipboardPaste className="w-3.5 h-3.5" />
                 从剪贴板粘贴
@@ -491,7 +601,7 @@ export function ProxiesView({
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
-                className="xiya-btn inline-flex items-center gap-1 px-2.5 py-1.5 border border-[var(--border)] bg-[var(--bg-subtle)] cursor-pointer"
+                className="xiya-btn xiya-btn-secondary inline-flex items-center gap-1 px-2.5 py-1.5 cursor-pointer"
               >
                 <FileUp className="w-3.5 h-3.5" />
                 上传 .txt 文件
@@ -509,7 +619,7 @@ export function ProxiesView({
                   setRawText(SAMPLE_PROXIES);
                   setClipboardMsg(null);
                 }}
-                className="xiya-btn px-2.5 py-1.5 border border-[var(--border)] bg-[var(--bg-subtle)] text-[var(--muted)] cursor-pointer"
+                className="xiya-btn xiya-btn-ghost px-2.5 py-1.5 cursor-pointer"
               >
                 填入示例
               </button>
@@ -520,7 +630,7 @@ export function ProxiesView({
                     setRawText('');
                     setClipboardMsg(null);
                   }}
-                  className="xiya-btn px-2.5 py-1.5 border border-[var(--border)] bg-[var(--bg-subtle)] text-[var(--muted)] cursor-pointer"
+                  className="xiya-btn xiya-btn-ghost px-2.5 py-1.5 cursor-pointer"
                 >
                   清空
                 </button>
@@ -539,13 +649,13 @@ export function ProxiesView({
             placeholder={
               '粘贴单条或批量代理文本（每行一条），支持：\nhostname:port:username:password\nsocks5://username:password@hostname:port\nusername:password@hostname:port\nhostname:port@username:password\nhostname:port'
             }
-            className="w-full p-3 rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] font-mono outline-none resize-y leading-relaxed"
+            className="xiya-textarea w-full p-3 font-mono text-xs resize-y leading-relaxed"
           />
 
           {previewRows.length > 0 && (
             <div className="space-y-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-3 font-mono">
+                <div className="flex flex-wrap items-center gap-3 font-mono tabular-nums">
                   <span style={{ color: 'var(--success)' }}>● 有效 {counts.valid} 条</span>
                   <span style={{ color: 'var(--warning)' }}>● 重复 {counts.duplicate} 条</span>
                   <span style={{ color: 'var(--danger)' }}>● 异常 {counts.error} 条</span>
@@ -556,6 +666,7 @@ export function ProxiesView({
                       type="checkbox"
                       checked={skipDuplicates}
                       onChange={(e) => setSkipDuplicates(e.target.checked)}
+                      style={{ accentColor: 'var(--accent)' }}
                     />
                     <span>跳过重复节点</span>
                   </label>
@@ -564,6 +675,7 @@ export function ProxiesView({
                       type="checkbox"
                       checked={autoTest}
                       onChange={(e) => setAutoTest(e.target.checked)}
+                      style={{ accentColor: 'var(--accent)' }}
                     />
                     <span>导入后自动测活</span>
                   </label>
@@ -571,8 +683,8 @@ export function ProxiesView({
               </div>
 
               <div className="max-h-56 overflow-y-auto rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)]">
-                <table className="w-full text-left border-collapse">
-                  <thead>
+                <table className="xiya-table w-full text-left border-collapse">
+                  <thead className="sticky top-0 bg-[var(--bg-elevated)]">
                     <tr className="border-b border-[var(--border)] text-[var(--muted)]">
                       <th className="px-2.5 py-1.5 font-medium">#</th>
                       <th className="px-2.5 py-1.5 font-medium">状态</th>
@@ -587,14 +699,14 @@ export function ProxiesView({
                     {previewRows.map(({ parsed, status, reason }) => (
                       <tr
                         key={`${parsed.lineNumber}-${parsed.raw}`}
-                        className="border-b border-[var(--border)] last:border-b-0 font-mono"
+                        className="font-mono"
                       >
-                        <td className="px-2.5 py-1.5 text-[var(--muted)]">{parsed.lineNumber}</td>
+                        <td className="px-2.5 py-1.5 text-[var(--muted)] tabular-nums">{parsed.lineNumber}</td>
                         <td className="px-2.5 py-1.5">
                           {status === 'valid' && (
                             <span
-                              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded"
-                              style={{ background: 'var(--accent-soft)', color: 'var(--success)' }}
+                              className="xiya-badge inline-flex items-center gap-1"
+                              style={{ background: 'var(--success-soft)', color: 'var(--success)' }}
                             >
                               <CheckCircle2 className="w-3 h-3" />
                               有效
@@ -602,16 +714,16 @@ export function ProxiesView({
                           )}
                           {status === 'duplicate' && (
                             <span
-                              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[var(--bg-chip)]"
-                              style={{ color: 'var(--warning)' }}
+                              className="xiya-badge inline-flex items-center gap-1"
+                              style={{ background: 'var(--warning-soft)', color: 'var(--warning)' }}
                             >
                               重复
                             </span>
                           )}
                           {status === 'error' && (
                             <span
-                              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[var(--bg-chip)]"
-                              style={{ color: 'var(--danger)' }}
+                              className="xiya-badge inline-flex items-center gap-1"
+                              style={{ background: 'var(--danger-soft)', color: 'var(--danger)' }}
                             >
                               <XCircle className="w-3 h-3" />
                               异常
@@ -621,7 +733,7 @@ export function ProxiesView({
                         <td className="px-2.5 py-1.5">
                           {parsed.proxyType ? parsed.proxyType.toUpperCase() : '-'}
                         </td>
-                        <td className="px-2.5 py-1.5">
+                        <td className="px-2.5 py-1.5 tabular-nums">
                           {parsed.host && parsed.port ? `${parsed.host}:${parsed.port}` : '-'}
                         </td>
                         <td className="px-2.5 py-1.5 text-[var(--muted)]">
@@ -647,7 +759,7 @@ export function ProxiesView({
             <button
               type="button"
               onClick={() => setShowImport(false)}
-              className="xiya-btn px-3.5 py-1.5 bg-[var(--bg-chip)] border border-[var(--border)] cursor-pointer"
+              className="xiya-btn xiya-btn-secondary px-3.5 py-1.5 cursor-pointer"
             >
               取消
             </button>
@@ -655,7 +767,7 @@ export function ProxiesView({
               type="button"
               disabled={importableRows.length === 0 || importing}
               onClick={handleBatchImport}
-              className="xiya-btn inline-flex items-center gap-1.5 px-4 py-1.5 font-medium bg-[var(--accent)] text-[var(--accent-fg)] cursor-pointer disabled:opacity-50"
+              className="xiya-btn xiya-btn-primary inline-flex items-center gap-1.5 px-4 py-1.5 font-medium cursor-pointer disabled:opacity-50"
             >
               <Upload className="w-3.5 h-3.5" />
               {importing
@@ -669,11 +781,11 @@ export function ProxiesView({
       )}
 
       {showAdd && (
-        <form ref={formRef} onSubmit={handleSubmit} className="xiya-card p-4 space-y-3">
-          <div className="font-semibold">{editing ? `编辑代理「${editing.label}」` : '新增 HTTP / SOCKS5 代理'}</div>
+        <form ref={formRef} onSubmit={handleSubmit} className="xiya-card-elevated p-4 space-y-3">
+          <div className="font-semibold text-sm">{editing ? `编辑代理「${editing.label}」` : '新增 HTTP / SOCKS5 代理'}</div>
           {editing && <p className="text-[var(--muted)]">已有环境绑定保留，运行中的环境在下次启动时应用修改。</p>}
 
-          <div className="p-2.5 rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] space-y-1.5">
+          <div className="xiya-subtle p-2.5 space-y-1.5">
             <div className="flex items-center justify-between gap-2">
               <span className="inline-flex items-center gap-1 font-medium" style={{ color: 'var(--accent)' }}>
                 <Sparkles className="w-3.5 h-3.5" />
@@ -685,7 +797,7 @@ export function ProxiesView({
               value={smartLine}
               onChange={(e) => handleSmartFill(e.target.value)}
               placeholder="直接粘贴任意格式代理串（如 socks5://user:pass@host:port 或 host:port:user:pass）自动拆分填充"
-              className="w-full px-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] font-mono outline-none"
+              className="xiya-input w-full px-3 py-1.5 font-mono text-xs"
             />
           </div>
 
@@ -696,7 +808,7 @@ export function ProxiesView({
                 value={label}
                 onChange={(e) => setLabel(e.target.value)}
                 placeholder="例如：JP 住宅 #01"
-                className="w-full px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] outline-none"
+                className="xiya-input w-full px-3 py-2 text-xs"
               />
             </label>
             <label className="space-y-1 block">
@@ -704,7 +816,7 @@ export function ProxiesView({
               <select
                 value={proxyType}
                 onChange={(e) => setProxyType(e.target.value as ProxyProtocol)}
-                className="w-full px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] outline-none"
+                className="xiya-select w-full px-3 py-2 text-xs"
               >
                 <option value="socks5" style={{ background: 'var(--bg-surface)', color: 'var(--text)' }}>
                   SOCKS5
@@ -721,7 +833,7 @@ export function ProxiesView({
                 onChange={(e) => setExpectedCountry(e.target.value)}
                 placeholder="如 JP / VN / US"
                 maxLength={2}
-                className="w-full px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] font-mono uppercase outline-none"
+                className="xiya-input w-full px-3 py-2 font-mono uppercase text-xs"
               />
             </label>
             <label className="space-y-1 block">
@@ -731,7 +843,7 @@ export function ProxiesView({
                 value={host}
                 onChange={(e) => setHost(e.target.value)}
                 placeholder="127.0.0.1 或代理商域名"
-                className="w-full px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] font-mono outline-none"
+                className="xiya-input w-full px-3 py-2 font-mono text-xs"
               />
             </label>
             <label className="space-y-1 block">
@@ -743,7 +855,7 @@ export function ProxiesView({
                 max={65535}
                 value={port}
                 onChange={(e) => setPort(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] font-mono outline-none"
+                className="xiya-input w-full px-3 py-2 font-mono tabular-nums text-xs"
               />
             </label>
             <label className="space-y-1 block">
@@ -751,7 +863,7 @@ export function ProxiesView({
               <input
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] font-mono outline-none"
+                className="xiya-input w-full px-3 py-2 font-mono text-xs"
               />
             </label>
             <div className="space-y-2 sm:col-span-2">
@@ -763,12 +875,17 @@ export function ProxiesView({
                   disabled={removePassword}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] font-mono outline-none disabled:opacity-50"
+                  className="xiya-input w-full px-3 py-2 font-mono text-xs disabled:opacity-50"
                 />
               </label>
               {editing?.hasPassword && (
-                <label className="inline-flex items-center gap-2">
-                  <input type="checkbox" checked={removePassword} onChange={(e) => setRemovePassword(e.target.checked)} />
+                <label className="inline-flex items-center gap-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={removePassword}
+                    onChange={(e) => setRemovePassword(e.target.checked)}
+                    style={{ accentColor: 'var(--accent)' }}
+                  />
                   清除已保存密码
                 </label>
               )}
@@ -784,14 +901,14 @@ export function ProxiesView({
                 setShowAdd(false);
                 setEditing(null);
               }}
-              className="xiya-btn px-3.5 py-1.5 bg-[var(--bg-chip)] border border-[var(--border)] cursor-pointer"
+              className="xiya-btn xiya-btn-secondary px-3.5 py-1.5 cursor-pointer"
             >
               取消
             </button>
             <button
               type="submit"
               disabled={saving}
-              className="xiya-btn px-4 py-1.5 font-medium bg-[var(--accent)] text-[var(--accent-fg)] cursor-pointer"
+              className="xiya-btn xiya-btn-primary px-4 py-1.5 font-medium cursor-pointer"
             >
               {saving ? '保存中…' : '保存代理'}
             </button>
@@ -799,137 +916,266 @@ export function ProxiesView({
         </form>
       )}
 
+      {/* Search & Status Filter Bar */}
+      {proxies.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="xiya-segmented" role="tablist" aria-label="代理测活状态筛选">
+            {filterTabs.map((ft) => (
+              <button
+                key={ft.id}
+                type="button"
+                role="tab"
+                aria-selected={statusFilter === ft.id}
+                data-active={statusFilter === ft.id}
+                onClick={() => setStatusFilter(ft.id)}
+                className="xiya-segmented-item inline-flex items-center gap-1.5 cursor-pointer tabular-nums"
+              >
+                <span>{ft.label}</span>
+                <span className="text-[11px] opacity-75 font-mono">{ft.count}</span>
+              </button>
+            ))}
+          </div>
+
+          <label className="relative grow sm:grow-0 min-w-[240px] max-w-sm">
+            <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-[var(--muted)] pointer-events-none" aria-hidden="true" />
+            <input
+              type="search"
+              data-xiya-search="true"
+              aria-label="搜索代理节点"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="搜索别名、主机、国家或出口 IP"
+              className="xiya-input w-full pl-8 pr-8 py-1.5 text-xs"
+            />
+            {search && (
+              <button
+                type="button"
+                onClick={() => setSearch('')}
+                aria-label="清空代理搜索"
+                className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 rounded hover:bg-[var(--bg-hover)] text-[var(--muted)] hover:text-[var(--text)] cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </label>
+        </div>
+      )}
+
       {proxies.length === 0 ? (
         <div className="xiya-card p-8 text-center text-[var(--muted)]">
           暂无代理节点，点击右上角「一键导入」批量粘贴解析，或「手动添加」配置单条代理。
         </div>
+      ) : filteredProxies.length === 0 ? (
+        <div className="xiya-card p-8 text-center space-y-2.5">
+          <div className="text-[var(--muted)]">没有匹配的代理节点</div>
+          <button
+            type="button"
+            onClick={() => {
+              setSearch('');
+              setStatusFilter('all');
+            }}
+            className="xiya-btn xiya-btn-secondary px-3 py-1.5 cursor-pointer"
+          >
+            清除筛选
+          </button>
+        </div>
       ) : (
-        <div className="space-y-2">
-          {proxies.map((px) => (
-            <div key={px.id} className="xiya-card p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div className="space-y-1 min-w-0">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-sm font-semibold">{px.label}</span>
-                  {teamResourceCreators.has(px.id) && (
-                    <span className="text-[var(--muted)]">团队创建者 @{teamResourceCreators.get(px.id)}</span>
-                  )}
-                  <span className="px-2 py-0.5 rounded bg-[var(--bg-chip)] font-mono text-[var(--muted)]">
-                    {px.proxyType.toUpperCase()}
-                  </span>
-                  {px.expectedCountry && (
-                    <span className="px-2 py-0.5 rounded font-mono" style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}>
-                      期望 {px.expectedCountry}
-                    </span>
-                  )}
-                  <span className="text-[var(--muted)]">已绑定 {boundCounts.get(px.id) ?? 0} 个环境</span>
-                  {px.lastCheck && (
-                    <span style={{ color: px.lastCheck.ok ? 'var(--success)' : 'var(--danger)' }} className="font-mono">
-                      {px.lastCheck.ok
-                        ? `● ${px.lastCheck.exitIp || ''} (${px.lastCheck.country || ''}) · ${px.lastCheck.latencyMs}ms`
-                        : `● ${px.lastCheck.error || '校验失败'}`}
-                    </span>
-                  )}
-                </div>
-                <div className="font-mono text-[var(--muted)] truncate">
-                  {px.host}:{px.port}
-                  {px.username ? ` · 用户 ${px.username}` : ''}
-                  {px.hasPassword ? ' · 已保存密码' : ''}
-                </div>
-                {teamManager && onShareProxy && sharingProxyId === px.id && (
-                  <div className="flex flex-wrap items-center gap-1.5 pt-1.5">
-                    <span className="text-[var(--muted)]">目标分组：</span>
-                    {shareableGroups.length > 0 && (
-                      <select
-                        aria-label="代理共享分组"
-                        value={shareableGroups.includes(shareGroup) ? shareGroup : '__custom__'}
-                        onChange={(e) => {
-                          if (e.target.value !== '__custom__') setShareGroup(e.target.value);
-                        }}
-                        className="px-2 py-1 rounded border border-[var(--border)] bg-[var(--bg-subtle)] outline-none"
-                      >
-                        {shareableGroups.map((g) => (
-                          <option key={g} value={g} style={{ background: 'var(--bg-surface)', color: 'var(--text)' }}>
-                            {g}
-                          </option>
-                        ))}
-                        <option value="__custom__" style={{ background: 'var(--bg-surface)', color: 'var(--text)' }}>
-                          自定义…
-                        </option>
-                      </select>
-                    )}
-                    <input
-                      type="text"
-                      value={shareGroup}
-                      onChange={(e) => setShareGroup(e.target.value)}
-                      placeholder="分组名（如 default）"
-                      className="w-32 px-2 py-1 rounded border border-[var(--border)] bg-[var(--bg-subtle)] outline-none"
-                    />
-                    <button
-                      type="button"
-                      disabled={sharingBusy}
-                      onClick={() => void confirmShareProxy(px.id)}
-                      className="xiya-btn px-2.5 py-1 font-medium bg-[var(--accent)] text-[var(--accent-fg)] cursor-pointer disabled:opacity-50"
-                    >
-                      {sharingBusy ? '共享中…' : '确认共享'}
-                    </button>
-                    <button
-                      type="button"
-                      disabled={sharingBusy}
-                      onClick={() => setSharingProxyId(null)}
-                      className="xiya-btn px-2 py-1 border border-[var(--border)] bg-[var(--bg-subtle)] cursor-pointer"
-                    >
-                      取消
-                    </button>
-                  </div>
-                )}
-              </div>
-              <div className="flex flex-wrap items-center gap-2 shrink-0">
-                {teamManager && onShareProxy && (
-                  <button
-                    type="button"
-                    disabled={sharingBusy}
-                    onClick={() => openSharePrompt(px)}
-                    className="xiya-btn inline-flex items-center gap-1 px-2.5 py-1.5 font-medium border border-[var(--accent)] bg-[var(--accent-soft)] cursor-pointer disabled:opacity-50"
-                    style={{ color: 'var(--accent)' }}
-                    title="加密共享代理节点及账密到团队"
-                  >
-                    <CloudUpload className="w-3.5 h-3.5" />
-                    共享到团队
-                  </button>
-                )}
-                <button
-                  type="button"
-                  disabled={testingAll || Boolean(testingId)}
-                  onClick={() => handleTest(px.id)}
-                  className="xiya-btn inline-flex items-center gap-1 px-3 py-1.5 font-medium border border-[var(--border)] bg-[var(--bg-subtle)] cursor-pointer"
-                  style={{ color: 'var(--accent)' }}
-                >
-                  <Activity className="w-3.5 h-3.5" />
-                  {testingId === px.id ? '测活中…' : '测活校验'}
-                </button>
-                <button
-                  type="button"
-                  disabled={saving}
-                  onClick={() => openProxyForm(px)}
-                  className="xiya-btn inline-flex items-center gap-1 px-3 py-1.5 border border-[var(--border)] bg-[var(--bg-subtle)] cursor-pointer"
-                  aria-label={`编辑代理 ${px.label}`}
-                >
-                  <Pencil className="w-3.5 h-3.5" />
-                  编辑
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onDeleteProxy(px.id)}
-                  className="xiya-btn p-1.5 border border-[var(--border)] bg-[var(--bg-subtle)] cursor-pointer"
-                  style={{ color: 'var(--danger)' }}
-                  title="删除代理"
-                  aria-label={`删除代理 ${px.label}`}
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            </div>
-          ))}
+        <div className="xiya-card-elevated overflow-hidden">
+          <div className="overflow-x-auto max-h-[calc(100vh-20rem)]">
+            <table className="xiya-table w-full text-left border-collapse text-xs">
+              <thead className="sticky top-0 z-10 bg-[var(--bg-elevated)]">
+                <tr className="border-b border-[var(--border)] text-[var(--muted)]">
+                  <th className="py-2.5 px-3 font-medium">节点别名 / 地址</th>
+                  <th className="py-2.5 px-3 font-medium">协议</th>
+                  <th className="py-2.5 px-3 font-medium">国家 / 出口 IP</th>
+                  <th className="py-2.5 px-3 font-medium">测活延迟</th>
+                  <th className="py-2.5 px-3 font-medium">绑定环境</th>
+                  <th className="py-2.5 px-3 font-medium" style={{ textAlign: 'right' }}>操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                {filteredProxies.map((px) => {
+                  const countryCode =
+                    normalizeCountryCode(px.lastCheck?.country) ||
+                    normalizeCountryCode(px.expectedCountry) ||
+                    inferProxyCountry({ host: px.host, username: px.username, expectedCountry: px.expectedCountry });
+                  const boundCount = boundCounts.get(px.id) ?? 0;
+                  return (
+                    <tr key={px.id}>
+                      <td className="py-2.5 px-3">
+                        <div className="space-y-1 min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-semibold text-[var(--text)]">{px.label}</span>
+                            {teamResourceCreators.has(px.id) && (
+                              <span className="xiya-badge bg-[var(--bg-chip)] text-[var(--muted)]">
+                                团队 @{teamResourceCreators.get(px.id)}
+                              </span>
+                            )}
+                          </div>
+                          <div className="font-mono text-[11px] text-[var(--muted)] truncate max-w-[280px]">
+                            {px.host}:{px.port}
+                            {px.username ? ` · ${px.username}` : ''}
+                            {px.hasPassword ? ' · 已存密' : ''}
+                          </div>
+                          {teamManager && onShareProxy && sharingProxyId === px.id && (
+                            <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                              <span className="text-[var(--muted)]">目标分组：</span>
+                              {shareableGroups.length > 0 && (
+                                <select
+                                  aria-label="代理共享分组"
+                                  value={shareableGroups.includes(shareGroup) ? shareGroup : '__custom__'}
+                                  onChange={(e) => {
+                                    if (e.target.value !== '__custom__') setShareGroup(e.target.value);
+                                  }}
+                                  className="xiya-select px-2 py-1 text-xs"
+                                >
+                                  {shareableGroups.map((g) => (
+                                    <option key={g} value={g} style={{ background: 'var(--bg-surface)', color: 'var(--text)' }}>
+                                      {g}
+                                    </option>
+                                  ))}
+                                  <option value="__custom__" style={{ background: 'var(--bg-surface)', color: 'var(--text)' }}>
+                                    自定义…
+                                  </option>
+                                </select>
+                              )}
+                              <input
+                                type="text"
+                                value={shareGroup}
+                                onChange={(e) => setShareGroup(e.target.value)}
+                                placeholder="分组名（如 default）"
+                                className="xiya-input w-28 px-2 py-1 text-xs"
+                              />
+                              <button
+                                type="button"
+                                disabled={sharingBusy}
+                                onClick={() => void confirmShareProxy(px.id)}
+                                className="xiya-btn xiya-btn-primary px-2.5 py-1 font-medium cursor-pointer disabled:opacity-50"
+                              >
+                                {sharingBusy ? '共享中…' : '确认共享'}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={sharingBusy}
+                                onClick={() => setSharingProxyId(null)}
+                                className="xiya-btn xiya-btn-secondary px-2 py-1 cursor-pointer"
+                              >
+                                取消
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-3 whitespace-nowrap">
+                        <span className="xiya-badge bg-[var(--bg-chip)] font-mono text-[var(--text-secondary)]">
+                          {px.proxyType.toUpperCase()}
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-3 whitespace-nowrap">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          {countryCode && (
+                            <span
+                              className="xiya-badge font-mono font-semibold"
+                              style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+                            >
+                              {countryCode}
+                            </span>
+                          )}
+                          {px.lastCheck?.ok && px.lastCheck.exitIp ? (
+                            <span className="font-mono text-[11px] text-[var(--text-secondary)] tabular-nums">
+                              {px.lastCheck.exitIp}
+                            </span>
+                          ) : px.expectedCountry ? (
+                            <span className="text-[11px] text-[var(--muted)]">期望 {px.expectedCountry}</span>
+                          ) : (
+                            <span className="text-[11px] text-[var(--muted)]">—</span>
+                          )}
+                        </div>
+                      </td>
+                      <td className="py-2.5 px-3 whitespace-nowrap">
+                        {!px.lastCheck ? (
+                          <span className="xiya-badge bg-[var(--bg-chip)] text-[var(--muted)]">未测活</span>
+                        ) : px.lastCheck.ok ? (
+                          <span
+                            className="xiya-badge font-mono tabular-nums font-medium"
+                            style={latencyBadgeStyle(px.lastCheck.latencyMs)}
+                          >
+                            <span className="xiya-status-dot" style={{ background: latencyBadgeStyle(px.lastCheck.latencyMs).color }} />
+                            {px.lastCheck.latencyMs}ms
+                          </span>
+                        ) : (
+                          <span
+                            className="xiya-badge font-mono max-w-[180px] truncate"
+                            style={{ background: 'var(--danger-soft)', color: 'var(--danger)' }}
+                            title={px.lastCheck.error || '校验失败'}
+                          >
+                            {px.lastCheck.error || '校验失败'}
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-3 whitespace-nowrap">
+                        <span
+                          className="xiya-badge font-mono tabular-nums"
+                          style={{
+                            background: boundCount > 0 ? 'var(--accent-soft)' : 'var(--bg-chip)',
+                            color: boundCount > 0 ? 'var(--accent)' : 'var(--muted)'
+                          }}
+                        >
+                          {boundCount} 个环境
+                        </span>
+                      </td>
+                      <td className="py-2.5 px-3 whitespace-nowrap text-right">
+                        <div className="inline-flex items-center gap-1.5">
+                          {teamManager && onShareProxy && (
+                            <button
+                              type="button"
+                              disabled={sharingBusy}
+                              onClick={() => openSharePrompt(px)}
+                              className="xiya-btn xiya-btn-ghost inline-flex items-center gap-1 px-2 py-1 font-medium cursor-pointer disabled:opacity-50"
+                              style={{ color: 'var(--accent)' }}
+                              title="加密共享代理节点及账密到团队"
+                            >
+                              <CloudUpload className="w-3.5 h-3.5" />
+                              共享
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={testingAll || Boolean(testingId)}
+                            onClick={() => handleTest(px.id)}
+                            className="xiya-btn xiya-btn-secondary inline-flex items-center gap-1 px-2.5 py-1 font-medium cursor-pointer disabled:opacity-50"
+                            style={{ color: 'var(--accent)' }}
+                          >
+                            <Activity className="w-3.5 h-3.5" />
+                            {testingId === px.id ? '测活中…' : '测活校验'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={saving}
+                            onClick={() => openProxyForm(px)}
+                            className="xiya-btn xiya-btn-secondary inline-flex items-center gap-1 px-2.5 py-1 cursor-pointer"
+                            aria-label={`编辑代理 ${px.label}`}
+                          >
+                            <Pencil className="w-3.5 h-3.5" />
+                            编辑
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onDeleteProxy(px.id)}
+                            className="xiya-btn xiya-btn-danger p-1.5 cursor-pointer"
+                            title="删除代理"
+                            aria-label={`删除代理 ${px.label}`}
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
     </div>

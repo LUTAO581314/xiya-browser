@@ -24,12 +24,12 @@ function formatBytes(bytes: number): string {
 
 function levelBadge(level: string): { label: string; color: string; bg: string } {
   if (level === 'error') {
-    return { label: '需处理', color: 'var(--danger)', bg: 'rgba(239, 68, 68, 0.14)' };
+    return { label: '需处理', color: 'var(--danger)', bg: 'var(--danger-soft)' };
   }
   if (level === 'warn') {
-    return { label: '建议优化', color: 'var(--warning)', bg: 'rgba(245, 158, 11, 0.14)' };
+    return { label: '建议优化', color: 'var(--warning)', bg: 'var(--warning-soft)' };
   }
-  return { label: '正常', color: 'var(--success)', bg: 'rgba(34, 197, 94, 0.14)' };
+  return { label: '正常', color: 'var(--success)', bg: 'var(--success-soft)' };
 }
 
 export function EnvironmentHygieneModal({ onClose, onCleaned }: Props) {
@@ -88,7 +88,7 @@ export function EnvironmentHygieneModal({ onClose, onCleaned }: Props) {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4"
       role="dialog"
       aria-modal="true"
       aria-labelledby="hygiene-modal-title"
@@ -96,9 +96,9 @@ export function EnvironmentHygieneModal({ onClose, onCleaned }: Props) {
         if (event.target === event.currentTarget && !cleaning) onClose();
       }}
     >
-      <div className="xiya-card flex max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden text-xs text-[var(--text)]">
+      <div className="xiya-card-elevated xiya-modal-enter flex max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden text-xs text-[var(--text)]">
         {/* Header */}
-        <div className="flex items-center justify-between gap-3 border-b border-[var(--border)] px-5 py-3.5 shrink-0">
+        <div className="flex items-center justify-between gap-3 border-b border-[var(--border)] bg-[var(--bg-elevated)] px-5 py-3.5 shrink-0">
           <div className="flex items-center gap-2.5 min-w-0">
             <div
               className="flex h-8 w-8 items-center justify-center rounded-lg shrink-0"
@@ -113,8 +113,8 @@ export function EnvironmentHygieneModal({ onClose, onCleaned }: Props) {
                 </h2>
                 {overall && (
                   <span
-                    className="rounded-full px-2 py-0.5 text-[11px] font-medium"
-                    style={{ background: overall.bg, color: overall.color }}
+                    className="xiya-badge"
+                    style={{ background: overall.bg, color: overall.color, borderColor: 'transparent' }}
                   >
                     {overall.label}
                   </span>
@@ -130,7 +130,7 @@ export function EnvironmentHygieneModal({ onClose, onCleaned }: Props) {
             disabled={cleaning}
             onClick={onClose}
             aria-label="关闭环境清洗与自检"
-            className="xiya-btn border border-[var(--border)] bg-[var(--bg-subtle)] p-1.5 text-[var(--muted)] cursor-pointer"
+            className="xiya-btn-secondary p-1.5 text-[var(--muted)]"
           >
             <X className="h-4 w-4" />
           </button>
@@ -329,12 +329,12 @@ export function EnvironmentHygieneModal({ onClose, onCleaned }: Props) {
         </div>
 
         {/* Footer Actions */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border)] px-5 py-3 shrink-0">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border)] bg-[var(--bg-elevated)] px-5 py-3 shrink-0">
           <button
             type="button"
             disabled={loading || cleaning}
             onClick={() => void runInspect()}
-            className="xiya-btn inline-flex items-center gap-1.5 border border-[var(--border)] bg-[var(--bg-subtle)] px-3 py-1.5 cursor-pointer disabled:opacity-50"
+            className="xiya-btn-secondary px-3 py-1.5"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} aria-hidden="true" />
             {loading ? '自检中…' : '重新自检'}
@@ -345,7 +345,7 @@ export function EnvironmentHygieneModal({ onClose, onCleaned }: Props) {
               type="button"
               disabled={cleaning}
               onClick={onClose}
-              className="xiya-btn border border-[var(--border)] bg-[var(--bg-subtle)] px-3.5 py-1.5 cursor-pointer"
+              className="xiya-btn-secondary px-3.5 py-1.5"
             >
               关闭
             </button>
@@ -353,7 +353,7 @@ export function EnvironmentHygieneModal({ onClose, onCleaned }: Props) {
               type="button"
               disabled={cleaning || loading || !anyOptionChecked}
               onClick={() => void handleClean()}
-              className="xiya-btn inline-flex items-center gap-1.5 bg-[var(--accent)] px-4 py-1.5 font-medium text-[var(--accent-fg)] cursor-pointer disabled:opacity-50"
+              className="xiya-btn-primary px-4 py-1.5"
             >
               <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
               {cleaning ? '正在清洗…' : '一键执行环境清洗'}

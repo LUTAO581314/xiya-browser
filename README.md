@@ -1,7 +1,7 @@
 # Xiya Browser（希雅浏览器）
 
 <p>
-  <img src="https://img.shields.io/badge/version-v0.2.3-4f8cff?style=flat-square" alt="Version v0.2.3" />
+  <img src="https://img.shields.io/badge/version-v0.2.4-4f8cff?style=flat-square" alt="Version v0.2.4" />
   <img src="https://img.shields.io/badge/license-AGPL--3.0-22c55e?style=flat-square" alt="License AGPL-3.0" />
   <img src="https://img.shields.io/badge/platform-Windows%20x64%20%2B%20Linux%20Server-0078d4?style=flat-square" alt="Platform Windows x64 + Linux Server" />
   <img src="https://img.shields.io/badge/stack-Tauri%202%20%2B%20Rust%20%2B%20React-f59e0b?style=flat-square" alt="Tech Stack" />
@@ -36,7 +36,7 @@ flowchart LR
 
 前往 [GitHub Releases 最新版本](https://github.com/LUTAO581314/xiya-browser/releases/latest) 下载开箱即用安装包：
 
-- **`Xiya-Browser-0.2.3-windows-x64.msi`**：Windows x64 一体化桌面安装包，已内置 `FingerprintChromium 148.0.7778.215` 内核与许可证声明，安装后可从开始菜单直接启动。
+- **`Xiya-Browser-0.2.4-windows-x64.msi`**：Windows x64 一体化桌面安装包，已内置 `FingerprintChromium 148.0.7778.215` 内核与许可证声明，安装后可从开始菜单直接启动。
 - **`Xiya-Team-Server-0.5.0-linux-x86_64`** & **`install-linux-1c1g.sh`**：静态编译的 `x86_64-unknown-linux-musl` 服务端与 1 核 1G Linux VPS 一键部署脚本（自动配置 Swap、`systemd` 内存上限、流式零 OOM 快照与 72h 媒体池自动清理）。
 - **`Xiya-Team-Server-0.5.0-windows-x64.exe`**：Windows x64 独立服务端（桌面端「团队管理」亦内置免命令行一键开服）。
 - **`SHA256SUMS.txt`**：发行包 SHA-256 校验文件，安装前可用 `Get-FileHash -Algorithm SHA256` 或 `sha256sum -c` 核对完整性。
@@ -45,7 +45,7 @@ flowchart LR
 
 ### M1 单机 MVP
 
-- **双主题桌面界面与图文指南**：暗夜模式 A（Obsidian Precision）↔ 日照模式 D（Frosted Aura Daylight）一键切换，4 种品牌主色，紧凑表格 / 可视化卡片双密度；顶栏内置「帮助说明」图文指南弹窗（含真实界面截图、团队初衷与反馈通道）。
+- **Obsidian & Frosted Aura v2 双主题设计系统与交互升级（v0.2.4）**：引入统一设计 Tokens 与 CSS 原语、分组侧边栏与全局 `Ctrl+N` / `Ctrl+K` 快捷键、固定顶部与配额进度条的环境详情抽屉、代理与扩展 KPI 延迟徽章、团队协同实时频道与派单卡片、五维责任审计表，以及 Local API / 25-MCP 工具陈列与统一弹窗规范；支持暗夜模式 A（Obsidian Precision）↔ 日照模式 D（Frosted Aura Daylight）一键切换、4 种品牌主色与紧凑表格 / 可视化卡片双密度；顶栏内置「帮助说明」图文指南弹窗（含真实界面截图、团队初衷与反馈通道）。
 - **环境配置与自定义分组**：无限本地隔离环境、动态自定义环境分组、固定 `--fingerprint` 种子、7 标签详情抽屉（概览 / 指纹 / 网络 / 启动 / 数据 / 安全 / 活动）。
 - **Rust 本地代理桥**：为每个运行环境分配动态无密码本地端口，透明转发至带账密的上游 HTTP / SOCKS5 代理，并在启动前支持出口 IP / 国家校验。
 - **Chrome 扩展库**：通过 Windows 文件夹选择器或目录路径导入已解压的 MV3 扩展，并按平台范围自动挂载。

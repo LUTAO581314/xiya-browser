@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowRight,
   Bot,
   CheckCircle2,
   ClipboardCopy,
+  Clock,
   Copy,
   Download,
   ExternalLink,
@@ -65,7 +67,7 @@ const STATUS_TABS: { id: PostStatusFilter; label: string }[] = [
 const STATUS_BADGE: Record<string, { label: string; bg: string; color: string; border: string }> = {
   pending: {
     label: '待发布',
-    bg: 'rgba(245, 158, 11, 0.14)',
+    bg: 'var(--warning-soft)',
     color: 'var(--warning)',
     border: 'rgba(245, 158, 11, 0.35)'
   },
@@ -73,17 +75,17 @@ const STATUS_BADGE: Record<string, { label: string; bg: string; color: string; b
     label: '发布中',
     bg: 'var(--accent-soft)',
     color: 'var(--accent)',
-    border: 'var(--accent)'
+    border: 'var(--accent-border)'
   },
   published: {
     label: '已发布',
-    bg: 'rgba(34, 197, 94, 0.14)',
+    bg: 'var(--success-soft)',
     color: 'var(--success)',
     border: 'rgba(34, 197, 94, 0.35)'
   },
   needs_review: {
     label: '需复核',
-    bg: 'rgba(239, 68, 68, 0.14)',
+    bg: 'var(--danger-soft)',
     color: 'var(--danger)',
     border: 'rgba(239, 68, 68, 0.35)'
   }
@@ -581,8 +583,8 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
 
   return (
     <div className="space-y-3 text-sm">
-      {/* Top Channel Bar + 1H1G Media Pool Bar */}
-      <section className="xiya-card p-3.5 space-y-3">
+      {/* Top Channel Bar + 1H1G Media Pool Health Card */}
+      <section className="xiya-card-elevated p-4 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-1.5" role="tablist" aria-label="协同频道">
             <button
@@ -592,9 +594,10 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
               onClick={() => setActiveChannel('*')}
               className="xiya-btn px-3 py-1.5 text-xs font-medium border transition cursor-pointer"
               style={{
-                background: activeChannel === '*' ? 'var(--accent-soft)' : 'var(--bg-subtle)',
-                borderColor: activeChannel === '*' ? 'var(--accent)' : 'var(--border)',
-                color: activeChannel === '*' ? 'var(--accent)' : 'var(--text)'
+                background: activeChannel === '*' ? 'var(--accent-soft)' : 'var(--bg-elevated)',
+                borderColor: activeChannel === '*' ? 'var(--accent-border)' : 'var(--border)',
+                color: activeChannel === '*' ? 'var(--accent)' : 'var(--text-secondary)',
+                boxShadow: activeChannel === '*' ? '0 0 0 1px var(--accent-ring)' : undefined
               }}
             >
               全员大厅 (*)
@@ -610,9 +613,10 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
                   onClick={() => setActiveChannel(grp)}
                   className="xiya-btn px-3 py-1.5 text-xs font-medium border transition cursor-pointer"
                   style={{
-                    background: active ? 'var(--accent-soft)' : 'var(--bg-subtle)',
-                    borderColor: active ? 'var(--accent)' : 'var(--border)',
-                    color: active ? 'var(--accent)' : 'var(--text)'
+                    background: active ? 'var(--accent-soft)' : 'var(--bg-elevated)',
+                    borderColor: active ? 'var(--accent-border)' : 'var(--border)',
+                    color: active ? 'var(--accent)' : 'var(--text-secondary)',
+                    boxShadow: active ? '0 0 0 1px var(--accent-ring)' : undefined
                   }}
                 >
                   #{grp}
@@ -621,13 +625,24 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
             })}
           </div>
 
-          <div className="flex items-center gap-2 text-xs text-[var(--muted)]">
-            <span>当前身份：{teamStatus.username} ({teamStatus.role})</span>
+          <div className="flex items-center gap-2 text-xs">
+            <span
+              className="xiya-badge inline-flex items-center gap-1.5 border"
+              style={{
+                background: 'var(--bg-elevated)',
+                borderColor: 'var(--border)',
+                color: 'var(--text-secondary)'
+              }}
+            >
+              <span className="xiya-status-dot-live" />
+              <span>{teamStatus.username}</span>
+              <span className="text-[var(--muted)]">({teamStatus.role})</span>
+            </span>
             <button
               type="button"
               onClick={() => void fetchOverview(false)}
               disabled={refreshing}
-              className="xiya-btn inline-flex items-center gap-1 px-2.5 py-1 border border-[var(--border)] bg-[var(--bg-subtle)] text-[var(--text)] cursor-pointer disabled:opacity-50"
+              className="xiya-btn-secondary inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${refreshing ? 'animate-spin' : ''}`} />
               刷新
@@ -635,26 +650,51 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
           </div>
         </div>
 
-        {/* 1H1G Media Pool Watermark Bar */}
-        <div className="xiya-subtle p-3 space-y-2">
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-            <div className="flex items-center gap-2 font-medium">
-              <HardDrive className="w-4 h-4 text-[var(--accent)] shrink-0" />
-              <span>
-                1H1G 媒体池水位：已用 <strong>{formatBytes(stats.activeMediaBytes)}</strong> /{' '}
-                {formatPoolLimitGb(stats.mediaPoolMaxBytes)} · 已发布视频 {stats.mediaRetentionHours}h 自动清理
-              </span>
+        {/* 1H1G Media Pool Health KPI + Meter */}
+        <div
+          className="rounded-xl p-3 space-y-2.5 border"
+          style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border)' }}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <div
+                className="flex h-7 w-7 items-center justify-center rounded-lg border"
+                style={{
+                  background: 'var(--accent-soft)',
+                  borderColor: 'var(--accent-border)',
+                  color: 'var(--accent)'
+                }}
+              >
+                <HardDrive className="w-3.5 h-3.5" />
+              </div>
+              <div>
+                <div className="flex items-center gap-2 font-semibold text-[var(--text)]">
+                  <span>1H1G 媒体池健康度</span>
+                  <span
+                    className="xiya-badge inline-flex items-center gap-1 border text-[11px] font-medium tabular-nums"
+                    style={{
+                      background: 'var(--bg-chip)',
+                      borderColor: 'var(--border)',
+                      color: 'var(--text-secondary)'
+                    }}
+                  >
+                    <Clock className="w-3 h-3 text-[var(--accent)]" />
+                    {stats.mediaRetentionHours}h 自动清理
+                  </span>
+                </div>
+              </div>
             </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-[var(--muted)]">
-                待发 {formatBytes(stats.pendingMediaBytes)} · 已发布待清 {formatBytes(stats.publishedMediaBytes)} · 已自动释放 {stats.purgedMediaCount} 个
+
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className="tabular-nums font-semibold" style={{ color: poolBarColor }}>
+                {formatBytes(stats.activeMediaBytes)} / {formatPoolLimitGb(stats.mediaPoolMaxBytes)} ({poolUsagePct}%)
               </span>
               {isAdminOrOwner && (
                 <button
                   type="button"
                   onClick={() => void handlePurgePublished()}
                   disabled={purgingMedia || stats.publishedMediaBytes === 0}
-                  className="xiya-btn inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium border border-[var(--border)] bg-[var(--bg-surface)] text-[var(--text)] cursor-pointer disabled:opacity-50"
+                  className="xiya-btn-secondary inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium"
                 >
                   <Trash2 className="w-3.5 h-3.5 text-[var(--warning)]" />
                   {purgingMedia ? '清理中…' : '一键释放已发布视频空间'}
@@ -662,14 +702,42 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
               )}
             </div>
           </div>
-          <div className="h-2 w-full rounded-full overflow-hidden bg-[var(--bg-surface)] border border-[var(--border)]">
+
+          <div className="h-2 w-full rounded-full overflow-hidden bg-[var(--bg-subtle)] border border-[var(--border)]">
             <div
-              className="h-full transition-all duration-300"
+              className="h-full transition-all duration-300 rounded-full"
               style={{
                 width: `${poolUsagePct}%`,
                 backgroundColor: poolBarColor
               }}
             />
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
+            <div className="xiya-subtle px-2.5 py-1.5 flex items-center justify-between gap-2">
+              <span className="text-[var(--muted)]">活跃占用</span>
+              <span className="font-mono tabular-nums font-medium text-[var(--text)]">
+                {formatBytes(stats.activeMediaBytes)}
+              </span>
+            </div>
+            <div className="xiya-subtle px-2.5 py-1.5 flex items-center justify-between gap-2">
+              <span className="text-[var(--muted)]">待发素材</span>
+              <span className="font-mono tabular-nums font-medium text-[var(--text)]">
+                {formatBytes(stats.pendingMediaBytes)}
+              </span>
+            </div>
+            <div className="xiya-subtle px-2.5 py-1.5 flex items-center justify-between gap-2">
+              <span className="text-[var(--muted)]">已发布待清</span>
+              <span className="font-mono tabular-nums font-medium text-[var(--warning)]">
+                {formatBytes(stats.publishedMediaBytes)}
+              </span>
+            </div>
+            <div className="xiya-subtle px-2.5 py-1.5 flex items-center justify-between gap-2">
+              <span className="text-[var(--muted)]">已自动释放</span>
+              <span className="font-mono tabular-nums font-medium text-[var(--success)]">
+                {stats.purgedMediaCount} 个
+              </span>
+            </div>
           </div>
         </div>
       </section>
@@ -677,7 +745,12 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
       {loadError && (
         <div
           role="alert"
-          className="xiya-card p-3 text-xs flex items-center gap-2 border-[var(--danger)] text-[var(--danger)]"
+          className="xiya-card p-3 text-xs flex items-center gap-2 border"
+          style={{
+            background: 'var(--danger-soft)',
+            borderColor: 'var(--danger)',
+            color: 'var(--danger)'
+          }}
         >
           <AlertTriangle className="w-4 h-4 shrink-0" />
           <span className="break-all">连接团队协同中心失败：{loadError}</span>
@@ -693,7 +766,7 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
               <div className="flex items-center gap-2">
                 <Film className="w-4 h-4 text-[var(--accent)]" />
                 <h2 className="font-semibold text-sm">待发视频与帖子派单池</h2>
-                <span className="px-2 py-0.5 rounded-full text-xs bg-[var(--bg-chip)] border border-[var(--border)] text-[var(--muted)]">
+                <span className="xiya-badge tabular-nums bg-[var(--bg-chip)] border border-[var(--border)] text-[var(--muted)]">
                   {filteredPosts.length} 项
                 </span>
               </div>
@@ -702,17 +775,15 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
                 <button
                   type="button"
                   onClick={handleOpenComposer}
-                  className="xiya-btn inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium cursor-pointer"
-                  style={{
-                    background: 'var(--accent)',
-                    color: 'var(--accent-fg)'
-                  }}
+                  className={composerOpen ? 'xiya-btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium' : 'xiya-btn-primary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium'}
                 >
                   {composerOpen ? <X className="w-3.5 h-3.5" /> : <Plus className="w-3.5 h-3.5" />}
                   {composerOpen ? '收起发布表单' : '+ 发布待发作品 / 视频素材'}
                 </button>
               ) : (
-                <span className="text-xs text-[var(--muted)]">当前为只读（Viewer）角色</span>
+                <span className="xiya-badge bg-[var(--bg-chip)] border border-[var(--border)] text-[var(--muted)]">
+                  当前为只读（Viewer）角色
+                </span>
               )}
             </div>
 
@@ -720,16 +791,20 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
             {composerOpen && !isViewer && (
               <form
                 onSubmit={handleCreatePost}
-                className="xiya-subtle p-3.5 space-y-3 border border-[var(--accent)]/40"
+                className="rounded-xl p-3.5 space-y-3 border"
+                style={{
+                  background: 'var(--bg-elevated)',
+                  borderColor: 'var(--accent-border)'
+                }}
               >
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs font-semibold text-[var(--accent)]">
-                    新建团队待发作品（单文件上限 {formatBytes(stats.maxMediaBytes)} · 流式直传不占内存）
+                    新建团队待发作品（单文件上限 <span className="tabular-nums">{formatBytes(stats.maxMediaBytes)}</span> · 流式直传不占内存）
                   </span>
                   <button
                     type="button"
                     onClick={() => void handleChooseMedia()}
-                    className="xiya-btn inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-[var(--border)] bg-[var(--bg-surface)] cursor-pointer"
+                    className="xiya-btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium"
                   >
                     <Upload className="w-3.5 h-3.5 text-[var(--accent)]" />
                     选择视频 / 图片文件
@@ -755,7 +830,7 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
                           <span className="text-[var(--accent)]">流式上传中…</span>
                         )}
                         {file.state === 'uploaded' && file.media && (
-                          <span className="text-[var(--success)]">
+                          <span className="text-[var(--success)] tabular-nums">
                             已传 · {formatBytes(file.media.sizeBytes)}
                           </span>
                         )}
@@ -795,7 +870,7 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
                     <select
                       value={composerPlatform}
                       onChange={(e) => setComposerPlatform(e.target.value)}
-                      className="xiya-subtle px-2.5 py-1.5 bg-[var(--bg-surface)]"
+                      className="xiya-select px-2.5 py-1.5 text-xs"
                     >
                       {PLATFORMS.map((plat) => (
                         <option key={plat} value={plat}>
@@ -810,7 +885,7 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
                     <select
                       value={composerGroup}
                       onChange={(e) => setComposerGroup(e.target.value)}
-                      className="xiya-subtle px-2.5 py-1.5 bg-[var(--bg-surface)]"
+                      className="xiya-select px-2.5 py-1.5 text-xs"
                     >
                       {hasWildcard && <option value="*">全员大厅 (*)</option>}
                       {authorizedGroups.map((g) => (
@@ -826,7 +901,7 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
                     <select
                       value={composerProfileId}
                       onChange={(e) => setComposerProfileId(e.target.value)}
-                      className="xiya-subtle px-2.5 py-1.5 bg-[var(--bg-surface)]"
+                      className="xiya-select px-2.5 py-1.5 text-xs"
                     >
                       <option value="">不指定（任意账号认领）</option>
                       {profiles.map((p) => (
@@ -848,7 +923,7 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
                     value={composerTitle}
                     onChange={(e) => setComposerTitle(e.target.value)}
                     placeholder="例如：春季新品开箱短视频 #04"
-                    className="xiya-subtle px-2.5 py-1.5 bg-[var(--bg-surface)]"
+                    className="xiya-input px-2.5 py-1.5 text-xs"
                   />
                 </label>
 
@@ -860,7 +935,7 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
                     value={composerBody}
                     onChange={(e) => setComposerBody(e.target.value)}
                     placeholder="输入 AI / 运营直接复用的发布文案…"
-                    className="xiya-subtle px-2.5 py-1.5 bg-[var(--bg-surface)]"
+                    className="xiya-textarea px-2.5 py-1.5 text-xs"
                   />
                 </label>
 
@@ -873,7 +948,7 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
                       value={composerHashtags}
                       onChange={(e) => setComposerHashtags(e.target.value)}
                       placeholder="#fyp #tiktokshop #crossborder"
-                      className="xiya-subtle px-2.5 py-1.5 bg-[var(--bg-surface)]"
+                      className="xiya-input px-2.5 py-1.5 text-xs"
                     />
                   </label>
                   <label className="grid gap-1">
@@ -884,7 +959,7 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
                       value={composerExternalUrl}
                       onChange={(e) => setComposerExternalUrl(e.target.value)}
                       placeholder="https://..."
-                      className="xiya-subtle px-2.5 py-1.5 bg-[var(--bg-surface)]"
+                      className="xiya-input px-2.5 py-1.5 text-xs"
                     />
                   </label>
                 </div>
@@ -893,7 +968,7 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
                   <button
                     type="button"
                     onClick={() => setComposerOpen(false)}
-                    className="xiya-btn px-3 py-1.5 text-xs border border-[var(--border)] bg-[var(--bg-surface)] cursor-pointer"
+                    className="xiya-btn-secondary px-3 py-1.5 text-xs"
                   >
                     取消
                   </button>
@@ -903,8 +978,7 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
                       submittingPost ||
                       stagedFiles.some((f) => f.state === 'uploading' || f.state === 'error')
                     }
-                    className="xiya-btn px-4 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50"
-                    style={{ background: 'var(--accent)', color: 'var(--accent-fg)' }}
+                    className="xiya-btn-primary px-4 py-1.5 text-xs font-medium"
                   >
                     {submittingPost ? '发布中…' : '确认派单发布'}
                   </button>
@@ -912,9 +986,9 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
               </form>
             )}
 
-            {/* Status & Profile Filter Bar */}
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[var(--border)]">
-              <div className="flex flex-wrap gap-1.5">
+            {/* Status Segmented Tabs & Profile Filter Bar */}
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--border)]">
+              <div className="xiya-segmented flex flex-wrap items-center" role="tablist" aria-label="作品状态筛选">
                 {STATUS_TABS.map((t) => {
                   const active = statusFilter === t.id;
                   const count = statusTabCounts[t.id];
@@ -922,16 +996,22 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
                     <button
                       key={t.id}
                       type="button"
+                      role="tab"
+                      aria-selected={active}
+                      data-active={active}
                       onClick={() => setStatusFilter(t.id)}
-                      className="xiya-btn px-2.5 py-1 text-xs border transition cursor-pointer inline-flex items-center gap-1.5"
-                      style={{
-                        background: active ? 'var(--accent-soft)' : 'var(--bg-subtle)',
-                        borderColor: active ? 'var(--accent)' : 'var(--border)',
-                        color: active ? 'var(--accent)' : 'var(--muted)'
-                      }}
+                      className="xiya-segmented-item inline-flex items-center gap-1.5 text-xs cursor-pointer"
                     >
                       <span>{t.label}</span>
-                      <span className="font-mono opacity-80">{count}</span>
+                      <span
+                        className="font-mono tabular-nums text-[11px] px-1.5 py-0.2 rounded-full"
+                        style={{
+                          background: active ? 'var(--accent-soft)' : 'var(--bg-chip)',
+                          color: active ? 'var(--accent)' : 'var(--muted)'
+                        }}
+                      >
+                        {count}
+                      </span>
                     </button>
                   );
                 })}
@@ -941,7 +1021,7 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
                 aria-label="按目标环境筛选"
                 value={profileFilter}
                 onChange={(e) => setProfileFilter(e.target.value)}
-                className="xiya-subtle px-2.5 py-1 text-xs bg-[var(--bg-subtle)] max-w-[200px]"
+                className="xiya-select px-2.5 py-1.5 text-xs max-w-[200px]"
               >
                 <option value="ALL">全部关联环境</option>
                 {profiles.map((p) => (
@@ -982,6 +1062,7 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
                 const copyPayload = [post.title, post.body, post.hashtags]
                   .filter((v) => v && v.trim())
                   .join('\n');
+                const isHighlighted = highlightedPostId === post.id;
 
                 return (
                   <article
@@ -990,22 +1071,28 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
                       if (el) postCardRefs.current.set(post.id, el);
                       else postCardRefs.current.delete(post.id);
                     }}
-                    className={`xiya-card p-3.5 space-y-2.5 transition ${
-                      highlightedPostId === post.id
-                        ? 'ring-2 ring-[var(--accent)]'
-                        : ''
+                    className={`xiya-card-interactive p-4 space-y-2.5 transition ${
+                      isHighlighted ? 'ring-2 ring-[var(--accent)]' : ''
                     }`}
+                    style={
+                      isHighlighted
+                        ? {
+                            borderColor: 'var(--accent)',
+                            boxShadow: '0 0 0 3px var(--accent-ring), var(--shadow-elevated)'
+                          }
+                        : undefined
+                    }
                   >
                     {/* Header Row */}
                     <div className="flex flex-wrap items-start justify-between gap-2">
                       <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                         <span
-                          className={`px-2 py-0.5 rounded-full text-[11px] font-medium border ${platformClass}`}
+                          className={`xiya-badge border font-medium ${platformClass}`}
                         >
                           {post.platform}
                         </span>
                         <span
-                          className="px-2 py-0.5 rounded-full text-[11px] font-medium border"
+                          className="xiya-badge border font-medium"
                           style={{
                             background: badge.bg,
                             color: badge.color,
@@ -1014,7 +1101,7 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
                         >
                           {badge.label}
                         </span>
-                        <span className="px-2 py-0.5 rounded text-[11px] bg-[var(--bg-chip)] border border-[var(--border)] text-[var(--muted)]">
+                        <span className="xiya-badge bg-[var(--bg-chip)] border border-[var(--border)] text-[var(--muted)]">
                           {post.group === '*' ? '全员大厅' : `#${post.group}`}
                         </span>
                         <h3 className="font-semibold text-sm text-[var(--text)] break-words">
@@ -1022,8 +1109,8 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
                         </h3>
                       </div>
 
-                      <div className="flex items-center gap-1.5 text-[11px] text-[var(--muted)] shrink-0">
-                        <span>{post.createdByUsername}</span>
+                      <div className="flex items-center gap-1.5 text-[11px] text-[var(--muted)] shrink-0 tabular-nums">
+                        <span className="font-medium text-[var(--text-secondary)]">@{post.createdByUsername}</span>
                         <span>·</span>
                         <span>{formatTimeShort(post.createdAt)}</span>
                       </div>
@@ -1033,12 +1120,20 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
                     {(post.targetProfileId || post.claimedBy || post.claimedProfileId) && (
                       <div className="flex flex-wrap gap-2 text-xs text-[var(--muted)]">
                         {post.targetProfileId && (
-                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[var(--bg-subtle)] border border-[var(--border)]">
+                          <span className="xiya-badge inline-flex items-center gap-1 bg-[var(--bg-subtle)] border border-[var(--border)] text-[var(--text-secondary)]">
                             指派环境：{post.targetProfileName || post.targetProfileId}
                           </span>
                         )}
                         {post.claimedBy && (
-                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-[var(--bg-subtle)] border border-[var(--border)]">
+                          <span
+                            className="xiya-badge inline-flex items-center gap-1 border"
+                            style={{
+                              background: 'var(--accent-soft)',
+                              borderColor: 'var(--accent-border)',
+                              color: 'var(--accent)'
+                            }}
+                          >
+                            <UserCheck className="w-3 h-3" />
                             认领人：{post.claimedBy}
                             {post.claimedProfileId ? ` (${post.claimedProfileId})` : ''}
                           </span>
@@ -1048,7 +1143,10 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
 
                     {/* Copywriting & Hashtags */}
                     {(post.body || post.hashtags) && (
-                      <div className="xiya-subtle p-2.5 space-y-1.5 text-xs">
+                      <div
+                        className="rounded-lg p-2.5 space-y-1.5 text-xs border"
+                        style={{ background: 'var(--bg-elevated)', borderColor: 'var(--border)' }}
+                      >
                         {post.body && (
                           <p className="whitespace-pre-wrap break-words text-[var(--text)] leading-relaxed">
                             {post.body}
@@ -1078,7 +1176,7 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
                                 <div className="flex items-center gap-2 min-w-0">
                                   <Film className="w-3.5 h-3.5 shrink-0 opacity-60" />
                                   <span className="truncate line-through">{m.fileName}</span>
-                                  <span className="px-1.5 py-0.5 rounded bg-[var(--bg-surface)] border border-[var(--border)] text-[11px]">
+                                  <span className="xiya-badge bg-[var(--bg-surface)] border border-[var(--border)] text-[11px]">
                                     原视频已发布自动清理，已释放空间
                                   </span>
                                 </div>
@@ -1095,7 +1193,7 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
                               className="xiya-subtle px-2.5 py-2 text-xs space-y-1.5"
                             >
                               <div className="flex flex-wrap items-center justify-between gap-2">
-                                <div className="flex items-center gap-2 min-w-0">
+                                <div className="flex flex-wrap items-center gap-2 min-w-0">
                                   {m.mimeType.startsWith('image/') ? (
                                     <ImageIcon className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
                                   ) : (
@@ -1104,31 +1202,52 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
                                   <span className="font-medium truncate max-w-[240px]">
                                     {m.fileName}
                                   </span>
-                                  <span className="text-[var(--muted)]">
-                                    {formatBytes(m.sizeBytes)} · SHA256:{m.sha256.slice(0, 8)}
+                                  <span className="xiya-badge tabular-nums font-mono bg-[var(--bg-chip)] border border-[var(--border)] text-[var(--text-secondary)]">
+                                    {formatBytes(m.sizeBytes)}
                                   </span>
+                                  <span className="xiya-badge font-mono bg-[var(--bg-chip)] border border-[var(--border)] text-[var(--muted)]">
+                                    SHA256:{m.sha256.slice(0, 8)}
+                                  </span>
+                                  {downloaded && (
+                                    <span
+                                      className="xiya-badge inline-flex items-center gap-1 border"
+                                      style={{
+                                        background: 'var(--success-soft)',
+                                        borderColor: 'rgba(34, 197, 94, 0.35)',
+                                        color: 'var(--success)'
+                                      }}
+                                    >
+                                      <CheckCircle2 className="w-3 h-3" />
+                                      已缓存校验
+                                    </span>
+                                  )}
                                 </div>
                                 <button
                                   type="button"
                                   disabled={isDownloading}
                                   onClick={() => void handleDownloadMedia(post, m)}
-                                  className="xiya-btn inline-flex items-center gap-1 px-2.5 py-1 border border-[var(--border)] bg-[var(--bg-surface)] cursor-pointer disabled:opacity-50"
+                                  className="xiya-btn-secondary inline-flex items-center gap-1 px-2.5 py-1 text-xs"
                                 >
-                                  <Download className="w-3.5 h-3.5 text-[var(--accent)]" />
-                                  {isDownloading ? '下载校验中…' : '查看/下载到本机'}
+                                  <Download className={`w-3.5 h-3.5 text-[var(--accent)] ${isDownloading ? 'animate-bounce' : ''}`} />
+                                  {isDownloading ? '下载校验中…' : downloaded ? '重新校验下载' : '查看/下载到本机'}
                                 </button>
                               </div>
+                              {isDownloading && (
+                                <div className="h-1 w-full rounded-full overflow-hidden bg-[var(--bg-surface)]">
+                                  <div className="h-full w-2/3 rounded-full bg-[var(--accent)] animate-pulse" />
+                                </div>
+                              )}
                               {downloaded && (
-                                <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[var(--border)] text-[11px] text-[var(--success)]">
+                                <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-[var(--border)] text-[11px] text-[var(--success)]">
                                   <span className="break-all font-mono">
-                                    已缓存：{downloaded.localPath}
+                                    本机缓存：{downloaded.localPath}
                                   </span>
                                   <button
                                     type="button"
                                     onClick={() =>
                                       void handleCopyText(downloaded.localPath, '已复制本机媒体路径')
                                     }
-                                    className="underline shrink-0 cursor-pointer"
+                                    className="xiya-btn-ghost px-2 py-0.5 text-[11px] text-[var(--success)] underline shrink-0"
                                   >
                                     复制路径
                                   </button>
@@ -1179,7 +1298,7 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
                       </div>
                     )}
 
-                    {/* Inline Published URL Backfill Form */}
+                    {/* Inline Published URL Backfill Drawer */}
                     {isEditingPublish && !isViewer && (
                       <form
                         onSubmit={(e) => {
@@ -1189,9 +1308,14 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
                             note: publishNoteDraft.trim() || null
                           });
                         }}
-                        className="xiya-subtle p-2.5 space-y-2 border border-[var(--success)]/40 text-xs"
+                        className="rounded-xl p-3 space-y-2 border text-xs xiya-drawer-enter"
+                        style={{
+                          background: 'var(--success-soft)',
+                          borderColor: 'rgba(34, 197, 94, 0.4)'
+                        }}
                       >
-                        <div className="font-medium text-[var(--success)]">
+                        <div className="font-semibold text-[var(--success)] flex items-center gap-1.5">
+                          <CheckCircle2 className="w-3.5 h-3.5" />
                           回填已发布作品链接并标记为「已发布」
                         </div>
                         <input
@@ -1199,27 +1323,27 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
                           value={publishUrlDraft}
                           onChange={(e) => setPublishUrlDraft(e.target.value)}
                           placeholder="https://www.tiktok.com/@account/video/..."
-                          className="xiya-subtle w-full px-2.5 py-1.5 bg-[var(--bg-surface)]"
+                          className="xiya-input w-full px-2.5 py-1.5 text-xs"
                         />
                         <input
                           type="text"
                           value={publishNoteDraft}
                           onChange={(e) => setPublishNoteDraft(e.target.value)}
                           placeholder="可选备注（如发布时间、播放情况）"
-                          className="xiya-subtle w-full px-2.5 py-1.5 bg-[var(--bg-surface)]"
+                          className="xiya-input w-full px-2.5 py-1.5 text-xs"
                         />
                         <div className="flex justify-end gap-2">
                           <button
                             type="button"
                             onClick={() => setPublishEditorPostId(null)}
-                            className="xiya-btn px-2.5 py-1 border border-[var(--border)] bg-[var(--bg-surface)] cursor-pointer"
+                            className="xiya-btn-secondary px-2.5 py-1 text-xs"
                           >
                             取消
                           </button>
                           <button
                             type="submit"
                             disabled={isBusy}
-                            className="xiya-btn px-3 py-1 font-medium border border-[var(--success)] text-[var(--success)] bg-[var(--bg-surface)] cursor-pointer disabled:opacity-50"
+                            className="xiya-btn-primary px-3 py-1 text-xs font-medium"
                           >
                             {isBusy ? '提交中…' : '确认标记已发布'}
                           </button>
@@ -1228,16 +1352,8 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
                     )}
 
                     {/* Card Action Toolbar */}
-                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-[var(--border)] text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--border)] text-xs">
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => void handleCopyText(copyPayload, '已复制作品标题与文案')}
-                          className="xiya-btn inline-flex items-center gap-1 px-2.5 py-1 border border-[var(--border)] bg-[var(--bg-subtle)] cursor-pointer"
-                        >
-                          <Copy className="w-3.5 h-3.5" />
-                          复制文案
-                        </button>
                         <button
                           type="button"
                           onClick={() =>
@@ -1246,10 +1362,18 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
                               '已复制 AI 自动发布 MCP 指令'
                             )
                           }
-                          className="xiya-btn inline-flex items-center gap-1 px-2.5 py-1 border border-[var(--accent)]/40 bg-[var(--accent-soft)] text-[var(--accent)] cursor-pointer"
+                          className="xiya-btn-primary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium"
                         >
                           <Bot className="w-3.5 h-3.5" />
                           复制 AI 自动发布指令
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyText(copyPayload, '已复制作品标题与文案')}
+                          className="xiya-btn-secondary inline-flex items-center gap-1 px-2.5 py-1.5 text-xs"
+                        >
+                          <Copy className="w-3.5 h-3.5" />
+                          复制文案
                         </button>
                       </div>
 
@@ -1259,7 +1383,7 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
                             type="button"
                             disabled={isBusy}
                             onClick={() => void handleTransitionStatus(post, 'claimed')}
-                            className="xiya-btn inline-flex items-center gap-1 px-2.5 py-1 border border-[var(--border)] bg-[var(--bg-subtle)] cursor-pointer disabled:opacity-50"
+                            className="xiya-btn-secondary inline-flex items-center gap-1 px-2.5 py-1 text-xs"
                           >
                             <UserCheck className="w-3.5 h-3.5 text-[var(--accent)]" />
                             人工接手
@@ -1271,7 +1395,7 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
                               type="button"
                               disabled={isBusy}
                               onClick={() => void handleTransitionStatus(post, 'pending')}
-                              className="xiya-btn px-2.5 py-1 border border-[var(--border)] bg-[var(--bg-subtle)] cursor-pointer disabled:opacity-50"
+                              className="xiya-btn-secondary px-2.5 py-1 text-xs"
                             >
                               退回待发
                             </button>
@@ -1279,7 +1403,7 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
                               type="button"
                               disabled={isBusy}
                               onClick={() => void handleTransitionStatus(post, 'needs_review')}
-                              className="xiya-btn px-2.5 py-1 border border-[var(--danger)]/40 text-[var(--danger)] bg-[var(--bg-subtle)] cursor-pointer disabled:opacity-50"
+                              className="xiya-btn-danger px-2.5 py-1 text-xs"
                             >
                               标记需复核
                             </button>
@@ -1296,7 +1420,8 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
                               setPublishUrlDraft(post.publishedUrl ?? '');
                               setPublishNoteDraft(post.note ?? '');
                             }}
-                            className="xiya-btn inline-flex items-center gap-1 px-2.5 py-1 border border-[var(--success)]/40 text-[var(--success)] bg-[var(--bg-subtle)] cursor-pointer disabled:opacity-50"
+                            className="xiya-btn-secondary inline-flex items-center gap-1 px-2.5 py-1 text-xs"
+                            style={{ color: 'var(--success)', borderColor: 'rgba(34, 197, 94, 0.35)' }}
                           >
                             <CheckCircle2 className="w-3.5 h-3.5" />
                             {post.status === 'published' ? '修改发布链接' : '标记已发布'}
@@ -1309,14 +1434,14 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
                                 type="button"
                                 disabled={isBusy}
                                 onClick={() => void handleDeletePost(post)}
-                                className="xiya-btn px-2 py-1 border border-[var(--danger)] text-[var(--danger)] bg-[var(--bg-subtle)] cursor-pointer"
+                                className="xiya-btn-danger px-2 py-1 text-xs font-medium"
                               >
                                 确认删除
                               </button>
                               <button
                                 type="button"
                                 onClick={() => setConfirmDeleteId(null)}
-                                className="xiya-btn px-2 py-1 border border-[var(--border)] bg-[var(--bg-subtle)] cursor-pointer"
+                                className="xiya-btn-ghost px-2 py-1 text-xs"
                               >
                                 取消
                               </button>
@@ -1325,7 +1450,7 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
                             <button
                               type="button"
                               onClick={() => setConfirmDeleteId(post.id)}
-                              className="xiya-btn inline-flex items-center gap-1 px-2 py-1 border border-[var(--border)] text-[var(--muted)] hover:text-[var(--danger)] bg-[var(--bg-subtle)] cursor-pointer"
+                              className="xiya-btn-ghost inline-flex items-center gap-1 px-2 py-1 text-[var(--muted)] hover:text-[var(--danger)]"
                               title="删除作品及关联媒体"
                             >
                               <Trash2 className="w-3.5 h-3.5" />
@@ -1341,23 +1466,24 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
           )}
         </section>
 
-        {/* Right: 团队频道实时沟通 */}
-        <section className="xl:col-span-5 xiya-card p-3.5 flex flex-col h-[640px] min-w-0">
+        {/* Right: IM-grade Team Channel Chat */}
+        <section className="xl:col-span-5 xiya-card-elevated p-3.5 flex flex-col h-[640px] min-w-0">
           <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-[var(--border)] shrink-0">
             <div className="flex items-center gap-2">
               <MessageSquare className="w-4 h-4 text-[var(--accent)]" />
               <h2 className="font-semibold text-sm">团队频道实时沟通</h2>
             </div>
-            <span className="text-[11px] text-[var(--muted)]">
-              {activeChannel === '*' ? '全员大厅 (*)' : `#${activeChannel}`} · 5s 自动同步
+            <span className="xiya-badge inline-flex items-center gap-1.5 border border-[var(--border)] bg-[var(--bg-subtle)] text-[11px] text-[var(--muted)] tabular-nums">
+              <span className="xiya-status-dot-live" />
+              {activeChannel === '*' ? '全员大厅 (*)' : `#${activeChannel}`} · 5s 同步
             </span>
           </div>
 
-          <div className="flex-1 overflow-y-auto py-3 space-y-2.5 min-h-0 pr-1">
+          <div className="flex-1 overflow-y-auto py-3 space-y-3 min-h-0 pr-1">
             {messages.length === 0 ? (
-              <div className="h-full flex flex-col items-center justify-center text-center text-xs text-[var(--muted)] gap-1 px-4">
-                <ClipboardCopy className="w-5 h-5 opacity-40" />
-                <p>当前频道暂无消息。</p>
+              <div className="h-full flex flex-col items-center justify-center text-center text-xs text-[var(--muted)] gap-1.5 px-4">
+                <ClipboardCopy className="w-6 h-6 opacity-40" />
+                <p className="font-medium text-[var(--text-secondary)]">当前频道暂无消息</p>
                 <p>成员聊天、新派单发布、AI 认领与已发布回填通知会实时汇总在此处。</p>
               </div>
             ) : (
@@ -1366,18 +1492,23 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
                   return (
                     <div
                       key={msg.id}
-                      className="rounded-lg px-3 py-2 text-xs border space-y-1"
+                      onClick={() => {
+                        if (msg.postId) jumpToPost(msg.postId);
+                      }}
+                      className={`rounded-xl px-3 py-2.5 text-xs border space-y-1.5 transition ${
+                        msg.postId ? 'cursor-pointer hover:brightness-105' : ''
+                      }`}
                       style={{
                         background: 'var(--accent-soft)',
-                        borderColor: 'var(--accent)'
+                        borderColor: 'var(--accent-border)'
                       }}
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <span className="inline-flex items-center gap-1 font-semibold text-[var(--accent)]">
+                        <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--accent)]">
                           <Sparkles className="w-3.5 h-3.5 shrink-0" />
-                          派单动态 · {msg.senderUsername}
+                          派单动态 · @{msg.senderUsername}
                         </span>
-                        <span className="text-[11px] text-[var(--muted)]">
+                        <span className="text-[11px] text-[var(--muted)] tabular-nums">
                           {formatTimeShort(msg.createdAt)}
                         </span>
                       </div>
@@ -1385,10 +1516,14 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
                       {msg.postId && (
                         <button
                           type="button"
-                          onClick={() => jumpToPost(msg.postId!)}
-                          className="text-[11px] text-[var(--accent)] underline cursor-pointer"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            jumpToPost(msg.postId!);
+                          }}
+                          className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--accent)] hover:underline cursor-pointer"
                         >
-                          定位到对应作品卡片
+                          <span>定位并高亮对应作品卡片</span>
+                          <ArrowRight className="w-3 h-3" />
                         </button>
                       )}
                     </div>
@@ -1399,26 +1534,44 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
                 return (
                   <div
                     key={msg.id}
-                    className={`xiya-subtle px-3 py-2 text-xs space-y-1 ${
-                      isSelf ? 'border-[var(--accent)]/40' : ''
-                    }`}
+                    className={`flex flex-col ${isSelf ? 'items-end' : 'items-start'}`}
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-semibold text-[var(--text)]">
-                        {msg.senderUsername}
-                        {isSelf && (
-                          <span className="ml-1 text-[10px] font-normal text-[var(--accent)]">
-                            (我)
-                          </span>
-                        )}
-                      </span>
-                      <span className="text-[11px] text-[var(--muted)]">
-                        {formatTimeShort(msg.createdAt)}
-                      </span>
+                    <div
+                      className={`max-w-[88%] rounded-xl px-3 py-2 text-xs space-y-1 border ${
+                        isSelf ? 'rounded-tr-sm' : 'rounded-tl-sm'
+                      }`}
+                      style={
+                        isSelf
+                          ? {
+                              background: 'var(--accent-soft)',
+                              borderColor: 'var(--accent-border)'
+                            }
+                          : {
+                              background: 'var(--bg-elevated)',
+                              borderColor: 'var(--border)'
+                            }
+                      }
+                    >
+                      <div className="flex items-center justify-between gap-3">
+                        <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--text)]">
+                          <span>{msg.senderUsername}</span>
+                          {isSelf && (
+                            <span
+                              className="px-1.5 py-0.2 rounded text-[10px] font-medium"
+                              style={{ background: 'var(--accent)', color: 'var(--accent-fg)' }}
+                            >
+                              我
+                            </span>
+                          )}
+                        </span>
+                        <span className="text-[10px] text-[var(--muted)] tabular-nums">
+                          {formatTimeShort(msg.createdAt)}
+                        </span>
+                      </div>
+                      <p className="whitespace-pre-wrap break-words text-[var(--text)] leading-relaxed">
+                        {msg.body}
+                      </p>
                     </div>
-                    <p className="whitespace-pre-wrap break-words text-[var(--text)] leading-relaxed">
-                      {msg.body}
-                    </p>
                   </div>
                 );
               })
@@ -1426,14 +1579,17 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
             <div ref={chatEndRef} />
           </div>
 
-          {/* Chat Input */}
+          {/* Crisp Composer Bar */}
           <div className="pt-2.5 border-t border-[var(--border)] shrink-0">
             {isViewer ? (
-              <p className="text-xs text-[var(--muted)] text-center py-1">
+              <p className="text-xs text-[var(--muted)] text-center py-1.5">
                 只读（Viewer）成员不可在频道发言
               </p>
             ) : (
-              <div className="flex items-end gap-2">
+              <div
+                className="flex items-end gap-2 rounded-xl p-1.5 border"
+                style={{ background: 'var(--bg-subtle)', borderColor: 'var(--border)' }}
+              >
                 <textarea
                   rows={2}
                   maxLength={4000}
@@ -1446,14 +1602,13 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
                     }
                   }}
                   placeholder={`在 ${activeChannel === '*' ? '全员大厅' : `#${activeChannel}`} 发送消息（Enter 发送，Shift+Enter 换行）`}
-                  className="xiya-subtle flex-1 px-2.5 py-1.5 text-xs bg-[var(--bg-subtle)] resize-none"
+                  className="xiya-textarea flex-1 px-2.5 py-1.5 text-xs resize-none border-0 bg-transparent focus:ring-0"
                 />
                 <button
                   type="button"
                   disabled={sendingMessage || !chatInput.trim()}
                   onClick={() => void handleSendChat()}
-                  className="xiya-btn inline-flex items-center gap-1 px-3 py-2 text-xs font-medium cursor-pointer disabled:opacity-50 shrink-0"
-                  style={{ background: 'var(--accent)', color: 'var(--accent-fg)' }}
+                  className="xiya-btn-primary inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium shrink-0"
                 >
                   <Send className="w-3.5 h-3.5" />
                   发送

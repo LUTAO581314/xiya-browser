@@ -1,5 +1,18 @@
 import { useEffect, useState } from 'react';
-import { CloudUpload, Copy, Play, Plus, RefreshCw, Search, ShieldCheck, Square, Trash2, X } from 'lucide-react';
+import {
+  AlertTriangle,
+  CloudUpload,
+  Copy,
+  Lock,
+  Play,
+  Plus,
+  RefreshCw,
+  Search,
+  ShieldCheck,
+  Square,
+  Trash2,
+  X
+} from 'lucide-react';
 import { CookieBotPanel } from './CookieBotPanel';
 import { ProfileDrawer } from './ProfileDrawer';
 import type {
@@ -13,6 +26,8 @@ import type {
   TeamStatus
 } from '../types';
 import { profileBadgeText } from '../utils/cookieHelper';
+
+type QuickFilter = 'all' | 'running' | 'human' | 'shared';
 
 interface Props {
   groups: string[];
@@ -85,7 +100,7 @@ export function ProfilesView({
   const [addingGroup, setAddingGroup] = useState(false);
   const [newGroupName, setNewGroupName] = useState('');
   const [search, setSearch] = useState('');
-  const [onlyRunning, setOnlyRunning] = useState(false);
+  const [quickFilter, setQuickFilter] = useState<QuickFilter>('all');
   const [cloningId, setCloningId] = useState<string | null>(null);
   const [syncingAll, setSyncingAll] = useState(false);
   const [sharingProfileId, setSharingProfileId] = useState<string | null>(null);
@@ -106,6 +121,7 @@ export function ProfilesView({
   const teamConnected = Boolean(teamStatus?.enabled && teamStatus.loggedIn);
   const teamManager = Boolean(teamConnected && (teamStatus?.role === 'owner' || teamStatus?.role === 'admin'));
   const teamViewer = Boolean(teamStatus?.enabled && teamStatus.role === 'viewer');
+
   const lockBlocker = (profileId: string) => {
     const lock = teamLocksByProfile.get(profileId);
     if (lock && teamStatus?.username && lock.holderUsername !== teamStatus.username) {
@@ -114,11 +130,22 @@ export function ProfilesView({
     if (teamViewer) return '当前团队角色为 viewer，禁止启动环境';
     return '';
   };
+
+  const isTeamSharedProfile = (profileId: string) =>
+    teamProfilesById.has(profileId) || teamResourceCreators.has(profileId);
+
+  const runningCount = profiles.filter((p) => sessionsByProfile.has(p.id)).length;
+  const humanCount = profiles.filter((p) => Boolean(sessionsByProfile.get(p.id)?.needsHuman)).length;
+  const sharedCount = profiles.filter((p) => isTeamSharedProfile(p.id)).length;
+
   const query = search.trim().toLowerCase();
-  const hasFilters = Boolean(query) || onlyRunning;
+  const hasFilters = Boolean(query) || quickFilter !== 'all';
   const filtered = profiles.filter((profile) => {
     if (activeGroup !== 'ALL' && profile.group !== activeGroup) return false;
-    if (onlyRunning && !sessionsByProfile.has(profile.id)) return false;
+    const sess = sessionsByProfile.get(profile.id);
+    if (quickFilter === 'running' && !sess) return false;
+    if (quickFilter === 'human' && !sess?.needsHuman) return false;
+    if (quickFilter === 'shared' && !isTeamSharedProfile(profile.id)) return false;
     if (!query) return true;
     const proxy = profile.proxyId ? proxiesById.get(profile.proxyId) : undefined;
     return [
@@ -132,6 +159,7 @@ export function ProfilesView({
       proxy ? `${proxy.host}:${proxy.port}` : ''
     ].some((value) => value.toLowerCase().includes(query));
   });
+
   const selectedProfile = selectedId ? profiles.find((p) => p.id === selectedId) || null : null;
   const selectedForDelete = profiles.filter((profile) => checkedIds.has(profile.id));
   const visibleCheckedCount = filtered.filter((profile) => checkedIds.has(profile.id)).length;
@@ -155,7 +183,7 @@ export function ProfilesView({
         aria-label={`选择环境 ${profile.name}`}
         checked={checkedIds.has(profile.id)}
         onChange={(event) => setProfilesChecked([profile.id], event.currentTarget.checked)}
-        className="size-3.5 cursor-pointer"
+        className="size-3.5 cursor-pointer rounded"
         style={{ accentColor: 'var(--accent)' }}
       />
     </label>
@@ -177,7 +205,7 @@ export function ProfilesView({
       disabled={cloningId !== null}
       aria-label={`克隆环境 ${profile.name}`}
       title="复制环境配置并生成新种子"
-      className="xiya-btn inline-flex items-center gap-1 px-2 py-1 text-xs border border-[var(--border)] bg-[var(--bg-subtle)] text-[var(--muted)] cursor-pointer disabled:opacity-40 disabled:cursor-default"
+      className="xiya-btn xiya-btn-ghost inline-flex items-center gap-1 px-2 py-1 text-xs cursor-pointer disabled:opacity-40 disabled:cursor-default"
     >
       <Copy className="w-3 h-3" aria-hidden="true" />
       {cloningId === profile.id ? '克隆中…' : '克隆'}
@@ -192,22 +220,59 @@ export function ProfilesView({
     if (meta && meta.snapshotRevision > 0) {
       return (
         <span
-          className="px-1.5 py-0.5 rounded text-[11px] font-medium shrink-0"
-          style={{ background: 'rgba(16, 185, 129, 0.14)', color: 'var(--success)' }}
+          className="xiya-badge tabular-nums shrink-0"
+          style={{ background: 'var(--success-soft)', color: 'var(--success)' }}
           title={`快照 v${meta.snapshotRevision} · 配置 v${meta.revision}`}
         >
-          团队共享 · 快照 v{meta.snapshotRevision}
+          团队共享 · v{meta.snapshotRevision}
         </span>
       );
     }
     return (
       <span
-        className="px-1.5 py-0.5 rounded text-[11px] font-medium shrink-0"
-        style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+        className="xiya-badge shrink-0"
+        style={{ background: 'var(--accent-soft)', color: 'var(--accent)', borderColor: 'var(--accent-border)' }}
         title="已共享配置到团队，关闭一次浏览器后将自动上传快照"
       >
         团队共享 · 仅配置
       </span>
+    );
+  };
+
+  const proxyStatusDotColor = (px?: ProxyView) => {
+    if (!px?.lastCheck) return 'var(--muted)';
+    return px.lastCheck.ok ? 'var(--success)' : 'var(--danger)';
+  };
+
+  const renderStatusPill = (sess?: RunningSessionView) => {
+    if (!sess) {
+      return (
+        <span className="xiya-badge text-[var(--muted)] bg-[var(--bg-chip)]">
+          <span className="xiya-status-dot" style={{ background: 'var(--muted)' }} />
+          已停止
+        </span>
+      );
+    }
+    return (
+      <div className="inline-flex flex-wrap items-center gap-1.5">
+        <span
+          className="xiya-badge tabular-nums"
+          style={{ background: 'var(--success-soft)', color: 'var(--success)' }}
+        >
+          <span className="xiya-status-dot xiya-status-dot-live" style={{ background: 'var(--success)' }} />
+          运行中{sess.cdpPort ? ` :${sess.cdpPort}` : ''}
+        </span>
+        {sess.needsHuman && (
+          <span
+            className="xiya-badge font-medium"
+            style={{ background: 'var(--warning-soft)', color: 'var(--warning)' }}
+            title="AI 自动化已暂停，等待人工处理验证码或风控"
+          >
+            <AlertTriangle className="w-3 h-3" aria-hidden="true" />
+            待人工接管
+          </span>
+        )}
+      </div>
     );
   };
 
@@ -241,34 +306,37 @@ export function ProfilesView({
     setNewGroupName('');
   };
 
+  const kpiPills: { id: QuickFilter; label: string; count: number; tone?: string }[] = [
+    { id: 'all', label: '全部环境', count: profiles.length },
+    { id: 'running', label: '运行中', count: runningCount, tone: runningCount > 0 ? 'var(--success)' : undefined },
+    { id: 'human', label: '待人工接管', count: humanCount, tone: humanCount > 0 ? 'var(--warning)' : undefined },
+    { id: 'shared', label: '团队共享', count: sharedCount, tone: sharedCount > 0 ? 'var(--accent)' : undefined }
+  ];
+
   return (
     <div className="space-y-3">
       {/* Top Secondary Switcher: 环境列表 | Cookie Bot */}
       <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-[var(--border)]">
-        <div className="flex items-center gap-1.5">
+        <div className="xiya-segmented" role="tablist" aria-label="环境子视图">
           <button
             type="button"
+            role="tab"
+            aria-selected={subTab === 'list'}
+            data-active={subTab === 'list'}
             onClick={() => setSubTab('list')}
-            className="xiya-btn px-3 py-1.5 text-xs font-medium cursor-pointer transition"
-            style={{
-              background: subTab === 'list' ? 'var(--accent-soft)' : 'transparent',
-              color: subTab === 'list' ? 'var(--accent)' : 'var(--muted)',
-              border: subTab === 'list' ? '1px solid var(--accent)' : '1px solid var(--border)'
-            }}
+            className="xiya-segmented-item cursor-pointer"
           >
             环境列表
           </button>
           <button
             type="button"
+            role="tab"
+            aria-selected={subTab === 'cookiebot'}
+            data-active={subTab === 'cookiebot'}
             onClick={() => setSubTab('cookiebot')}
-            className="xiya-btn inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium cursor-pointer transition"
-            style={{
-              background: subTab === 'cookiebot' ? 'var(--accent-soft)' : 'transparent',
-              color: subTab === 'cookiebot' ? 'var(--accent)' : 'var(--muted)',
-              border: subTab === 'cookiebot' ? '1px solid var(--accent)' : '1px solid var(--border)'
-            }}
+            className="xiya-segmented-item cursor-pointer"
           >
-            <span>Cookie Bot</span>
+            Cookie Bot
           </button>
         </div>
 
@@ -278,7 +346,7 @@ export function ProfilesView({
               type="button"
               disabled={syncingAll}
               onClick={() => void runSyncAll()}
-              className="xiya-btn inline-flex items-center gap-1.5 px-3 py-1.5 text-xs border border-[var(--border)] bg-[var(--bg-subtle)] cursor-pointer disabled:opacity-50"
+              className="xiya-btn xiya-btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs cursor-pointer disabled:opacity-50"
               title="一键同步团队环境、Cookie/历史快照、代理与扩展"
             >
               <RefreshCw className={`w-3.5 h-3.5 ${syncingAll ? 'animate-spin' : ''}`} />
@@ -288,7 +356,7 @@ export function ProfilesView({
             <button
               type="button"
               onClick={() => void onRefreshTeam?.()}
-              className="xiya-btn inline-flex items-center gap-1.5 px-3 py-1.5 text-xs cursor-pointer"
+              className="xiya-btn xiya-btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs cursor-pointer"
               title="刷新团队状态（独占锁 / 角色 / 成员）"
             >
               <RefreshCw className="w-3.5 h-3.5" />
@@ -300,7 +368,7 @@ export function ProfilesView({
               type="button"
               data-testid="open-hygiene-btn"
               onClick={onOpenHygiene}
-              className="xiya-btn inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-[var(--border)] bg-[var(--bg-subtle)] cursor-pointer"
+              className="xiya-btn xiya-btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium cursor-pointer"
               title="检查内核、重复指纹种子、残留锁与磁盘缓存，并安全清洗"
             >
               <ShieldCheck className="w-3.5 h-3.5 text-[var(--accent)]" aria-hidden="true" />
@@ -310,7 +378,7 @@ export function ProfilesView({
           <button
             type="button"
             onClick={onOpenNewProfile}
-            className="xiya-btn inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium bg-[var(--accent)] text-[var(--accent-fg)] cursor-pointer"
+            className="xiya-btn xiya-btn-primary inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium cursor-pointer"
           >
             <Plus className="w-3.5 h-3.5" />
             新建环境
@@ -322,42 +390,101 @@ export function ProfilesView({
         <CookieBotPanel profiles={profiles} soundAlert={soundAlert} />
       ) : (
         <div className="space-y-3">
-          <div className="flex flex-wrap items-center gap-2 text-xs">
-            <label className="relative grow min-w-[200px] max-w-md">
-              <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-[var(--muted)] pointer-events-none" aria-hidden="true" />
-              <input
-                type="search"
-                value={search}
-                onChange={(event) => setSearch(event.target.value)}
-                aria-label="搜索环境"
-                placeholder="搜索名称、平台、账号、备注、标签或代理"
-                className="w-full rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] py-2 pl-8 pr-2.5 focus:border-[var(--accent)]"
-              />
-            </label>
-            <select
-              aria-label="环境状态"
-              value={onlyRunning ? 'running' : 'all'}
-              onChange={(event) => setOnlyRunning(event.target.value === 'running')}
-              className="rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] px-2.5 py-2 cursor-pointer"
-            >
-              <option value="all" style={{ background: 'var(--bg-surface)', color: 'var(--text)' }}>全部状态</option>
-              <option value="running" style={{ background: 'var(--bg-surface)', color: 'var(--text)' }}>运行中</option>
-            </select>
+          {/* KPI Quick Filter Pills + Search */}
+          <div className="flex flex-wrap items-center justify-between gap-2.5 text-xs">
+            <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="快捷状态筛选">
+              {kpiPills.map((kpi) => {
+                const active = quickFilter === kpi.id;
+                return (
+                  <button
+                    key={kpi.id}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setQuickFilter((curr) => (curr === kpi.id && kpi.id !== 'all' ? 'all' : kpi.id))}
+                    className="xiya-btn inline-flex items-center gap-2 px-3 py-1.5 text-xs font-medium border transition cursor-pointer"
+                    style={{
+                      background: active ? 'var(--accent-soft)' : 'var(--bg-surface)',
+                      color: active ? 'var(--accent)' : 'var(--text-secondary)',
+                      borderColor: active ? 'var(--accent-border)' : 'var(--border)',
+                      boxShadow: active ? '0 0 0 1px var(--accent-ring)' : undefined
+                    }}
+                  >
+                    {kpi.tone && (
+                      <span
+                        className={`xiya-status-dot ${kpi.id === 'running' && kpi.count > 0 ? 'xiya-status-dot-live' : ''}`}
+                        style={{ background: kpi.tone }}
+                      />
+                    )}
+                    <span>{kpi.label}</span>
+                    <span
+                      className="px-1.5 py-0.5 rounded-full text-[11px] font-mono tabular-nums"
+                      style={{
+                        background: active ? 'var(--bg-elevated)' : 'var(--bg-chip)',
+                        color: active ? 'var(--accent)' : 'var(--muted)'
+                      }}
+                    >
+                      {kpi.count}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 grow sm:grow-0 sm:min-w-[300px] md:min-w-[360px]">
+              <label className="relative flex-1 min-w-[200px]">
+                <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-[var(--muted)] pointer-events-none" aria-hidden="true" />
+                <input
+                  type="search"
+                  data-xiya-search="true"
+                  value={search}
+                  onChange={(event) => setSearch(event.target.value)}
+                  aria-label="搜索环境"
+                  placeholder="搜索名称、平台、账号、标签或代理"
+                  className="xiya-input w-full pl-8 pr-16 py-1.5 text-xs"
+                />
+                <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-1">
+                  {search ? (
+                    <button
+                      type="button"
+                      onClick={() => setSearch('')}
+                      aria-label="清空搜索"
+                      className="p-0.5 rounded hover:bg-[var(--bg-hover)] text-[var(--muted)] hover:text-[var(--text)] cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  ) : (
+                    <kbd className="xiya-kbd pointer-events-none">Ctrl+K</kbd>
+                  )}
+                </div>
+              </label>
+              <select
+                aria-label="环境状态"
+                value={quickFilter}
+                onChange={(event) => setQuickFilter(event.target.value as QuickFilter)}
+                className="xiya-select px-2.5 py-1.5 text-xs cursor-pointer"
+              >
+                <option value="all" style={{ background: 'var(--bg-surface)', color: 'var(--text)' }}>全部状态</option>
+                <option value="running" style={{ background: 'var(--bg-surface)', color: 'var(--text)' }}>运行中</option>
+                <option value="human" style={{ background: 'var(--bg-surface)', color: 'var(--text)' }}>待人工接管</option>
+                <option value="shared" style={{ background: 'var(--bg-surface)', color: 'var(--text)' }}>团队共享</option>
+              </select>
+            </div>
           </div>
+
           {/* Dynamic Environment Groups Bar */}
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
                 onClick={() => onSelectGroup('ALL')}
-                className="px-2.5 py-1 rounded-full text-xs font-medium cursor-pointer transition"
+                className="px-2.5 py-1 rounded-full text-xs font-medium cursor-pointer transition tabular-nums"
                 style={{
                   background: activeGroup === 'ALL' ? 'var(--accent-soft)' : 'var(--bg-subtle)',
                   color: activeGroup === 'ALL' ? 'var(--accent)' : 'var(--muted)',
-                  border: activeGroup === 'ALL' ? '1px solid var(--accent)' : '1px solid var(--border)'
+                  border: activeGroup === 'ALL' ? '1px solid var(--accent-border)' : '1px solid var(--border)'
                 }}
               >
-                全部 ({profiles.length})
+                全部分组 ({profiles.length})
               </button>
               {groups.map((g) => {
                 const act = activeGroup === g;
@@ -365,11 +492,11 @@ export function ProfilesView({
                 return (
                   <div
                     key={g}
-                    className="inline-flex items-center rounded-full text-xs font-medium transition"
+                    className="inline-flex items-center rounded-full text-xs font-medium transition tabular-nums"
                     style={{
                       background: act ? 'var(--accent-soft)' : 'var(--bg-subtle)',
                       color: act ? 'var(--accent)' : 'var(--muted)',
-                      border: act ? '1px solid var(--accent)' : '1px solid var(--border)'
+                      border: act ? '1px solid var(--accent-border)' : '1px solid var(--border)'
                     }}
                   >
                     <button
@@ -410,12 +537,12 @@ export function ProfilesView({
                       }
                     }}
                     placeholder="按地区/用途/频道命名..."
-                    className="px-2.5 py-1 rounded-full text-xs border border-[var(--accent)] bg-[var(--bg-subtle)] outline-none w-36"
+                    className="xiya-input px-2.5 py-1 rounded-full text-xs w-36"
                   />
                   <button
                     type="button"
                     onClick={submitGroup}
-                    className="px-2.5 py-1 rounded-full text-xs font-medium bg-[var(--accent)] text-[var(--accent-fg)] cursor-pointer"
+                    className="xiya-btn-primary px-2.5 py-1 rounded-full text-xs font-medium cursor-pointer"
                   >
                     创建
                   </button>
@@ -425,7 +552,7 @@ export function ProfilesView({
                       setAddingGroup(false);
                       setNewGroupName('');
                     }}
-                    className="px-2.5 py-1 rounded-full text-xs bg-[var(--bg-subtle)] border border-[var(--border)] text-[var(--muted)] cursor-pointer"
+                    className="xiya-btn-secondary px-2.5 py-1 rounded-full text-xs cursor-pointer"
                   >
                     取消
                   </button>
@@ -434,7 +561,7 @@ export function ProfilesView({
                 <button
                   type="button"
                   onClick={() => setAddingGroup(true)}
-                  className="px-2.5 py-1 rounded-full text-xs font-medium cursor-pointer"
+                  className="px-2.5 py-1 rounded-full text-xs font-medium cursor-pointer hover:bg-[var(--accent-soft)] transition"
                   style={{ border: '1px dashed var(--accent)', color: 'var(--accent)' }}
                 >
                   + 新建分组
@@ -442,8 +569,8 @@ export function ProfilesView({
               )}
             </div>
 
-            <span className="text-xs font-mono text-[var(--muted)]" role="status">
-              {filtered.length} 个环境
+            <span className="text-xs font-mono tabular-nums text-[var(--muted)]" role="status">
+              显示 {filtered.length} / {profiles.length} 个环境
             </span>
           </div>
 
@@ -451,10 +578,10 @@ export function ProfilesView({
             <div
               role="group"
               aria-label="环境批量操作"
-              className="xiya-subtle px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
+              className="xiya-card-elevated px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
             >
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                <label className="inline-flex items-center gap-2 has-[:enabled]:cursor-pointer">
+                <label className="inline-flex items-center gap-2 has-[:enabled]:cursor-pointer font-medium">
                   <input
                     type="checkbox"
                     checked={allVisibleChecked}
@@ -463,13 +590,13 @@ export function ProfilesView({
                       if (input) input.indeterminate = visibleCheckedCount > 0 && !allVisibleChecked;
                     }}
                     onChange={(event) => setProfilesChecked(filtered.map((profile) => profile.id), event.currentTarget.checked)}
-                    className="size-3.5"
+                    className="size-3.5 rounded"
                     style={{ accentColor: 'var(--accent)' }}
                   />
                   全选当前结果
                 </label>
-                <span role="status" className="text-[var(--muted)]">
-                  已选 {selectedForDelete.length} 个环境
+                <span role="status" className="text-[var(--muted)] tabular-nums">
+                  已选 <strong className="text-[var(--text)]">{selectedForDelete.length}</strong> 个环境
                   {visibleCheckedCount !== selectedForDelete.length && ` · 当前可见 ${visibleCheckedCount} 个`}
                 </span>
               </div>
@@ -480,7 +607,7 @@ export function ProfilesView({
                       aria-label="共享目标分组"
                       value={batchShareGroup}
                       onChange={(e) => setBatchShareGroup(e.currentTarget.value)}
-                      className="rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] px-2 py-1 text-xs cursor-pointer"
+                      className="xiya-select px-2 py-1 text-xs cursor-pointer"
                       title="可选指定共享分组；留空则使用环境原分组"
                     >
                       <option value="">按原分组共享</option>
@@ -492,7 +619,7 @@ export function ProfilesView({
                       type="button"
                       disabled={selectedForDelete.length === 0 || sharingProfileId !== null}
                       onClick={() => void runShareProfiles(selectedForDelete.map((profile) => profile.id), batchShareGroup || undefined)}
-                      className="xiya-btn inline-flex items-center gap-1.5 px-2.5 py-1 border border-[var(--accent)] text-[var(--accent)] bg-[var(--accent-soft)] cursor-pointer disabled:opacity-40 disabled:cursor-default"
+                      className="xiya-btn inline-flex items-center gap-1.5 px-2.5 py-1 border border-[var(--accent-border)] text-[var(--accent)] bg-[var(--accent-soft)] cursor-pointer disabled:opacity-40 disabled:cursor-default"
                       title="一键共享选中环境及其 Cookie、历史、凭据、代理与扩展到团队"
                     >
                       <CloudUpload className="w-3.5 h-3.5" aria-hidden="true" />
@@ -504,7 +631,7 @@ export function ProfilesView({
                   type="button"
                   disabled={selectedForDelete.length === 0}
                   onClick={() => setCheckedIds(new Set())}
-                  className="xiya-btn px-2.5 py-1 border border-[var(--border)] cursor-pointer disabled:opacity-40 disabled:cursor-default"
+                  className="xiya-btn xiya-btn-ghost px-2.5 py-1 cursor-pointer disabled:opacity-40 disabled:cursor-default"
                 >
                   清除选择
                 </button>
@@ -512,7 +639,7 @@ export function ProfilesView({
                   type="button"
                   disabled={selectedForDelete.length === 0}
                   onClick={() => onDeleteProfiles(selectedForDelete.map((profile) => profile.id))}
-                  className="xiya-btn inline-flex items-center gap-1.5 px-2.5 py-1 border border-[var(--border)] text-[var(--danger)] cursor-pointer disabled:opacity-40 disabled:cursor-default"
+                  className="xiya-btn xiya-btn-danger inline-flex items-center gap-1.5 px-2.5 py-1 cursor-pointer disabled:opacity-40 disabled:cursor-default"
                 >
                   <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
                   批量删除
@@ -527,14 +654,17 @@ export function ProfilesView({
                 <div className="text-sm font-medium">
                   {hasFilters ? '没有符合条件的环境' : '当前分组下还没有环境'}
                 </div>
+                <p className="text-xs text-[var(--muted)]">
+                  {hasFilters ? '尝试调整搜索词或切换状态筛选器。' : '点击下方按钮创建独立指纹与代理隔离环境。'}
+                </p>
                 {hasFilters ? (
                   <button
                     type="button"
                     onClick={() => {
                       setSearch('');
-                      setOnlyRunning(false);
+                      setQuickFilter('all');
                     }}
-                    className="xiya-btn px-4 py-2 text-xs font-medium border border-[var(--border)] bg-[var(--bg-subtle)] cursor-pointer"
+                    className="xiya-btn xiya-btn-secondary px-4 py-2 text-xs font-medium cursor-pointer"
                   >
                     清除筛选
                   </button>
@@ -542,98 +672,112 @@ export function ProfilesView({
                   <button
                     type="button"
                     onClick={onOpenNewProfile}
-                    className="xiya-btn px-4 py-2 text-xs font-medium bg-[var(--accent)] text-[var(--accent-fg)] cursor-pointer"
+                    className="xiya-btn xiya-btn-primary px-4 py-2 text-xs font-medium cursor-pointer"
                   >
                     新建环境
                   </button>
                 )}
               </div>
             ) : density === 'table' ? (
-              <div className="xiya-card flex-1 w-full min-w-0 overflow-hidden">
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left border-collapse text-xs">
-                    <thead>
+              <div className="xiya-card-elevated flex-1 w-full min-w-0 overflow-hidden">
+                <div className="overflow-x-auto max-h-[calc(100vh-17rem)]">
+                  <table className="xiya-table w-full text-left border-collapse text-xs">
+                    <thead className="sticky top-0 z-10 bg-[var(--bg-elevated)]">
                       <tr className="border-b border-[var(--border)] text-[var(--muted)]">
-                        <th scope="col" className="w-8 pl-2"><span className="sr-only">选择</span></th>
+                        <th scope="col" className="w-9 pl-2.5 py-2.5"><span className="sr-only">选择</span></th>
                         <th className="py-2.5 px-3 font-medium">账号环境</th>
-                        <th className="py-2.5 px-3 font-medium">代理</th>
-                        {!selectedProfile && <th className="py-2.5 px-3 font-medium">种子 / 系统</th>}
-                        <th className="py-2.5 px-3 font-medium">状态</th>
-                        <th className="py-2.5 px-3 font-medium text-right">操作</th>
+                        <th className="py-2.5 px-3 font-medium">代理节点</th>
+                        {!selectedProfile && <th className="py-2.5 px-3 font-medium">指纹 / 系统</th>}
+                        <th className="py-2.5 px-3 font-medium">运行状态</th>
+                        <th className="py-2.5 px-3 font-medium" style={{ textAlign: 'right' }}>操作</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {filtered.map((p, idx) => {
+                      {filtered.map((p) => {
                         const sess = sessionsByProfile.get(p.id);
                         const px = p.proxyId ? proxiesById.get(p.proxyId) : undefined;
                         const isSel = selectedProfile?.id === p.id;
                         const teamBlock = lockBlocker(p.id);
                         const creator = teamResourceCreators.get(p.id);
+                        const subMeta = [
+                          p.platform ? p.platform : null,
+                          p.accountUsername ? `@${p.accountUsername}` : null,
+                          p.tags.length > 0 ? p.tags.slice(0, 2).map((t) => `#${t}`).join(' ') : null,
+                          creator ? `团队 @${creator}` : null
+                        ].filter(Boolean);
                         return (
                           <tr
                             key={p.id}
+                            data-selected={isSel}
                             onClick={() => setSelectedId(p.id)}
                             className="cursor-pointer transition"
-                            style={{
-                              borderBottom: idx === filtered.length - 1 ? 'none' : '1px solid var(--border)',
-                              background: isSel ? 'var(--accent-soft)' : 'transparent'
-                            }}
                           >
-                            <td className="pl-2">{profileCheckbox(p)}</td>
-                            <td className="py-2.5 px-3 whitespace-nowrap">
-                              <div className="flex items-center gap-2">
+                            <td className="pl-2.5 align-middle">{profileCheckbox(p)}</td>
+                            <td className="py-2.5 px-3">
+                              <div className="flex items-center gap-2.5 min-w-0">
                                 <span
-                                  className="px-1.5 py-0.5 rounded text-xs font-semibold text-white"
+                                  className="w-8 h-8 rounded-lg flex items-center justify-center text-[11px] font-bold text-white shrink-0 shadow-sm"
                                   style={{ background: p.windowColor }}
                                 >
-                                  {profileBadgeText(p.platform, p.name, 6)}
+                                  {profileBadgeText(p.platform, p.name, 4)}
                                 </span>
-                                <span className="font-medium">{p.name}</span>
-                                {shareBadge(p.id)}
-                                {teamBlock && (
-                                  <span
-                                    className="text-xs truncate max-w-[220px]"
-                                    style={{ color: 'var(--warning, #c27c0e)' }}
-                                    title={teamBlock}
-                                  >
-                                    · {teamBlock}
-                                  </span>
-                                )}
-                                {p.accountUsername && (
-                                  <span className="font-mono text-[var(--muted)] truncate max-w-[140px]">
-                                    · {p.accountUsername}
-                                  </span>
-                                )}
+                                <div className="min-w-0 space-y-0.5">
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <span className="font-semibold text-[var(--text)] truncate max-w-[190px]">{p.name}</span>
+                                    {shareBadge(p.id)}
+                                    {teamBlock && (
+                                      <span
+                                        className="xiya-badge truncate max-w-[200px]"
+                                        style={{ background: 'var(--warning-soft)', color: 'var(--warning)' }}
+                                        title={teamBlock}
+                                      >
+                                        <Lock className="w-3 h-3 shrink-0" aria-hidden="true" />
+                                        {teamBlock}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="font-mono text-[11px] text-[var(--muted)] truncate max-w-[280px]">
+                                    {subMeta.length > 0 ? subMeta.join(' · ') : (p.group ? `分组 ${p.group}` : '本地独立环境')}
+                                  </div>
+                                </div>
                               </div>
-                              {creator && <div className="text-[var(--muted)]">团队创建者 @{creator}</div>}
                             </td>
-                            <td className="py-2.5 px-3 whitespace-nowrap font-mono text-[var(--muted)]">
-                              {px ? px.label : '直连'}
+                            <td className="py-2.5 px-3 whitespace-nowrap">
+                              <div className="inline-flex items-center gap-1.5 font-mono text-[var(--text-secondary)]">
+                                <span
+                                  className="xiya-status-dot shrink-0"
+                                  style={{ background: proxyStatusDotColor(px) }}
+                                  title={
+                                    px?.lastCheck
+                                      ? px.lastCheck.ok
+                                        ? `在线 ${px.lastCheck.latencyMs}ms`
+                                        : px.lastCheck.error || '测活失败'
+                                      : '未测活'
+                                  }
+                                />
+                                <span className="truncate max-w-[160px]" title={px ? `${px.host}:${px.port}` : '直连'}>
+                                  {px ? px.label : '直连'}
+                                </span>
+                              </div>
                             </td>
                             {!selectedProfile && (
                               <td className="py-2.5 px-3 whitespace-nowrap text-[var(--muted)]">
-                                <span className="font-mono">#{p.seed}</span> · {p.os}
+                                <span className="font-mono tabular-nums">#{p.seed}</span> · {p.os}
                               </td>
                             )}
                             <td className="py-2.5 px-3 whitespace-nowrap">
-                              {sess ? (
-                                <span style={{ color: 'var(--success)' }}>
-                                  ● 运行中{sess.cdpPort ? ` :${sess.cdpPort}` : ''}
-                                </span>
-                              ) : (
-                                <span className="text-[var(--muted)]">○ 已停止</span>
-                              )}
+                              {renderStatusPill(sess)}
                             </td>
                             <td
                               className="py-2.5 px-3 whitespace-nowrap text-right"
                               onClick={(e) => e.stopPropagation()}
                             >
-                              <div className="inline-flex items-center gap-1.5">
+                              <div className="inline-flex items-center gap-1">
                                 {sess ? (
                                   <button
                                     type="button"
                                     onClick={() => onCloseProfile(p.id)}
-                                    className="xiya-btn inline-flex items-center gap-1 px-2.5 py-1 bg-[var(--bg-chip)] border border-[var(--border)] cursor-pointer"
+                                    className="xiya-btn xiya-btn-secondary inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium cursor-pointer"
                                   >
                                     <Square className="w-3 h-3" />
                                     关闭
@@ -643,7 +787,7 @@ export function ProfilesView({
                                     type="button"
                                     disabled={Boolean(teamBlock)}
                                     onClick={() => onLaunchProfile(p.id)}
-                                    className="xiya-btn inline-flex items-center gap-1 px-2.5 py-1 font-medium bg-[var(--accent)] text-[var(--accent-fg)] cursor-pointer disabled:opacity-40 disabled:cursor-default"
+                                    className="xiya-btn xiya-btn-primary inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium cursor-pointer disabled:opacity-40 disabled:cursor-default"
                                     title={teamBlock || '启动环境'}
                                   >
                                     <Play className="w-3 h-3" />
@@ -653,10 +797,10 @@ export function ProfilesView({
                                 <button
                                   type="button"
                                   disabled={Boolean(teamBlock) || Boolean(sess?.needsHuman)}
-                                  className="xiya-btn px-2 py-1 border border-[var(--border)] text-xs disabled:opacity-40"
+                                  className="xiya-btn xiya-btn-secondary px-2 py-1 text-xs cursor-pointer disabled:opacity-40 disabled:cursor-default"
                                   onClick={() => void onLaunchProfile(p.id, sess?.mode === 'agent' ? 'manual' : 'agent', Boolean(sess))}
                                 >
-                                  {sess?.mode === 'agent' ? '重启为人工' : sess ? '重启为自动化' : '自动化启动'}
+                                  {sess?.mode === 'agent' ? '转人工' : sess ? '转自动化' : '自动化'}
                                 </button>
                                 {teamManager && onShareProfiles && (
                                   <button
@@ -664,22 +808,22 @@ export function ProfilesView({
                                     disabled={sharingProfileId !== null}
                                     onClick={() => void runShareProfiles([p.id])}
                                     title="一键共享并同步配置、Cookie、历史、凭据、代理与扩展到团队"
-                                    className="xiya-btn inline-flex items-center gap-1 px-2 py-1 text-xs border border-[var(--border)] bg-[var(--bg-subtle)] cursor-pointer disabled:opacity-40"
+                                    className="xiya-btn xiya-btn-ghost inline-flex items-center gap-1 px-2 py-1 text-xs cursor-pointer disabled:opacity-40"
                                     style={{ color: 'var(--accent)' }}
                                   >
                                     <CloudUpload className="w-3 h-3" aria-hidden="true" />
-                                    {sharingProfileId === p.id ? '同步中…' : '同步到团队'}
+                                    {sharingProfileId === p.id ? '同步中…' : '同步'}
                                   </button>
                                 )}
                                 {cloneButton(p)}
                                 <button
                                   type="button"
                                   onClick={() => setSelectedId(p.id)}
-                                  className="xiya-btn px-2 py-1 border text-xs cursor-pointer"
+                                  className="xiya-btn px-2 py-1 border text-xs cursor-pointer transition"
                                   style={{
-                                    background: 'var(--bg-subtle)',
+                                    background: isSel ? 'var(--accent-soft)' : 'transparent',
                                     color: isSel ? 'var(--accent)' : 'var(--muted)',
-                                    borderColor: isSel ? 'var(--accent)' : 'var(--border)'
+                                    borderColor: isSel ? 'var(--accent-border)' : 'var(--border)'
                                   }}
                                 >
                                   详情
@@ -708,58 +852,74 @@ export function ProfilesView({
                   return (
                     <div
                       key={p.id}
+                      data-selected={isSel}
                       onClick={() => setSelectedId(p.id)}
-                      className="xiya-card p-3.5 space-y-2.5 cursor-pointer"
-                      style={{ borderColor: isSel ? 'var(--accent)' : undefined }}
+                      className="xiya-card xiya-card-interactive p-3.5 space-y-2.5 cursor-pointer"
+                      style={{
+                        borderColor: isSel ? 'var(--accent-border)' : undefined,
+                        boxShadow: isSel ? '0 0 0 1px var(--accent-ring)' : undefined
+                      }}
                     >
                       <div className="flex items-start justify-between gap-2">
                         <div className="flex items-center gap-2 min-w-0">
                           {profileCheckbox(p)}
                           <span
-                            className="px-1.5 py-0.5 rounded text-xs font-semibold text-white shrink-0"
+                            className="w-7 h-7 rounded-lg flex items-center justify-center text-[11px] font-bold text-white shrink-0"
                             style={{ background: p.windowColor }}
                           >
-                            {profileBadgeText(p.platform, p.name, 6)}
+                            {profileBadgeText(p.platform, p.name, 4)}
                           </span>
-                          <span className="text-xs font-semibold truncate">{p.name}</span>
-                          {shareBadge(p.id)}
-                          {teamBlock && (
-                            <span
-                              className="text-xs shrink-0"
-                              style={{ color: 'var(--warning, #c27c0e)' }}
-                              title={teamBlock}
-                            >
-                              {teamBlock}
-                            </span>
-                          )}
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="text-xs font-semibold truncate">{p.name}</span>
+                              {shareBadge(p.id)}
+                            </div>
+                            {p.accountUsername && (
+                              <div className="font-mono text-[11px] text-[var(--muted)] truncate">
+                                @{p.accountUsername}
+                              </div>
+                            )}
+                          </div>
                         </div>
-                        <span className="text-xs shrink-0" style={{ color: sess ? 'var(--success)' : 'var(--muted)' }}>
-                          {sess ? `● 运行中${sess.cdpPort ? ` :${sess.cdpPort}` : ''}` : '○ 已停止'}
-                        </span>
+                        <div className="shrink-0">{renderStatusPill(sess)}</div>
                       </div>
-                      <div className="text-xs font-mono text-[var(--muted)] flex flex-wrap gap-x-3 gap-y-1">
-                        <span>{px ? px.label : '直连'}</span>
-                        <span>#{p.seed} · {p.os}</span>
+
+                      {teamBlock && (
+                        <div
+                          className="xiya-badge w-fit"
+                          style={{ background: 'var(--warning-soft)', color: 'var(--warning)' }}
+                          title={teamBlock}
+                        >
+                          <Lock className="w-3 h-3 shrink-0" aria-hidden="true" />
+                          {teamBlock}
+                        </div>
+                      )}
+
+                      <div className="text-xs font-mono text-[var(--muted)] flex flex-wrap items-center gap-x-3 gap-y-1">
+                        <span className="inline-flex items-center gap-1.5 text-[var(--text-secondary)]">
+                          <span className="xiya-status-dot" style={{ background: proxyStatusDotColor(px) }} />
+                          {px ? px.label : '直连'}
+                        </span>
+                        <span className="tabular-nums">#{p.seed} · {p.os}</span>
                         <span>{p.group || '未分组'}</span>
                         {creator && <span>团队创建者 @{creator}</span>}
-                        {p.accountUsername && <span>账号: {p.accountUsername}</span>}
                       </div>
                       <div
-                        className="flex items-center justify-between pt-2 border-t border-[var(--border)]"
+                        className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--border)]"
                         onClick={(e) => e.stopPropagation()}
                       >
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
                           <button
                             type="button"
                             onClick={() => setSelectedId(p.id)}
-                            className="xiya-btn px-2.5 py-1 text-xs border border-[var(--border)] bg-[var(--bg-subtle)] text-[var(--muted)] cursor-pointer"
+                            className="xiya-btn xiya-btn-ghost px-2.5 py-1 text-xs cursor-pointer"
                           >
                             详情
                           </button>
                           <button
                             type="button"
                             disabled={Boolean(teamBlock) || Boolean(sess?.needsHuman)}
-                            className="xiya-btn px-2 py-1 border border-[var(--border)] text-xs disabled:opacity-40"
+                            className="xiya-btn xiya-btn-secondary px-2 py-1 text-xs cursor-pointer disabled:opacity-40"
                             onClick={() => void onLaunchProfile(p.id, sess?.mode === 'agent' ? 'manual' : 'agent', Boolean(sess))}
                           >
                             {sess?.mode === 'agent' ? '重启为人工' : sess ? '重启为自动化' : '自动化启动'}
@@ -770,7 +930,7 @@ export function ProfilesView({
                               disabled={sharingProfileId !== null}
                               onClick={() => void runShareProfiles([p.id])}
                               title="一键共享并同步配置、Cookie、历史、凭据、代理与扩展到团队"
-                              className="xiya-btn inline-flex items-center gap-1 px-2 py-1 text-xs border border-[var(--border)] bg-[var(--bg-subtle)] cursor-pointer disabled:opacity-40"
+                              className="xiya-btn xiya-btn-ghost inline-flex items-center gap-1 px-2 py-1 text-xs cursor-pointer disabled:opacity-40"
                               style={{ color: 'var(--accent)' }}
                             >
                               <CloudUpload className="w-3 h-3" aria-hidden="true" />
@@ -783,7 +943,7 @@ export function ProfilesView({
                           <button
                             type="button"
                             onClick={() => onCloseProfile(p.id)}
-                            className="xiya-btn px-3 py-1 text-xs bg-[var(--bg-chip)] border border-[var(--border)] cursor-pointer"
+                            className="xiya-btn xiya-btn-secondary px-3 py-1 text-xs cursor-pointer"
                           >
                             关闭环境
                           </button>
@@ -792,7 +952,7 @@ export function ProfilesView({
                             type="button"
                             disabled={Boolean(teamBlock)}
                             onClick={() => onLaunchProfile(p.id)}
-                            className="xiya-btn px-3 py-1 text-xs font-medium bg-[var(--accent)] text-[var(--accent-fg)] cursor-pointer disabled:opacity-40 disabled:cursor-default"
+                            className="xiya-btn xiya-btn-primary px-3 py-1 text-xs font-medium cursor-pointer disabled:opacity-40 disabled:cursor-default"
                             title={teamBlock || '启动环境'}
                           >
                             启动窗口

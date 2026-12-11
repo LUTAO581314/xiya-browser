@@ -21,11 +21,6 @@ const TYPES: Record<Kind, string> = {
   extension: '浏览器扩展'
 };
 
-const button =
-  'xiya-btn inline-flex items-center justify-center gap-1.5 border border-[var(--border)] bg-[var(--bg-subtle)] px-3 py-1.5 text-xs cursor-pointer disabled:opacity-50 disabled:cursor-default';
-const primary =
-  'xiya-btn inline-flex items-center justify-center gap-1.5 bg-[var(--accent)] text-[var(--accent-fg)] px-3 py-1.5 text-xs font-medium cursor-pointer disabled:opacity-50 disabled:cursor-default';
-
 function canonicalLocalId(resourceId: string): string {
   return resourceId.split('__g_')[0] || resourceId;
 }
@@ -124,9 +119,9 @@ export function TeamResourcesPanel({
 
   if (!connected) {
     return (
-      <section className="xiya-card space-y-3 p-4">
-        <p>连接 Team Server 并登录后，即可获取授权分组的团队环境、Cookie/历史快照、代理与扩展资源。</p>
-        <button type="button" className={button} onClick={onConnect}>前往连接与同步</button>
+      <section className="xiya-card-interactive space-y-3 p-4">
+        <p className="text-[var(--text-secondary)]">连接 Team Server 并登录后，即可获取授权分组的团队环境、Cookie/历史快照、代理与扩展资源。</p>
+        <button type="button" className="xiya-btn-primary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium" onClick={onConnect}>前往连接与同步</button>
       </section>
     );
   }
@@ -138,14 +133,24 @@ export function TeamResourcesPanel({
   return (
     <div className="space-y-3" aria-busy={busyKey !== null}>
       {!hasVault && (
-        <div className="xiya-subtle p-3 flex flex-wrap items-center justify-between gap-2">
-          <span>在「设备授权」申请并获批后，或通过团队接入码加入，即可同步与解密团队资源。</span>
-          <button type="button" className={button} onClick={onConnect}>前往连接与同步</button>
+        <div
+          className="xiya-subtle p-3 flex flex-wrap items-center justify-between gap-2 border"
+          style={{ background: 'var(--warning-soft)', borderColor: 'rgba(245, 158, 11, 0.35)' }}
+        >
+          <span className="text-[var(--text)]">在「设备授权」申请并获批后，或通过团队接入码加入，即可同步与解密团队资源。</span>
+          <button type="button" className="xiya-btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs" onClick={onConnect}>前往连接与同步</button>
         </div>
       )}
 
       {notice && (
-        <div role={notice.errors?.length ? 'alert' : 'status'} className="xiya-card space-y-1 p-3 text-xs break-words">
+        <div
+          role={notice.errors?.length ? 'alert' : 'status'}
+          className="xiya-card space-y-1 p-3 text-xs break-words border"
+          style={{
+            background: notice.errors?.length ? 'var(--danger-soft)' : 'var(--success-soft)',
+            borderColor: notice.errors?.length ? 'rgba(239, 68, 68, 0.35)' : 'rgba(34, 197, 94, 0.35)'
+          }}
+        >
           <p className="font-medium" style={{ color: notice.errors?.length ? 'var(--danger)' : 'var(--success)' }}>
             {notice.text}
           </p>
@@ -164,7 +169,7 @@ export function TeamResourcesPanel({
 
       {/* Section 1: 勾选环境一键全量共享 */}
       {canPublish && (
-        <section className="xiya-card space-y-3 p-4" aria-label="勾选环境一键全量共享">
+        <section className="xiya-card-interactive space-y-3 p-4" aria-label="勾选环境一键全量共享">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h2 className="text-sm font-semibold">1. 勾选环境一键全量共享</h2>
@@ -175,15 +180,15 @@ export function TeamResourcesPanel({
             <div className="flex items-center gap-1.5">
               <button
                 type="button"
-                className={button}
+                className="xiya-btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs"
                 disabled={busyKey !== null || profiles.length === 0}
                 onClick={() => setSelectedProfileIds(new Set(profiles.map((p) => p.id)))}
               >
-                全选 ({profiles.length})
+                全选 (<span className="tabular-nums">{profiles.length}</span>)
               </button>
               <button
                 type="button"
-                className={button}
+                className="xiya-btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs"
                 disabled={busyKey !== null || selectedProfileIds.size === 0}
                 onClick={() => setSelectedProfileIds(new Set())}
               >
@@ -203,7 +208,7 @@ export function TeamResourcesPanel({
                 return (
                   <label
                     key={profile.id}
-                    className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 cursor-pointer hover:bg-[var(--bg-surface)]"
+                    className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 cursor-pointer transition hover:bg-[var(--bg-hover)]"
                   >
                     <span className="flex items-center gap-2 min-w-0">
                       <input
@@ -214,19 +219,23 @@ export function TeamResourcesPanel({
                         style={{ accentColor: 'var(--accent)' }}
                       />
                       <span className="font-medium truncate">{profile.name}</span>
-                      <span className="px-1.5 py-0.5 rounded bg-[var(--bg-chip)] text-[11px] text-[var(--muted)]">
+                      <span className="xiya-badge bg-[var(--bg-chip)] border border-[var(--border)] text-[11px] text-[var(--muted)]">
                         {profile.group || 'default'}
                       </span>
                       {sharedMeta && (
                         <span
-                          className="px-1.5 py-0.5 rounded text-[11px]"
-                          style={{ background: 'rgba(16, 185, 129, 0.14)', color: 'var(--success)' }}
+                          className="xiya-badge tabular-nums border text-[11px]"
+                          style={{
+                            background: 'var(--success-soft)',
+                            borderColor: 'rgba(34, 197, 94, 0.35)',
+                            color: 'var(--success)'
+                          }}
                         >
                           已共享 · 快照 v{sharedMeta.snapshotRevision}
                         </span>
                       )}
                     </span>
-                    <span className="text-[var(--muted)] font-mono truncate">
+                    <span className="text-[var(--muted)] font-mono tabular-nums truncate">
                       {proxy ? `代理: ${proxy.label}` : '直连'} · #{profile.seed}
                     </span>
                   </label>
@@ -244,7 +253,7 @@ export function TeamResourcesPanel({
                 disabled={busyKey !== null}
                 onChange={(e) => setShareGroup(e.currentTarget.value)}
                 placeholder="留空则沿用环境原分组 / default"
-                className="xiya-subtle w-56 px-2.5 py-1.5 text-xs outline-none focus:border-[var(--accent)]"
+                className="xiya-input w-56 px-2.5 py-1.5 text-xs"
               />
               <datalist id="xiya-team-share-groups">
                 {publishGroups.map((g) => (
@@ -254,7 +263,7 @@ export function TeamResourcesPanel({
             </label>
             <button
               type="button"
-              className={primary}
+              className="xiya-btn-primary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium"
               disabled={busyKey !== null || selectedProfileIds.size === 0 || !onShareProfiles}
               onClick={() => void handleShareSelected()}
             >
@@ -268,10 +277,15 @@ export function TeamResourcesPanel({
       )}
 
       {/* Section 2: 团队共享环境目录 */}
-      <section aria-label="团队共享环境目录" className="xiya-card space-y-3 p-4">
+      <section aria-label="团队共享环境目录" className="xiya-card-interactive space-y-3 p-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h2 className="text-sm font-semibold">2. 团队共享环境目录（含 Cookie / 历史快照）</h2>
+            <div className="flex items-center gap-2">
+              <h2 className="text-sm font-semibold">2. 团队共享环境目录（含 Cookie / 历史快照）</h2>
+              <span className="xiya-badge tabular-nums bg-[var(--bg-chip)] border border-[var(--border)] text-[var(--muted)]">
+                {teamProfiles.length} 项
+              </span>
+            </div>
             <p className="text-[var(--muted)]">
               展示服务端所有已授权的共享环境、配置版本、快照版本与占用锁；启动时自动校验锁与同步快照。
             </p>
@@ -279,7 +293,7 @@ export function TeamResourcesPanel({
           <div className="flex flex-wrap gap-1.5">
             <button
               type="button"
-              className={button}
+              className="xiya-btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs"
               disabled={busyKey !== null}
               onClick={() => void runAction('refresh', async () => {
                 await onRefreshCatalog();
@@ -291,7 +305,7 @@ export function TeamResourcesPanel({
             </button>
             <button
               type="button"
-              className={primary}
+              className="xiya-btn-primary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium"
               disabled={busyKey !== null}
               onClick={() => void runAction('sync-all', async () => {
                 if (onSyncAll) {
@@ -315,10 +329,10 @@ export function TeamResourcesPanel({
         </div>
 
         {teamProfiles.length > 0 ? (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
+          <div className="overflow-x-auto rounded-lg border border-[var(--border)]">
+            <table className="xiya-table w-full text-left text-xs">
               <thead>
-                <tr className="border-b border-[var(--border)] text-[var(--muted)]">
+                <tr>
                   <th scope="col" className="px-2.5 py-2 font-medium">环境名称</th>
                   <th scope="col" className="px-2.5 py-2 font-medium">授权分组</th>
                   <th scope="col" className="px-2.5 py-2 font-medium">配置 / 快照版本</th>
@@ -330,13 +344,17 @@ export function TeamResourcesPanel({
                 {teamProfiles.map((meta) => {
                   const localProfile = profilesById.get(meta.profileId);
                   return (
-                    <tr key={meta.profileId} className="border-b border-[var(--border)] last:border-0">
+                    <tr key={meta.profileId}>
                       <td className="px-2.5 py-2">
                         <div className="font-medium">{localProfile?.name || meta.profileId}</div>
                         <div className="font-mono text-[11px] text-[var(--muted)]">{meta.profileId}</div>
                       </td>
-                      <td className="px-2.5 py-2">{meta.group || 'default'}</td>
-                      <td className="px-2.5 py-2 font-mono">
+                      <td className="px-2.5 py-2">
+                        <span className="xiya-badge bg-[var(--bg-chip)] border border-[var(--border)] text-[var(--text-secondary)]">
+                          {meta.group || 'default'}
+                        </span>
+                      </td>
+                      <td className="px-2.5 py-2 font-mono tabular-nums">
                         <div>配置 v{meta.revision} · @{meta.updatedBy}</div>
                         <div className="text-[var(--muted)]">
                           {meta.snapshotRevision > 0
@@ -346,11 +364,27 @@ export function TeamResourcesPanel({
                       </td>
                       <td className="px-2.5 py-2">
                         {meta.activeLock ? (
-                          <span style={{ color: 'var(--warning)' }}>
+                          <span
+                            className="xiya-badge border"
+                            style={{
+                              background: 'var(--warning-soft)',
+                              borderColor: 'rgba(245, 158, 11, 0.35)',
+                              color: 'var(--warning)'
+                            }}
+                          >
                             @{meta.activeLock.holderUsername || meta.activeLock.holderUserId} · {meta.activeLock.deviceName}
                           </span>
                         ) : (
-                          <span className="text-[var(--muted)]">空闲</span>
+                          <span
+                            className="xiya-badge border"
+                            style={{
+                              background: 'var(--success-soft)',
+                              borderColor: 'rgba(34, 197, 94, 0.35)',
+                              color: 'var(--success)'
+                            }}
+                          >
+                            空闲
+                          </span>
                         )}
                       </td>
                       <td className="px-2.5 py-2 text-right whitespace-nowrap">
@@ -358,7 +392,7 @@ export function TeamResourcesPanel({
                           {onPushProfileSnapshot && localProfile && (
                             <button
                               type="button"
-                              className={button}
+                              className="xiya-btn-secondary inline-flex items-center gap-1.5 px-2.5 py-1 text-xs"
                               disabled={busyKey !== null || !hasVault}
                               onClick={() => void runAction(`push:${meta.profileId}`, async () => {
                                 const msg = await onPushProfileSnapshot(meta.profileId);
@@ -373,8 +407,7 @@ export function TeamResourcesPanel({
                           {canPublish && onUnshareResource && (
                             <button
                               type="button"
-                              className={button}
-                              style={{ color: 'var(--danger)' }}
+                              className="xiya-btn-danger inline-flex items-center gap-1.5 px-2.5 py-1 text-xs"
                               disabled={busyKey !== null}
                               onClick={() => {
                                 if (!window.confirm(`确认从团队取消共享环境「${localProfile?.name || meta.profileId}」？服务端密文快照将移除，本机数据保留。`)) return;
@@ -402,19 +435,22 @@ export function TeamResourcesPanel({
       </section>
 
       {/* Section 3: 共享代理与扩展目录 */}
-      <section aria-label="共享代理与扩展目录" className="xiya-card space-y-3 p-4">
-        <div>
+      <section aria-label="共享代理与扩展目录" className="xiya-card-interactive space-y-3 p-4">
+        <div className="flex flex-wrap items-center gap-2">
           <h2 className="text-sm font-semibold">3. 共享代理与扩展目录</h2>
-          <p className="text-[var(--muted)]">
-            随环境自动加密打包或单独发布的团队代理节点与浏览器扩展（支持跨分组同名资源自动隔离）。
-          </p>
+          <span className="xiya-badge tabular-nums bg-[var(--bg-chip)] border border-[var(--border)] text-[var(--muted)]">
+            {sharedDeps.length + legacyProfileTemplates.length} 项
+          </span>
         </div>
+        <p className="text-[var(--muted)]">
+          随环境自动加密打包或单独发布的团队代理节点与浏览器扩展（支持跨分组同名资源自动隔离）。
+        </p>
 
         {sharedDeps.length > 0 || legacyProfileTemplates.length > 0 ? (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
+          <div className="overflow-x-auto rounded-lg border border-[var(--border)]">
+            <table className="xiya-table w-full text-left text-xs">
               <thead>
-                <tr className="border-b border-[var(--border)] text-[var(--muted)]">
+                <tr>
                   <th scope="col" className="px-2.5 py-2 font-medium">资源</th>
                   <th scope="col" className="px-2.5 py-2 font-medium">授权分组</th>
                   <th scope="col" className="px-2.5 py-2 font-medium">团队创建者</th>
@@ -429,32 +465,53 @@ export function TeamResourcesPanel({
                   const extItem = resource.kind === 'extension' ? extensionsById.get(localId) : undefined;
                   const profileItem = resource.kind === 'profile' ? profilesById.get(localId) : undefined;
                   const displayName = proxyItem?.label || extItem?.name || profileItem?.name || localId;
+                  const localSynced = Boolean(extItem?.enabled || proxyItem || profileItem);
                   return (
-                    <tr key={`${resource.kind}:${resource.resourceId}`} className="border-b border-[var(--border)] last:border-0">
+                    <tr key={`${resource.kind}:${resource.resourceId}`}>
                       <td className="px-2.5 py-2 break-all">
                         <span className="font-medium">{displayName}</span>
-                        <span className="block text-[var(--muted)]">
+                        <span className="block text-[var(--muted)] tabular-nums">
                           {TYPES[resource.kind]} · v{resource.revision}
                         </span>
                       </td>
-                      <td className="px-2.5 py-2">{resource.group}</td>
-                      <td className="px-2.5 py-2 break-all">@{resource.createdBy}</td>
-                      <td className="px-2.5 py-2 text-[var(--muted)]">
-                        {extItem
-                          ? extItem.enabled
-                            ? '已启用'
-                            : '待启用'
-                          : proxyItem || profileItem
-                            ? '本机已有'
-                            : '待拉取'}
+                      <td className="px-2.5 py-2">
+                        <span className="xiya-badge bg-[var(--bg-chip)] border border-[var(--border)] text-[var(--text-secondary)]">
+                          {resource.group}
+                        </span>
+                      </td>
+                      <td className="px-2.5 py-2 break-all font-mono">@{resource.createdBy}</td>
+                      <td className="px-2.5 py-2">
+                        <span
+                          className="xiya-badge border"
+                          style={
+                            localSynced
+                              ? {
+                                  background: 'var(--success-soft)',
+                                  borderColor: 'rgba(34, 197, 94, 0.35)',
+                                  color: 'var(--success)'
+                                }
+                              : {
+                                  background: 'var(--bg-chip)',
+                                  borderColor: 'var(--border)',
+                                  color: 'var(--muted)'
+                                }
+                          }
+                        >
+                          {extItem
+                            ? extItem.enabled
+                              ? '已启用'
+                              : '待启用'
+                            : proxyItem || profileItem
+                              ? '本机已有'
+                              : '待拉取'}
+                        </span>
                       </td>
                       {canPublish && (
                         <td className="px-2.5 py-2 text-right whitespace-nowrap">
                           {onUnshareResource && (
                             <button
                               type="button"
-                              className={button}
-                              style={{ color: 'var(--danger)' }}
+                              className="xiya-btn-danger inline-flex items-center gap-1.5 px-2.5 py-1 text-xs"
                               disabled={busyKey !== null}
                               onClick={() => {
                                 if (!window.confirm(`确认从团队取消共享「${displayName}」？本机资源保留。`)) return;
@@ -483,7 +540,7 @@ export function TeamResourcesPanel({
 
       {canPublish && hasVault && (
         <details className="xiya-card p-4">
-          <summary className="cursor-pointer font-medium text-[var(--muted)]">
+          <summary className="cursor-pointer font-medium text-[var(--text-secondary)]">
             高级维护：按分组批量重发加密资源（换密钥后使用）
           </summary>
           <div className="pt-3">
