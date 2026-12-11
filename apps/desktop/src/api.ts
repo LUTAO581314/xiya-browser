@@ -9,12 +9,17 @@ import type {
   CreateProfileInput,
   CreateProxyInput,
   CreateTeamMemberInput,
+  EnvironmentHealthReport,
   ExportedCookies,
   ExtensionItem,
+  HygieneCleanOptions,
+  HygieneCleanResult,
   IpCheckResult,
   KernelInfo,
   LocalApiCheck,
   LocalApiStatus,
+  LocalTeamServerConfig,
+  LocalTeamServerStatus,
   NetworkAddress,
   Profile,
   ProxyView,
@@ -647,5 +652,67 @@ export const api = {
   async testWebhook(): Promise<string> {
     if (!isTauriRuntime()) throw new Error('手机告警推送需要在 Tauri 桌面端中配置');
     return invoke<string>('test_webhook');
+  },
+
+  // ---- 本机内嵌 Team Server ----
+
+  async getLocalTeamServer(): Promise<LocalTeamServerStatus> {
+    if (!isTauriRuntime()) {
+      return {
+        enabled: false,
+        running: false,
+        bindHost: '0.0.0.0',
+        port: 18900,
+        version: '0.3.2',
+        localUrl: 'http://127.0.0.1:18900',
+        lanUrls: [],
+        dataDir: '%LOCALAPPDATA%\\XiyaBrowser\\data\\team-server',
+        error: null,
+        networkAddresses: []
+      };
+    }
+    return invoke<LocalTeamServerStatus>('get_local_team_server');
+  },
+
+  async saveLocalTeamServer(config: LocalTeamServerConfig): Promise<LocalTeamServerStatus> {
+    if (!isTauriRuntime()) {
+      throw new Error('本机运行 Team 服务需要在 Tauri 桌面端中执行');
+    }
+    return invoke<LocalTeamServerStatus>('save_local_team_server', { config });
+  },
+
+  // ---- 环境清洗与自检 ----
+
+  async inspectEnvironmentHealth(): Promise<EnvironmentHealthReport> {
+    if (!isTauriRuntime()) {
+      return {
+        checkedAt: localTimestamp(),
+        overall: 'ok',
+        totalProfiles: fallbackState.profiles.length,
+        runningProfiles: 0,
+        reclaimableBytes: 0,
+        duplicateSeedCount: 0,
+        staleLockCount: 0,
+        orphanDirCount: 0,
+        brokenRefCount: 0,
+        items: [
+          {
+            id: 'kernel',
+            title: '指纹内核与防泄露门禁',
+            level: 'ok',
+            summary: 'FingerprintChromium 148.0.7778.215 就绪',
+            details: ['WebRTC 防泄露已开启（--disable-non-proxied-udp）']
+          }
+        ]
+      };
+    }
+    return invoke<EnvironmentHealthReport>('inspect_environment_health');
+  },
+
+  async cleanEnvironmentHygiene(options: HygieneCleanOptions): Promise<HygieneCleanResult> {
+    if (!isTauriRuntime()) {
+      throw new Error('环境清洗需要在 Tauri 桌面端中执行');
+    }
+    return invoke<HygieneCleanResult>('clean_environment_hygiene', { options });
   }
 };

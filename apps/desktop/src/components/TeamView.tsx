@@ -6,11 +6,14 @@ import {
   KeyRound,
   Lock,
   LogOut,
+  Play,
   Plug,
   RefreshCw,
   ScrollText,
   Server,
   ShieldCheck,
+  Sparkles,
+  Square,
   Unlock,
   UserPlus,
   Users
@@ -19,12 +22,21 @@ import type { LucideIcon } from 'lucide-react';
 import { TeamResourcesPanel } from './TeamResourcesPanel';
 import { TeamDevicesPanel } from './TeamDevicesPanel';
 import { api } from '../api';
-import type { TeamAuditLog, TeamHealth, TeamLease, TeamResourceSyncResult, TeamStatus, TeamUser } from '../types';
+import type {
+  LocalTeamServerStatus,
+  TeamAuditLog,
+  TeamHealth,
+  TeamLease,
+  TeamResourceSyncResult,
+  TeamStatus,
+  TeamUser
+} from '../types';
 
 interface Props {
   status: TeamStatus | null;
   onRefresh: () => Promise<void> | void;
   resourcePanel: Omit<ComponentProps<typeof TeamResourcesPanel>, 'status' | 'onConnect'>;
+  onOpenHygiene?: () => void;
 }
 
 type TabId = 'connection' | 'resources' | 'devices' | 'members' | 'locks' | 'audit';
@@ -137,10 +149,16 @@ async function copyText(value: string): Promise<void> {
   if (!copied) throw new Error('当前环境不支持剪贴板，请手动选择并复制。');
 }
 
-export function TeamView({ status, onRefresh, resourcePanel }: Props) {
+export function TeamView({ status, onRefresh, resourcePanel, onOpenHygiene }: Props) {
   const [tab, setTab] = useState<TabId>('connection');
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<Message | null>(null);
+
+  // 本机内嵌 Team 服务
+  const [localServer, setLocalServer] = useState<LocalTeamServerStatus | null>(null);
+  const [localBindHost, setLocalBindHost] = useState('0.0.0.0');
+  const [localPort, setLocalPort] = useState(18900);
+  const [localBusy, setLocalBusy] = useState(false);
 
   // 连接与同步
   const [serverUrl, setServerUrl] = useState(status?.serverUrl ?? '');
@@ -197,6 +215,25 @@ export function TeamView({ status, onRefresh, resourcePanel }: Props) {
     : authModeOverride ?? 'login';
   const locks = localLocks ?? status?.locks ?? [];
 
+  // 初始化加载本机内嵌 Team 服务状态。
+  useEffect(() => {
+    let cancelled = false;
+    void api
+      .getLocalTeamServer()
+      .then((info) => {
+        if (cancelled) return;
+        setLocalServer(info);
+        setLocalBindHost(info.bindHost || '0.0.0.0');
+        setLocalPort(info.port || 18900);
+      })
+      .catch(() => {
+        // 浏览器预览或初始化失败时不阻断页面展示
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   // 顶层状态异步到达后，仅在地址仍为空时回填，避免覆盖用户输入。
   useEffect(() => {
     if (!status?.serverUrl) return;
@@ -251,6 +288,68 @@ export function TeamView({ status, onRefresh, resourcePanel }: Props) {
     setMembersLoaded(true);
     setRoleDrafts({});
     setGroupDrafts({});
+  }
+
+  async function copyServerUrl(url: string): Promise<void> {
+    try {
+      await copyText(url);
+      setMessage({ tone: 'ok', text: `已复制连接地址：${url}` });
+    } catch (failure) {
+      setMessage({ tone: 'error', text: String(failure) });
+    }
+  }
+
+  async function toggleLocalServer(enable: boolean): Promise<void> {
+    if (enable && (!Number.isInteger(localPort) || localPort < 1024 || localPort > 65535)) {
+      setMessage({ tone: 'error', text: '端口必须是 1024 - 65535 之间的整数。' });
+      return;
+    }
+    setLocalBusy(true);
+    setMessage(null);
+    try {
+      const next = await api.saveLocalTeamServer({
+        enabled: enable,
+        bindHost: localBindHost,
+        port: localPort
+      });
+      setLocalServer(next);
+      setLocalBindHost(next.bindHost || localBindHost);
+      setLocalPort(next.port || localPort);
+      if (enable && next.running) {
+        setMessage({ tone: 'ok', text: `本机 Team 服务已启动：${next.localUrl}` });
+        if (!connected) {
+          setServerUrl(next.localUrl);
+          setAuthModeOverride(null);
+          try {
+            const probed = await api.teamProbeServer(next.localUrl);
+            setProbe({ url: next.localUrl, health: probed });
+          } catch (failure) {
+            setProbe({ url: next.localUrl, error: String(failure) });
+          }
+        }
+      } else if (!enable) {
+        setMessage({ tone: 'ok', text: '已停止本机 Team 服务。' });
+      }
+    } catch (failure) {
+      setMessage({ tone: 'error', text: String(failure) });
+    } finally {
+      setLocalBusy(false);
+    }
+  }
+
+  async function useLocalUrl(): Promise<void> {
+    if (!localServer?.localUrl) return;
+    const url = localServer.localUrl;
+    setServerUrl(url);
+    setAuthModeOverride(null);
+    await run(async () => {
+      try {
+        const next = await api.teamProbeServer(url);
+        setProbe({ url, health: next });
+      } catch (failure) {
+        setProbe({ url, error: String(failure) });
+      }
+    });
   }
 
   async function probeServer(): Promise<void> {
@@ -613,6 +712,143 @@ export function TeamView({ status, onRefresh, resourcePanel }: Props) {
                   <div className="break-all">{status.deviceName || '—'}</div>
                 </div>
               </div>
+            )}
+          </section>
+
+          <section className="xiya-card space-y-3 p-4" data-testid="local-team-server-card">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <Server className="h-4 w-4 text-[var(--accent)]" aria-hidden="true" />
+                <strong className="text-sm">本机 Team 服务（免命令行一键开服）</strong>
+                <span
+                  className="rounded-full px-2 py-0.5 text-xs font-medium"
+                  style={
+                    localServer?.running
+                      ? { background: 'rgba(16, 185, 129, 0.14)', color: 'var(--success)' }
+                      : { background: 'var(--bg-chip)', color: 'var(--muted)' }
+                  }
+                >
+                  {localServer?.running ? `● 本机运行中 · v${localServer.version}` : '○ 未运行'}
+                </span>
+              </div>
+              {onOpenHygiene && (
+                <button type="button" className={button} onClick={onOpenHygiene}>
+                  <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                  环境清洗与自检
+                </button>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-end gap-2">
+              <label className="grid min-w-[200px] gap-1 text-xs">
+                <span className="text-[var(--muted)]">监听范围</span>
+                <select
+                  className="xiya-subtle cursor-pointer px-2.5 py-1.5 text-xs outline-none focus:border-[var(--accent)]"
+                  value={localBindHost}
+                  disabled={localBusy}
+                  onChange={(event) => setLocalBindHost(event.currentTarget.value)}
+                >
+                  <option value="0.0.0.0" style={{ background: 'var(--bg-surface)', color: 'var(--text)' }}>
+                    局域网 / Tailscale 共享 (0.0.0.0)
+                  </option>
+                  <option value="127.0.0.1" style={{ background: 'var(--bg-surface)', color: 'var(--text)' }}>
+                    仅本机访问 (127.0.0.1)
+                  </option>
+                </select>
+              </label>
+
+              <label className="grid gap-1 text-xs">
+                <span className="text-[var(--muted)]">端口</span>
+                <input
+                  type="number"
+                  min={1024}
+                  max={65535}
+                  className="xiya-subtle w-24 px-2.5 py-1.5 text-xs outline-none focus:border-[var(--accent)]"
+                  value={localPort}
+                  disabled={localBusy}
+                  onChange={(event) => setLocalPort(Number(event.currentTarget.value))}
+                />
+              </label>
+
+              {localServer?.running ? (
+                <button
+                  type="button"
+                  data-testid="stop-local-team-btn"
+                  className={button}
+                  style={{ borderColor: 'var(--danger)', color: 'var(--danger)' }}
+                  disabled={localBusy}
+                  onClick={() => void toggleLocalServer(false)}
+                >
+                  <Square className="h-3.5 w-3.5" aria-hidden="true" />
+                  停止本机 Team 服务
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  data-testid="start-local-team-btn"
+                  className={primaryButton}
+                  disabled={localBusy}
+                  onClick={() => void toggleLocalServer(true)}
+                >
+                  <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                  在本机运行 Team 服务
+                </button>
+              )}
+            </div>
+
+            {localServer?.running && (
+              <div className="space-y-2 border-t border-[var(--border)] pt-2.5 text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-[var(--muted)]">本机连接地址：</span>
+                  <code className="xiya-subtle px-2 py-0.5 font-mono text-xs">{localServer.localUrl}</code>
+                  <button
+                    type="button"
+                    className={button}
+                    disabled={localBusy}
+                    onClick={() => void copyServerUrl(localServer.localUrl)}
+                  >
+                    <Copy className="h-3 w-3" aria-hidden="true" />
+                    复制
+                  </button>
+                  <button
+                    type="button"
+                    className={button}
+                    disabled={busy || localBusy || connected}
+                    onClick={() => void useLocalUrl()}
+                  >
+                    <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                    填入下方并检测
+                  </button>
+                </div>
+
+                {localServer.lanUrls.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[var(--muted)]">团队成员连接地址（局域网 / Tailscale）：</span>
+                    {localServer.lanUrls.map((url) => (
+                      <button
+                        key={url}
+                        type="button"
+                        className="xiya-subtle inline-flex cursor-pointer items-center gap-1 px-2 py-0.5 font-mono text-xs hover:border-[var(--accent)]"
+                        title="点击复制连接地址"
+                        onClick={() => void copyServerUrl(url)}
+                      >
+                        {url}
+                        <Copy className="h-3 w-3 text-[var(--muted)]" aria-hidden="true" />
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                <div className="break-all text-[var(--muted)]">
+                  数据存储目录：<span className="font-mono">{localServer.dataDir}</span>
+                </div>
+              </div>
+            )}
+
+            {localServer?.error && (
+              <p role="alert" className="break-words text-xs" style={{ color: 'var(--danger)' }}>
+                {localServer.error}
+              </p>
             )}
           </section>
 

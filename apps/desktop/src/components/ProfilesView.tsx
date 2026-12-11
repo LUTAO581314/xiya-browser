@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Copy, Play, Plus, RefreshCw, Search, Square, Trash2, X } from 'lucide-react';
+import { Copy, Play, Plus, RefreshCw, Search, ShieldCheck, Square, Trash2, X } from 'lucide-react';
 import { CookieBotPanel } from './CookieBotPanel';
 import { ProfileDrawer } from './ProfileDrawer';
 import type { DensityMode, ExtensionItem, IpCheckResult, Profile, ProxyView, RunningSessionView, TeamStatus } from '../types';
@@ -21,6 +21,7 @@ interface Props {
   onCreateGroup: (name: string) => Promise<void>;
   onDeleteGroup: (name: string) => Promise<void>;
   onOpenNewProfile: () => void;
+  onOpenHygiene?: () => void;
   onUpdateProfile: (id: string, updates: Partial<Profile>) => Promise<void>;
   onDeleteProfile: (id: string) => Promise<void>;
   onDeleteProfiles: (ids: string[]) => void;
@@ -48,6 +49,7 @@ export function ProfilesView({
   onCreateGroup,
   onDeleteGroup,
   onOpenNewProfile,
+  onOpenHygiene,
   onUpdateProfile,
   onDeleteProfile,
   onDeleteProfiles,
@@ -210,6 +212,18 @@ export function ProfilesView({
               刷新团队状态
             </button>
           ) : null}
+          {onOpenHygiene && (
+            <button
+              type="button"
+              data-testid="open-hygiene-btn"
+              onClick={onOpenHygiene}
+              className="xiya-btn inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-[var(--border)] bg-[var(--bg-subtle)] cursor-pointer"
+              title="检查内核、重复指纹种子、残留锁与磁盘缓存，并安全清洗"
+            >
+              <ShieldCheck className="w-3.5 h-3.5 text-[var(--accent)]" aria-hidden="true" />
+              环境清洗与自检
+            </button>
+          )}
           <button
             type="button"
             onClick={onOpenNewProfile}

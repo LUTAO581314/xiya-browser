@@ -18,3 +18,18 @@ pub use error::AppError;
 pub use state::AppState;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Run the Team Server on an already-bound listener until `shutdown` resolves.
+/// Used by the desktop client to host an embedded local Team Server in-process.
+pub async fn serve_with_shutdown(
+    listener: tokio::net::TcpListener,
+    config: Config,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let state = AppState::new(config)?;
+    let app = build_router(state);
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown)
+        .await?;
+    Ok(())
+}

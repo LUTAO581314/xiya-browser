@@ -2219,6 +2219,7 @@ mod tests {
             remote_console: Default::default(),
             webhook: Default::default(),
             relay: Default::default(),
+            local_team_server: Default::default(),
         };
         merge_profile_into(&mut state.profiles, &mut state.groups, profile);
         assert_eq!(state.profiles.len(), 1);

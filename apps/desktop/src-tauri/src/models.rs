@@ -248,6 +248,9 @@ pub struct PersistedState {
     /// M5 经 Team Server 的反向中继配置（默认关闭，桌面端主动外连）。
     #[serde(default)]
     pub relay: crate::relay::RelayConfig,
+    /// 本机内嵌 Team Server 配置（默认关闭，支持在桌面端一键运行本机团队服务）。
+    #[serde(default)]
+    pub local_team_server: crate::local_team_server::LocalTeamServerConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1,7 +1,7 @@
 # Xiya Browser（希雅浏览器）
 
 <p>
-  <img src="https://img.shields.io/badge/version-v0.1.6-4f8cff?style=flat-square" alt="Version v0.1.6" />
+  <img src="https://img.shields.io/badge/version-v0.1.7-4f8cff?style=flat-square" alt="Version v0.1.7" />
   <img src="https://img.shields.io/badge/license-AGPL--3.0-22c55e?style=flat-square" alt="License AGPL-3.0" />
   <img src="https://img.shields.io/badge/platform-Windows%20x64-0078d4?style=flat-square" alt="Platform Windows x64" />
   <img src="https://img.shields.io/badge/stack-Tauri%202%20%2B%20Rust%20%2B%20React-f59e0b?style=flat-square" alt="Tech Stack" />
@@ -36,7 +36,7 @@ flowchart LR
 
 前往 [GitHub Releases 最新版本](https://github.com/LUTAO581314/xiya-browser/releases/latest) 下载开箱即用安装包：
 
-- **`Xiya-Browser-0.1.6-windows-x64.msi`**：Windows x64 一体化桌面安装包，已内置 `FingerprintChromium 148.0.7778.215` 内核与许可证声明，安装后可从开始菜单直接启动。
+- **`Xiya-Browser-0.1.7-windows-x64.msi`**：Windows x64 一体化桌面安装包，已内置 `FingerprintChromium 148.0.7778.215` 内核与许可证声明，安装后可从开始菜单直接启动。
 - **`Xiya-Team-Server-0.3.2-windows-x64.exe`**：Windows x64 独立服务端，支持团队资源同步、设备审批和反向中继（Linux/VPS 推荐配合 Docker Compose 部署）。
 - **`SHA256SUMS.txt`**：发行包 SHA-256 校验文件，安装前可用 `Get-FileHash -Algorithm SHA256` 核对完整性。
 
@@ -44,12 +44,13 @@ flowchart LR
 
 ### M1 单机 MVP
 
-- **双主题桌面界面**：暗夜模式 A（Obsidian Precision）↔ 日照模式 D（Frosted Aura Daylight）一键切换，4 种品牌主色，紧凑表格 / 可视化卡片双密度。
+- **双主题桌面界面与图文指南**：暗夜模式 A（Obsidian Precision）↔ 日照模式 D（Frosted Aura Daylight）一键切换，4 种品牌主色，紧凑表格 / 可视化卡片双密度；顶栏内置「帮助说明」图文指南弹窗（含真实界面截图、团队初衷与反馈通道）。
 - **环境配置与自定义分组**：无限本地隔离环境、动态自定义环境分组、固定 `--fingerprint` 种子、7 标签详情抽屉（概览 / 指纹 / 网络 / 启动 / 数据 / 安全 / 活动）。
 - **Rust 本地代理桥**：为每个运行环境分配动态无密码本地端口，透明转发至带账密的上游 HTTP / SOCKS5 代理，并在启动前支持出口 IP / 国家校验。
 - **Chrome 扩展库**：通过 Windows 文件夹选择器或目录路径导入已解压的 MV3 扩展，并按平台范围自动挂载。
 - **内核清单管理**：`kernel/manifest.json` 记录推荐版本与下载包的 SHA256。Windows 安装包随附默认的 `148.0.7778.215` 内核。
 - **DPAPI 本地加密**：环境档案、代理账密与 Cookie 经 Windows DPAPI 加密后持久化（`state.json`）。
+- **环境清洗与自检**（「环境配置」/「团队管理」入口）：支持内核防泄露门禁、DPAPI 加密、重复指纹种子防关联、失效引用、残留锁与缓存空间六项自检，以及保留 Cookie / 登录态的无损一键清洗。
 
 ### M2 自动化与本地 API
 
@@ -65,7 +66,7 @@ flowchart LR
 - **Team Server**（`apps/team-server`，纯 Rust 单二进制 + 内嵌 SQLite，AGPL-3.0）：4 角色 RBAC（server 端强制）、Argon2id 密码、Session Token 仅存 SHA-256、环境独占锁（TTL 90s + 心跳续租 + 管理员强制解锁）、乐观锁（`expectedRevision`）、全链路审计日志。
 - **端到端加密**：Team Server 绝不接收团队 Vault Key，也不存明文 Cookie / 账号密码 / 会话数据；桌面端用 AES-256-GCM（AAD 绑 `profileId` + `revision`）加密白名单会话文件（Cookies / Local Storage / Session Storage / IndexedDB / Preferences），严格排除各类 Cache 并防御 Tar 路径穿越。
 - **协作行为**：启动前申请独占锁（他人持有时提示持有者与设备）→ 必要时下载解密云端快照覆盖本地 → 心跳续租；关闭后加密上传新快照并释放锁；`viewer` 只读、`operator` 禁止导出 Cookie 与修改代理。
-- **单机零回归**：默认 `team.enabled = false`，不连接服务端时行为与 M2 完全一致。
+- **单机零回归与本机一键启动**：默认 `team.enabled = false`，不连接服务端时行为与 M2 完全一致；「团队管理 → 连接与同步」支持「在本机运行 Team 服务」一键启停内嵌服务端（支持 `127.0.0.1` 本机与 `0.0.0.0` 局域网/Tailscale 共享，展示共享连接地址并自动回填探测）。
 
 ### M4 远程监工台（出差/手机随时接管）
 

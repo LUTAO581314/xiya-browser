@@ -170,6 +170,7 @@ impl Fixture {
             local_api: Default::default(),
             remote_console: Default::default(),
             relay: Default::default(),
+            local_team_server: Default::default(),
             team: Default::default(),
         }
     }

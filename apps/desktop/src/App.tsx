@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import {
+  BookOpen,
   Code2,
   Globe,
   Monitor,
@@ -12,7 +13,9 @@ import {
 } from 'lucide-react';
 import { api } from './api';
 import { ApiView } from './components/ApiView';
+import { EnvironmentHygieneModal } from './components/EnvironmentHygieneModal';
 import { ExtensionsView } from './components/ExtensionsView';
+import { HelpGuideModal } from './components/HelpGuideModal';
 import { NewProfileModal } from './components/NewProfileModal';
 import { ProfilesView } from './components/ProfilesView';
 import { ProxiesView } from './components/ProxiesView';
@@ -53,6 +56,8 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<MainTabId>('profiles');
   const [activeGroup, setActiveGroup] = useState<string>('ALL');
   const [showNewProfile, setShowNewProfile] = useState(false);
+  const [showHygiene, setShowHygiene] = useState(false);
+  const [showHelp, setShowHelp] = useState(false);
   const [toast, setToast] = useState<{ msg: string; kind: 'ok' | 'err' } | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [confirmation, setConfirmation] = useState<DeleteConfirmation | null>(null);
@@ -500,6 +505,16 @@ export default function App() {
         <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
+            data-testid="open-help-btn"
+            onClick={() => setShowHelp(true)}
+            className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-[var(--bg-chip)] border border-[var(--border)] cursor-pointer"
+            title="查看希雅指纹浏览器使用说明与作者联系邮箱"
+          >
+            <BookOpen className="w-3.5 h-3.5 text-[var(--accent)]" aria-hidden="true" />
+            帮助说明
+          </button>
+          <button
+            type="button"
             onClick={() => updateSettings({ ...settings, theme: settings.theme === 'darkA' ? 'lightD' : 'darkA' })}
             className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium bg-[var(--bg-chip)] border border-[var(--border)] cursor-pointer"
           >
@@ -597,6 +612,7 @@ export default function App() {
               onCreateGroup={handleCreateGroup}
               onDeleteGroup={handleDeleteGroup}
               onOpenNewProfile={() => setShowNewProfile(true)}
+              onOpenHygiene={() => setShowHygiene(true)}
               onUpdateProfile={handleUpdateProfile}
               onCloneProfile={handleCloneProfile}
               onDeleteProfile={handleDeleteProfile}
@@ -651,6 +667,7 @@ export default function App() {
             <TeamView
               status={teamStatus}
               onRefresh={refreshTeamAndData}
+              onOpenHygiene={() => setShowHygiene(true)}
               resourcePanel={{
                 groups, profiles, proxies, extensions, resources,
                 onRefreshCatalog: refreshTeamCatalog,
@@ -695,6 +712,20 @@ export default function App() {
           onCreate={handleCreateProfile}
           onTestProxy={handleTestProxy}
         />
+      )}
+
+      {showHygiene && (
+        <EnvironmentHygieneModal
+          onClose={() => setShowHygiene(false)}
+          onCleaned={async (summary) => {
+            await refresh();
+            notify(summary);
+          }}
+        />
+      )}
+
+      {showHelp && (
+        <HelpGuideModal onClose={() => setShowHelp(false)} />
       )}
 
       {confirmation && (

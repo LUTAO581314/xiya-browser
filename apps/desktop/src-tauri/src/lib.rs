@@ -2,9 +2,11 @@ pub mod cdp;
 pub mod cookie_bot;
 pub mod extensions;
 mod folder_picker;
+pub mod hygiene;
 pub mod kernel;
 pub mod launcher;
 pub mod local_api;
+pub mod local_team_server;
 pub mod models;
 pub mod proxy_bridge;
 pub mod relay;
@@ -49,6 +51,7 @@ pub struct AppContext {
     local_api: local_api::Controller,
     pub(crate) remote_console: remote_console::Controller,
     pub(crate) relay: relay::Controller,
+    pub(crate) local_team_server: local_team_server::Controller,
     pub(crate) team: Arc<team_sync::TeamRuntime>,
 }
 
@@ -1427,6 +1430,7 @@ pub fn run() {
         local_api: local_api::Controller::default(),
         remote_console: remote_console::Controller::default(),
         relay: relay::Controller::default(),
+        local_team_server: local_team_server::Controller::default(),
         team: Arc::new(team_sync::TeamRuntime::default()),
     };
 
@@ -1442,6 +1446,10 @@ pub fn run() {
             });
             let relay_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move { relay::start_if_enabled(relay_handle).await });
+            let local_team_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                local_team_server::start_if_enabled(local_team_handle).await
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1517,6 +1525,10 @@ pub fn run() {
             remote_console::test_webhook,
             relay::get_relay_status,
             relay::save_relay_config,
+            local_team_server::get_local_team_server,
+            local_team_server::save_local_team_server,
+            hygiene::inspect_environment_health,
+            hygiene::clean_environment_hygiene,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Xiya Browser tauri application");
@@ -1527,6 +1539,7 @@ pub fn run() {
             ctx.local_api.stop();
             ctx.remote_console.stop();
             ctx.relay.stop();
+            ctx.local_team_server.stop();
             let auto_close = ctx
                 .read(|state| Ok(state.settings.auto_close_idle))
                 .unwrap_or(true);

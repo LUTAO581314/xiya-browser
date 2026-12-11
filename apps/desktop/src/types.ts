@@ -476,3 +476,64 @@ export interface RelayStatus {
   /** 形如 https://team.example.com/relay/my-pc/remote，未配置时为 null */
   relayUrl: string | null;
 }
+
+// ---- 本机内嵌 Team Server ----
+
+export interface LocalTeamServerConfig {
+  enabled: boolean;
+  bindHost: string;
+  port: number;
+}
+
+export interface LocalTeamServerStatus extends LocalTeamServerConfig {
+  running: boolean;
+  version: string;
+  localUrl: string;
+  lanUrls: string[];
+  dataDir: string;
+  error: string | null;
+  networkAddresses: NetworkAddress[];
+}
+
+// ---- 环境清洗与自检 ----
+
+export type HealthCheckLevel = 'ok' | 'warn' | 'error';
+
+export interface HealthCheckItem {
+  id: string;
+  title: string;
+  level: HealthCheckLevel | string;
+  summary: string;
+  details: string[];
+}
+
+export interface EnvironmentHealthReport {
+  checkedAt: string;
+  overall: HealthCheckLevel | string;
+  totalProfiles: number;
+  runningProfiles: number;
+  reclaimableBytes: number;
+  duplicateSeedCount: number;
+  staleLockCount: number;
+  orphanDirCount: number;
+  brokenRefCount: number;
+  items: HealthCheckItem[];
+}
+
+export interface HygieneCleanOptions {
+  clearBrowserCache: boolean;
+  clearStaleLocksAndTemp: boolean;
+  removeOrphanDirsAndRefs: boolean;
+  repairDuplicateSeeds: boolean;
+}
+
+export interface HygieneCleanResult {
+  freedBytes: number;
+  cleanedProfiles: number;
+  clearedLocks: number;
+  removedOrphanDirs: number;
+  repairedRefs: number;
+  repairedSeeds: number;
+  skippedRunning: number;
+  report: EnvironmentHealthReport;
+}
