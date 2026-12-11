@@ -25,7 +25,7 @@ interface Props {
   onDeleteProfile: (id: string) => Promise<void>;
   onDeleteProfiles: (ids: string[]) => void;
   onCloneProfile: (id: string) => Promise<void>;
-  onLaunchProfile: (id: string, mode?: string) => Promise<void>;
+  onLaunchProfile: (id: string, mode?: string, restartIfRunning?: boolean) => Promise<void>;
   onCloseProfile: (id: string) => Promise<void>;
   onTestProxy?: (id: string) => Promise<IpCheckResult | null>;
   teamStatus?: TeamStatus | null;
@@ -526,6 +526,14 @@ export function ProfilesView({
                                     启动
                                   </button>
                                 )}
+                                <button
+                                  type="button"
+                                  disabled={Boolean(teamBlock) || Boolean(sess?.needsHuman)}
+                                  className="xiya-btn px-2 py-1 border border-[var(--border)] text-xs disabled:opacity-40"
+                                  onClick={() => void onLaunchProfile(p.id, sess?.mode === 'agent' ? 'manual' : 'agent', Boolean(sess))}
+                                >
+                                  {sess?.mode === 'agent' ? '重启为人工' : sess ? '重启为自动化' : '自动化启动'}
+                                </button>
                                 {cloneButton(p)}
                                 <button
                                   type="button"
@@ -609,6 +617,14 @@ export function ProfilesView({
                             className="xiya-btn px-2.5 py-1 text-xs border border-[var(--border)] bg-[var(--bg-subtle)] text-[var(--muted)] cursor-pointer"
                           >
                             详情
+                          </button>
+                          <button
+                            type="button"
+                            disabled={Boolean(teamBlock) || Boolean(sess?.needsHuman)}
+                            className="xiya-btn px-2 py-1 border border-[var(--border)] text-xs disabled:opacity-40"
+                            onClick={() => void onLaunchProfile(p.id, sess?.mode === 'agent' ? 'manual' : 'agent', Boolean(sess))}
+                          >
+                            {sess?.mode === 'agent' ? '重启为人工' : sess ? '重启为自动化' : '自动化启动'}
                           </button>
                           {cloneButton(p)}
                         </div>

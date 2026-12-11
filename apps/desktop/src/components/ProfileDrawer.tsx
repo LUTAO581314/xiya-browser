@@ -104,7 +104,7 @@ interface Props {
   onCloseDrawer: () => void;
   onUpdateProfile: (id: string, updates: Partial<Profile>) => Promise<void>;
   onDeleteProfile: (id: string) => Promise<void>;
-  onLaunch: (id: string, mode?: string) => Promise<void>;
+  onLaunch: (id: string, mode?: string, restartIfRunning?: boolean) => Promise<void>;
   onCloseSession: (id: string) => Promise<void>;
   onTestProxy?: (id: string) => Promise<IpCheckResult | null>;
   teamStatus?: TeamStatus | null;
@@ -476,6 +476,18 @@ export function ProfileDrawer({
             <X className="w-4 h-4" />
           </button>
         </div>
+      </div>
+
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          disabled={launchBlocked || Boolean(session?.needsHuman)}
+          className="xiya-btn px-2.5 py-1 text-xs border border-[var(--border)] disabled:opacity-40"
+          onClick={() => void onLaunch(profile.id, session?.mode === 'agent' ? 'manual' : 'agent', Boolean(session))}
+        >
+          {session?.mode === 'agent' ? '重启为人工模式' : session ? '重启为自动化模式' : '以自动化模式启动'}
+        </button>
+        {session?.needsHuman && <span className="text-[var(--muted)]">请先结束人工接管</span>}
       </div>
 
       {/* 7 Inspector Tabs */}

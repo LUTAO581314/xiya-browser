@@ -10,6 +10,7 @@ pub mod proxy_bridge;
 pub mod relay;
 pub mod remote_console;
 mod session_tabs;
+mod inspection;
 pub mod storage;
 mod team_extension_archive;
 pub mod team_sync;
@@ -575,8 +576,11 @@ async fn launch_profile(
     ctx: State<'_, AppContext>,
     profile_id: String,
     mode: Option<String>,
+    restart_if_running: Option<bool>,
 ) -> Result<RunningSessionView, String> {
-    launch_profile_in(&ctx, profile_id, mode).await
+    launch_profile_with_options(&ctx, profile_id, mode, restart_if_running.unwrap_or(false))
+        .await
+        .map_err(Into::into)
 }
 
 pub(crate) async fn launch_profile_in(
@@ -584,7 +588,35 @@ pub(crate) async fn launch_profile_in(
     profile_id: String,
     mode: Option<String>,
 ) -> Result<RunningSessionView, String> {
-    launch_profile_in_with_search(ctx, profile_id, mode, true).await
+    launch_profile_inner(ctx, profile_id, mode, None, true).await.map_err(Into::into)
+}
+
+pub(crate) enum LaunchError {
+    Conflict(String),
+    Other(String),
+}
+
+impl From<String> for LaunchError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+impl From<LaunchError> for String {
+    fn from(error: LaunchError) -> Self {
+        match error {
+            LaunchError::Conflict(message) | LaunchError::Other(message) => message,
+        }
+    }
+}
+
+pub(crate) async fn launch_profile_with_options(
+    ctx: &AppContext,
+    profile_id: String,
+    mode: Option<String>,
+    restart_if_running: bool,
+) -> Result<RunningSessionView, LaunchError> {
+    launch_profile_inner(ctx, profile_id, mode, Some(restart_if_running), true).await
 }
 
 /// 与 `launch_profile_in` 相同，但允许自动化调用方跳过后台「默认搜索引擎初始化」标签页：
@@ -595,13 +627,23 @@ pub(crate) async fn launch_profile_in_with_search(
     mode: Option<String>,
     initialize_search: bool,
 ) -> Result<RunningSessionView, String> {
+    launch_profile_inner(ctx, profile_id, mode, None, initialize_search).await.map_err(Into::into)
+}
+
+async fn launch_profile_inner(
+    ctx: &AppContext,
+    profile_id: String,
+    mode: Option<String>,
+    reuse_running: Option<bool>,
+    initialize_search: bool,
+) -> Result<RunningSessionView, LaunchError> {
     if let Some(mode) = &mode {
         if !mode.eq_ignore_ascii_case("manual") && !mode.eq_ignore_ascii_case("agent") {
-            return Err("启动模式仅支持 manual 或 agent".to_string());
+            return Err(LaunchError::Other("启动模式仅支持 manual 或 agent".into()));
         }
     }
     let _lifecycle = ctx.profile_lifecycle.lock().await;
-    let (profile, proxy, extensions, settings) = ctx.read(|state| {
+    let (mut profile, proxy, extensions, settings) = ctx.read(|state| {
         let prof = state
             .profiles
             .iter()
@@ -616,8 +658,41 @@ pub(crate) async fn launch_profile_in_with_search(
         Ok((prof, px, state.extensions.clone(), state.settings.clone()))
     })?;
 
+    let mut switched = false;
+    if let Some(active) = list_running_sessions(&ctx.sessions).await.into_iter()
+        .find(|session| session.profile_id == profile_id)
+    {
+        let requested_mode = mode.as_deref().unwrap_or(&profile.default_mode);
+        match reuse_running {
+            Some(_) if active.mode.eq_ignore_ascii_case(requested_mode) => return Ok(active),
+            Some(true) => {
+                let viewer = ctx.read(|state| {
+                    Ok(state.team.enabled && !state.team.session_token.is_empty() && state.team.role == "viewer")
+                })?;
+                if viewer {
+                    return Err(LaunchError::Conflict("当前团队角色为 viewer，不能切换启动模式".into()));
+                }
+                if settings.launch_require_proxy && proxy.is_none() {
+                    return Err(LaunchError::Conflict("请先为环境绑定代理再切换启动模式".into()));
+                }
+                launcher::close_profile_for_switch(&ctx.sessions, &profile_id)
+                    .await
+                    .map_err(LaunchError::Conflict)?;
+                // Keep the active browser's persisted cookies when reopening the same directory.
+                profile.cookies.clear();
+                switched = true;
+            }
+            _ => {
+                return Err(LaunchError::Conflict(format!(
+                    "环境「{}」已在运行。如需切换模式，请明确允许重启。", profile.name
+                )));
+            }
+        }
+    }
+
     let mut proxy_check = None;
-    let team_lease = team_sync::prepare_launch(ctx, &profile).await?;
+    // Switching a running profile stays within its existing team lease and local data.
+    let team_lease = if switched { None } else { team_sync::prepare_launch(ctx, &profile).await? };
     let launch = launch_profile_session(
         &ctx.sessions,
         &ctx.data_dir,
@@ -631,7 +706,7 @@ pub(crate) async fn launch_profile_in_with_search(
     .await;
 
     if launch.is_err() {
-        if team_lease.is_some() {
+        if team_lease.is_some() || switched {
             team_sync::abort_launch(ctx, &profile.id).await;
         }
     } else if let Some(lease) = &team_lease {
@@ -668,10 +743,10 @@ pub(crate) async fn launch_profile_in_with_search(
             Ok(())
         });
         if let Err(error) = saved {
-            return Err(match &launch {
+            return Err(LaunchError::Other(match &launch {
                 Ok(_) => format!("环境已启动，保存启动记录失败：{error}"),
                 Err(launch_error) => format!("{launch_error}。保存代理测活结果失败：{error}"),
-            });
+            }));
         }
     }
 
@@ -791,7 +866,22 @@ async fn close_profile(ctx: State<'_, AppContext>, profile_id: String) -> Result
 }
 
 pub(crate) async fn close_profile_in(ctx: &AppContext, profile_id: String) -> Result<bool, String> {
+    close_profile_if_current(ctx, profile_id, None).await
+}
+
+pub(crate) async fn close_profile_if_current(
+    ctx: &AppContext,
+    profile_id: String,
+    pid: Option<u32>,
+) -> Result<bool, String> {
     let _lifecycle = ctx.profile_lifecycle.lock().await;
+    if let Some(pid) = pid {
+        if !list_running_sessions(&ctx.sessions).await.into_iter()
+            .any(|view| view.profile_id == profile_id && view.pid == pid)
+        {
+            return Ok(false);
+        }
+    }
     let team_profile = ctx.read(|state| {
         state
             .profiles

@@ -67,6 +67,7 @@ export function CookieBotPanel({ profiles, soundAlert }: { profiles: Profile[]; 
   const [minDwell, setMinDwell] = useState('8');
   const [maxDwell, setMaxDwell] = useState('20');
   const [inspectUrl, setInspectUrl] = useState('');
+  const [successTitle, setSuccessTitle] = useState('');
   const [keywords, setKeywords] = useState(DEFAULT_KEYWORDS);
   const [holdSecs, setHoldSecs] = useState('5');
   const [status, setStatus] = useState<CookieBotStatus>(emptyStatus);
@@ -149,6 +150,7 @@ export function CookieBotPanel({ profiles, soundAlert }: { profiles: Profile[]; 
           mode,
           profileIds: selected,
           inspectUrl: inspectUrl.trim() || undefined,
+          successTitle: successTitle.trim() || undefined,
           keywords: splitKeywords(keywords),
           holdSecs: toSeconds(holdSecs)
         };
@@ -221,7 +223,7 @@ export function CookieBotPanel({ profiles, soundAlert }: { profiles: Profile[]; 
                 border: mode === item ? '1px solid var(--accent)' : '1px solid var(--border)'
               }}
             >
-              {item === 'warmup' ? '站点预热（Cookie Robot）' : '登录态保活与巡检'}
+              {item === 'warmup' ? '站点预热（Cookie Robot）' : '登录状态巡检'}
             </button>
           ))}
         </div>
@@ -280,6 +282,12 @@ export function CookieBotPanel({ profiles, soundAlert }: { profiles: Profile[]; 
                   onChange={(event) => setInspectUrl(event.target.value)}
                   aria-label="巡检 URL"
                 />
+                <label className="grid gap-1">
+                  <strong>已登录页面标题（可选）</strong>
+                  <input type="text" className="xiya-subtle w-full px-2 py-1" maxLength={160}
+                    value={successTitle} disabled={status.running} onChange={(event) => setSuccessTitle(event.target.value)}
+                    placeholder="精确匹配后报告在线" />
+                </label>
                 <strong>异常 / 验证码关键词</strong>
                 <input
                   type="text"
@@ -290,7 +298,7 @@ export function CookieBotPanel({ profiles, soundAlert }: { profiles: Profile[]; 
                   aria-label="异常关键词"
                 />
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-[var(--muted)]">正常页面停留</span>
+                  <span className="text-[var(--muted)]">检查结束后停留</span>
                   <input type="number" className="xiya-subtle w-16 px-2 py-1" min={0} max={120} value={holdSecs} disabled={status.running} onChange={(event) => setHoldSecs(event.target.value)} aria-label="停留秒数" />
                   <span className="text-[var(--muted)]">秒；命中关键词将保留窗口并标记待人工接管</span>
                 </div>

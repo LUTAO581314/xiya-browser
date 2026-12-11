@@ -129,8 +129,8 @@ export const api = {
     return invoke<LocalApiStatus>('get_local_api');
   },
 
-  async configureLocalApi(enabled: boolean, port: number): Promise<LocalApiStatus> {
-    return invoke<LocalApiStatus>('configure_local_api', { enabled, port });
+  async configureLocalApi(enabled: boolean, port: number, allowProxyHosts: string[], allowProxyOrigins: string[]): Promise<LocalApiStatus> {
+    return invoke<LocalApiStatus>('configure_local_api', { enabled, port, allowProxyHosts, allowProxyOrigins });
   },
 
   async rotateLocalApiToken(): Promise<LocalApiStatus> {
@@ -326,11 +326,11 @@ export const api = {
     return invoke<void>('delete_profiles', { profileIds });
   },
 
-  async launchProfile(profileId: string, mode?: string): Promise<RunningSessionView> {
+  async launchProfile(profileId: string, mode?: string, restartIfRunning = false): Promise<RunningSessionView> {
     if (!isTauriRuntime()) {
       throw new Error('请通过 pnpm tauri dev 或 Xiya Browser 桌面端启动真实内核进程');
     }
-    return invoke<RunningSessionView>('launch_profile', { profileId, mode: mode ?? null });
+    return invoke<RunningSessionView>('launch_profile', { profileId, mode: mode ?? null, restartIfRunning });
   },
 
   async closeProfile(profileId: string): Promise<boolean> {

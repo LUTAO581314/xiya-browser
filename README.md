@@ -1,7 +1,7 @@
 # Xiya Browser（希雅浏览器）
 
 <p>
-  <img src="https://img.shields.io/badge/version-v0.1.5-4f8cff?style=flat-square" alt="Version v0.1.5" />
+  <img src="https://img.shields.io/badge/version-v0.1.6-4f8cff?style=flat-square" alt="Version v0.1.6" />
   <img src="https://img.shields.io/badge/license-AGPL--3.0-22c55e?style=flat-square" alt="License AGPL-3.0" />
   <img src="https://img.shields.io/badge/platform-Windows%20x64-0078d4?style=flat-square" alt="Platform Windows x64" />
   <img src="https://img.shields.io/badge/stack-Tauri%202%20%2B%20Rust%20%2B%20React-f59e0b?style=flat-square" alt="Tech Stack" />
@@ -36,7 +36,7 @@ flowchart LR
 
 前往 [GitHub Releases 最新版本](https://github.com/LUTAO581314/xiya-browser/releases/latest) 下载开箱即用安装包：
 
-- **`Xiya-Browser-0.1.5-windows-x64.msi`**：Windows x64 一体化桌面安装包，已内置 `FingerprintChromium 148.0.7778.215` 内核与许可证声明，安装后可从开始菜单直接启动。
+- **`Xiya-Browser-0.1.6-windows-x64.msi`**：Windows x64 一体化桌面安装包，已内置 `FingerprintChromium 148.0.7778.215` 内核与许可证声明，安装后可从开始菜单直接启动。
 - **`Xiya-Team-Server-0.3.2-windows-x64.exe`**：Windows x64 独立服务端，支持团队资源同步、设备审批和反向中继（Linux/VPS 推荐配合 Docker Compose 部署）。
 - **`SHA256SUMS.txt`**：发行包 SHA-256 校验文件，安装前可用 `Get-FileHash -Algorithm SHA256` 核对完整性。
 
@@ -52,6 +52,8 @@ flowchart LR
 - **DPAPI 本地加密**：环境档案、代理账密与 Cookie 经 Windows DPAPI 加密后持久化（`state.json`）。
 
 ### M2 自动化与本地 API
+
+[本地 REST / MCP API 文档与独立客户端用法](docs/local-api.md)
 
 - **本机 CDP 客户端**：`agent`（自动化）模式启动时自动等待 CDP 就绪、记录 `wsEndpoint`，并把环境已存 Cookie 自动注入到运行中的浏览器；`manual` 模式绝不开调试端口。
 - **Cookie 解析 / 注入 / 导出**：支持 EditThisCookie / Cookie-Editor / Playwright JSON 数组与 `k=v; k2=v2` Header 字符串，按 Cookie 分层（Storage / 页面 Network）自动回退。

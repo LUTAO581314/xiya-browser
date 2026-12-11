@@ -32,11 +32,12 @@ const restEndpoints = [
   ['GET', '/health', '检查服务状态，无需 Token'],
   ['GET / POST', '/api/v1/profiles', '读取脱敏环境列表或创建环境'],
   ['PATCH / DELETE', '/api/v1/profiles/:id', '编辑环境资料或永久删除环境'],
-  ['POST', '/api/v1/profiles/:id/launch', '以人工或自动化 CDP 模式启动环境'],
+  ['POST', '/api/v1/profiles/:id/launch', '启动或复用环境，restartIfRunning 可切换模式'],
   ['POST', '/api/v1/profiles/:id/close', '关闭环境并释放代理桥'],
   ['POST', '/api/v1/profiles/:id/cookies/inject', '向运行中的 CDP 会话注入 Cookie'],
   ['GET', '/api/v1/profiles/:id/cookies/export', '导出运行中窗口 Cookie，?save=true 写回档案'],
   ['GET', '/api/v1/sessions', '读取活动会话、wsEndpoint 及接管状态'],
+  ['GET', '/api/v1/profiles/:id/inspection', '检查运行中的环境登录状态'],
   ['GET', '/api/v1/proxies', '读取脱敏代理列表'],
   ['POST', '/api/v1/proxies/:id/test', '检测已配置代理的连通性']
 ];
@@ -106,7 +107,9 @@ export function ApiView({ profiles, runningSessions, soundAlert, onCloseProfile,
   const [tab, setTab] = useState<'api' | 'sessions' | 'remote'>('api');
   const [status, setStatus] = useState<LocalApiStatus | null>(null);
   const [enabled, setEnabled] = useState(false);
-  const [port, setPort] = useState('0');
+  const [port, setPort] = useState('18910');
+  const [proxyHosts, setProxyHosts] = useState('');
+  const [proxyOrigins, setProxyOrigins] = useState('');
   const [reveal, setReveal] = useState(false);
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState('');
@@ -116,6 +119,8 @@ export function ApiView({ profiles, runningSessions, soundAlert, onCloseProfile,
     setStatus(next);
     setEnabled(next.apiEnabled);
     setPort(String(next.apiPort));
+    setProxyHosts(next.allowProxyHosts.join('\n'));
+    setProxyOrigins(next.allowProxyOrigins.join('\n'));
   }
 
   useEffect(() => {
@@ -198,21 +203,37 @@ console.log(await page.title());` : '';
             {!api.isTauri() && <p className="text-[var(--muted)]">请在 Windows 桌面端配置本地 API。</p>}
             <form className="flex flex-wrap items-end gap-3" onSubmit={(event) => {
               event.preventDefault();
-              void perform(async () => sync(await api.configureLocalApi(enabled, Number(port))));
+              const entries = (value: string) => value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+              void perform(async () => sync(await api.configureLocalApi(enabled, Number(port), entries(proxyHosts), entries(proxyOrigins))));
             }}>
               <label className="flex items-center gap-2 py-2">
                 <input type="checkbox" checked={enabled} disabled={busy || !status} onChange={(event) => setEnabled(event.target.checked)} /> 启用本地 API
               </label>
               <label className="grid gap-1">
-                <span className="text-xs text-[var(--muted)]">端口（0 为自动分配）</span>
+                <span className="text-xs text-[var(--muted)]">端口（默认 18910，0 为自动分配）</span>
                 <input type="number" className="xiya-subtle w-40 px-2 py-1.5" min={0} max={65535} required value={port} disabled={busy || !status} onChange={(event) => setPort(event.target.value)} />
               </label>
+              <details className="basis-full">
+                <summary>可信本机转发</summary>
+                <div className="mt-2 grid gap-2 sm:grid-cols-2">
+                  <label className="grid gap-1">
+                    <span>可信 Host（每行一个）</span>
+                    <textarea className="xiya-subtle p-2" rows={2} placeholder="localhost:18080" disabled={busy || !status} value={proxyHosts} onChange={(event) => setProxyHosts(event.target.value)} />
+                  </label>
+                  <label className="grid gap-1">
+                    <span>可信 Origin（每行一个）</span>
+                    <textarea className="xiya-subtle p-2" rows={2} placeholder="http://localhost:18080" disabled={busy || !status} value={proxyOrigins} onChange={(event) => setProxyOrigins(event.target.value)} />
+                  </label>
+                </div>
+                <p className="mt-1 text-xs text-[var(--muted)]">仅接受回环地址和明确端口。转发后的请求仍需 Bearer Token。</p>
+              </details>
               <button type="submit" className={button} disabled={busy || !status}>应用设置</button>
               <button type="button" className={button} disabled={busy || !address} onClick={() => void perform(async () => {
                 const { latencyMs, response } = await api.checkLocalApi();
                 setFeedback(`自检通过 · ${latencyMs} ms · v${response.data.version} · 内核 ${response.data.kernelVersion} · ${response.data.runningSessions} 个会话`);
               })}>测试本地 API</button>
             </form>
+            {address && <p className="text-xs text-[var(--muted)]">实际端口写入数据目录中的 <code>api.port</code>。</p>}
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-[var(--muted)]">Bearer Token</span>
               <code className="break-all" aria-label="Bearer Token">{reveal ? status?.apiToken : status?.apiToken ? '••••••••••••••••' : '—'}</code>

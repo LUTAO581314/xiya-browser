@@ -310,10 +310,10 @@ export default function App() {
 
   const handleDeleteProfile = async (id: string) => handleDeleteProfiles([id]);
 
-  const handleLaunchProfile = async (id: string, mode?: string) => {
+  const handleLaunchProfile = async (id: string, mode?: string, restartIfRunning?: boolean) => {
     try {
       await profileUpdates.current.get(id);
-      const sess = await api.launchProfile(id, mode);
+      const sess = await api.launchProfile(id, mode, restartIfRunning);
       await refresh();
       notify(`环境已启动（PID ${sess.pid}${sess.bridgePort ? ` · 代理桥 :${sess.bridgePort}` : ''}）`);
     } catch (e) {

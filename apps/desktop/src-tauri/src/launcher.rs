@@ -4,6 +4,7 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use tokio::sync::Mutex;
 
@@ -188,6 +189,21 @@ pub struct RunningSession {
     pub user_data_dir: PathBuf,
     pub child: Child,
     pub bridge: Option<ProxyBridgeHandle>,
+}
+
+impl RunningSession {
+    fn view(&self) -> RunningSessionView {
+        RunningSessionView {
+            profile_id: self.profile_id.clone(),
+            mode: self.mode.clone(),
+            pid: self.pid,
+            cdp_port: self.cdp_port,
+            ws_endpoint: self.ws_endpoint.clone(),
+            bridge_port: self.bridge_port,
+            started_at: self.started_at.clone(),
+            needs_human: self.needs_human,
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -455,7 +471,7 @@ pub async fn launch_profile_session(
         }
     }
 
-    if settings.launch_single_lock && sessions.contains_key(&profile.id) {
+    if sessions.contains_key(&profile.id) {
         return Err(format!("环境「{}」已在运行中，单实例锁禁止重复打开", profile.name));
     }
 
@@ -626,6 +642,40 @@ fn kill_pid_tree(pid: u32) {
     }
 }
 
+const NORMAL_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+const CLOSE_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+#[cfg(windows)]
+fn request_normal_close(pid: u32) {
+    use windows_sys::core::BOOL;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindow, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, GW_OWNER,
+        WM_CLOSE,
+    };
+
+    unsafe extern "system" fn close_window(window: HWND, browser_pid: LPARAM) -> BOOL {
+        let mut pid = 0;
+        unsafe {
+            GetWindowThreadProcessId(window, &mut pid);
+            if pid == browser_pid as u32
+                && IsWindowVisible(window) != 0
+                && GetWindow(window, GW_OWNER).is_null()
+            {
+                PostMessageW(window, WM_CLOSE, 0, 0);
+            }
+        }
+        1
+    }
+    // Only top-level windows that belong to this Chromium process are asked to close.
+    unsafe { EnumWindows(Some(close_window), pid as LPARAM) };
+}
+
+#[cfg(not(windows))]
+fn request_normal_close(pid: u32) {
+    kill_pid_tree(pid);
+}
+
 fn cleanup_profile_on_close(user_data_dir: &Path) {
     // Clear cookies, history, cache while preserving Extensions and Bookmarks
     let default_dir = user_data_dir.join("Default");
@@ -649,24 +699,58 @@ fn cleanup_profile_on_close(user_data_dir: &Path) {
 }
 
 pub async fn close_profile_session(manager: &SessionManager, profile_id: &str) -> Result<bool, String> {
-    let removed = {
-        let mut sessions = manager.sessions.lock().await;
-        sessions.remove(profile_id)
-    };
+    close_session(manager, profile_id, false).await
+}
 
-    if let Some(mut sess) = removed {
-        kill_pid_tree(sess.pid);
-        let _ = sess.child.wait();
-        if let Some(ref mut br) = sess.bridge {
-            br.stop();
-        }
-        if sess.clear_on_close {
-            cleanup_profile_on_close(&sess.user_data_dir);
-        }
-        Ok(true)
-    } else {
-        Ok(false)
+pub async fn close_profile_for_switch(manager: &SessionManager, profile_id: &str) -> Result<bool, String> {
+    close_session(manager, profile_id, true).await
+}
+
+async fn close_session(manager: &SessionManager, profile_id: &str, switching: bool) -> Result<bool, String> {
+    let mut sessions = manager.sessions.lock().await;
+    let Some(session) = sessions.get_mut(profile_id) else {
+        return Ok(false);
+    };
+    if switching && session.needs_human {
+        return Err("会话正在等待人工接管，请先解除接管状态".into());
     }
+    let has_exited = |child: &mut Child| {
+        child.try_wait().map(|status| status.is_some())
+            .map_err(|error| format!("读取浏览器进程状态失败：{error}"))
+    };
+    if !has_exited(&mut session.child)? {
+        request_normal_close(session.pid);
+        let deadline = Instant::now() + NORMAL_CLOSE_TIMEOUT;
+        while !has_exited(&mut session.child)? {
+            if Instant::now() >= deadline {
+                if switching {
+                    return Err("浏览器未确认退出，请处理窗口提示后重试切换".into());
+                }
+                kill_pid_tree(session.pid);
+                break;
+            }
+            tokio::time::sleep(CLOSE_POLL_INTERVAL).await;
+        }
+        // Keep the tracked session and profile directory intact if termination fails.
+        if !has_exited(&mut session.child)? {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !has_exited(&mut session.child)? {
+                if Instant::now() >= deadline {
+                    return Err("浏览器进程仍在运行".into());
+                }
+                tokio::time::sleep(CLOSE_POLL_INTERVAL).await;
+            }
+        }
+    }
+    if let Some(mut session) = sessions.remove(profile_id) {
+        if let Some(ref mut bridge) = session.bridge {
+            bridge.stop();
+        }
+        if session.clear_on_close && !switching {
+            cleanup_profile_on_close(&session.user_data_dir);
+        }
+    }
+    Ok(true)
 }
 
 /// 返回正在运行的 `agent` 会话 CDP 端口；`manual` 会话与已退出进程一律报错。
@@ -724,24 +808,28 @@ pub async fn list_running_sessions(manager: &SessionManager) -> Vec<RunningSessi
 
     sessions
         .values()
-        .map(|s| RunningSessionView {
-            profile_id: s.profile_id.clone(),
-            mode: s.mode.clone(),
-            pid: s.pid,
-            cdp_port: s.cdp_port,
-            ws_endpoint: s.ws_endpoint.clone(),
-            bridge_port: s.bridge_port,
-            started_at: s.started_at.clone(),
-            needs_human: s.needs_human,
-        })
+        .map(RunningSession::view)
         .collect()
 }
 
 pub fn shutdown_all_sessions_blocking(manager: &SessionManager) {
-    let sessions = std::mem::take(&mut *manager.sessions.blocking_lock());
+    let mut sessions = std::mem::take(&mut *manager.sessions.blocking_lock());
+    for session in sessions.values_mut() {
+        if matches!(session.child.try_wait(), Ok(None)) {
+            request_normal_close(session.pid);
+        }
+    }
+    let deadline = Instant::now() + NORMAL_CLOSE_TIMEOUT;
+    while Instant::now() < deadline
+        && sessions.values_mut().any(|session| matches!(session.child.try_wait(), Ok(None)))
+    {
+        std::thread::sleep(CLOSE_POLL_INTERVAL);
+    }
     for (_, mut sess) in sessions {
-        kill_pid_tree(sess.pid);
-        let _ = sess.child.wait();
+        if matches!(sess.child.try_wait(), Ok(None)) {
+            kill_pid_tree(sess.pid);
+            let _ = sess.child.wait();
+        }
         if let Some(ref mut br) = sess.bridge {
             br.stop();
         }
@@ -1018,5 +1106,11 @@ mod tests {
         assert_eq!(saved["webrtc"]["ip_handling_policy"], "default_public_interface_only");
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn close_profile_for_switch_returns_false_when_not_running() {
+        let manager = SessionManager::default();
+        assert_eq!(close_profile_for_switch(&manager, "missing").await.unwrap(), false);
     }
 }

@@ -311,18 +311,7 @@ export function SettingsView({ settings, kernels, dataDir, dpapiProtected, onUpd
               style={{ accentColor: 'var(--accent)' }}
             />
           </label>
-          <label className="flex items-start justify-between gap-3 pt-2 border-t border-[var(--border)] cursor-pointer">
-            <div>
-              <div className="font-medium">强制同环境单实例目录锁</div>
-              <div className="text-[var(--muted)]">禁止重复启动同一用户目录，彻底杜绝多进程抢占报错</div>
-            </div>
-            <input
-              type="checkbox"
-              checked={settings.launchSingleLock}
-              onChange={(e) => patch({ launchSingleLock: e.target.checked })}
-              style={{ accentColor: 'var(--accent)' }}
-            />
-          </label>
+          <p className="pt-2 border-t border-[var(--border)] text-[var(--muted)]">每个环境只运行一个实例。在环境列表或详情中可以重启并切换模式。</p>
           <label className="flex items-center justify-between gap-3 pt-2 border-t border-[var(--border)] text-[var(--muted)]">
             <span>开机静默启动并最小化到托盘 · 待接入</span>
             <input type="checkbox" disabled />

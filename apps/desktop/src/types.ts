@@ -140,6 +140,8 @@ export interface LocalApiStatus {
   apiEnabled: boolean;
   apiPort: number;
   apiToken: string;
+  allowProxyHosts: string[];
+  allowProxyOrigins: string[];
   address: string | null;
   error: string | null;
 }
@@ -247,6 +249,7 @@ export interface CookieBotConfig {
   minDwellSecs?: number;
   maxDwellSecs?: number;
   inspectUrl?: string;
+  successTitle?: string;
   keywords?: string[];
   holdSecs?: number;
 }

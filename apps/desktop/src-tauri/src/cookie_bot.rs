@@ -13,6 +13,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::cdp::{self, CdpClient};
 use crate::launcher::mark_session_needs_human;
+use crate::inspection::{self, Status as InspectionStatus};
 use crate::models::Profile;
 use crate::AppContext;
 
@@ -52,6 +53,8 @@ pub struct CookieBotConfig {
     #[serde(default)]
     pub inspect_url: String,
     #[serde(default)]
+    pub success_title: String,
+    #[serde(default)]
     pub keywords: Vec<String>,
     #[serde(default)]
     pub hold_secs: Option<u64>,
@@ -80,6 +83,7 @@ pub struct Plan {
     pub min_dwell: u64,
     pub max_dwell: u64,
     pub inspect_url: String,
+    pub success_title: String,
     pub keywords: Vec<String>,
     pub hold_secs: u64,
 }
@@ -135,6 +139,7 @@ impl CookieBotManager {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProfileOutcome {
     Done,
+    Inspected(InspectionStatus),
     NeedsHuman,
     Cancelled,
 }
@@ -183,19 +188,6 @@ pub fn apply_cancel(status: &mut CookieBotStatus) {
         }
     }
     push_log(status, "任务已停止，运行中窗口已回收");
-}
-
-/// 判断关键词是否命中页面 URL/标题，返回命中的关键词。
-pub fn keyword_hit(text: &str, keywords: &[String]) -> Option<String> {
-    let haystack = text.to_lowercase();
-    keywords.iter().find_map(|keyword| {
-        let needle = keyword.trim().to_lowercase();
-        if !needle.is_empty() && haystack.contains(&needle) {
-            Some(keyword.trim().to_string())
-        } else {
-            None
-        }
-    })
 }
 
 /// Cookie Bot 必须有头运行：自定义参数里出现 `--headless` 时直接拒绝该环境。
@@ -296,6 +288,7 @@ pub fn validate_config(config: &CookieBotConfig, profiles: &[ProfileSnapshot]) -
     }
 
     let inspect_url = config.inspect_url.trim().to_string();
+    let success_title = inspection::check_success_title(&config.success_title)?.to_owned();
     if !inspect_url.is_empty() && !cdp::is_http_url(&inspect_url) {
         return Err("巡检 URL 必须是以 http:// 或 https:// 开头的完整地址".to_string());
     }
@@ -333,6 +326,7 @@ pub fn validate_config(config: &CookieBotConfig, profiles: &[ProfileSnapshot]) -
         min_dwell,
         max_dwell,
         inspect_url,
+        success_title,
         keywords,
         hold_secs,
     })
@@ -518,6 +512,10 @@ async fn run_cookie_bot(app: AppHandle, plan: Plan, cancel: Arc<AtomicBool>) {
                     format!("环境「{}」处理完成，窗口已关闭", profile.name),
                 );
             }),
+            Ok(ProfileOutcome::Inspected(result)) => manager.mutate(|status| {
+                set_target(status, &profile.id, "done", result.reason());
+                push_log(status, format!("环境「{}」：{}", profile.name, result.reason()));
+            }),
             Ok(ProfileOutcome::NeedsHuman) => {
                 // 窗口被保留，状态已在巡检流程内标记为 needs_human。
             }
@@ -570,20 +568,20 @@ async fn process_profile(
     // 对外暴露的 wsEndpoint 是浏览器级地址（供 Playwright connectOverCDP）；
     // Page.* / Runtime.* / Network.setCookies 必须连接页面级目标（/devtools/page/...）。
     let Some(cdp_port) = view.cdp_port else {
-        let _ = crate::close_profile_in(&ctx, profile.id.clone()).await;
+        let _ = crate::close_profile_if_current(&ctx, profile.id.clone(), Some(view.pid)).await;
         return Err("环境未以 CDP 模式启动，无法执行页面操作".to_string());
     };
     let page_ws = match cdp::wait_page_ws(cdp_port, cdp::DEFAULT_CDP_TIMEOUT).await {
         Ok(ws) => ws,
         Err(error) => {
-            let _ = crate::close_profile_in(&ctx, profile.id.clone()).await;
+            let _ = crate::close_profile_if_current(&ctx, profile.id.clone(), Some(view.pid)).await;
             return Err(format!("等待页面级 CDP 目标失败：{error}"));
         }
     };
     let mut client = match CdpClient::connect(&page_ws).await {
         Ok(client) => client,
         Err(error) => {
-            let _ = crate::close_profile_in(&ctx, profile.id.clone()).await;
+            let _ = crate::close_profile_if_current(&ctx, profile.id.clone(), Some(view.pid)).await;
             return Err(format!("连接页面级 CDP 失败：{error}"));
         }
     };
@@ -597,11 +595,11 @@ async fn process_profile(
     match outcome {
         Ok(ProfileOutcome::NeedsHuman) => Ok(ProfileOutcome::NeedsHuman),
         Ok(other) => {
-            let _ = crate::close_profile_in(&ctx, profile.id.clone()).await;
+            crate::close_profile_if_current(&ctx, profile.id.clone(), Some(view.pid)).await?;
             Ok(other)
         }
         Err(error) => {
-            let _ = crate::close_profile_in(&ctx, profile.id.clone()).await;
+            let _ = crate::close_profile_if_current(&ctx, profile.id.clone(), Some(view.pid)).await;
             Err(error)
         }
     }
@@ -664,71 +662,64 @@ async fn drive_keepalive(
     } else {
         plan.inspect_url.clone()
     };
-    if target_url.trim().is_empty() {
-        return Err("该环境未设置巡检 URL 与起始网址".to_string());
-    }
+    let expected = reqwest::Url::parse(&target_url).ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https") && url.username().is_empty() && url.password().is_none())
+        .ok_or("该环境未配置有效的 HTTP(S) 巡检地址")?;
 
     manager.mutate(|status| {
         set_target(
             status,
             &profile.id,
             "visiting",
-            format!("巡检 {target_url}"),
+            "正在检查页面状态",
         );
-        push_log(status, format!("巡检打开 {target_url}"));
+        push_log(status, format!("开始检查环境「{}」", profile.name));
     });
     let _ = client.call("Page.enable", json!({})).await;
-    client
+    let navigation = client
         .call("Page.navigate", json!({ "url": target_url }))
-        .await
-        .map_err(|error| format!("导航到 {target_url} 失败：{error}"))?;
-    if !sleep_chunked(1_800, cancel).await {
-        return Ok(ProfileOutcome::Cancelled);
+        .await;
+    if !matches!(navigation, Ok(ref result) if result.get("errorText").is_none()) {
+        return Ok(ProfileOutcome::Inspected(InspectionStatus::Unknown));
     }
-
-    let info = cdp::evaluate_json(
-        client,
-        "JSON.stringify({ url: location.href, title: document.title })",
-    )
-    .await
-    .map_err(|error| format!("读取页面标题失败：{error}"))?;
-    let payload = info
-        .as_str()
-        .ok_or_else(|| "读取页面信息失败：CDP 未返回字符串结果".to_string())?;
-    let parsed: serde_json::Value =
-        serde_json::from_str(payload).map_err(|error| format!("解析页面信息失败：{error}"))?;
-    let final_url = parsed
-        .get("url")
-        .and_then(|value| value.as_str())
-        .unwrap_or(target_url.as_str())
-        .to_string();
-    let title = parsed
-        .get("title")
-        .and_then(|value| value.as_str())
-        .unwrap_or_default()
-        .to_string();
-
-    let haystack = format!("{final_url}\n{title}");
-    if let Some(keyword) = keyword_hit(&haystack, &plan.keywords) {
+    let mut result = InspectionStatus::Unknown;
+    for _ in 0..8 {
+        if !sleep_chunked(500, cancel).await {
+            return Ok(ProfileOutcome::Cancelled);
+        }
+        let snapshot = cdp::evaluate_json(client,
+            "({ url: location.href, title: document.title, ready: document.readyState })",
+        ).await.unwrap_or_default();
+        if snapshot["ready"] != "complete" {
+            continue;
+        }
+        if let Some(url) = snapshot["url"].as_str().and_then(|url| reqwest::Url::parse(url).ok()) {
+            result = inspection::classify(&url, snapshot["title"].as_str().unwrap_or_default(),
+                &expected, &plan.success_title, &plan.keywords);
+            if result != InspectionStatus::Unknown {
+                break;
+            }
+        }
+    }
+    if result.needs_human() {
         let marked = mark_session_needs_human(&ctx.sessions, &profile.id, view.pid, true).await;
+        if !marked {
+            return Ok(ProfileOutcome::Inspected(InspectionStatus::Unknown));
+        }
         manager.mutate(|status| {
             set_target(
                 status,
                 &profile.id,
                 "needs_human",
-                format!(
-                    "命中关键词「{keyword}」，窗口已保留待人工接管（{final_url}）"
-                ),
+                format!("{}，窗口已保留待人工接管", result.reason()),
             );
             push_log(
                 status,
                 format!(
-                    "环境「{}」命中关键词「{keyword}」，保留窗口等待人工接管",
-                    profile.name
+                    "环境「{}」{}，保留窗口等待人工接管", profile.name, result.reason()
                 ),
             );
         });
-        let _ = marked;
         // 立即通知前端状态已变化，避免等待下一次轮询才显示「待人工接管」。
         let _ = app.emit("local-api-state-changed", ());
         // 命中异常关键词即视为需要人工接管：配置了 Webhook 时异步推送手机告警。
@@ -736,15 +727,13 @@ async fn drive_keepalive(
             .read(|state| Ok(crate::remote_console::alert_link(state, &profile.id)))
             .unwrap_or_default();
         let alert_name = profile.name.clone();
-        let alert_keyword = keyword.clone();
-        let alert_url = final_url.clone();
         let alert_handle = app.clone();
         tauri::async_runtime::spawn(async move {
             crate::webhook::send_alert(
                 &alert_handle,
                 "需要人工接管",
                 &format!(
-                    "环境「{alert_name}」巡检命中关键词「{alert_keyword}」（{alert_url}），窗口已保留等待人工接管。"
+                    "环境「{alert_name}」{}，窗口已保留等待人工接管。", result.reason()
                 ),
                 &alert_link,
             )
@@ -758,17 +747,13 @@ async fn drive_keepalive(
             status,
             &profile.id,
             "waiting",
-            format!("页面正常（{title}），保持登录态 {hold} 秒", hold = plan.hold_secs),
-        );
-        push_log(
-            status,
-            format!("环境「{}」页面正常，停留 {} 秒后关闭", profile.name, plan.hold_secs),
+            result.reason(),
         );
     });
     if !sleep_chunked(plan.hold_secs * 1_000, cancel).await {
         return Ok(ProfileOutcome::Cancelled);
     }
-    Ok(ProfileOutcome::Done)
+    Ok(ProfileOutcome::Inspected(result))
 }
 
 #[cfg(test)]
@@ -792,33 +777,10 @@ mod tests {
             min_dwell_secs: None,
             max_dwell_secs: None,
             inspect_url: String::new(),
+            success_title: String::new(),
             keywords: Vec::new(),
             hold_secs: None,
         }
-    }
-
-    #[test]
-    fn keyword_hit_matches_url_and_title_case_insensitively() {
-        let keywords = DEFAULT_KEYWORDS
-            .iter()
-            .map(|keyword| keyword.to_string())
-            .collect::<Vec<_>>();
-        assert_eq!(
-            keyword_hit("https://example.com/LOGIN?next=1\nSign in", &keywords),
-            Some("login".to_string())
-        );
-        assert_eq!(
-            keyword_hit("https://example.com/challenge\nJust a moment... CAPTCHA", &keywords),
-            Some("captcha".to_string())
-        );
-        assert_eq!(
-            keyword_hit("https://example.com/home\nWelcome back", &keywords),
-            None
-        );
-        assert_eq!(
-            keyword_hit("https://example.com/home", &["".to_string()]),
-            None
-        );
     }
 
     #[test]

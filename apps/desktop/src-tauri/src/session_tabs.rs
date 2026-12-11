@@ -24,10 +24,8 @@ pub struct TabSummary {
     origin: String,
 }
 
-fn summarize_tabs(response: &[u8]) -> Result<Vec<TabSummary>, String> {
-    let targets: Vec<Target> =
-        serde_json::from_slice(response).map_err(|_| "浏览器返回的标签页列表无效".to_string())?;
-    Ok(targets
+fn summarize_tabs(targets: Vec<Target>) -> Vec<TabSummary> {
+    targets
         .into_iter()
         .filter_map(|target| {
             if target.kind != "page" {
@@ -43,7 +41,7 @@ fn summarize_tabs(response: &[u8]) -> Result<Vec<TabSummary>, String> {
             })
         })
         .take(MAX_TABS)
-        .collect())
+        .collect()
 }
 
 async fn active_port(manager: &SessionManager, profile_id: &str, pid: u32) -> Result<u16, String> {
@@ -66,6 +64,28 @@ pub async fn list(
     profile_id: &str,
     pid: u32,
 ) -> Result<Vec<TabSummary>, String> {
+    Ok(summarize_tabs(fetch_tabs(manager, profile_id, pid).await?))
+}
+
+pub(crate) async fn inspect(
+    manager: &SessionManager,
+    profile_id: &str,
+    pid: u32,
+    expected: &reqwest::Url,
+    success_title: &str,
+) -> Result<crate::inspection::Status, String> {
+    let status = fetch_tabs(manager, profile_id, pid).await?.into_iter()
+        .filter(|target| target.kind == "page")
+        .filter_map(|target| {
+            let url = reqwest::Url::parse(&target.url).ok()?;
+            Some(crate::inspection::classify(&url, &target.title, expected, success_title, &[]))
+        })
+        .max()
+        .unwrap_or(crate::inspection::Status::Unknown);
+    Ok(status)
+}
+
+async fn fetch_tabs(manager: &SessionManager, profile_id: &str, pid: u32) -> Result<Vec<Target>, String> {
     let port = active_port(manager, profile_id, pid).await?;
     static CLIENT: OnceLock<Result<reqwest::Client, reqwest::Error>> = OnceLock::new();
     let client = CLIENT
@@ -100,7 +120,7 @@ pub async fn list(
     if active_port(manager, profile_id, pid).await? != port {
         return Err("会话已重新启动".to_string());
     }
-    summarize_tabs(&bytes)
+    serde_json::from_slice(&bytes).map_err(|_| "浏览器返回的标签页列表无效".to_string())
 }
 
 #[cfg(test)]
@@ -109,12 +129,12 @@ mod tests {
 
     #[test]
     fn overview_keeps_only_page_titles_and_web_origins() {
-        let tabs = summarize_tabs(br#"[
+        let tabs = summarize_tabs(serde_json::from_slice(br#"[
           {"type":"page","title":"Example","url":"https://user:password@example.test:8443/private?token=123#fragment","webSocketDebuggerUrl":"ignored"},
           {"type":"service_worker","title":"Worker","url":"https://example.test/worker.js"},
           {"type":"page","title":"Settings","url":"chrome://settings/"},
           {"type":"page","title":"Document","url":"file:///C:/private.html"}
-        ]"#).unwrap();
+        ]"#).unwrap());
         assert_eq!(
             serde_json::to_value(tabs).unwrap(),
             serde_json::json!([

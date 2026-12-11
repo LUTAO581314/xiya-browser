@@ -1,3 +1,6 @@
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -22,6 +25,8 @@ use crate::models::{Profile, RunningSessionView};
 use crate::AppContext;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+const SERVICE_NAME: &str = "xiya-browser-local";
+const DEFAULT_PORT: u16 = 18910;
 const MCP_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
 const REQUEST_LIMIT: usize = 64 * 1024;
 /// Cookie 注入请求体单独放宽到 512 KiB，其余端点仍为 64 KiB。
@@ -33,14 +38,18 @@ pub struct Settings {
     api_enabled: bool,
     api_port: u16,
     api_token: String,
+    allow_proxy_hosts: Vec<String>,
+    allow_proxy_origins: Vec<String>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             api_enabled: true,
-            api_port: 0,
+            api_port: DEFAULT_PORT,
             api_token: String::new(),
+            allow_proxy_hosts: Vec::new(),
+            allow_proxy_origins: Vec::new(),
         }
     }
 }
@@ -70,6 +79,48 @@ struct Runtime {
     port: Option<u16>,
     accept: Option<JoinHandle<()>>,
     error: Option<String>,
+    discovery_dir: Option<PathBuf>,
+    discovery_lock: Option<fs::File>,
+    instance_id: Option<uuid::Uuid>,
+}
+
+fn lock_discovery(dir: &Path) -> Result<fs::File, String> {
+    let file = OpenOptions::new().read(true).write(true).create(true).truncate(false)
+        .open(dir.join(".api-discovery.lock"))
+        .map_err(|error| format!("无法打开本地 API 发现文件锁：{error}"))?;
+    file.try_lock().map_err(|error| format!("无法锁定本地 API 发现文件：{error}"))?;
+    Ok(file)
+}
+
+fn write_discovery_file(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+    let tmp = dir.join(format!("{name}.{}.tmp", uuid::Uuid::new_v4()));
+    let result = (|| {
+        let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, dir.join(name))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn clear_discovery(dir: &Path) {
+    for name in ["api.port", "api.endpoint.json"] {
+        let _ = fs::remove_file(dir.join(name));
+    }
+}
+
+fn publish_discovery(dir: &Path, port: u16, instance_id: uuid::Uuid) -> io::Result<()> {
+    let endpoint = json!({
+        "service": SERVICE_NAME,
+        "port": port,
+        "instanceId": instance_id,
+    });
+    write_discovery_file(dir, "api.endpoint.json", endpoint.to_string().as_bytes())?;
+    write_discovery_file(dir, "api.port", format!("{port}\n").as_bytes())
 }
 
 impl Controller {
@@ -82,17 +133,39 @@ impl Controller {
 
 impl Runtime {
     fn stop(&mut self) {
+        self.stop_listening();
+        self.discovery_lock.take();
+    }
+
+    fn stop_listening(&mut self) {
         if let Some(task) = self.accept.take() {
             task.abort();
         }
         self.port = None;
+        self.instance_id = None;
+        if let Some(dir) = self.discovery_dir.take() {
+            clear_discovery(&dir);
+        }
     }
 
-    fn listen(&mut self, app: AppHandle, listener: TcpListener, port: u16) {
-        self.stop();
+    fn listen(&mut self, app: AppHandle, listener: TcpListener, port: u16, dir: &Path) {
+        self.stop_listening();
         self.port = Some(port);
-        self.error = None;
+        let instance_id = uuid::Uuid::new_v4();
+        self.instance_id = Some(instance_id);
+        self.discovery_dir = Some(dir.to_path_buf());
         self.accept = Some(tokio::spawn(serve(app, listener, port)));
+        self.publish(dir);
+    }
+
+    fn publish(&mut self, dir: &Path) {
+        let (Some(port), Some(instance_id)) = (self.port, self.instance_id) else {
+            return;
+        };
+        self.error = publish_discovery(dir, port, instance_id).err().map(|error| {
+            clear_discovery(dir);
+            format!("API 已监听，但无法写入端口发现文件：{error}")
+        });
     }
 }
 
@@ -102,6 +175,8 @@ pub struct Status {
     api_enabled: bool,
     api_port: u16,
     api_token: String,
+    allow_proxy_hosts: Vec<String>,
+    allow_proxy_origins: Vec<String>,
     address: Option<String>,
     error: Option<String>,
 }
@@ -112,6 +187,8 @@ impl Status {
             api_enabled: settings.api_enabled,
             api_port: settings.api_port,
             api_token: settings.api_token,
+            allow_proxy_hosts: settings.allow_proxy_hosts,
+            allow_proxy_origins: settings.allow_proxy_origins,
             address: runtime.port.map(|port| format!("http://127.0.0.1:{port}")),
             error: runtime.error.clone(),
         }
@@ -140,6 +217,14 @@ pub fn start(app: &AppHandle) {
     let ctx = app.state::<AppContext>();
     if let Ok(mut runtime) = ctx.local_api.0.lock() {
         let result = (|| {
+            let claim = if runtime.discovery_lock.is_none() {
+                Some(lock_discovery(&ctx.data_dir)?)
+            } else {
+                None
+            };
+            if runtime.port.is_none() {
+                clear_discovery(&ctx.data_dir);
+            }
             let mut config = settings(&ctx)?;
             if config.api_token.is_empty() {
                 config.api_token = new_token();
@@ -150,11 +235,16 @@ pub fn start(app: &AppHandle) {
             }
             if config.api_enabled && runtime.port.is_none() {
                 let (listener, port) = bind(config.api_port)?;
-                runtime.listen(app.clone(), listener, port);
+                if claim.is_some() {
+                    runtime.discovery_lock = claim;
+                }
+                runtime.listen(app.clone(), listener, port, &ctx.data_dir);
             }
             Ok::<_, String>(())
         })();
-        runtime.error = result.err();
+        if let Err(error) = result {
+            runtime.error = Some(error);
+        }
     };
 }
 
@@ -170,9 +260,22 @@ pub async fn configure_local_api(
     ctx: State<'_, AppContext>,
     enabled: bool,
     port: u16,
+    allow_proxy_hosts: Option<Vec<String>>,
+    allow_proxy_origins: Option<Vec<String>>,
 ) -> Result<Status, String> {
     let mut runtime = ctx.local_api.0.lock().map_err(|_| "本地 API 状态锁异常")?;
     let mut config = settings(&ctx)?;
+    if let Some(hosts) = allow_proxy_hosts {
+        config.allow_proxy_hosts = checked_allowlist(hosts, loopback_authority)?;
+    }
+    if let Some(origins) = allow_proxy_origins {
+        config.allow_proxy_origins = checked_allowlist(origins, loopback_origin)?;
+    }
+    let claim = if runtime.discovery_lock.is_none() {
+        Some(lock_discovery(&ctx.data_dir)?)
+    } else {
+        None
+    };
     let reuse = runtime
         .port
         .is_some_and(|active| active == port || (port == 0 && config.api_port == 0));
@@ -191,11 +294,17 @@ pub async fn configure_local_api(
         Ok(())
     })?;
     if let Some((listener, active_port)) = binding {
-        runtime.listen(app, listener, active_port);
+        if claim.is_some() {
+            runtime.discovery_lock = claim;
+        }
+        runtime.listen(app, listener, active_port, &ctx.data_dir);
     } else if !enabled {
+        clear_discovery(&ctx.data_dir);
         runtime.stop();
+        runtime.error = None;
+    } else {
+        runtime.publish(&ctx.data_dir);
     }
-    runtime.error = None;
     Ok(Status::from(config, &runtime))
 }
 
@@ -299,12 +408,70 @@ fn success(data: Value) -> HttpResponse {
 }
 
 fn authorized(headers: &HeaderMap, token: &str) -> bool {
+    if headers.get_all(AUTHORIZATION).iter().count() != 1 {
+        return false;
+    }
     let supplied = headers
         .get(AUTHORIZATION)
         .and_then(|header| header.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
         .unwrap_or_default();
     !token.is_empty() && bool::from(supplied.as_bytes().ct_eq(token.as_bytes()))
+}
+
+fn loopback_authority(input: &str) -> Option<String> {
+    let (host, port) = input.rsplit_once(':')?;
+    let host = host.to_ascii_lowercase();
+    if !matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]")
+        || !port.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let port = port.parse::<u16>().ok().filter(|port| *port != 0)?;
+    Some(format!("{host}:{port}"))
+}
+
+fn loopback_origin(input: &str) -> Option<String> {
+    let (scheme, authority) = input.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "http" | "https") {
+        return None;
+    }
+    Some(format!("{scheme}://{}", loopback_authority(authority)?))
+}
+
+fn checked_allowlist(
+    entries: Vec<String>,
+    normalize: fn(&str) -> Option<String>,
+) -> Result<Vec<String>, String> {
+    if entries.len() > 16 {
+        return Err("每个可信本机来源列表最多允许 16 项".into());
+    }
+    let mut allowed = Vec::new();
+    for entry in entries {
+        let value = normalize(entry.trim()).ok_or(
+            "可信本机来源必须为 localhost、127.0.0.1 或 [::1] 加明确端口；Origin 还需 http:// 或 https://",
+        )?;
+        if !allowed.contains(&value) {
+            allowed.push(value);
+        }
+    }
+    Ok(allowed)
+}
+
+fn trusted_authority(headers: &HeaderMap, authority: &str, config: &Settings) -> bool {
+    if headers.get_all(HOST).iter().count() != 1 || headers.get_all(ORIGIN).iter().count() > 1 {
+        return false;
+    }
+    let host_allowed = headers.get(HOST).and_then(|value| value.to_str().ok())
+        .and_then(loopback_authority)
+        .is_some_and(|host| host == authority || config.allow_proxy_hosts.contains(&host));
+    let origin_allowed = headers.get(ORIGIN).is_none_or(|value| {
+        value.to_str().ok().and_then(loopback_origin).is_some_and(|origin| {
+            origin == format!("http://{authority}") || config.allow_proxy_origins.contains(&origin)
+        })
+    });
+    host_allowed && origin_allowed
 }
 
 async fn handle<B>(ctx: &AppContext, request: Request<B>, port: u16) -> HttpResponse
@@ -314,23 +481,22 @@ where
 {
     let authority = format!("127.0.0.1:{port}");
     let headers = request.headers();
-    if headers.get(HOST).and_then(|host| host.to_str().ok()) != Some(authority.as_str())
-        || headers
-            .get(ORIGIN)
-            .is_some_and(|origin| origin.as_bytes() != format!("http://{authority}").as_bytes())
-    {
-        return error(StatusCode::FORBIDDEN, "Host 或 Origin 无效");
-    }
     let Ok(config) = settings(ctx) else {
         return error(StatusCode::SERVICE_UNAVAILABLE, "应用状态不可用");
     };
+    if !trusted_authority(headers, &authority, &config) {
+        return error(StatusCode::FORBIDDEN, "Host 或 Origin 无效");
+    }
     if !config.api_enabled {
         return error(StatusCode::SERVICE_UNAVAILABLE, "本地 API 已停止");
     }
     if request.method() == Method::GET && request.uri().path() == "/health" {
+        let instance_id = ctx.local_api.0.lock().ok().and_then(|runtime| {
+            (runtime.port == Some(port)).then_some(runtime.instance_id).flatten()
+        });
         return match ctx.read(|state| Ok(state.settings.kernel_version.clone())) {
             Ok(kernel) => success(
-                json!({"version":VERSION,"kernelVersion":kernel,"runningSessions":list_running_sessions(&ctx.sessions).await.len()}),
+                json!({"service":SERVICE_NAME,"instanceId":instance_id,"version":VERSION,"kernelVersion":kernel,"runningSessions":list_running_sessions(&ctx.sessions).await.len()}),
             ),
             Err(message) => error(StatusCode::SERVICE_UNAVAILABLE, message),
         };
@@ -414,6 +580,33 @@ async fn sessions(ctx: &AppContext) -> Value {
     )
 }
 
+async fn inspect_profile(ctx: &AppContext, profile_id: &str, query: Option<&str>) -> Result<Value, String> {
+    use crate::inspection::{check_success_title, Status};
+    let start_page = ctx.read(|state| {
+        state.profiles.iter().find(|profile| profile.id == profile_id)
+            .map(|profile| profile.start_url.clone())
+            .ok_or_else(|| format!("找不到环境: {profile_id}"))
+    })?;
+    let mut request_url = reqwest::Url::parse("http://localhost/").expect("literal loopback URL");
+    request_url.set_query(query);
+    let success_title = request_url.query_pairs().find(|(name, _)| name == "successTitle")
+        .map(|(_, value)| value.into_owned()).unwrap_or_default();
+    let success_title = check_success_title(&success_title)?;
+    let active = list_running_sessions(&ctx.sessions).await.into_iter()
+        .find(|session| session.profile_id == profile_id && session.mode == "agent");
+    let (status, reason) = match (reqwest::Url::parse(start_page.trim()), active) {
+        (_, None) => (Status::Unknown, "当前环境没有可观测的自动化会话"),
+        (Ok(expected), Some(session)) if matches!(expected.scheme(), "http" | "https") => {
+            match crate::session_tabs::inspect(&ctx.sessions, profile_id, session.pid, &expected, success_title).await {
+                Ok(status) => (status, status.reason()),
+                Err(_) => (Status::Unknown, "浏览器暂未提供可核对的页面状态"),
+            }
+        }
+        _ => (Status::Unknown, "请先配置环境的 HTTP(S) 启动页"),
+    };
+    Ok(json!({"profileId":profile_id,"status":status,"reason":reason,"observedAt":chrono::Utc::now().to_rfc3339()}))
+}
+
 fn metadata(body: Value) -> Result<Map<String, Value>, String> {
     let Value::Object(attrs) = body else {
         return Err("环境资料必须为 JSON 对象".into());
@@ -435,6 +628,19 @@ fn optional_string(body: &Value, field: &str) -> Result<Option<String>, String> 
         Some(Value::String(value)) => Ok(Some(value.clone())),
         Some(_) => Err(format!("{field} 必须是字符串")),
     }
+}
+
+fn launch_options(body: &Value) -> Result<(Option<String>, bool), String> {
+    let mode = optional_string(body, "mode")?;
+    if mode.as_deref().is_some_and(|mode| !matches!(mode, "manual" | "agent")) {
+        return Err("启动模式仅支持 manual 或 agent".into());
+    }
+    let restart = match body.get("restartIfRunning") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        _ => return Err("restartIfRunning 必须是布尔值".into()),
+    };
+    Ok((mode, restart))
 }
 
 fn only_fields(body: &Value, allowed: &[&str]) -> Result<(), String> {
@@ -462,6 +668,9 @@ async fn rest(
     let result = match (method, parts.as_slice()) {
         (&Method::GET, ["", "api", "v1", "profiles"]) => profiles(ctx),
         (&Method::GET, ["", "api", "v1", "sessions"]) => Ok(sessions(ctx).await),
+        (&Method::GET, ["", "api", "v1", "profiles", id, "inspection"]) => {
+            inspect_profile(ctx, id, query).await
+        }
         (&Method::GET, ["", "api", "v1", "proxies"]) => ctx.read(|state| {
             Ok(Value::Array(state.proxies.iter().map(|p|
             json!({"id":p.id,"label":p.label,"proxyType":p.proxy_type,"host":p.host,"port":p.port,
@@ -483,22 +692,20 @@ async fn rest(
                 .map(|_| json!({"deleted":true}))
         }
         (&Method::POST, ["", "api", "v1", "profiles", id, "launch"]) => {
-            if let Err(message) = only_fields(&body, &["mode"]) {
+            if let Err(message) = only_fields(&body, &["mode", "restartIfRunning"]) {
                 return error(StatusCode::BAD_REQUEST, message);
             }
-            let mode = match body.get("mode") {
-                None | Some(Value::Null) => None,
-                Some(Value::String(mode)) => Some(mode.clone()),
-                Some(_) => return error(StatusCode::BAD_REQUEST, "mode 必须是字符串"),
+            let (mode, restart) = match launch_options(&body) {
+                Ok(options) => options,
+                Err(message) => return error(StatusCode::BAD_REQUEST, message),
             };
-            if let Some(mode) = &mode {
-                if mode != "manual" && mode != "agent" {
-                    return error(StatusCode::BAD_REQUEST, "启动模式仅支持 manual 或 agent");
+            match crate::launch_profile_with_options(ctx, (*id).into(), mode, restart).await {
+                Ok(session) => Ok(session_summary(&session)),
+                Err(crate::LaunchError::Conflict(message)) => {
+                    return error(StatusCode::CONFLICT, message)
                 }
+                Err(crate::LaunchError::Other(message)) => Err(message),
             }
-            crate::launch_profile_in(ctx, (*id).into(), mode)
-                .await
-                .map(|session| session_summary(&session))
         }
         (&Method::POST, ["", "api", "v1", "profiles", id, "close"]) => {
             crate::close_profile_in(ctx, (*id).into())
@@ -607,7 +814,8 @@ fn tools() -> Vec<Value> {
             "以 manual 或 agent（CDP）模式启动环境；agent 模式返回 cdpPort 与 wsEndpoint",
             json!({"type":"object","additionalProperties":false,
                 "properties":{"profileId":profile_id_schema(),
-                    "mode":{"type":"string","enum":["manual","agent"]}},
+                    "mode":{"type":"string","enum":["manual","agent"]},
+                    "restartIfRunning":{"type":"boolean","default":false}},
                 "required":["profileId"]}),
         ),
         tool(
@@ -718,7 +926,7 @@ async fn mcp(ctx: &AppContext, headers: &HeaderMap, bytes: &[u8]) -> HttpRespons
             } else {
                 MCP_VERSIONS[0]
             };
-            json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":{"name":"xiya-browser-local","version":VERSION}})
+            json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":{"name":SERVICE_NAME,"version":VERSION}})
         }
         Some("ping") => json!({}),
         Some("tools/list") => json!({"tools": tools()}),
@@ -787,25 +995,20 @@ async fn mcp(ctx: &AppContext, headers: &HeaderMap, bytes: &[u8]) -> HttpRespons
                     })
                 }
                 "launch_profile" => {
-                    if let Err(reason) = args_allow(&args, &["profileId", "mode"]) {
+                    if let Err(reason) = args_allow(&args, &["profileId", "mode", "restartIfRunning"]) {
                         return rpc_error(id, -32602, reason);
                     }
                     let profile_id = match args_profile_id(&args) {
                         Ok(profile_id) => profile_id,
                         Err(reason) => return rpc_error(id, -32602, reason),
                     };
-                    let mode = match args.get("mode") {
-                        None | Some(Value::Null) => None,
-                        Some(Value::String(mode)) if mode == "manual" || mode == "agent" => {
-                            Some(mode.clone())
-                        }
-                        Some(Value::String(_)) => {
-                            return rpc_error(id, -32602, "mode 仅接受 manual 或 agent")
-                        }
-                        Some(_) => return rpc_error(id, -32602, "mode 必须是字符串"),
+                    let (mode, restart) = match launch_options(&Value::Object(args)) {
+                        Ok(options) => options,
+                        Err(reason) => return rpc_error(id, -32602, &reason),
                     };
-                    crate::launch_profile_in(ctx, profile_id, mode)
+                    crate::launch_profile_with_options(ctx, profile_id, mode, restart)
                         .await
+                        .map_err(String::from)
                         .map(|session| {
                             changed = true;
                             session_summary(&session)
@@ -921,6 +1124,188 @@ mod tests {
     async fn json_body(response: HttpResponse) -> Value {
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn fixed_default_and_discovery_match_active_listener() {
+        assert_eq!(serde_json::from_value::<Settings>(json!({})).unwrap().api_port, 18910);
+        assert_eq!(serde_json::from_value::<Settings>(json!({"apiPort":0})).unwrap().api_port, 0);
+        let ctx = context();
+        fs::create_dir_all(&ctx.data_dir).unwrap();
+        let (listener, port) = bind(0).unwrap();
+        assert_eq!(listener.local_addr().unwrap().ip(), std::net::Ipv4Addr::LOCALHOST);
+        assert!(bind(port).is_err());
+        let instance_id = uuid::Uuid::new_v4();
+        let lock = lock_discovery(&ctx.data_dir).unwrap();
+        assert!(lock_discovery(&ctx.data_dir).is_err());
+        let mut runtime = Runtime {
+            discovery_dir: Some(ctx.data_dir.clone()),
+            discovery_lock: Some(lock),
+            instance_id: Some(instance_id),
+            port: Some(port),
+            ..Runtime::default()
+        };
+        runtime.publish(&ctx.data_dir);
+        assert!(runtime.error.is_none());
+        assert_eq!(fs::read_to_string(ctx.data_dir.join("api.port")).unwrap().trim(), port.to_string());
+        let endpoint: Value = serde_json::from_slice(&fs::read(ctx.data_dir.join("api.endpoint.json")).unwrap()).unwrap();
+        assert_eq!(endpoint, json!({"service":SERVICE_NAME,"instanceId":instance_id,"port":port}));
+        *ctx.local_api.0.lock().unwrap() = runtime;
+        let health = handle(&ctx, Request::builder().uri("/health")
+            .header(HOST, format!("127.0.0.1:{port}"))
+            .body(Full::new(Bytes::new())).unwrap(), port).await;
+        assert_eq!(json_body(health).await["data"]["instanceId"], endpoint["instanceId"]);
+        ctx.local_api.stop();
+        assert!(!ctx.data_dir.join("api.port").exists());
+        assert!(!ctx.data_dir.join("api.endpoint.json").exists());
+        assert!(lock_discovery(&ctx.data_dir).is_ok());
+        fs::remove_dir_all(&ctx.data_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn proxy_allowlist_accepts_exact_loopback_and_preserves_auth() {
+        let ctx = context();
+        let token = settings(&ctx).unwrap().api_token;
+        {
+            let mut guard = ctx.persisted.lock().unwrap();
+            let config = &mut guard.as_mut().unwrap().local_api;
+            config.allow_proxy_hosts = checked_allowlist(vec!["LOCALHOST:18080".into()], loopback_authority).unwrap();
+            config.allow_proxy_origins = checked_allowlist(vec!["http://localhost:18080".into()], loopback_origin).unwrap();
+        }
+        for (host, origin, credential, expected) in [
+            ("localhost:18080", "http://localhost:18080", Some(token.as_str()), StatusCode::OK),
+            ("localhost:18080", "http://localhost:18080", None, StatusCode::UNAUTHORIZED),
+            ("localhost:18081", "http://localhost:18080", Some(token.as_str()), StatusCode::FORBIDDEN),
+            ("localhost:18080", "http://localhost:18081", Some(token.as_str()), StatusCode::FORBIDDEN),
+            ("localhost:18080", "null", Some(token.as_str()), StatusCode::FORBIDDEN),
+            ("evil.test:18080", "http://localhost:18080", Some(token.as_str()), StatusCode::FORBIDDEN),
+        ] {
+            let mut req = request(Method::GET, "/api/v1/profiles", credential, Value::Null);
+            req.headers_mut().insert(HOST, host.parse().unwrap());
+            req.headers_mut().insert(ORIGIN, origin.parse().unwrap());
+            assert_eq!(handle(&ctx, req, 18801).await.status(), expected);
+        }
+        assert!(checked_allowlist(vec!["https://localhost:18080/path".into()], loopback_origin).is_err());
+        assert!(checked_allowlist(vec!["*".into()], loopback_authority).is_err());
+    }
+
+    #[tokio::test]
+    async fn inspection_reports_unknown_for_inactive_profiles() {
+        let ctx = context();
+        let profile = crate::create_profile_in(&ctx, serde_json::from_value(json!({
+            "name":"test-inspection", "startUrl":"https://service.example/"
+        })).unwrap()).unwrap();
+        let token = settings(&ctx).unwrap().api_token;
+        let route = format!("/api/v1/profiles/{}/inspection", profile.id);
+        let response = handle(&ctx, request(Method::GET, &route, Some(&token), Value::Null), 18801).await;
+        assert_eq!(json_body(response).await["data"]["status"], "unknown");
+        fs::remove_dir_all(&ctx.data_dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "opens an isolated visible Chromium profile against a loopback fixture"]
+    async fn e2e_switch_modes_and_keep_profile_data() {
+        use futures_util::FutureExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let ctx = context();
+        let fixture = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = fixture.local_addr().unwrap();
+        let visited = Arc::new(AtomicBool::new(false));
+        let first_visit = visited.clone();
+        let site = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = fixture.accept().await {
+                let mut request = [0; 2048];
+                let Ok(Ok(received)) = timeout(Duration::from_secs(2), stream.read(&mut request)).await else {
+                    continue;
+                };
+                let set_cookie = if request[..received].starts_with(b"GET / HTTP/")
+                    && !first_visit.swap(true, Ordering::SeqCst) {
+                    "Set-Cookie: xiya_fixture=continuity; Max-Age=600; Path=/\r\n"
+                } else {
+                    ""
+                };
+                let body = "<!doctype html><title>Xiya local test</title><p>Fixture</p>";
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n{set_cookie}\r\n{body}", body.len());
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        let profile = crate::create_profile_in(&ctx, serde_json::from_value(json!({
+            "name": "Xiya local fixture", "startUrl": format!("http://{address}/"),
+            "clearOnClose": true,
+        })).unwrap()).unwrap();
+        let token = settings(&ctx).unwrap().api_token;
+        let prefix = format!("/api/v1/profiles/{}", profile.id);
+        let launch = format!("{prefix}/launch");
+        let validated = std::panic::AssertUnwindSafe(async {
+            let result = |method, route: &str, body| {
+                let req = request(method, route, Some(&token), body);
+                handle(&ctx, req, 18801)
+            };
+            let manual = json_body(result(Method::POST, &launch, json!({"mode":"manual"})).await).await;
+            assert_eq!(manual["data"]["mode"], "manual", "{manual}");
+            assert!(manual["data"]["wsEndpoint"].is_null());
+            timeout(Duration::from_secs(10), async {
+                while !visited.load(Ordering::SeqCst) { tokio::time::sleep(Duration::from_millis(50)).await; }
+            }).await.expect("Chromium loaded fixture");
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            let conflict = result(Method::POST, &launch, json!({"mode":"agent"})).await;
+            assert_eq!(conflict.status(), StatusCode::CONFLICT);
+            let agent = json_body(result(Method::POST, &launch, json!({
+                "mode":"agent", "restartIfRunning":true
+            })).await).await;
+            assert_eq!(agent["data"]["mode"], "agent", "{agent}");
+            assert!(agent["data"]["wsEndpoint"].as_str().is_some());
+            assert_ne!(manual["data"]["pid"], agent["data"]["pid"]);
+            let reused = json_body(result(Method::POST, &launch, json!({"mode":"agent"})).await).await;
+            assert_eq!(agent["data"]["pid"], reused["data"]["pid"]);
+
+            let cookie_route = format!("{prefix}/cookies/export");
+            let export = json_body(result(Method::GET, &cookie_route, Value::Null).await).await;
+            assert!(export["data"]["cookies"].as_array().is_some_and(|cookies| {
+                cookies.iter().any(|cookie| cookie["name"] == "xiya_fixture" && cookie["value"] == "continuity")
+            }), "{export}");
+            let inject = json_body(result(Method::POST, &format!("{prefix}/cookies/inject"), json!({
+                "url":format!("http://{address}/"), "cookies":"xiya_probe=local-demo"
+            })).await).await;
+            assert_eq!(inject["data"]["injected"], 1, "{inject}");
+            let inspection = format!("{prefix}/inspection?successTitle=Xiya%20local%20test");
+            timeout(Duration::from_secs(8), async {
+                loop {
+                    let report = json_body(result(Method::GET, &inspection, Value::Null).await).await;
+                    if report["data"]["status"] == "online" { break; }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }).await.expect("inspection confirmed fixture title");
+            crate::launcher::mark_session_needs_human(&ctx.sessions, &profile.id, agent["data"]["pid"].as_u64().unwrap() as u32, true).await;
+            let takeover = result(Method::POST, &launch, json!({"mode":"manual","restartIfRunning":true})).await;
+            assert_eq!(takeover.status(), StatusCode::CONFLICT);
+            crate::launcher::mark_session_needs_human(&ctx.sessions, &profile.id, agent["data"]["pid"].as_u64().unwrap() as u32, false).await;
+            ctx.change(|state| {
+                state.profiles.iter_mut().find(|item| item.id == profile.id).unwrap().clear_on_close = false;
+                Ok(())
+            }).unwrap();
+            let manual_again = json_body(result(Method::POST, &launch, json!({
+                "mode":"manual", "restartIfRunning":true
+            })).await).await;
+            assert_eq!(manual_again["data"]["mode"], "manual", "{manual_again}");
+            let close = json_body(result(Method::POST, &format!("{prefix}/close"), Value::Null).await).await;
+            assert_eq!(close["data"]["closed"], true);
+            let reopened = json_body(result(Method::POST, &launch, json!({"mode":"agent"})).await).await;
+            assert_eq!(reopened["data"]["mode"], "agent", "{reopened}");
+            let persisted = json_body(result(Method::GET, &cookie_route, Value::Null).await).await;
+            assert!(persisted["data"]["cookies"].as_array().is_some_and(|cookies| {
+                cookies.iter().any(|cookie| cookie["name"] == "xiya_fixture" && cookie["value"] == "continuity")
+            }), "{persisted}");
+        }).catch_unwind().await;
+        let _ = crate::close_profile_in(&ctx, profile.id).await;
+        site.abort();
+        let _ = fs::remove_dir_all(&ctx.data_dir);
+        if let Err(error) = validated {
+            std::panic::resume_unwind(error);
+        }
     }
 
     #[tokio::test]
