@@ -14,8 +14,11 @@ import {
 import type { CreateProxyInput, Profile, ProxyView } from '../types';
 import {
   PROXY_FORMAT_OPTIONS,
+  inferProxyCountry,
+  normalizeCountryCode,
   parseProxyBatch,
   parseProxyLine,
+  prependCountryPrefix,
   type ParsedProxyLine,
   type ProxyFormatMode,
   type ProxyProtocol
@@ -221,11 +224,20 @@ export function ProxiesView({
       const country = batchCountry.trim().toUpperCase();
       const payloads: CreateProxyInput[] = importableRows.map(({ parsed }, idx) => {
         const protocol = parsed.proxyType || defaultProtocol;
-        const baseName =
-          parsed.remark ||
-          (prefix ? `${prefix} #${idx + 1}` : `${protocol.toUpperCase()} ${parsed.host}`);
-        const finalLabel =
-          parsed.remark && prefix ? `${prefix} · ${parsed.remark}` : baseName;
+        const labelCountry =
+          normalizeCountryCode(country) ||
+          inferProxyCountry({
+            host: parsed.host,
+            username: parsed.username,
+            expectedCountry: parsed.expectedCountry
+          });
+        const baseName = parsed.remark || `${protocol.toUpperCase()} ${parsed.host}`;
+        const rawLabel = prefix
+          ? parsed.remark
+            ? `${prefix} · ${parsed.remark}`
+            : `${prefix} #${idx + 1}`
+          : baseName;
+        const finalLabel = prependCountryPrefix(rawLabel, labelCountry);
         return {
           label: finalLabel,
           proxyType: protocol,
@@ -262,10 +274,15 @@ export function ProxiesView({
       setUsername(res.username || '');
       setPassword(res.password || '');
       setRemovePassword(false);
-      if (res.remark && !label.trim()) {
-        setLabel(res.remark);
-      } else if (!label.trim()) {
-        setLabel(`${res.proxyType.toUpperCase()} ${res.host}`);
+      const explicitCountry = normalizeCountryCode(res.expectedCountry);
+      if (explicitCountry && !expectedCountry.trim()) {
+        setExpectedCountry(explicitCountry);
+      }
+      if (!label.trim()) {
+        const autoLabel = res.remark || `${res.proxyType.toUpperCase()} ${res.host}`;
+        const labelCountry =
+          normalizeCountryCode(expectedCountry) || explicitCountry || inferProxyCountry(res);
+        setLabel(prependCountryPrefix(autoLabel, labelCountry));
       }
       setSmartHint(`已识别为 ${res.detectedFormat}，已自动填充下方表单`);
     } else {
@@ -278,14 +295,22 @@ export function ProxiesView({
     if (!host.trim() || !Number(port) || saving) return;
     setSaving(true);
     try {
+      const trimmedHost = host.trim();
+      const trimmedUsername = username.trim();
+      const normalizedExpected = expectedCountry.trim().toUpperCase();
+      const fallbackLabel = prependCountryPrefix(
+        `${proxyType.toUpperCase()} ${trimmedHost}`,
+        normalizeCountryCode(normalizedExpected) ||
+          inferProxyCountry({ host: trimmedHost, username: trimmedUsername })
+      );
       const saved = await onSaveProxy({
-        label: label.trim() || `${proxyType.toUpperCase()} ${host.trim()}`,
+        label: label.trim() || fallbackLabel,
         proxyType,
-        host: host.trim(),
+        host: trimmedHost,
         port: Number(port),
-        username: username.trim(),
+        username: trimmedUsername,
         password: removePassword ? '' : password || undefined,
-        expectedCountry: expectedCountry.trim().toUpperCase()
+        expectedCountry: normalizedExpected
       }, editing?.id);
       if (saved) {
         setSmartLine('');

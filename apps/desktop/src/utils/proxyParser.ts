@@ -20,6 +20,7 @@ export interface ParsedProxyLine {
   password?: string;
   remark?: string;
   detectedFormat?: string;
+  expectedCountry?: string;
 }
 
 export interface ParseProxyOptions {
@@ -424,4 +425,136 @@ export function parseProxyBatch(
     results.push(parseProxyLine(line, { ...options, lineNumber: idx + 1 }));
   });
   return results;
+}
+
+const SAFE_ISO_COUNTRY_CODES = new Set([
+  'AE', 'AR', 'AU', 'BD', 'BG', 'BR', 'CA', 'CH', 'CL', 'CN',
+  'CZ', 'DE', 'DK', 'EG', 'ES', 'FI', 'FR', 'GB', 'GR', 'HK',
+  'HU', 'IE', 'IL', 'JP', 'KE', 'KH', 'KR', 'KZ', 'LA', 'LT',
+  'LU', 'LV', 'MA', 'MM', 'MO', 'MX', 'NG', 'NL', 'NZ', 'PE',
+  'PH', 'PK', 'PL', 'PT', 'RO', 'RS', 'RU', 'SA', 'SE', 'SG',
+  'SK', 'TH', 'TR', 'TW', 'UA', 'VN', 'ZA'
+]);
+
+const AMBIGUOUS_ISO_COUNTRY_CODES = new Set([
+  'AM', 'AS', 'AT', 'BE', 'BY', 'DO', 'ID', 'IN', 'IS', 'IT',
+  'ME', 'MY', 'NO', 'SO', 'TO', 'US'
+]);
+
+const ALL_COMMON_ISO_COUNTRY_CODES = new Set([
+  ...SAFE_ISO_COUNTRY_CODES,
+  ...AMBIGUOUS_ISO_COUNTRY_CODES
+]);
+
+const SAFE_LEADING_PREFIX_CODES = new Set([
+  'AE', 'BR', 'DE', 'FR', 'GB', 'HK', 'JP', 'KR', 'MX', 'NL',
+  'PH', 'PL', 'RU', 'SG', 'TH', 'TR', 'TW', 'VN', 'ZA'
+]);
+
+export function normalizeCountryCode(raw?: string | null): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!/^[A-Za-z]{2}$/.test(trimmed)) return undefined;
+  return trimmed.toUpperCase();
+}
+
+export function prependCountryPrefix(label: string, country?: string | null): string {
+  const trimmedLabel = label.trim();
+  const cc = normalizeCountryCode(country);
+  if (!cc) return trimmedLabel;
+  if (!trimmedLabel) return cc;
+
+  if (/^[A-Za-z]{2}$/.test(trimmedLabel) && trimmedLabel.toUpperCase() === cc) {
+    return cc;
+  }
+
+  const prefixMatch = trimmedLabel.match(/^([A-Za-z]{2})\s+(.+)$/);
+  if (prefixMatch) {
+    const rawPrefix = prefixMatch[1];
+    const existingCc = rawPrefix.toUpperCase();
+    const rest = prefixMatch[2].trim();
+    if (existingCc === cc) {
+      return `${cc} ${rest}`;
+    }
+    if (/^[A-Z]{2}$/.test(rawPrefix) || /^(SOCKS5|HTTP)\s+/i.test(rest)) {
+      return `${cc} ${rest}`;
+    }
+  }
+
+  return `${cc} ${trimmedLabel}`;
+}
+
+function stripHostTld(host?: string): string {
+  const trimmed = (host || '').trim();
+  if (!trimmed) return '';
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(trimmed) || trimmed.startsWith('[')) {
+    return '';
+  }
+  const parts = trimmed.split('.').filter(Boolean);
+  if (parts.length >= 2) {
+    return parts.slice(0, -1).join('.');
+  }
+  return trimmed;
+}
+
+function matchExplicitCountryTag(text: string): string | undefined {
+  if (!text) return undefined;
+  const re = /(?:^|[-_.])(?:country|region|geo|loc|cc|zone)[-_:=.]([a-z]{2})(?=$|[-_.:0-9])/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    const cc = m[1].toUpperCase();
+    if (ALL_COMMON_ISO_COUNTRY_CODES.has(cc)) return cc;
+  }
+  return undefined;
+}
+
+function matchDelimitedCountryToken(text: string): string | undefined {
+  if (!text) return undefined;
+  const bothRe = /[-_.]([a-z]{2})(?=[-_.])/gi;
+  let m: RegExpExecArray | null;
+  while ((m = bothRe.exec(text)) !== null) {
+    const cc = m[1].toUpperCase();
+    if (SAFE_ISO_COUNTRY_CODES.has(cc) || cc === 'US') {
+      return cc;
+    }
+  }
+
+  const suffixRe = /[-_]([a-z]{2})$/i;
+  const suffixMatch = text.match(suffixRe);
+  if (suffixMatch) {
+    const cc = suffixMatch[1].toUpperCase();
+    if (SAFE_ISO_COUNTRY_CODES.has(cc)) {
+      return cc;
+    }
+  }
+
+  const leadingRe = /^([a-z]{2})[-_.]/i;
+  const leadingMatch = text.match(leadingRe);
+  if (leadingMatch) {
+    const cc = leadingMatch[1].toUpperCase();
+    if (SAFE_LEADING_PREFIX_CODES.has(cc)) {
+      return cc;
+    }
+  }
+
+  if (/^us(?:\.(?:proxy|node)|[-_](?:\d+|east|west|central|north|south|proxy|node|res|dc)(?=$|[-_.]))/i.test(text)) {
+    return 'US';
+  }
+
+  return undefined;
+}
+
+export function inferProxyCountry(parsed: Partial<ParsedProxyLine>): string | undefined {
+  const explicit = normalizeCountryCode(parsed.expectedCountry);
+  if (explicit) return explicit;
+
+  const username = (parsed.username || '').trim();
+  const hostBody = stripHostTld(parsed.host);
+
+  return (
+    matchExplicitCountryTag(username) ||
+    matchExplicitCountryTag(hostBody) ||
+    matchDelimitedCountryToken(username) ||
+    matchDelimitedCountryToken(hostBody)
+  );
 }

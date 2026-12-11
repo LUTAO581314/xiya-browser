@@ -102,7 +102,8 @@ async fn get_app_state(ctx: State<'_, AppContext>) -> Result<AppStateResponse, S
     let mut next = guard.as_ref().map_err(String::clone)?.clone();
     let before = next.extensions.len();
     scan_data_extensions(&ctx.data_dir, &mut next.extensions);
-    if next.extensions.len() != before {
+    let labels_upgraded = upgrade_default_proxy_labels(&mut next.proxies);
+    if next.extensions.len() != before || labels_upgraded {
         save_state(&ctx.data_dir, &next)?;
         *guard = Ok(next.clone());
     }
@@ -1190,6 +1191,61 @@ async fn create_proxy(
     })
 }
 
+fn valid_country_code(code: Option<&str>) -> Option<String> {
+    let trimmed = code?.trim();
+    if trimmed.len() == 2 && trimmed.bytes().all(|c| c.is_ascii_alphabetic()) {
+        Some(trimmed.to_ascii_uppercase())
+    } else {
+        None
+    }
+}
+
+fn default_proxy_label(proxy_type: &str, host: &str, country: Option<&str>) -> String {
+    let base = format!("{} {}", proxy_type.trim().to_ascii_uppercase(), host.trim());
+    match valid_country_code(country) {
+        Some(cc) => format!("{cc} {base}"),
+        None => base,
+    }
+}
+
+fn is_bare_default_proxy_label(label: &str, proxy_type: &str, host: &str) -> bool {
+    let trimmed = label.trim();
+    let bare = default_proxy_label(proxy_type, host, None);
+    trimmed.eq_ignore_ascii_case(&bare)
+}
+
+fn is_any_default_proxy_label(label: &str, proxy_type: &str, host: &str) -> bool {
+    let trimmed = label.trim();
+    if is_bare_default_proxy_label(trimmed, proxy_type, host) {
+        return true;
+    }
+    let Some((prefix, rest)) = trimmed.split_once(char::is_whitespace) else {
+        return false;
+    };
+    valid_country_code(Some(prefix)).is_some()
+        && is_bare_default_proxy_label(rest.trim_start(), proxy_type, host)
+}
+
+fn upgrade_default_proxy_labels(proxies: &mut [ProxyConfig]) -> bool {
+    let mut changed = false;
+    for px in proxies.iter_mut() {
+        if is_bare_default_proxy_label(&px.label, &px.proxy_type, &px.host) {
+            if let Some(cc) = px
+                .last_check
+                .as_ref()
+                .and_then(|c| valid_country_code(c.country.as_deref()))
+            {
+                let upgraded = default_proxy_label(&px.proxy_type, &px.host, Some(&cc));
+                if px.label != upgraded {
+                    px.label = upgraded;
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
+}
+
 fn proxy_from_input(
     id: String,
     input: CreateProxyInput,
@@ -1221,11 +1277,7 @@ fn proxy_from_input(
     }
     let mut proxy = ProxyConfig {
         id,
-        label: if input.label.trim().is_empty() {
-            format!("{} {host}", proxy_type.to_ascii_uppercase())
-        } else {
-            input.label.trim().to_string()
-        },
+        label: String::new(),
         proxy_type,
         host: host.to_string(),
         port: input.port,
@@ -1241,6 +1293,17 @@ fn proxy_from_input(
     if let Some(old) = previous.filter(|old| same_probe_target(old, &proxy)) {
         proxy.last_check = old.last_check.clone();
     }
+    let trimmed_label = input.label.trim();
+    proxy.label = if trimmed_label.is_empty() {
+        let cached_country = proxy
+            .last_check
+            .as_ref()
+            .and_then(|c| valid_country_code(c.country.as_deref()));
+        let label_country = valid_country_code(Some(&proxy.expected_country)).or(cached_country);
+        default_proxy_label(&proxy.proxy_type, &proxy.host, label_country.as_deref())
+    } else {
+        trimmed_label.to_string()
+    };
     Ok(proxy)
 }
 
@@ -1272,6 +1335,12 @@ fn update_cached_check(
         .as_ref()
         .is_none_or(|check| started(check) <= started(&result))
     {
+        if let Some(cc) = valid_country_code(result.country.as_deref()) {
+            if is_any_default_proxy_label(&current.label, &current.proxy_type, &current.host) {
+                current.label =
+                    default_proxy_label(&current.proxy_type, &current.host, Some(&cc));
+            }
+        }
         current.last_check = Some(result);
     }
     true
@@ -1658,5 +1727,129 @@ mod tests {
             check_at("2026-12-09T06:00:59Z")
         ));
         assert_eq!(proxies[0].last_check.as_ref().unwrap().checked_at, newest);
+    }
+
+    fn check_with_country(checked_at: &str, country: Option<&str>) -> IpCheckResult {
+        IpCheckResult {
+            ok: true,
+            exit_ip: Some("192.0.2.1".into()),
+            country: country.map(String::from),
+            timezone: Some("Asia/Tokyo".into()),
+            latency_ms: 12,
+            checked_at: checked_at.into(),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn proxy_from_input_applies_country_prefix_for_blank_label_and_keeps_custom_label() {
+        let mut with_expected = proxy_input("", "example.test", None);
+        with_expected.proxy_type = "socks5".into();
+        with_expected.expected_country = Some("jp".into());
+        let created = proxy_from_input("px-1".into(), with_expected, None).unwrap();
+        assert_eq!(created.label, "JP SOCKS5 example.test");
+
+        let mut bare_input = proxy_input("  ", "198.51.100.12", None);
+        bare_input.proxy_type = "socks5".into();
+        bare_input.expected_country = None;
+        let mut bare = proxy_from_input("px-2".into(), bare_input, None).unwrap();
+        assert_eq!(bare.label, "SOCKS5 198.51.100.12");
+
+        bare.last_check = Some(check_with_country("2026-12-12T01:00:00Z", Some("vn")));
+        let mut blank_reedit = proxy_input("", "198.51.100.12", None);
+        blank_reedit.proxy_type = "socks5".into();
+        blank_reedit.expected_country = None;
+        let reedited = proxy_from_input("px-2".into(), blank_reedit, Some(&bare)).unwrap();
+        assert_eq!(reedited.label, "VN SOCKS5 198.51.100.12");
+
+        let mut custom_input = proxy_input("日本主号", "198.51.100.12", None);
+        custom_input.proxy_type = "socks5".into();
+        let custom = proxy_from_input("px-2".into(), custom_input, Some(&bare)).unwrap();
+        assert_eq!(custom.label, "日本主号");
+    }
+
+    #[test]
+    fn update_cached_check_updates_default_labels_and_preserves_custom_labels() {
+        let mut bare_input = proxy_input("", "198.51.100.12", None);
+        bare_input.proxy_type = "socks5".into();
+        bare_input.expected_country = None;
+        let bare = proxy_from_input("px-bare".into(), bare_input, None).unwrap();
+
+        let mut custom_input = proxy_input("原节点", "203.0.113.45", None);
+        custom_input.proxy_type = "socks5".into();
+        custom_input.expected_country = None;
+        let custom = proxy_from_input("px-custom".into(), custom_input, None).unwrap();
+
+        let mut custom_prefixed_input = proxy_input("JP 住宅01", "192.0.2.88", None);
+        custom_prefixed_input.proxy_type = "http".into();
+        custom_prefixed_input.expected_country = None;
+        let custom_prefixed =
+            proxy_from_input("px-custom-prefixed".into(), custom_prefixed_input, None).unwrap();
+
+        let mut proxies = [bare.clone(), custom.clone(), custom_prefixed.clone()];
+
+        assert!(update_cached_check(
+            &mut proxies,
+            &bare,
+            check_with_country("2026-12-12T01:00:00Z", Some("jp"))
+        ));
+        assert_eq!(proxies[0].label, "JP SOCKS5 198.51.100.12");
+
+        assert!(update_cached_check(
+            &mut proxies,
+            &bare,
+            check_with_country("2026-12-12T02:00:00Z", Some("us"))
+        ));
+        assert_eq!(proxies[0].label, "US SOCKS5 198.51.100.12");
+
+        // Late older probe must not revert label or newer check result
+        assert!(update_cached_check(
+            &mut proxies,
+            &bare,
+            check_with_country("2026-12-12T01:30:00Z", Some("de"))
+        ));
+        assert_eq!(proxies[0].label, "US SOCKS5 198.51.100.12");
+
+        assert!(update_cached_check(
+            &mut proxies,
+            &custom,
+            check_with_country("2026-12-12T02:00:00Z", Some("vn"))
+        ));
+        assert_eq!(proxies[1].label, "原节点");
+
+        assert!(update_cached_check(
+            &mut proxies,
+            &custom_prefixed,
+            check_with_country("2026-12-12T02:00:00Z", Some("vn"))
+        ));
+        assert_eq!(proxies[2].label, "JP 住宅01");
+    }
+
+    #[test]
+    fn upgrade_default_proxy_labels_upgrades_bare_default_only() {
+        let mut bare_input = proxy_input("", "198.51.100.12", None);
+        bare_input.proxy_type = "socks5".into();
+        bare_input.expected_country = None;
+        let mut bare = proxy_from_input("px-1".into(), bare_input, None).unwrap();
+        bare.last_check = Some(check_with_country("2026-12-12T01:00:00Z", Some("jp")));
+
+        let mut already_prefixed_input = proxy_input("US SOCKS5 203.0.113.45", "203.0.113.45", None);
+        already_prefixed_input.proxy_type = "socks5".into();
+        already_prefixed_input.expected_country = None;
+        let mut already_prefixed =
+            proxy_from_input("px-2".into(), already_prefixed_input, None).unwrap();
+        already_prefixed.last_check = Some(check_with_country("2026-12-12T01:00:00Z", Some("jp")));
+
+        let mut custom_input = proxy_input("日本主号", "192.0.2.88", None);
+        custom_input.expected_country = None;
+        let mut custom = proxy_from_input("px-3".into(), custom_input, None).unwrap();
+        custom.last_check = Some(check_with_country("2026-12-12T01:00:00Z", Some("jp")));
+
+        let mut proxies = [bare, already_prefixed, custom];
+        assert!(upgrade_default_proxy_labels(&mut proxies));
+        assert_eq!(proxies[0].label, "JP SOCKS5 198.51.100.12");
+        assert_eq!(proxies[1].label, "US SOCKS5 203.0.113.45");
+        assert_eq!(proxies[2].label, "日本主号");
+        assert!(!upgrade_default_proxy_labels(&mut proxies));
     }
 }
