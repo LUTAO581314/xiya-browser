@@ -3,11 +3,12 @@ import {
   BookOpen,
   Check,
   Copy,
+  Cpu,
   Globe2,
+  Keyboard,
   Mail,
   Maximize2,
   ShieldCheck,
-  Sparkles,
   Users,
   X
 } from 'lucide-react';
@@ -19,6 +20,7 @@ interface Props {
 interface GuideStep {
   id: string;
   badge: string;
+  navLabel: string;
   title: string;
   subtitle: string;
   image: string;
@@ -29,76 +31,102 @@ interface GuideStep {
 
 const CONTACT_EMAIL = 'lutao581314@gmail.com';
 
+const SHORTCUTS: { keys: string; label: string }[] = [
+  { keys: 'Ctrl+N', label: '新建环境' },
+  { keys: 'Ctrl+K', label: '快速搜索' },
+  { keys: 'Esc', label: '关闭弹窗' }
+];
+
 const GUIDE_STEPS: GuideStep[] = [
   {
     id: 'profiles',
     badge: '01',
-    title: '环境配置与外贸多账号防关联隔离',
-    subtitle: '每个外贸平台账号拥有独立指纹种子、独立数据目录与独立 WebRTC 防泄露保护',
+    navLabel: '01 · 环境与护栏',
+    title: '环境隔离、指纹一致性体检与 AI 防风控护栏',
+    subtitle: 'KPI 快捷筛选 + 右侧 7 标签粘性配置抽屉，兼顾高熵防关联与自动化安全配额',
     image: '/guide/guide-profiles.png',
-    imageAlt: 'Xiya Browser 环境配置主界面真实截图',
+    imageAlt: 'Xiya Browser v0.2.5 环境配置与 AI 防风控护栏真实截图',
     points: [
-      '点击右上角「新建环境」，按业务线建立分组（如 LinkedIn 领英获客、WhatsApp 客户开发、Facebook 社媒询盘、跨境独立站）。',
-      '系统自动为每个环境分配唯一的 --fingerprint 随机种子与独立磁盘目录，账号密码、Cookie 和 2FA 密钥均经本机 Windows DPAPI 加密保存。',
-      '支持「人工模式（manual，不开调试端口）」与「自动化模式（agent，供脚本/Cookie Bot 接管）」按需切换，保留原有浏览器登录态。'
+      '顶部 KPI 快捷筛选条（全部 / 运行中 / 人工接管 / 团队共享）配合 Ctrl+N 新建环境、Ctrl+K 快速搜索，高频切号一目了然；点击行内右侧即展开 7 标签粘性 ProfileDrawer（概览、指纹、网络、启动、数据、安全、活动）。',
+      '内置「按绑定代理自动生成指纹」与 Kernel 148 高熵跨平台一致性体检（check_profile_consistency），自动校验 OS / UA / WebGL / 语言 / 时区对齐；开启「后台失焦/可见性保活欺骗（Focus/Visibility Spoof）」防止挂机被平台降权。',
+      '「安全」标签页提供实时配额消耗台账进度条（小时动作 / 今日动作 / 今日启动上限）、按环境时区生效的静默休息时段（Circadian Quiet Hours），以及遇风控自动触发 NEEDS_HUMAN_TAKEOVER 人工接管与一键重置冷却。'
     ],
-    tip: '外贸实操建议：同一平台多个主力号务必「一环境一独立种子 + 一独享代理」，切勿混用浏览器目录。'
+    tip: '外贸实操建议：主力 B2B 与社媒账号务必保持「一环境一独立种子 + 独享代理」，并开启静默休息时段贴近目标市场作息。'
   },
   {
     id: 'proxies',
     badge: '02',
-    title: '海外代理批量导入与出口 IP / 时区自动对齐',
-    subtitle: '内置 Rust 本地代理桥，支持带账密的 HTTP / SOCKS5 住宅与专线代理一键测活',
+    navLabel: '02 · 代理与熔断',
+    title: '海外代理批量导入、国家前缀识别与断流硬熔断',
+    subtitle: '4 卡健康度 KPI、智能粘贴解析与 Proxy Kill-Switch 杜绝直连泄露',
     image: '/guide/guide-proxies.png',
-    imageAlt: 'Xiya Browser 网络代理与出口 IP 测活真实截图',
+    imageAlt: 'Xiya Browser v0.2.5 网络代理健康看板与国别测活真实截图',
     points: [
-      '进入左侧「网络代理」，支持单条新增或批量粘贴导入多条海外代理节点，启动前点击「一键全部测活」核验出口 IP、国家代码与延迟。',
-      '在环境配置中勾选「按代理 IP 自动同步时区/语言」，启动浏览器时自动匹配目标市场（美/欧/英/日等）时区与 Accept-Language，降低海外平台风控。',
-      '可在「设置 → 启动」中开启「无有效代理时禁止启动环境」，防止误用本机直连 IP 登录海外高价值外贸账号。'
+      '顶部 4 卡代理健康 KPI（全部 / 可用 / 异常 / 未测活）实时呈现节点质量；批量粘贴导入自动解析 socks5:// / http:// 及多种账号密码格式，并自动补全 2 位国家前缀（如 JP / US / DE / VN）与延迟色标。',
+      '支持「按代理 IP 自动同步时区 / 语言 / 地理坐标（autoTimezoneByIp / autoLangByIp）」及期望国家防串线校验，启动时自动匹配目标市场地区特征。',
+      '内置 Proxy Kill-Switch（断流硬熔断）与「无有效代理禁止启动」门禁：内置 Rust 本地代理桥若在运行前或运行中检测到出口失效，直接硬阻断流量，严防真实本地 IP 暴露给海外平台。'
     ],
-    tip: '外贸实操建议：开发欧美客户优先选用目标国静态住宅 ISP 代理，避免频繁切换出口国家。'
+    tip: '外贸实操建议：美欧高价值店铺与 LinkedIn 开发号建议填写「期望出口国家代码」，防止代理服务商波动漂移触发异地风控。'
   },
   {
     id: 'hygiene',
     badge: '03',
-    title: '环境清洗与防关联自检（无损保留登录态）',
-    subtitle: '定期排查重复指纹种子、残留锁与冗余缓存，既防关联又释放磁盘空间',
+    navLabel: '03 · 清洗与自检',
+    title: '六项环境自检与无损清洗（完整保留登录态）',
+    subtitle: '一键排查重复指纹种子、残留锁与磁盘冗余缓存，不丢 Cookie 与会话数据',
     image: '/guide/guide-hygiene.png',
-    imageAlt: 'Xiya Browser 环境清洗与自检工作台真实截图',
+    imageAlt: 'Xiya Browser v0.2.5 六项环境自检与无损清洗真实截图',
     points: [
-      '在「环境配置」或「团队管理」中点击「环境清洗与自检」，系统立即完成内核、DPAPI 加密、种子防关联冲突、失效引用、残留锁与缓存体积六项体检。',
-      '勾选清洗项后点击「一键执行环境清洗」，自动跳过运行中窗口，彻底清理浏览器缓存、崩溃转储与异常退出残留的 SingletonLock。',
-      '清洗过程严格保留 Cookies、Local Storage、IndexedDB 与账号登录状态；如检测到重复指纹种子，可勾选「自动修复重复指纹种子」一键去重。'
+      '从「环境配置」或「团队管理」打开「环境清洗与自检」，即刻展示 4 项汇总 KPI 与 6 张检测卡片：FingerprintChromium 148 内核门禁、Windows DPAPI 加密、指纹种子冲突、代理/扩展失效引用、SingletonLock 残留锁与缓存体积。',
+      '勾选清洗项执行无损清理时，系统自动跳过正在运行中的浏览器窗口，安全释放 Cache / Code Cache / GPUCache 与崩溃转储文件。',
+      '严格保留 Cookies、Local Storage、IndexedDB 与 2FA 登录状态；若检出克隆或异常导致的重复指纹种子，可勾选「自动修复重复指纹种子」一键重分配。'
     ],
-    tip: '外贸实操建议：每周或大批量克隆环境后跑一次自检，确保没有重复种子或失效代理。'
+    tip: '外贸实操建议：每周定时或在批量克隆环境后运行一次六项体检，既能释放数 GB 空间，也能确保多号指纹种子零碰撞。'
   },
   {
     id: 'team',
     badge: '04',
-    title: '本机一键运行 Team 服务与外贸团队加密协作',
-    subtitle: '无需命令行与云服务器，主机一键开服，局域网 / Tailscale 零知识端到端加密同步',
+    navLabel: '04 · 团队与审计',
+    title: '本机一键 Team 服务、1H1G 部署与五维责任审计',
+    subtitle: '微信邀请码秒接入、全量有状态同步、独占锁防撞号与 5D 审计追溯',
     image: '/guide/guide-team.png',
-    imageAlt: 'Xiya Browser 本机一键运行 Team 服务与团队管理真实截图',
+    imageAlt: 'Xiya Browser v0.2.5 本机 Team 服务与团队管理真实截图',
     points: [
-      '进入「团队管理 → 连接与同步」，点击「在本机运行 Team 服务」即可在当前电脑一键拉起内置 Team Server（默认端口 18900），并自动生成局域网 / Tailscale 共享地址。',
-      '首次连接点击「初始化并登录」创建 Owner 管理员账号，再生成 Team Vault Key（密钥仅团队内保管，服务端不存任何明文 Cookie 或密码）。',
-      '在「成员与权限」「团队资源」「环境独占锁」中按外贸分组授权业务员；启动团队环境自动加独占锁，避免两位同事同时打开同一外贸号触发风控。'
+      '零门槛开服：在「团队管理 → 连接与同步」点击「在本机运行 Team 服务」即可拉起内置 Team Server（v0.5.0，默认 18900 端口），也支持通过 install-linux-1c1g.sh 在 1核1G Linux VPS 一键部署静态二进制服务端。',
+      '管理员创建成员后自动生成微信 1-Click 邀请消息（xiya-team://v1/...），同事整段粘贴即可自动登录、写入零知识 Team Vault Key 并拉取授权分组资源。',
+      '全量有状态同步涵盖 Cookies、历史记录（History）、书签（Bookmarks）、绑定代理与扩展，支持关闭窗口 [X] 自动回传快照与 30 秒后台静默增量同步；配合环境独占锁（TTL 90s / 30s 心跳续租）与 5 维责任追踪日志表（含 UTF-8 BOM CSV 报表导出），杜绝多人撞号与操作扯皮。'
     ],
-    tip: '外贸团队建议：主控电脑开启本机 Team 服务并配合 Tailscale 组网，居家办公或出差同事也能安全同步环境。'
+    tip: '外贸团队建议：1 台主力主机开服 + Tailscale 组网，或 1 台百元级 1H1G 轻量服务器即可支撑全团队端到端加密协同。'
+  },
+  {
+    id: 'team-hub',
+    badge: '05',
+    navLabel: '05 · 团队协同派单',
+    title: '团队协同中心：1H1G 媒体池与 AI 发布派单闭环',
+    subtitle: '动态侧栏协同台、断点续传大视频分发、一键生成 AI 指令与群聊同步',
+    image: '/guide/guide-team-hub.png',
+    imageAlt: 'Xiya Browser v0.2.5 团队协同中心与 1H1G 媒体池真实截图',
+    points: [
+      '登录 Team Server 后左侧栏动态显现「团队协同」入口（带待发计数徽标）：顶部 1H1G 媒体池健康度仪表盘实时监控 5GB 配额水位，支持 72h 自动清理过期文件与「一键释放已发布视频空间」。',
+      '支持 64 KiB 分块流式上传多路成片，以及 Range 断点续传 + SHA-256 校验缓存下载至本机；每条待发作品卡片均提供「复制 AI 发布指令」一键按钮，直接喂给 Claude / Cursor / MCP Agent 自动领单发片。',
+      '右侧集成 # 全员大厅 与按业务分组划分的实时 IM 协同频道，自动广播作品状态变更并支持点击直达对应卡片，运营剪辑与 AI 发片无缝配合。'
+    ],
+    tip: '矩阵提效技巧：剪辑同学在后端批量上传视频并指派目标环境后，运营或 AI Agent 可直接通过 MCP 拉取媒体并回填已发布链接。'
   },
   {
     id: 'remote',
-    badge: '05',
-    title: 'Local API / Cookie Bot 与手机远程接管验证码',
-    subtitle: '有头预热养号、登录态只读巡检，出差遇人机验证直接用手机浏览器远程滑块接管',
+    badge: '06',
+    navLabel: '06 · 25-MCP与远控',
+    title: '25 工具闭环 MCP、隐身拟人 SDK 与手机远程监工',
+    subtitle: '无 Runtime.enable 隐身控页、Webhook 告警直达与反向中继滑块接管',
     image: '/guide/guide-remote.png',
-    imageAlt: 'Xiya Browser API 与远程监工台真实截图',
+    imageAlt: 'Xiya Browser v0.2.5 远程监工、反向中继与 Webhook 告警真实截图',
     points: [
-      '「环境配置 → Cookie Bot」支持有头浏览预热与只读登录态巡检，识别到登录失效、安全检查点或账号限制时自动暂停并保留窗口待人工处理。',
-      '「API → 远程监工」开启后，配合「经 Team Server 反向中继」无需公网端口映射，直接用手机浏览器打开 /relay/<hostId>/remote 即可实时投屏、滑动验证码并输入文字。',
-      '配置飞书、企业微信、Telegram 或 Bark Webhook 后，外贸账号遇到风控或验证码会第一时间把直达接管链接推送到手机。'
+      '「API → 本地 API 与 MCP」提供 Local REST API、25 工具闭环 MCP 端点及 tools/local-api/xiya-agent-sdk.mjs：支持无 Runtime.enable 的 AXTree 采集与 DOM.setFileInputFiles 隐身传文件、含 IndexedDB 的完整 StorageState 迁徙、WindMouse/高斯点击/对数正态打字拟人化及 Cookie Bot 养号巡检。',
+      '当 AI 自动化触发验证码或风控时，自动标记 NEEDS_HUMAN_TAKEOVER 并通过飞书 / 企业微信 / Telegram / Bark Webhook 秒级推送含直达链接的手机告警。',
+      '「API → 远程监工」自动过滤 Karing TUN / WSL 等虚拟网卡并生成 Tailscale / 局域网访问胶囊，配合经 Team Server 的反向中继（/relay/<hostId>/remote）与弱网自适应投屏，出门在外用手机浏览器即可实时划滑块完成人工接管。'
     ],
-    tip: '安全提示：请定期重置远程监工访问口令，非必要时保持「允许远程复制凭据」关闭。'
+    tip: '安全提示：公网无暴露架构下推荐优先使用「经 Team Server 反向中继」，并定期重置远程访问口令，非必要保持「允许远程复制凭据」关闭。'
   }
 ];
 
@@ -173,10 +201,10 @@ export function HelpGuideModal({ onClose }: Props) {
             </div>
             <div className="min-w-0">
               <h2 id="help-guide-title" className="text-sm font-semibold">
-                希雅指纹浏览器（Xiya Browser）· 使用说明与实战指南
+                希雅指纹浏览器（Xiya Browser v0.2.5）· 使用说明与实战指南
               </h2>
               <p className="text-[var(--muted)]">
-                卢涛团队自主研发 · 专为外贸多账号防关联与团队协同打造（附真实界面截图）
+                卢涛团队自主研发 · 专为外贸多账号防关联、团队协同派单与 25-MCP AI 自动化打造
               </p>
             </div>
           </div>
@@ -209,7 +237,7 @@ export function HelpGuideModal({ onClose }: Props) {
                 onClick={() => scrollToSection(step.id)}
                 className="xiya-segmented-item"
               >
-                {step.badge} · {step.title.slice(0, 8)}
+                {step.navLabel}
               </button>
             ))}
           </div>
@@ -235,35 +263,54 @@ export function HelpGuideModal({ onClose }: Props) {
                 className="rounded-full px-2.5 py-0.5 text-[11px] font-medium"
                 style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
               >
-                开源免费 · 外贸实战工具
+                v0.2.5 · 开源免费 · 外贸实战工具
               </span>
             </div>
 
             <p className="leading-relaxed text-[var(--text)]">
-              你好，我是<strong>卢涛</strong>。这款 <strong>Xiya Browser（希雅指纹浏览器）</strong> 是由<strong>我们团队</strong>自主研发并开源维护的多账号防关联桌面浏览器。我们做这款软件的初衷非常纯粹——<strong>主要为了做外贸</strong>：在日常外贸获客、LinkedIn / WhatsApp / Facebook / TikTok 海外社媒矩阵运营、跨境独立站及多平台账号管理中，市面商用指纹浏览器往往按窗口高价收费，且账号 Cookie 存放在第三方云端存在隐私风险。因此我们团队自己打磨了这套<strong>本机 Windows DPAPI 加密、内置纯净 FingerprintChromium 148 内核、支持本机一键运行 Team 服务与手机远程接管验证码</strong>的外贸浏览器，希望能帮更多外贸同行降本增效。
+              你好，我是<strong>卢涛</strong>。这款 <strong>Xiya Browser（希雅指纹浏览器）</strong> 是由<strong>我们团队</strong>自主研发并开源维护的多账号防关联桌面浏览器。我们做这款软件的初衷非常纯粹——<strong>主要为了做外贸</strong>：在日常外贸获客、LinkedIn / WhatsApp / Facebook / TikTok 海外社媒矩阵运营、跨境独立站及多平台账号管理中，市面商用指纹浏览器往往按窗口高价收费，且账号 Cookie 存放在第三方云端存在隐私风险。因此我们团队打磨了这套<strong>本机 DPAPI 加密零遥测、内置 FingerprintChromium 148 与 Proxy Kill-Switch 断流硬熔断、支持 25 工具闭环 MCP、1H1G 自托管全量同步及团队协同派单</strong>的外贸浏览器，希望能帮更多外贸同行降本增效。
             </p>
 
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-3 text-[11px]">
               <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] p-2.5 flex items-start gap-2">
                 <ShieldCheck className="h-4 w-4 text-[var(--accent)] shrink-0 mt-0.5" aria-hidden="true" />
                 <div>
-                  <div className="font-semibold text-[var(--text)]">本机加密 · 零遥测</div>
-                  <div className="text-[var(--muted)]">账号密码与 Cookie 仅存本机 DPAPI，不上传第三方</div>
+                  <div className="font-semibold text-[var(--text)]">DPAPI + 零遥测</div>
+                  <div className="text-[var(--muted)]">账号密码、Cookie 与 2FA 密钥仅存本机 DPAPI，绝不上传第三方云端</div>
+                </div>
+              </div>
+              <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] p-2.5 flex items-start gap-2">
+                <Cpu className="h-4 w-4 text-[var(--accent)] shrink-0 mt-0.5" aria-hidden="true" />
+                <div>
+                  <div className="font-semibold text-[var(--text)]">FingerprintChromium 148 + Kill-Switch + 25 MCP</div>
+                  <div className="text-[var(--muted)]">断流硬熔断防直连、无 Runtime.enable 隐身控页与 AI 护栏</div>
                 </div>
               </div>
               <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] p-2.5 flex items-start gap-2">
                 <Users className="h-4 w-4 text-[var(--accent)] shrink-0 mt-0.5" aria-hidden="true" />
                 <div>
-                  <div className="font-semibold text-[var(--text)]">自托管外贸协作</div>
-                  <div className="text-[var(--muted)]">一键开本机 Team 服务，端到端加密同步与独占锁防撞号</div>
+                  <div className="font-semibold text-[var(--text)]">1H1G 自托管 + 全量同步 + 团队协同派单</div>
+                  <div className="text-[var(--muted)]">支持本机一键开服与 1H1G Linux，Cookies/历史/书签同步与 AI 发片闭环</div>
                 </div>
               </div>
-              <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] p-2.5 flex items-start gap-2">
-                <Sparkles className="h-4 w-4 text-[var(--accent)] shrink-0 mt-0.5" aria-hidden="true" />
-                <div>
-                  <div className="font-semibold text-[var(--text)]">持续迭代 · 欢迎建议</div>
-                  <div className="text-[var(--muted)]">外贸实战中遇到的任何痛点或新需求，欢迎随时来信</div>
-                </div>
+            </div>
+
+            {/* Compact Keyboard Shortcuts Row */}
+            <div className="flex flex-wrap items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] px-3.5 py-2 text-[11px]">
+              <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text-secondary)]">
+                <Keyboard className="h-3.5 w-3.5 text-[var(--accent)]" aria-hidden="true" />
+                快捷键速查
+              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                {SHORTCUTS.map((sc) => (
+                  <span
+                    key={sc.keys}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-[var(--border)] bg-[var(--bg-subtle)] px-2 py-0.5"
+                  >
+                    <kbd className="xiya-kbd font-mono text-[10px]">{sc.keys}</kbd>
+                    <span className="text-[var(--muted)]">{sc.label}</span>
+                  </span>
+                ))}
               </div>
             </div>
 
@@ -307,7 +354,7 @@ export function HelpGuideModal({ onClose }: Props) {
             </div>
           </section>
 
-          {/* 5 Step-by-Step Illustrated Guide Sections */}
+          {/* 6 Step-by-Step Illustrated Guide Sections */}
           <div className="space-y-4">
             {GUIDE_STEPS.map((step) => (
               <section
@@ -378,7 +425,7 @@ export function HelpGuideModal({ onClose }: Props) {
         {/* Footer */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border)] bg-[var(--bg-elevated)] px-5 py-3 shrink-0 text-[var(--muted)]">
           <span>
-            Xiya Browser · 卢涛团队开源外贸指纹浏览器 · 建议反馈：
+            Xiya Browser v0.2.5 · 卢涛团队开源外贸指纹浏览器 · 建议反馈：
             <span className="font-mono text-[var(--text)]">{CONTACT_EMAIL}</span>
           </span>
           <button

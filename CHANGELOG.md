@@ -1,5 +1,12 @@
 # 更新记录
 
+## 0.2.5（2026-12-12）
+
+- **「帮助说明」6 步图文指南全面升级与 `v0.2.5` 真实高分界面重采**：
+  - **6 步 `v0.2.x` 核心能力全覆盖**：重写 `HelpGuideModal.tsx` 引导内容并保持导航锚点，完整覆盖 `01 · 环境与护栏`（7 标签粘性配置抽屉、Kernel 148 高熵一致性体检与 AI 频控配额）、`02 · 代理与熔断`（4 卡健康 KPI、国别前缀识别与 Proxy Kill-Switch）、`03 · 清洗与自检`（六项体检与保留登录态无损清洗）、`04 · 团队与审计`（本机一键 Team 服务 / 1H1G 部署 / 微信邀请码与五维责任审计表）、`05 · 团队协同派单`（动态侧栏频道、1H1G 媒体池 5GB 配额水位与 AI 发布派单闭环）、`06 · 25-MCP与远控`（25 工具闭环 MCP / 无 `Runtime.enable` 隐身 SDK / Webhook 告警与 Team Server 反向中继）。
+  - **快捷键速查与作者信息保留**：顶部概览区新增 `Ctrl+N` 新建环境 / `Ctrl+K` 快速搜索 / `Esc` 关闭弹窗快捷键速查条，并升级关于我们卡片体系。
+  - **6 张 `v0.2.5` 真实高分 UI 截图**：重采 `apps/desktop/public/guide/` 下全套 `1280×820 @2x` 高清实景截图（`guide-profiles.png`、`guide-proxies.png`、`guide-hygiene.png`、`guide-team.png`、`guide-team-hub.png`、`guide-remote.png`），支持点击大图预览与 `Esc` 关闭。
+
 ## 0.2.4（2026-12-12）
 
 - **Obsidian & Frosted Aura v2 设计系统与桌面端 UI/UX 全面升级**：
