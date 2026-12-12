@@ -1,5 +1,16 @@
 # 更新记录
 
+## 0.2.10（2026-12-12）
+
+- **远程监工台 3.0 完整多标签页管理与弹窗自动跟随（不覆盖现有页面）**：
+  - **新建 / 新开 / 切换 / 关闭全闭环**：新增 `POST /remote/api/profiles/{id}/tabs/new` 与 `/tabs/close` 接口，在桌面端顶部浮岛与移动端底部抽屉新增 **`+ 新页`**（保留当前页面并新建空白页）、**`新开` / `Alt+Enter`**（直接在新标签页打开输入网址）及 **`✕`**（关闭当前页并智能切换相邻页，末页受保护防止误关浏览器）；修复旧版导航未传 `targetId` 导致多标签下误覆盖首个标签页的问题。
+  - **空白页支持与网页弹窗自动跟随**：`targets_from_list` 放行 `about:blank` 新建页（继续屏蔽 `chrome://` / `devtools://` / `file://`）；标签下拉框增加 `[1/N]` 多页序号标注；投屏连接通过 `Page.bringToFront` 激活前台渲染并订阅 `Target.setDiscoverTargets`，点击网页内 `target="_blank"` 或 `window.open` 链接打开新标签时自动刷新列表并切换跟随（顶部下拉可随时切回原页面），弹窗自关闭后自动回落相邻页。
+  - **桌面端悬浮控制岛单行精简对齐**：收紧 `#desktop-hud` 控件字距与输入框宽度并居中适配，常用桌面视口下全部按钮收敛于单行、消除右侧空余留黑。
+  - **彻底消除滑动/滚动时画面闪烁与偶发黑屏**：
+    - 锁定 `<canvas>` GPU 像素缓冲区（`canvasLogicalW`/`canvasLogicalH`）：修复运动流（`Page.screencastFrame` 缩放帧）与静止高清晰补帧（`Page.captureScreenshot` 全 DPR 帧）交替导致 `canvas.width/height` 反复重设、瞬间清空画布露出 `#000` 黑底的根因。
+    - 帧渲染升级为 **`createImageBitmap` 离屏预解码 + `requestAnimationFrame` VSync 不透明合成（`alpha: false`）**（降级通道同步等待 `img.decode()`），确保像素未就绪绝不上屏。
+    - 静止高清补帧防抖延后至 `480ms`（避免手指/滚轮间隙误打断连续滑动），并在滚动/拖拽/惯性滑行期间挂起 `setViewport` 重配，同时忽略手机浏览器地址栏伸缩（`< 80px` 高度微变）触发的投屏流重启。
+
 ## 0.2.9（2026-12-12）
 
 - **远程监工台 3.0（Manus / Codex 式全屏零边框接管重构 · 电脑与手机端彻底分离）**：

@@ -52,7 +52,7 @@
     -webkit-font-smoothing: antialiased;
     -webkit-tap-highlight-color: transparent;
   }
-  body.viewer-open { overflow: hidden; }
+  body.viewer-open { overflow: hidden; overscroll-behavior: none; }
   h1, h2, h3, p { margin: 0; }
   button, input, select, textarea { font: inherit; color: inherit; }
   button { -webkit-tap-highlight-color: transparent; }
@@ -610,10 +610,12 @@
     pointer-events: auto;
     display: none;
     align-items: center;
-    gap: 6px;
+    justify-content: center;
+    gap: 5px;
     flex-wrap: wrap;
-    max-width: calc(100vw - 20px);
-    padding: 6px 10px;
+    width: fit-content;
+    max-width: calc(100vw - 16px);
+    padding: 5px 8px;
     border-radius: 14px;
     animation: hud-drop .15s ease-out;
   }
@@ -623,25 +625,26 @@
     to { opacity: 1; transform: translateY(0); }
   }
   .hud-title {
-    max-width: 140px;
+    max-width: 100px;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
     font-size: 13px;
     font-weight: 700;
   }
-  .desktop-hud .btn-sm { min-height: 30px; padding: 0 9px; font-size: 12px; }
+  .desktop-hud .btn-sm { min-height: 28px; height: 28px; padding: 0 8px; font-size: 12px; }
+  .desktop-hud .btn-icon { padding: 0 7px; min-width: 28px; }
   .desktop-hud .input-select,
   .desktop-hud .input-text {
     width: auto;
-    min-height: 30px;
-    height: 30px;
-    padding: 0 9px;
+    min-height: 28px;
+    height: 28px;
+    padding: 0 8px;
     font-size: 12px;
     border-radius: 8px;
   }
-  #d-target { max-width: 210px; min-width: 110px; }
-  #d-url { width: 210px; max-width: 28vw; font-family: var(--mono); }
+  #d-target { max-width: 172px; min-width: 104px; }
+  #d-url { width: 176px; max-width: 22vw; font-family: var(--mono); }
   .hud-btn-active {
     background: rgba(79, 140, 255, .24) !important;
     border-color: rgba(79, 140, 255, .6) !important;
@@ -705,6 +708,7 @@
     font-weight: 700;
   }
   .mobile-hud-sheet .btn-sm { min-height: 36px; padding: 0 10px; font-size: 12.5px; }
+  .m-nav-row .btn-sm { padding: 0 8px; min-width: 30px; }
   .mobile-hud-sheet .input-select,
   .mobile-hud-sheet .input-text {
     min-height: 36px;
@@ -1001,11 +1005,14 @@
       <span id="d-conn" class="chip conn-chip chip-muted">连接中</span>
       <span id="d-still" class="chip chip-ok" hidden>✨</span>
       <select id="d-target" class="input-select" aria-label="切换标签页" disabled></select>
+      <button id="d-tab-new" class="btn btn-sm" type="button" title="新建空白标签页（保留当前页面）">+ 新页</button>
+      <button id="d-tab-close" class="btn btn-ghost btn-sm btn-icon" type="button" title="关闭当前标签页（保留其他页面）" disabled>✕</button>
       <button id="d-page-back" class="btn btn-sm" type="button" title="后退">⬅</button>
       <button id="d-page-forward" class="btn btn-sm" type="button" title="前进">➡</button>
       <button id="d-page-reload" class="btn btn-sm" type="button" title="刷新">⟳</button>
-      <input id="d-url" class="input-text" type="text" inputmode="url" placeholder="https://..." aria-label="远程网址" autocomplete="off" spellcheck="false">
-      <button id="d-go" class="btn btn-primary btn-sm" type="button">前往</button>
+      <input id="d-url" class="input-text" type="text" inputmode="url" placeholder="输入网址 · 回车前往 / Alt+回车新开" title="输入网址后回车在当前页打开，按 Alt+回车（或点“新开”）在新标签页打开" aria-label="远程网址" autocomplete="off" spellcheck="false">
+      <button id="d-go" class="btn btn-primary btn-sm" type="button" title="在当前标签页打开此网址">前往</button>
+      <button id="d-go-new" class="btn btn-sm" type="button" title="在新标签页打开此网址（不覆盖当前页面 · Alt+Enter）">新开</button>
       <select id="d-quality" class="input-select" aria-label="画质清晰度">
         <option value="auto" selected>自适应</option>
         <option value="uhd">超清</option>
@@ -1034,15 +1041,18 @@
       <span id="m-still" class="chip chip-ok" hidden>✨</span>
       <button id="m-takeover" class="btn btn-warn btn-sm" type="button">接管</button>
     </div>
-    <div class="m-sheet-row">
+    <div class="m-sheet-row m-nav-row">
       <select id="m-target" class="input-select" aria-label="选择标签页" disabled></select>
+      <button id="m-tab-new" class="btn btn-sm" type="button" title="新建空白标签页（保留当前页面）">+新页</button>
+      <button id="m-tab-close" class="btn btn-ghost btn-sm" type="button" title="关闭当前标签页" disabled>✕</button>
       <button id="m-page-back" class="btn btn-sm" type="button" title="后退">⬅</button>
       <button id="m-page-forward" class="btn btn-sm" type="button" title="前进">➡</button>
       <button id="m-page-reload" class="btn btn-sm" type="button" title="刷新">⟳</button>
     </div>
     <div class="m-sheet-row">
-      <input id="m-url" class="input-text" type="text" inputmode="url" placeholder="https://example.com" aria-label="远程地址" autocomplete="off" spellcheck="false">
+      <input id="m-url" class="input-text" type="text" inputmode="url" placeholder="输入网址（前往或新开）" aria-label="远程地址" autocomplete="off" spellcheck="false">
       <button id="m-go" class="btn btn-primary btn-sm" type="button">前往</button>
+      <button id="m-go-new" class="btn btn-sm" type="button" title="在新标签页打开此网址">新开</button>
     </div>
     <div class="m-sheet-row m-sheet-wrap">
       <select id="m-quality" class="input-select" aria-label="清晰度">
@@ -2036,13 +2046,21 @@
       dragLock: false,
       deviceWidth: 1280,
       deviceHeight: 800,
+      canvasLogicalW: 0,
+      canvasLogicalH: 0,
+      canvasCtx: null,
+      readyPaint: null,
+      paintRaf: 0,
       latestFrame: null,
       currentObjectUrl: '',
       decoding: false,
       gotFrame: false,
       needsHuman: profile.needsHuman === true,
       busy: '',
+      creatingTab: false,
+      lastUserInteractAt: 0,
       targetsTimer: 0,
+      silentTargetsTimer: 0,
       inputRects: [],
       activeInputRect: null,
       activeInputMode: 'text',
@@ -2089,6 +2107,16 @@
     view.currentObjectUrl = '';
   }
 
+  function disposeReadyPaint(paint) {
+    if (!paint) return;
+    if (paint.isBitmap && paint.source && typeof paint.source.close === 'function') {
+      try { paint.source.close(); } catch (err) { /* ignore */ }
+    }
+    if (paint.objectUrl) {
+      try { URL.revokeObjectURL(paint.objectUrl); } catch (err) { /* ignore */ }
+    }
+  }
+
   function closeViewer() {
     var view = state.viewer;
     if (!view) return;
@@ -2100,6 +2128,8 @@
     revokeViewObjectUrl(view);
     if (view.targetsTimer) clearTimeout(view.targetsTimer);
     view.targetsTimer = 0;
+    if (view.silentTargetsTimer) clearTimeout(view.silentTargetsTimer);
+    view.silentTargetsTimer = 0;
     if (hudCollapseTimer) { clearTimeout(hudCollapseTimer); hudCollapseTimer = 0; }
     if (viewportResizeTimer) { clearTimeout(viewportResizeTimer); viewportResizeTimer = 0; }
     state.viewer = null;
@@ -2240,6 +2270,14 @@
     var view = state.viewer;
     if (!view || !view.ws || view.ws.readyState !== WebSocket.OPEN) return;
     if (isSoftKeyboardOpen()) return;
+    if (touchState || pointerState.down || flingState.raf) {
+      if (viewportResizeTimer) clearTimeout(viewportResizeTimer);
+      viewportResizeTimer = window.setTimeout(function () {
+        viewportResizeTimer = 0;
+        syncRemoteViewportIfNeeded();
+      }, 320);
+      return;
+    }
     var target = computeTargetViewport(view);
     if (!target) {
       if (view.syncedVw !== 0 || view.syncedVh !== 0) {
@@ -2249,9 +2287,11 @@
       }
       return;
     }
-    if (Math.abs(target.width - view.syncedVw) >= 4 ||
-        Math.abs(target.height - view.syncedVh) >= 4 ||
-        Math.abs(target.dpr - view.syncedDpr) >= 0.25) {
+    var dw = Math.abs(target.width - view.syncedVw);
+    var dh = Math.abs(target.height - view.syncedVh);
+    var ddpr = Math.abs(target.dpr - view.syncedDpr);
+    var heightThreshold = (state.formFactor === 'mobile' && view.syncedVw > 0 && dw < 4 && ddpr < 0.25) ? 80 : 4;
+    if (dw >= 4 || dh >= heightThreshold || ddpr >= 0.25) {
       view.syncedVw = target.width;
       view.syncedVh = target.height;
       view.syncedDpr = target.dpr;
@@ -2352,7 +2392,8 @@
     var label = view.needsHuman ? '解除接管' : '标记接管';
     var cls = 'btn btn-sm ' + (view.needsHuman ? 'btn-primary' : 'btn-warn');
     if (ui.dTakeover) {
-      ui.dTakeover.textContent = view.needsHuman ? '解除人工接管' : '标记人工接管';
+      ui.dTakeover.textContent = view.needsHuman ? '解除接管' : '人工接管';
+      ui.dTakeover.title = view.needsHuman ? '解除人工接管状态' : '标记当前环境为需要人工接管';
       ui.dTakeover.className = cls;
     }
     if (ui.mTakeover) {
@@ -2382,7 +2423,8 @@
   function refreshViewerButtons() {
     var view = state.viewer;
     var busy = !!(view && view.busy);
-    [ui.dTakeover, ui.mTakeover, ui.dGo, ui.mGo, ui.dPageBack, ui.mPageBack,
+    [ui.dTakeover, ui.mTakeover, ui.dGo, ui.mGo, ui.dGoNew, ui.mGoNew,
+     ui.dTabNew, ui.mTabNew, ui.dPageBack, ui.mPageBack,
      ui.dPageForward, ui.mPageForward, ui.dPageReload, ui.mPageReload,
      ui.dCredentials, ui.mCredentials].forEach(function (btn) {
       if (btn) btn.disabled = busy;
@@ -2390,6 +2432,29 @@
     var noTargets = busy || !view || view.loadingTargets || !view.targets.length;
     if (ui.dTarget) ui.dTarget.disabled = noTargets;
     if (ui.mTarget) ui.mTarget.disabled = noTargets;
+    var cantClose = busy || !view || view.loadingTargets || view.targets.length <= 1;
+    if (ui.dTabClose) ui.dTabClose.disabled = cantClose;
+    if (ui.mTabClose) ui.mTabClose.disabled = cantClose;
+  }
+
+  function syncUrlInputs(rawUrl) {
+    var clean = (!rawUrl || rawUrl === 'about:blank') ? '' : String(rawUrl);
+    if (ui.dUrl) ui.dUrl.value = clean;
+    if (ui.mUrl) ui.mUrl.value = clean;
+  }
+
+  function normalizeTargetsArray(raw) {
+    if (!Array.isArray(raw)) return [];
+    return raw.filter(function (t) {
+      return t && typeof t.id === 'string' && t.id;
+    }).map(function (t) {
+      var url = safeString(t.url) || 'about:blank';
+      return {
+        id: t.id,
+        title: safeString(t.title) || (url === 'about:blank' ? '新标签页' : '未命名页面'),
+        url: url
+      };
+    });
   }
 
   function setTargetOptionsLoading() {
@@ -2403,32 +2468,39 @@
     });
   }
 
-  function targetLabel(target) {
-    var title = target.title || '未命名页面';
-    var host = '';
-    if (target.url) {
-      try { host = new URL(target.url).host; } catch (err) { host = ''; }
+  function targetLabel(target, idx, total) {
+    var url = safeString(target.url);
+    var title = target.title || (url === 'about:blank' || !url ? '新标签页' : '未命名页面');
+    var base;
+    if (!url || url === 'about:blank') {
+      base = title;
+    } else {
+      var host = '';
+      try { host = new URL(url).host; } catch (err) { host = ''; }
+      base = host ? title + ' — ' + host : title;
     }
-    return host ? title + ' — ' + host : title;
+    return total > 1 ? '[' + (idx + 1) + '/' + total + '] ' + base : base;
   }
 
   function renderTargetOptions(view) {
+    var total = view.targets.length;
     [ui.dTarget, ui.mTarget].forEach(function (select) {
       if (!select) return;
       select.replaceChildren();
-      if (!view.targets.length) {
+      if (!total) {
         var empty = make('option', '', '无可控标签页');
         empty.value = '';
         select.appendChild(empty);
         select.disabled = true;
         return;
       }
-      view.targets.forEach(function (target) {
-        var option = make('option', '', targetLabel(target));
+      view.targets.forEach(function (target, idx) {
+        var option = make('option', '', targetLabel(target, idx, total));
         option.value = target.id;
         select.appendChild(option);
       });
       select.disabled = false;
+      if (view.targetId) select.value = view.targetId;
     });
   }
 
@@ -2441,16 +2513,7 @@
     refreshViewerButtons();
     apiFetch(REMOTE_BASE + '/api/profiles/' + encodeURIComponent(view.profileId) + '/targets').then(function (data) {
       if (state.viewer !== view) return;
-      var raw = Array.isArray(data.targets) ? data.targets : [];
-      view.targets = raw.filter(function (t) {
-        return t && typeof t.id === 'string' && t.id;
-      }).map(function (t) {
-        return {
-          id: t.id,
-          title: safeString(t.title) || '未命名页面',
-          url: safeString(t.url)
-        };
-      });
+      view.targets = normalizeTargetsArray(data.targets);
       renderTargetOptions(view);
       if (!view.targets.length) {
         view.targetId = '';
@@ -2465,10 +2528,7 @@
       if (ui.dTarget) ui.dTarget.value = selected;
       if (ui.mTarget) ui.mTarget.value = selected;
       var current = view.targets.find(function (t) { return t.id === selected; });
-      if (current && current.url) {
-        ui.dUrl.value = current.url;
-        ui.mUrl.value = current.url;
-      }
+      if (current) syncUrlInputs(current.url);
       if (reconnect || !view.ws || previous !== selected) connectScreencast();
     }).catch(function (err) {
       if (state.viewer !== view) return;
@@ -2481,6 +2541,33 @@
     });
   }
 
+  function refreshTargetsSilent(preferTargetId) {
+    var view = state.viewer;
+    if (!view) return Promise.resolve();
+    return apiFetch(REMOTE_BASE + '/api/profiles/' + encodeURIComponent(view.profileId) + '/targets').then(function (data) {
+      if (state.viewer !== view) return;
+      var normalized = normalizeTargetsArray(data.targets);
+      if (!normalized.length) return;
+      var prev = view.targetId;
+      var next = prev;
+      if (preferTargetId && normalized.some(function (t) { return t.id === preferTargetId; })) {
+        next = preferTargetId;
+      } else if (!normalized.some(function (t) { return t.id === next; })) {
+        next = normalized[0].id;
+      }
+      view.targets = normalized;
+      view.targetId = next;
+      renderTargetOptions(view);
+      var current = view.targets.find(function (t) { return t.id === next; });
+      var urlFocused = document.activeElement === ui.dUrl || document.activeElement === ui.mUrl;
+      if (current && (!urlFocused || prev !== next)) {
+        syncUrlInputs(current.url);
+      }
+      refreshViewerButtons();
+      if (prev !== next) connectScreencast();
+    }).catch(function () { /* silent background sync */ });
+  }
+
   function handleTargetChange(selectEl) {
     var view = state.viewer;
     if (!view || !selectEl) return;
@@ -2490,10 +2577,7 @@
     if (ui.dTarget) ui.dTarget.value = id;
     if (ui.mTarget) ui.mTarget.value = id;
     var target = view.targets.find(function (t) { return t.id === id; });
-    if (target && target.url) {
-      ui.dUrl.value = target.url;
-      ui.mUrl.value = target.url;
-    }
+    if (target) syncUrlInputs(target.url);
     connectScreencast();
   }
 
@@ -2556,6 +2640,8 @@
     view.closing = false;
     view.serverClosed = false;
     view.gotFrame = false;
+    view.canvasLogicalW = 0;
+    view.canvasLogicalH = 0;
     view.latestFrame = null;
     view.rttMs = null;
     view.inputRects = [];
@@ -2630,6 +2716,12 @@
   function closeSocket(view) {
     if (!view) return;
     clearViewerTimers(view);
+    if (view.paintRaf) {
+      cancelAnimationFrame(view.paintRaf);
+      view.paintRaf = 0;
+    }
+    disposeReadyPaint(view.readyPaint);
+    view.readyPaint = null;
     revokeViewObjectUrl(view);
     if (!view.ws) return;
     var socket = view.ws;
@@ -2667,8 +2759,6 @@
     if (event.data instanceof ArrayBuffer) {
       var binFrame = parseXyf1Frame(event.data, view);
       if (!binFrame) return;
-      view.deviceWidth = binFrame.width;
-      view.deviceHeight = binFrame.height;
       view.latestFrame = binFrame;
       decodeNextFrame(view);
       return;
@@ -2680,15 +2770,15 @@
 
     if (msg.type === 'frame') {
       if (typeof msg.data !== 'string' || !msg.data) return;
-      var width = Math.floor(numOr(msg.width, numOr(msg.deviceWidth, view.deviceWidth)));
-      var height = Math.floor(numOr(msg.height, numOr(msg.deviceHeight, view.deviceHeight)));
-      if (width > 0) view.deviceWidth = Math.min(width, 10000);
-      if (height > 0) view.deviceHeight = Math.min(height, 10000);
+      var rawW = Math.floor(numOr(msg.width, numOr(msg.deviceWidth, view.deviceWidth)));
+      var rawH = Math.floor(numOr(msg.height, numOr(msg.deviceHeight, view.deviceHeight)));
+      var frameW = rawW > 0 ? Math.min(rawW, 10000) : view.deviceWidth;
+      var frameH = rawH > 0 ? Math.min(rawH, 10000) : view.deviceHeight;
       view.latestFrame = {
         seq: numOr(msg.seq, 0),
         data: msg.data,
-        width: view.deviceWidth,
-        height: view.deviceHeight,
+        width: frameW,
+        height: frameH,
         stillHq: msg.still === true
       };
       decodeNextFrame(view);
@@ -2711,6 +2801,8 @@
         if (view.gotFrame || (ui.dConn && ui.dConn.dataset.state === 'ready')) refreshReadyConnUI(view);
         maybeAdaptQuality(view, rtt);
       }
+    } else if (msg.type === 'targetsChanged') {
+      handleTargetsChangedMessage(view, msg);
     } else if (msg.type === 'ready') {
       view.reconnectAttempts = 0;
       refreshReadyConnUI(view);
@@ -2722,6 +2814,10 @@
       });
     } else if (msg.type === 'closed') {
       view.serverClosed = true;
+      if (!view.closing && view.targets.length > 1) {
+        loadTargets(true);
+        return;
+      }
       updateConnUI('off', '已结束');
       showViewerOverlay('投屏会话已结束', '服务端已关闭投屏通道。', '点击重连', function () {
         view.reconnectAttempts = 0;
@@ -2730,29 +2826,66 @@
     }
   }
 
-  function decodeNextFrame(view) {
-    if (view.decoding) return;
-    var frame = view.latestFrame;
-    if (!frame) return;
-    view.latestFrame = null;
-    view.decoding = true;
-    var img = new Image();
-    img.decoding = 'async';
-    var objectUrl = frame.blob ? URL.createObjectURL(frame.blob) : '';
-    img.onload = function () {
-      view.decoding = false;
+  function scheduleFramePaint(view, paintItem) {
+    disposeReadyPaint(view.readyPaint);
+    view.readyPaint = paintItem;
+    if (!view.paintRaf) {
+      view.paintRaf = window.requestAnimationFrame(function () {
+        view.paintRaf = 0;
+        flushReadyPaint(view);
+      });
+    }
+  }
+
+  function flushReadyPaint(view) {
+    if (state.viewer !== view || !view.readyPaint) {
+      disposeReadyPaint(view && view.readyPaint);
+      if (view) view.readyPaint = null;
+      return;
+    }
+    var item = view.readyPaint;
+    view.readyPaint = null;
+    drawFrame(view, item.source, item.frame, item.srcW, item.srcH);
+    if (item.isBitmap) {
+      disposeReadyPaint(item);
+    } else {
       var prevUrl = view.currentObjectUrl;
-      if (objectUrl) view.currentObjectUrl = objectUrl;
-      if (prevUrl && prevUrl !== objectUrl) {
+      view.currentObjectUrl = item.objectUrl || '';
+      if (prevUrl && prevUrl !== view.currentObjectUrl) {
         try { URL.revokeObjectURL(prevUrl); } catch (err) { /* ignore */ }
       }
+    }
+  }
+
+  function decodeFrameViaImage(view, frame) {
+    view.decoding = true;
+    var img = new Image();
+    var objectUrl = frame.blob ? URL.createObjectURL(frame.blob) : '';
+    var finishImg = function () {
+      view.decoding = false;
       if (state.viewer !== view) {
-        revokeViewObjectUrl(view);
+        if (objectUrl) {
+          try { URL.revokeObjectURL(objectUrl); } catch (err) { /* ignore */ }
+        }
         return;
       }
-      drawFrame(view, img, frame);
+      scheduleFramePaint(view, {
+        source: img,
+        isBitmap: false,
+        objectUrl: objectUrl,
+        srcW: img.naturalWidth || frame.width,
+        srcH: img.naturalHeight || frame.height,
+        frame: frame
+      });
       if (frame.seq > 0) sendRemote({ type: 'frameAck', seq: frame.seq }, true);
       if (view.latestFrame) decodeNextFrame(view);
+    };
+    img.onload = function () {
+      if (typeof img.decode === 'function') {
+        img.decode().catch(function () { /* fallback to draw */ }).then(finishImg);
+      } else {
+        finishImg();
+      }
     };
     img.onerror = function () {
       view.decoding = false;
@@ -2766,24 +2899,67 @@
     img.src = objectUrl || ('data:image/jpeg;base64,' + frame.data);
   }
 
-  function drawFrame(view, img, frame) {
+  function decodeNextFrame(view) {
+    if (view.decoding) return;
+    var frame = view.latestFrame;
+    if (!frame) return;
+    view.latestFrame = null;
+    if (frame.blob && typeof createImageBitmap === 'function') {
+      view.decoding = true;
+      createImageBitmap(frame.blob).then(function (bitmap) {
+        view.decoding = false;
+        if (state.viewer !== view) {
+          try { bitmap.close(); } catch (err) { /* ignore */ }
+          return;
+        }
+        scheduleFramePaint(view, {
+          source: bitmap,
+          isBitmap: true,
+          objectUrl: '',
+          srcW: bitmap.width || frame.width,
+          srcH: bitmap.height || frame.height,
+          frame: frame
+        });
+        if (frame.seq > 0) sendRemote({ type: 'frameAck', seq: frame.seq }, true);
+        if (view.latestFrame) decodeNextFrame(view);
+      }, function () {
+        view.decoding = false;
+        if (state.viewer !== view) return;
+        decodeFrameViaImage(view, frame);
+      });
+      return;
+    }
+    decodeFrameViaImage(view, frame);
+  }
+
+  function drawFrame(view, source, frame, rawSrcW, rawSrcH) {
     var canvas = ui.canvas;
     var logicalW = Math.max(1, Math.round(frame.width));
     var logicalH = Math.max(1, Math.round(frame.height));
-    var renderW = Math.max(1, img.naturalWidth || logicalW);
-    var renderH = Math.max(1, img.naturalHeight || logicalH);
+    var srcW = Math.max(1, Math.round(rawSrcW || logicalW));
+    var srcH = Math.max(1, Math.round(rawSrcH || logicalH));
+    var logicalChanged = view.canvasLogicalW !== logicalW || view.canvasLogicalH !== logicalH || !view.gotFrame;
+    if (logicalChanged) {
+      view.canvasLogicalW = logicalW;
+      view.canvasLogicalH = logicalH;
+      var targetW = Math.max(logicalW, srcW);
+      var targetH = Math.max(logicalH, srcH);
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
+      }
+    } else if (srcW > canvas.width || srcH > canvas.height) {
+      canvas.width = Math.max(canvas.width, srcW);
+      canvas.height = Math.max(canvas.height, srcH);
+    }
     var dimsChanged = view.deviceWidth !== logicalW || view.deviceHeight !== logicalH || !view.gotFrame;
     view.deviceWidth = logicalW;
     view.deviceHeight = logicalH;
-    if (canvas.width !== renderW || canvas.height !== renderH) {
-      canvas.width = renderW;
-      canvas.height = renderH;
-    }
     if (dimsChanged) fitCanvas();
-    var ctx = canvas.getContext('2d');
+    var ctx = view.canvasCtx || (view.canvasCtx = canvas.getContext('2d', { alpha: false }) || canvas.getContext('2d'));
     if (!ctx) return;
     try {
-      ctx.drawImage(img, 0, 0, renderW, renderH);
+      ctx.drawImage(source, 0, 0, canvas.width, canvas.height);
     } catch (err) {
       return;
     }
@@ -2859,6 +3035,61 @@
     }, 1200);
   }
 
+  function scheduleSilentTargetsRefresh(view, preferTargetId) {
+    if (!view) return;
+    if (view.silentTargetsTimer) clearTimeout(view.silentTargetsTimer);
+    view.silentTargetsTimer = window.setTimeout(function () {
+      view.silentTargetsTimer = 0;
+      if (state.viewer === view) refreshTargetsSilent(preferTargetId || '');
+    }, 180);
+  }
+
+  function handleTargetsChangedMessage(view, msg) {
+    if (!view || state.viewer !== view) return;
+    var evt = safeString(msg.event);
+    var tid = safeString(msg.targetId);
+    if (!evt) return;
+    if (evt === 'created') {
+      if (view.creatingTab || !tid || tid === view.targetId) {
+        scheduleSilentTargetsRefresh(view, '');
+        return;
+      }
+      var fromCurrent = safeString(msg.openerId) === view.targetId;
+      var recentTap = Date.now() - (view.lastUserInteractAt || 0) < 3000;
+      if (fromCurrent || recentTap) {
+        refreshTargetsSilent(tid);
+        showToast('已自动切换到新打开的标签页（可在顶部标签栏切回原页面）', 'ok');
+      } else {
+        scheduleSilentTargetsRefresh(view, '');
+      }
+      return;
+    }
+    if (evt === 'updated' && tid) {
+      var found = view.targets.find(function (t) { return t.id === tid; });
+      if (found) {
+        var nextUrl = safeString(msg.url) || found.url;
+        var nextTitle = safeString(msg.title) || found.title;
+        found.url = nextUrl;
+        found.title = nextTitle;
+        renderTargetOptions(view);
+        var urlFocused = document.activeElement === ui.dUrl || document.activeElement === ui.mUrl;
+        if (tid === view.targetId && !urlFocused) {
+          syncUrlInputs(nextUrl);
+        }
+      } else {
+        scheduleSilentTargetsRefresh(view, '');
+      }
+      return;
+    }
+    if (evt === 'destroyed' && tid) {
+      if (tid === view.targetId && !view.busy) {
+        loadTargets(true);
+      } else {
+        scheduleSilentTargetsRefresh(view, '');
+      }
+    }
+  }
+
   /* ------------------------------------------------------------------ *
    * 投屏操作
    * ------------------------------------------------------------------ */
@@ -2885,11 +3116,99 @@
     });
   }
 
-  function navigateRemoteFrom(inputEl) {
+  function createRemoteTab(optionalUrl) {
+    var view = state.viewer;
+    if (!view || view.busy) return;
+    var url = safeString(optionalUrl).trim();
+    view.busy = 'tabNew';
+    view.creatingTab = true;
+    refreshViewerButtons();
+    apiFetch(REMOTE_BASE + '/api/profiles/' + encodeURIComponent(view.profileId) + '/tabs/new', {
+      method: 'POST',
+      body: { url: url || 'about:blank' }
+    }).then(function (result) {
+      if (state.viewer !== view) return;
+      var newId = safeString(result && result.targetId);
+      var serverTargets = normalizeTargetsArray(result && result.targets);
+      if (serverTargets.length) {
+        view.targets = serverTargets;
+      } else if (newId) {
+        view.targets.push({
+          id: newId,
+          title: url || '新标签页',
+          url: url || 'about:blank'
+        });
+      }
+      if (newId) view.targetId = newId;
+      renderTargetOptions(view);
+      syncUrlInputs(url);
+      connectScreencast();
+      if (url) {
+        showToast('已在新标签页打开（原页面已保留）', 'ok');
+        if (state.formFactor === 'mobile') setMobileHudOpen(false);
+      } else {
+        showToast('已新建空白标签页（原页面已保留），请输入网址', 'ok');
+        if (state.formFactor === 'mobile') {
+          setMobileHudOpen(true);
+          if (ui.mUrl) ui.mUrl.focus();
+        } else {
+          setDesktopHudOpen(true);
+          if (ui.dUrl) ui.dUrl.focus();
+        }
+      }
+    }).catch(function (err) {
+      if (!handle401(err)) showToast(err.message || '新建标签页失败', 'error');
+    }).then(function () {
+      view.busy = '';
+      window.setTimeout(function () { view.creatingTab = false; }, 500);
+      if (state.viewer === view) refreshViewerButtons();
+    });
+  }
+
+  function closeCurrentRemoteTab() {
+    var view = state.viewer;
+    if (!view || view.busy || !view.targetId || view.targets.length <= 1) return;
+    var closingId = view.targetId;
+    view.busy = 'tabClose';
+    refreshViewerButtons();
+    apiFetch(REMOTE_BASE + '/api/profiles/' + encodeURIComponent(view.profileId) + '/tabs/close', {
+      method: 'POST',
+      body: { targetId: closingId }
+    }).then(function (result) {
+      if (state.viewer !== view) return;
+      var serverTargets = normalizeTargetsArray(result && result.targets);
+      if (serverTargets.length) {
+        view.targets = serverTargets;
+      } else {
+        view.targets = view.targets.filter(function (t) { return t.id !== closingId; });
+      }
+      var nextId = safeString(result && result.nextTargetId);
+      if (!view.targets.some(function (t) { return t.id === nextId; })) {
+        nextId = view.targets.length ? view.targets[0].id : '';
+      }
+      view.targetId = nextId;
+      renderTargetOptions(view);
+      var current = view.targets.find(function (t) { return t.id === nextId; });
+      syncUrlInputs(current ? current.url : '');
+      if (nextId) connectScreencast();
+      showToast('已关闭当前标签页，已切换回相邻页面', 'ok');
+    }).catch(function (err) {
+      if (!handle401(err)) showToast(err.message || '关闭标签页失败', 'error');
+    }).then(function () {
+      view.busy = '';
+      if (state.viewer === view) refreshViewerButtons();
+    });
+  }
+
+  function navigateRemoteFrom(inputEl, openInNewTab) {
     var view = state.viewer;
     if (!view || view.busy || !inputEl) return;
     var raw = inputEl.value.trim();
     if (!raw) {
+      if (openInNewTab) {
+        createRemoteTab('');
+        return;
+      }
       showToast('请输入要打开的地址', 'error');
       inputEl.focus();
       return;
@@ -2904,18 +3223,21 @@
       inputEl.focus();
       return;
     }
+    if (openInNewTab) {
+      createRemoteTab(url.href);
+      return;
+    }
     view.busy = 'navigate';
     refreshViewerButtons();
     apiFetch(REMOTE_BASE + '/api/profiles/' + encodeURIComponent(view.profileId) + '/navigate', {
       method: 'POST',
-      body: { url: url.href }
+      body: { url: url.href, targetId: view.targetId || undefined }
     }).then(function () {
-      ui.dUrl.value = url.href;
-      ui.mUrl.value = url.href;
+      syncUrlInputs(url.href);
       var target = view.targets.find(function (t) { return t.id === view.targetId; });
       if (target) target.url = url.href;
       showToast('已打开：' + url.host, 'ok');
-      scheduleTargetsRefresh(view);
+      scheduleSilentTargetsRefresh(view, '');
       if (state.formFactor === 'mobile') setMobileHudOpen(false);
     }).catch(function (err) {
       if (!handle401(err)) showToast(err.message || '导航失败', 'error');
@@ -3264,6 +3586,7 @@
       if (event.button === 4) { event.preventDefault(); pageAction('forward', '已发送页面前进'); return; }
       if (event.button === 1) event.preventDefault();
       if (!state.hudPinned && state.desktopHudOpen) setDesktopHudOpen(false);
+      view.lastUserInteractAt = Date.now();
       var point = pointFromClient(event.clientX, event.clientY);
       if (!point) return;
       if (state.formFactor === 'desktop') focusDesktopImeProxy(event.clientX, event.clientY);
@@ -3551,6 +3874,7 @@
             Math.abs(point.y - lastTap.y) < 24;
           var count = isDouble ? 2 : 1;
           view.clickSeq += 1;
+          view.lastUserInteractAt = now;
           lastTapFocusAt = now;
           sendRemote({ type: 'mouse', action: 'down', x: point.x, y: point.y, button: 'left', clickCount: count, modifiers: 0 }, true);
           sendRemote({ type: 'mouse', action: 'up', x: point.x, y: point.y, button: 'left', clickCount: count, modifiers: 0 }, true);
@@ -3882,11 +4206,14 @@
       dConn: byId('d-conn'),
       dStill: byId('d-still'),
       dTarget: byId('d-target'),
+      dTabNew: byId('d-tab-new'),
+      dTabClose: byId('d-tab-close'),
       dPageBack: byId('d-page-back'),
       dPageForward: byId('d-page-forward'),
       dPageReload: byId('d-page-reload'),
       dUrl: byId('d-url'),
       dGo: byId('d-go'),
+      dGoNew: byId('d-go-new'),
       dQuality: byId('d-quality'),
       dViewport: byId('d-viewport'),
       dCredentials: byId('d-credentials'),
@@ -3902,11 +4229,14 @@
       mStill: byId('m-still'),
       mTakeover: byId('m-takeover'),
       mTarget: byId('m-target'),
+      mTabNew: byId('m-tab-new'),
+      mTabClose: byId('m-tab-close'),
       mPageBack: byId('m-page-back'),
       mPageForward: byId('m-page-forward'),
       mPageReload: byId('m-page-reload'),
       mUrl: byId('m-url'),
       mGo: byId('m-go'),
+      mGoNew: byId('m-go-new'),
       mQuality: byId('m-quality'),
       mViewport: byId('m-viewport'),
       mDragLock: byId('m-drag-lock'),
@@ -3972,6 +4302,10 @@
 
     ui.dTarget.addEventListener('change', function () { handleTargetChange(ui.dTarget); });
     ui.mTarget.addEventListener('change', function () { handleTargetChange(ui.mTarget); });
+    ui.dTabNew.addEventListener('click', function () { createRemoteTab(''); });
+    ui.mTabNew.addEventListener('click', function () { createRemoteTab(''); });
+    ui.dTabClose.addEventListener('click', closeCurrentRemoteTab);
+    ui.mTabClose.addEventListener('click', closeCurrentRemoteTab);
     ui.dPageBack.addEventListener('click', function () { pageAction('back', '已发送页面后退'); });
     ui.mPageBack.addEventListener('click', function () { pageAction('back', '已发送页面后退'); });
     ui.dPageForward.addEventListener('click', function () { pageAction('forward', '已发送页面前进'); });
@@ -3979,13 +4313,21 @@
     ui.dPageReload.addEventListener('click', function () { pageAction('reload', '已发送页面刷新'); });
     ui.mPageReload.addEventListener('click', function () { pageAction('reload', '已发送页面刷新'); });
 
-    ui.dGo.addEventListener('click', function () { navigateRemoteFrom(ui.dUrl); });
-    ui.mGo.addEventListener('click', function () { navigateRemoteFrom(ui.mUrl); });
+    ui.dGo.addEventListener('click', function () { navigateRemoteFrom(ui.dUrl, false); });
+    ui.mGo.addEventListener('click', function () { navigateRemoteFrom(ui.mUrl, false); });
+    ui.dGoNew.addEventListener('click', function () { navigateRemoteFrom(ui.dUrl, true); });
+    ui.mGoNew.addEventListener('click', function () { navigateRemoteFrom(ui.mUrl, true); });
     ui.dUrl.addEventListener('keydown', function (event) {
-      if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); navigateRemoteFrom(ui.dUrl); }
+      if (event.key === 'Enter' && !event.isComposing) {
+        event.preventDefault();
+        navigateRemoteFrom(ui.dUrl, !!(event.altKey || event.ctrlKey || event.metaKey));
+      }
     });
     ui.mUrl.addEventListener('keydown', function (event) {
-      if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); navigateRemoteFrom(ui.mUrl); }
+      if (event.key === 'Enter' && !event.isComposing) {
+        event.preventDefault();
+        navigateRemoteFrom(ui.mUrl, !!(event.altKey || event.ctrlKey || event.metaKey));
+      }
     });
 
     ui.dQuality.addEventListener('change', function () { handleQualityChange(ui.dQuality); });

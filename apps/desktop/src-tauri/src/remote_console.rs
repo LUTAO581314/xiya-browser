@@ -7,7 +7,7 @@
 //! - 口令使用常量时间比较；同一客户端 IP 1 分钟内连续失败 8 次锁定 60 秒。
 //! - 远程标记人工接管会刷新桌面端状态，并可经 Webhook 推送到手机。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -515,7 +515,7 @@ const SCREENCAST_STALL_TIMEOUT: Duration = Duration::from_millis(1500);
 #[allow(dead_code)]
 const SCREENCAST_FLUSH_TICK: Duration = Duration::from_millis(30);
 const WS_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
-const STILL_IDLE_DEBOUNCE_MS: u64 = 280;
+const STILL_IDLE_DEBOUNCE_MS: u64 = 480;
 const STILL_REFILL_MAX_QUALITY: u8 = 88;
 const STILL_CAPTURE_QUALITY: u8 = 90;
 const MAX_PASTE_BYTES: usize = 64 * 1024;
@@ -710,24 +710,50 @@ struct TargetEntry {
     ws_url: String,
 }
 
-/// 解析 `/json/list`：只保留 http(s) 的 page 级标签页，title 截断到 160 字符。
+/// 判断标签页 URL 是否允许在远程监工台中切换或操控（放行空白页与 http/https，屏蔽 chrome:// / devtools:// / file://）。
+pub(crate) fn is_controllable_page_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank") {
+        return true;
+    }
+    reqwest::Url::parse(trimmed)
+        .map(|url| matches!(url.scheme(), "http" | "https"))
+        .unwrap_or(false)
+}
+
+fn normalize_target_meta(raw_url: &str, raw_title: &str) -> (String, String) {
+    let trimmed_url = raw_url.trim();
+    let url = if trimmed_url.is_empty() || trimmed_url.eq_ignore_ascii_case("about:blank") {
+        "about:blank".to_string()
+    } else {
+        trimmed_url.to_string()
+    };
+    let trimmed_title = raw_title.trim();
+    let title = if url == "about:blank"
+        && (trimmed_title.is_empty() || trimmed_title.eq_ignore_ascii_case("about:blank"))
+    {
+        "新标签页".to_string()
+    } else {
+        raw_title.chars().take(160).collect::<String>()
+    };
+    (url, title)
+}
+
+/// 解析 `/json/list`：保留空白页与 http(s) 的 page 级标签页，屏蔽内部页，title 截断到 160 字符。
 pub(crate) fn targets_from_list(bytes: &[u8]) -> Result<Vec<Value>, String> {
     let entries: Vec<TargetEntry> =
         serde_json::from_slice(bytes).map_err(|_| "浏览器返回的标签页列表无效".to_string())?;
     Ok(entries
         .into_iter()
         .filter(|entry| entry.kind == "page" && !entry.id.is_empty())
-        .filter(|entry| {
-            reqwest::Url::parse(&entry.url)
-                .map(|url| matches!(url.scheme(), "http" | "https"))
-                .unwrap_or(false)
-        })
+        .filter(|entry| is_controllable_page_url(&entry.url))
         .take(50)
         .map(|entry| {
+            let (url, title) = normalize_target_meta(&entry.url, &entry.title);
             json!({
                 "id": entry.id,
-                "title": entry.title.chars().take(160).collect::<String>(),
-                "url": entry.url,
+                "title": title,
+                "url": url,
                 "wsUrl": entry.ws_url,
             })
         })
@@ -739,7 +765,12 @@ fn page_ws_from_targets(bytes: &[u8], target_id: &str) -> Result<String, String>
         .map_err(|_| "浏览器返回的标签页列表无效".to_string())?;
     entries
         .into_iter()
-        .find(|entry| entry.kind == "page" && entry.id == target_id && !entry.ws_url.is_empty())
+        .find(|entry| {
+            entry.kind == "page"
+                && entry.id == target_id
+                && !entry.ws_url.is_empty()
+                && is_controllable_page_url(&entry.url)
+        })
         .map(|entry| entry.ws_url)
         .ok_or_else(|| format!("找不到标签页: {target_id}"))
 }
@@ -1431,6 +1462,8 @@ async fn serve(state: Arc<ServerState>, listener: TcpListener) {
         .route("/remote/api/profiles/{id}/reload", post(api_reload))
         .route("/remote/api/profiles/{id}/back", post(api_back))
         .route("/remote/api/profiles/{id}/forward", post(api_forward))
+        .route("/remote/api/profiles/{id}/tabs/new", post(api_tab_new))
+        .route("/remote/api/profiles/{id}/tabs/close", post(api_tab_close))
         .route("/remote/api/profiles/{id}/credentials", get(api_credentials))
         .route("/remote/api/cookie-bot/stop", post(api_cookie_bot_stop))
         .route("/remote/ws/screencast/{id}", get(ws_screencast))
@@ -2006,6 +2039,207 @@ async fn api_forward(
     run_page_command(&state, &profile_id, &page, "forward").await
 }
 
+async fn api_tab_new(
+    State(state): State<Arc<ServerState>>,
+    Path(profile_id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(response) = check_auth(&state, &headers) {
+        return response;
+    }
+    #[derive(Default, Deserialize)]
+    struct NewTabBody {
+        #[serde(default)]
+        url: Option<String>,
+    }
+    let parsed: NewTabBody = if body.is_empty() {
+        NewTabBody::default()
+    } else {
+        match parse_body(&body) {
+            Ok(parsed) => parsed,
+            Err(response) => return response,
+        }
+    };
+    let raw_url = parsed.url.unwrap_or_default();
+    let trimmed = raw_url.trim();
+    let target_url = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("about:blank") {
+        "about:blank".to_string()
+    } else {
+        match validate_navigate_url(trimmed) {
+            Ok(valid) => valid,
+            Err(error) => return error_response(StatusCode::BAD_REQUEST, error),
+        }
+    };
+
+    let port = match active_agent_port(&state.ctx.sessions, &profile_id).await {
+        Ok(port) => port,
+        Err(error) => return error_response(StatusCode::BAD_REQUEST, error),
+    };
+    let browser_ws = match cdp::wait_cdp_ready(port, Duration::from_secs(4)).await {
+        Ok(ws) => ws,
+        Err(error) => return error_response(StatusCode::BAD_GATEWAY, error),
+    };
+    let mut browser = match cdp::CdpClient::connect(&browser_ws).await {
+        Ok(client) => client,
+        Err(error) => {
+            return error_response(StatusCode::BAD_GATEWAY, format!("连接浏览器主通道失败：{error}"))
+        }
+    };
+    let created = match browser
+        .call("Target.createTarget", json!({ "url": target_url }))
+        .await
+    {
+        Ok(value) => value,
+        Err(error) => {
+            return error_response(StatusCode::BAD_REQUEST, format!("新建标签页失败：{error}"))
+        }
+    };
+    let Some(target_id) = created
+        .get("targetId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+    else {
+        return error_response(StatusCode::BAD_GATEWAY, "浏览器未返回新标签页 ID");
+    };
+    let _ = browser
+        .call("Target.activateTarget", json!({ "targetId": target_id }))
+        .await;
+    drop(browser);
+
+    let mut targets = Vec::new();
+    for _ in 0..10 {
+        if let Ok(listing) = fetch_targets_json(port).await {
+            if page_ws_from_targets(&listing, &target_id).is_ok() {
+                targets = targets_from_list(&listing).unwrap_or_default();
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(35)).await;
+    }
+
+    json_response(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "targetId": target_id,
+            "url": target_url,
+            "targets": targets,
+        }),
+    )
+}
+
+async fn api_tab_close(
+    State(state): State<Arc<ServerState>>,
+    Path(profile_id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(response) = check_auth(&state, &headers) {
+        return response;
+    }
+    #[derive(Deserialize)]
+    struct CloseTabBody {
+        #[serde(rename = "targetId")]
+        target_id: String,
+    }
+    let parsed: CloseTabBody = match parse_body(&body) {
+        Ok(parsed) => parsed,
+        Err(response) => return response,
+    };
+    let target_id = parsed.target_id.trim().to_string();
+    if target_id.is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "缺少要关闭的标签页 ID");
+    }
+
+    let port = match active_agent_port(&state.ctx.sessions, &profile_id).await {
+        Ok(port) => port,
+        Err(error) => return error_response(StatusCode::BAD_REQUEST, error),
+    };
+    let before_targets = match fetch_targets_json(port)
+        .await
+        .and_then(|listing| targets_from_list(&listing))
+    {
+        Ok(targets) => targets,
+        Err(error) => return error_response(StatusCode::BAD_REQUEST, error),
+    };
+    let Some(idx) = before_targets
+        .iter()
+        .position(|t| t.get("id").and_then(Value::as_str) == Some(target_id.as_str()))
+    else {
+        return error_response(StatusCode::NOT_FOUND, "找不到该标签页，可能已关闭");
+    };
+    if before_targets.len() <= 1 {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "至少需保留一个标签页，如需关闭浏览器请返回总览点击停止",
+        );
+    }
+    let next_target_id = if idx > 0 {
+        before_targets[idx - 1]["id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    } else {
+        before_targets[1]["id"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
+
+    let browser_ws = match cdp::wait_cdp_ready(port, Duration::from_secs(4)).await {
+        Ok(ws) => ws,
+        Err(error) => return error_response(StatusCode::BAD_GATEWAY, error),
+    };
+    let mut browser = match cdp::CdpClient::connect(&browser_ws).await {
+        Ok(client) => client,
+        Err(error) => {
+            return error_response(StatusCode::BAD_GATEWAY, format!("连接浏览器主通道失败：{error}"))
+        }
+    };
+    match browser
+        .call("Target.closeTarget", json!({ "targetId": target_id }))
+        .await
+    {
+        Ok(res) => {
+            if res.get("success").and_then(Value::as_bool) == Some(false) {
+                return error_response(StatusCode::BAD_REQUEST, "浏览器拒绝关闭该标签页");
+            }
+        }
+        Err(error) => {
+            return error_response(StatusCode::BAD_REQUEST, format!("关闭标签页失败：{error}"))
+        }
+    }
+    if !next_target_id.is_empty() {
+        let _ = browser
+            .call("Target.activateTarget", json!({ "targetId": next_target_id }))
+            .await;
+    }
+    drop(browser);
+
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    let after_targets = fetch_targets_json(port)
+        .await
+        .and_then(|listing| targets_from_list(&listing))
+        .unwrap_or_else(|_| {
+            before_targets
+                .into_iter()
+                .filter(|t| t.get("id").and_then(Value::as_str) != Some(target_id.as_str()))
+                .collect()
+        });
+
+    json_response(
+        StatusCode::OK,
+        json!({
+            "ok": true,
+            "closedTargetId": target_id,
+            "nextTargetId": next_target_id,
+            "targets": after_targets,
+        }),
+    )
+}
+
 async fn api_credentials(
     State(state): State<Arc<ServerState>>,
     Path(profile_id): Path<String>,
@@ -2363,6 +2597,7 @@ enum PendingCdpCmd {
         task: ProbeTask,
         tried_reset: bool,
     },
+    SetDiscoverTargets,
 }
 
 fn probe_expression(task: ProbeTask) -> String {
@@ -2502,11 +2737,16 @@ async fn run_screencast(
         let _ = remote_tx.close().await;
     });
 
-    let _ = target_id_from_ws_url(&ws_url);
+    let current_target_id = target_id_from_ws_url(&ws_url).unwrap_or_default();
     let mut pending_cmds: HashMap<u64, PendingCdpCmd> = HashMap::new();
     let mut viewport = (config.max_width, 800u32);
     let mut metrics_overridden = false;
     let mut isolated_ctx_id: Option<i64> = None;
+    let mut target_discovery_ready = false;
+    let mut known_page_targets: HashSet<String> = HashSet::new();
+    if !current_target_id.is_empty() {
+        known_page_targets.insert(current_target_id);
+    }
 
     let _ = cdp_command(
         &mut cdp_tx,
@@ -2516,6 +2756,17 @@ async fn run_screencast(
     )
     .await;
     let _ = cdp_command(&mut cdp_tx, &mut next_id, "Page.enable", json!({})).await;
+    let _ = cdp_command(&mut cdp_tx, &mut next_id, "Page.bringToFront", json!({})).await;
+    if let Ok(cmd_id) = cdp_command(
+        &mut cdp_tx,
+        &mut next_id,
+        "Target.setDiscoverTargets",
+        json!({ "discover": true }),
+    )
+    .await
+    {
+        pending_cmds.insert(cmd_id, PendingCdpCmd::SetDiscoverTargets);
+    }
 
     if let Some((vw, vh, dpr)) = initial_viewport {
         viewport = (vw, vh);
@@ -2806,11 +3057,65 @@ async fn run_screencast(
                                     }
                                 }
                             }
+                            PendingCdpCmd::SetDiscoverTargets => {
+                                target_discovery_ready = true;
+                            }
                         }
                     }
                     continue;
                 }
                 let method = message.get("method").and_then(Value::as_str).unwrap_or_default();
+                if method == "Target.targetCreated" || method == "Target.targetInfoChanged" {
+                    if let Some(info) = message.pointer("/params/targetInfo") {
+                        let kind = info.get("type").and_then(Value::as_str).unwrap_or_default();
+                        let id = info.get("targetId").and_then(Value::as_str).unwrap_or_default();
+                        let raw_url = info.get("url").and_then(Value::as_str).unwrap_or_default();
+                        let raw_title = info.get("title").and_then(Value::as_str).unwrap_or_default();
+                        if kind == "page" && !id.is_empty() && is_controllable_page_url(raw_url) {
+                            let is_new = known_page_targets.insert(id.to_string());
+                            if target_discovery_ready {
+                                let (url, title) = normalize_target_meta(raw_url, raw_title);
+                                if method == "Target.targetCreated" && is_new {
+                                    let opener_id = info
+                                        .get("openerId")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or_default();
+                                    let _ = ctrl_tx.send(text_message(&json!({
+                                        "type": "targetsChanged",
+                                        "event": "created",
+                                        "targetId": id,
+                                        "openerId": opener_id,
+                                        "url": url,
+                                        "title": title,
+                                    })));
+                                } else {
+                                    let _ = ctrl_tx.send(text_message(&json!({
+                                        "type": "targetsChanged",
+                                        "event": "updated",
+                                        "targetId": id,
+                                        "url": url,
+                                        "title": title,
+                                    })));
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if method == "Target.targetDestroyed" {
+                    let id = message
+                        .pointer("/params/targetId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    if !id.is_empty() && known_page_targets.remove(id) && target_discovery_ready {
+                        let _ = ctrl_tx.send(text_message(&json!({
+                            "type": "targetsChanged",
+                            "event": "destroyed",
+                            "targetId": id,
+                        })));
+                    }
+                    continue;
+                }
                 if method == "Page.frameNavigated" {
                     if message.pointer("/params/frame/parentId").is_none() {
                         isolated_ctx_id = None;
@@ -3374,14 +3679,53 @@ mod tests {
     #[test]
     fn page_ws_lookup_matches_target_id() {
         let listing = r#"[
-          {"id":"page-1","type":"page","title":"T","url":"https://example.com/","webSocketDebuggerUrl":"ws://127.0.0.1/devtools/page/page-1"}
+          {"id":"page-1","type":"page","title":"T","url":"https://example.com/","webSocketDebuggerUrl":"ws://127.0.0.1/devtools/page/page-1"},
+          {"id":"page-2","type":"page","title":"","url":"about:blank","webSocketDebuggerUrl":"ws://127.0.0.1/devtools/page/page-2"},
+          {"id":"chrome-1","type":"page","title":"Settings","url":"chrome://settings/","webSocketDebuggerUrl":"ws://127.0.0.1/devtools/page/chrome-1"}
         ]"#
         .as_bytes();
         assert_eq!(
             page_ws_from_targets(listing, "page-1").unwrap(),
             "ws://127.0.0.1/devtools/page/page-1"
         );
+        assert_eq!(
+            page_ws_from_targets(listing, "page-2").unwrap(),
+            "ws://127.0.0.1/devtools/page/page-2"
+        );
+        assert!(page_ws_from_targets(listing, "chrome-1").is_err());
         assert!(page_ws_from_targets(listing, "missing").is_err());
+    }
+
+    #[test]
+    fn targets_list_allows_about_blank_and_blocks_internal_schemes() {
+        assert!(is_controllable_page_url("about:blank"));
+        assert!(is_controllable_page_url(""));
+        assert!(is_controllable_page_url("https://pingip.co/"));
+        assert!(is_controllable_page_url("http://127.0.0.1:8080/"));
+        assert!(!is_controllable_page_url("chrome://settings/"));
+        assert!(!is_controllable_page_url("devtools://devtools/bundled/inspector.html"));
+        assert!(!is_controllable_page_url("chrome-extension://abc/popup.html"));
+        assert!(!is_controllable_page_url("file:///C:/test.html"));
+
+        let targets = targets_from_list(
+            r#"[
+              {"id":"tab-1","type":"page","title":"IP Check","url":"https://pingip.co/","webSocketDebuggerUrl":"ws://x/1"},
+              {"id":"tab-2","type":"page","title":"about:blank","url":"about:blank","webSocketDebuggerUrl":"ws://x/2"},
+              {"id":"tab-3","type":"page","title":"","url":"","webSocketDebuggerUrl":"ws://x/3"},
+              {"id":"tab-4","type":"page","title":"Settings","url":"chrome://settings/","webSocketDebuggerUrl":"ws://x/4"},
+              {"id":"tab-5","type":"page","title":"Local","url":"file:///C:/a.html","webSocketDebuggerUrl":"ws://x/5"}
+            ]"#
+            .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(targets.len(), 3);
+        assert_eq!(targets[0]["id"], "tab-1");
+        assert_eq!(targets[1]["id"], "tab-2");
+        assert_eq!(targets[1]["url"], "about:blank");
+        assert_eq!(targets[1]["title"], "新标签页");
+        assert_eq!(targets[2]["id"], "tab-3");
+        assert_eq!(targets[2]["url"], "about:blank");
+        assert_eq!(targets[2]["title"], "新标签页");
     }
 
     #[test]
@@ -3610,8 +3954,19 @@ mod tests {
         assert!(REMOTE_UI.contains("id=\"ime-proxy\""));
         assert!(REMOTE_UI.contains("id=\"desktop-edge-pill\""));
         assert!(REMOTE_UI.contains("id=\"desktop-hud\""));
+        assert!(REMOTE_UI.contains("id=\"d-tab-new\""));
+        assert!(REMOTE_UI.contains("id=\"d-tab-close\""));
+        assert!(REMOTE_UI.contains("id=\"d-go-new\""));
         assert!(REMOTE_UI.contains("id=\"mobile-edge-tab\""));
         assert!(REMOTE_UI.contains("id=\"mobile-hud-sheet\""));
+        assert!(REMOTE_UI.contains("id=\"m-tab-new\""));
+        assert!(REMOTE_UI.contains("id=\"m-tab-close\""));
+        assert!(REMOTE_UI.contains("id=\"m-go-new\""));
+        assert!(REMOTE_UI.contains("/tabs/new"));
+        assert!(REMOTE_UI.contains("/tabs/close"));
+        assert!(REMOTE_UI.contains("targetsChanged"));
+        assert!(REMOTE_UI.contains("createImageBitmap"));
+        assert!(REMOTE_UI.contains("canvasLogicalW"));
         assert!(REMOTE_UI.contains("inputSync"));
         assert!(REMOTE_UI.contains("visualViewport"));
         assert!(!REMOTE_UI.contains("class=\"composer\""));
@@ -3814,8 +4169,53 @@ mod tests {
             let blurred = cdp::eval_in_isolated_world_client(&mut page, JS_PROBE_INPUTS, false).await?;
             assert_eq!(blurred["active"]["editable"], json!(false));
 
-            drop(page);
+            // 验证 Page 级 Target.setDiscoverTargets 与多标签页新建/保留/独立导航/关闭闭环
+            page.call("Target.setDiscoverTargets", json!({ "discover": true }))
+                .await?;
             let mut browser = cdp::CdpClient::connect(&browser_ws).await?;
+            let created = browser
+                .call("Target.createTarget", json!({ "url": "about:blank" }))
+                .await?;
+            let tab2_id = created["targetId"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or("Target.createTarget 未返回 targetId")?
+                .to_string();
+
+            let mut tab2_ws = String::new();
+            for _ in 0..20 {
+                let listing = fetch_targets_json(cdp_port).await?;
+                let parsed = targets_from_list(&listing)?;
+                if parsed.len() >= 2 && page_ws_from_targets(&listing, &tab2_id).is_ok() {
+                    tab2_ws = page_ws_from_targets(&listing, &tab2_id)?;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert!(!tab2_ws.is_empty(), "新建的 about:blank 标签页必须出现在 targets_from_list 中");
+
+            let mut tab2 = cdp::CdpClient::connect(&tab2_ws).await?;
+            tab2.call("Page.enable", json!({})).await?;
+            tab2.call(
+                "Page.navigate",
+                json!({ "url": format!("http://127.0.0.1:{http_port}/?tab=2") }),
+            )
+            .await?;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+
+            // 确认第 1 个标签页仍在原 URL，不会被新标签页导航覆盖
+            let tab1_href = cdp::eval_in_isolated_world_client(&mut page, "location.href", false).await?;
+            assert_eq!(tab1_href, json!(format!("http://127.0.0.1:{http_port}/")));
+
+            drop(tab2);
+            browser
+                .call("Target.closeTarget", json!({ "targetId": tab2_id }))
+                .await?;
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let after_close = targets_from_list(&fetch_targets_json(cdp_port).await?)?;
+            assert_eq!(after_close.len(), 1, "关闭第 2 个标签页后应保留第 1 个页面");
+
+            drop(page);
             let _ = tokio::time::timeout(
                 Duration::from_secs(2),
                 browser.call("Browser.close", json!({})),
