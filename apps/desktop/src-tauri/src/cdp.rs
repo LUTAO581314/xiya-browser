@@ -2674,7 +2674,7 @@ mod tests {
 
     #[tokio::test]
     async fn smooth_scroll_and_isolated_eval_succeed_under_strict_csp() {
-        use tokio::io::AsyncWriteExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let local_kernel = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
             "../../../kernel/148.0.7778.215/ungoogled-chromium_148.0.7778.215-1.1_windows_x64/chrome.exe",
@@ -2698,6 +2698,24 @@ mod tests {
                     break;
                 };
                 tokio::spawn(async move {
+                    let mut req_buf = [0u8; 4096];
+                    let mut read_len = 0usize;
+                    while read_len < req_buf.len() {
+                        match tokio::time::timeout(
+                            Duration::from_millis(1000),
+                            socket.read(&mut req_buf[read_len..]),
+                        )
+                        .await
+                        {
+                            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                            Ok(Ok(n)) => {
+                                read_len += n;
+                                if req_buf[..read_len].windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
                     let body = "<!doctype html><html><body style=\"margin:0;height:4000px\"><h1>CSP Strict Test</h1></body></html>";
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -2705,7 +2723,13 @@ mod tests {
                         body
                     );
                     let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.flush().await;
                     let _ = socket.shutdown().await;
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(250),
+                        socket.read(&mut req_buf),
+                    )
+                    .await;
                 });
             }
         });

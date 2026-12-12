@@ -3620,7 +3620,7 @@ mod tests {
 
     #[tokio::test]
     async fn e2e_remote_viewport_override_and_isolated_input_probe() {
-        use tokio::io::AsyncWriteExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let local_kernel = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
             "../../../kernel/148.0.7778.215/ungoogled-chromium_148.0.7778.215-1.1_windows_x64/chrome.exe",
@@ -3644,6 +3644,24 @@ mod tests {
                     break;
                 };
                 tokio::spawn(async move {
+                    let mut req_buf = [0u8; 4096];
+                    let mut read_len = 0usize;
+                    while read_len < req_buf.len() {
+                        match tokio::time::timeout(
+                            Duration::from_millis(1000),
+                            socket.read(&mut req_buf[read_len..]),
+                        )
+                        .await
+                        {
+                            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                            Ok(Ok(n)) => {
+                                read_len += n;
+                                if req_buf[..read_len].windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
                     let body = "<!doctype html><html><body style=\"margin:0;padding:16px\"><input id=\"q\" type=\"search\" style=\"width:240px;height:44px;display:block;margin-bottom:12px\"><button id=\"btn\" style=\"width:120px;height:40px;display:block\">Go</button></body></html>";
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -3651,12 +3669,25 @@ mod tests {
                         body
                     );
                     let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.flush().await;
                     let _ = socket.shutdown().await;
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(250),
+                        socket.read(&mut req_buf),
+                    )
+                    .await;
                 });
             }
         });
 
-        let dir = std::env::temp_dir().join(format!("xiya-remote3-e2e-{}", std::process::id()));
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "xiya-remote3-e2e-{}-{nanos}",
+            std::process::id()
+        ));
         let cdp_listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let cdp_port = cdp_listener.local_addr().unwrap().port();
         drop(cdp_listener);
@@ -3701,27 +3732,34 @@ mod tests {
             .await?;
 
             let mut ready = false;
+            let mut last_state = String::new();
             for _ in 0..80 {
                 tokio::time::sleep(Duration::from_millis(150)).await;
-                if let Ok(val) = cdp::eval_in_isolated_world_client(
+                match cdp::eval_in_isolated_world_client(
                     &mut page,
                     "(() => ({ href: location.href, ready: document.readyState, w: innerWidth, h: innerHeight }))()",
                     false,
                 )
                 .await
                 {
-                    if val["href"].as_str().unwrap_or_default().contains("127.0.0.1")
-                        && val["ready"] == "complete"
-                    {
-                        assert_eq!(val["w"], 393);
-                        assert_eq!(val["h"], 852);
-                        ready = true;
-                        break;
+                    Ok(val) => {
+                        last_state = val.to_string();
+                        if val["href"].as_str().unwrap_or_default().contains("127.0.0.1")
+                            && val["ready"] == "complete"
+                        {
+                            assert_eq!(val["w"], 393);
+                            assert_eq!(val["h"], 852);
+                            ready = true;
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        last_state = format!("err:{err}");
                     }
                 }
             }
             if !ready {
-                return Err("Remote Console 3.0 测试页未能加载完成".to_string());
+                return Err(format!("Remote Console 3.0 测试页未能加载完成: {last_state}"));
             }
 
             let shot = page
