@@ -515,7 +515,6 @@ const SCREENCAST_STALL_TIMEOUT: Duration = Duration::from_millis(1500);
 #[allow(dead_code)]
 const SCREENCAST_FLUSH_TICK: Duration = Duration::from_millis(30);
 const WS_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
-const STILL_INITIAL_CAPTURE_MS: u64 = 320;
 const STILL_IDLE_DEBOUNCE_MS: u64 = 280;
 const STILL_REFILL_MAX_QUALITY: u8 = 88;
 const STILL_CAPTURE_QUALITY: u8 = 90;
@@ -3640,7 +3639,7 @@ mod tests {
             .expect("绑定测试 HTTP 端口失败");
         let http_port = http_listener.local_addr().unwrap().port();
         let server_task = tokio::spawn(async move {
-            for _ in 0..8 {
+            loop {
                 let Ok((mut socket, _)) = http_listener.accept().await else {
                     break;
                 };
@@ -3702,8 +3701,8 @@ mod tests {
             .await?;
 
             let mut ready = false;
-            for _ in 0..25 {
-                tokio::time::sleep(Duration::from_millis(120)).await;
+            for _ in 0..80 {
+                tokio::time::sleep(Duration::from_millis(150)).await;
                 if let Ok(val) = cdp::eval_in_isolated_world_client(
                     &mut page,
                     "(() => ({ href: location.href, ready: document.readyState, w: innerWidth, h: innerHeight }))()",

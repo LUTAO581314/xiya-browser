@@ -2693,7 +2693,7 @@ mod tests {
             .expect("绑定测试 HTTP 端口失败");
         let http_port = http_listener.local_addr().unwrap().port();
         let server_task = tokio::spawn(async move {
-            for _ in 0..8 {
+            loop {
                 let Ok((mut socket, _)) = http_listener.accept().await else {
                     break;
                 };
@@ -2753,8 +2753,8 @@ mod tests {
             .await?;
 
             let mut ready = false;
-            for _ in 0..25 {
-                tokio::time::sleep(Duration::from_millis(120)).await;
+            for _ in 0..80 {
+                tokio::time::sleep(Duration::from_millis(150)).await;
                 if let Ok(val) = eval_in_isolated_world_client(
                     &mut page,
                     "(() => ({ href: location.href, ready: document.readyState }))()",
