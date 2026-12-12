@@ -1431,6 +1431,7 @@ async fn serve(state: Arc<ServerState>, listener: TcpListener) {
         .route("/remote/api/profiles/{id}/navigate", post(api_navigate))
         .route("/remote/api/profiles/{id}/reload", post(api_reload))
         .route("/remote/api/profiles/{id}/back", post(api_back))
+        .route("/remote/api/profiles/{id}/forward", post(api_forward))
         .route("/remote/api/profiles/{id}/credentials", get(api_credentials))
         .route("/remote/api/cookie-bot/stop", post(api_cookie_bot_stop))
         .route("/remote/ws/screencast/{id}", get(ws_screencast))
@@ -1898,13 +1899,41 @@ async fn run_page_command(
             let _ = client.call("Page.enable", json!({})).await;
             client.call("Page.reload", json!({ "ignoreCache": true })).await.map(|_| ())
         }
-        "back" => client
-            .call(
-                "Runtime.evaluate",
-                json!({ "expression": "history.back()", "returnByValue": true }),
-            )
-            .await
-            .map(|_| ()),
+        "back" | "forward" => {
+            let _ = client.call("Page.enable", json!({})).await;
+            match client.call("Page.getNavigationHistory", json!({})).await {
+                Ok(history) => {
+                    let current_idx = history
+                        .get("currentIndex")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
+                    let entries = history
+                        .get("entries")
+                        .and_then(Value::as_array)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let target_idx = if command == "back" {
+                        current_idx.checked_sub(1)
+                    } else {
+                        current_idx.checked_add(1)
+                    };
+                    if let Some(entry_id) = target_idx
+                        .and_then(|idx| usize::try_from(idx).ok())
+                        .and_then(|idx| entries.get(idx))
+                        .and_then(|entry| entry.get("id"))
+                        .and_then(Value::as_i64)
+                    {
+                        client
+                            .call("Page.navigateToHistoryEntry", json!({ "entryId": entry_id }))
+                            .await
+                            .map(|_| ())
+                    } else {
+                        Ok(())
+                    }
+                }
+                Err(error) => Err(error),
+            }
+        }
         _ => Err("未知页面指令".to_string()),
     };
     drop(client);
@@ -1960,6 +1989,22 @@ async fn api_back(
         Err(response) => return response,
     };
     run_page_command(&state, &profile_id, &page, "back").await
+}
+
+async fn api_forward(
+    State(state): State<Arc<ServerState>>,
+    Path(profile_id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(response) = check_auth(&state, &headers) {
+        return response;
+    }
+    let page = match read_page_command(&body, false).await {
+        Ok(page) => page,
+        Err(response) => return response,
+    };
+    run_page_command(&state, &profile_id, &page, "forward").await
 }
 
 async fn api_credentials(
@@ -2027,7 +2072,113 @@ struct ScreencastQuery {
     max_fps: Option<u8>,
     #[serde(default)]
     every_nth_frame: Option<u8>,
+    #[serde(default)]
+    vw: Option<u32>,
+    #[serde(default)]
+    vh: Option<u32>,
+    #[serde(default)]
+    dpr: Option<f64>,
 }
+
+pub(crate) fn clamp_viewport_spec(width: u64, height: u64, dpr: f64) -> (u32, u32, f64) {
+    let clamped_w = width.clamp(360, 2560) as u32;
+    let clamped_h = height.clamp(360, 2400) as u32;
+    let clamped_dpr = if dpr.is_finite() {
+        dpr.clamp(1.0, 2.0)
+    } else {
+        1.0
+    };
+    (clamped_w, clamped_h, clamped_dpr)
+}
+
+pub(crate) const JS_PROBE_INPUTS: &str = r#"(() => {
+  const modeOf = (el) => {
+    if (!el) return 'text';
+    const im = (el.getAttribute && (el.getAttribute('inputmode') || '') || '').toLowerCase();
+    if (im === 'numeric' || im === 'decimal' || im === 'tel' || im === 'email' || im === 'url' || im === 'search') {
+      return im === 'decimal' ? 'numeric' : im;
+    }
+    const t = (el.type || '').toLowerCase();
+    if (t === 'number') return 'numeric';
+    if (t === 'tel' || t === 'email' || t === 'url' || t === 'search') return t;
+    return 'text';
+  };
+  const isEditable = (el) => {
+    if (!el || el.disabled || el.readOnly) return false;
+    if (el.isContentEditable) return true;
+    const tag = (el.tagName || '').toUpperCase();
+    if (tag === 'TEXTAREA') return true;
+    if (tag === 'INPUT') {
+      const t = (el.type || 'text').toLowerCase();
+      return !['button', 'checkbox', 'color', 'file', 'hidden', 'image', 'radio', 'range', 'reset', 'submit'].includes(t);
+    }
+    const role = (el.getAttribute && (el.getAttribute('role') || '') || '').toLowerCase();
+    return role === 'textbox' || role === 'searchbox' || role === 'combobox';
+  };
+  const rectOf = (el) => {
+    if (!el || !el.getBoundingClientRect) return null;
+    const st = getComputedStyle(el);
+    if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') === 0) return null;
+    const r = el.getBoundingClientRect();
+    if (r.width < 12 || r.height < 10) return null;
+    if (r.bottom <= 0 || r.right <= 0 || r.top >= innerHeight || r.left >= innerWidth) return null;
+    return [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)];
+  };
+  let active = document.activeElement;
+  while (active && active.shadowRoot && active.shadowRoot.activeElement) {
+    active = active.shadowRoot.activeElement;
+  }
+  const activeOk = isEditable(active);
+  const activeRect = activeOk ? rectOf(active) : null;
+  const isPassword = !!(activeOk && active && active.tagName && active.tagName.toUpperCase() === 'INPUT' && (active.type || '').toLowerCase() === 'password');
+  const rects = [];
+  const seen = new Set();
+  const pushEl = (el) => {
+    if (rects.length >= 40 || !el || seen.has(el)) return;
+    seen.add(el);
+    if (!isEditable(el)) return;
+    const b = rectOf(el);
+    if (b) rects.push([b[0], b[1], b[2], b[3], modeOf(el)]);
+  };
+  if (activeOk) pushEl(active);
+  const nodes = document.querySelectorAll('input,textarea,[contenteditable],[role="textbox"],[role="searchbox"],[role="combobox"]');
+  for (let i = 0; i < nodes.length && rects.length < 40; i++) pushEl(nodes[i]);
+  return {
+    active: {
+      editable: activeOk,
+      mode: activeOk ? modeOf(active) : 'text',
+      isPassword,
+      rect: activeRect
+    },
+    rects
+  };
+})()"#;
+
+pub(crate) const JS_CLIPBOARD_READ: &str = r#"((cut) => {
+  let el = document.activeElement;
+  while (el && el.shadowRoot && el.shadowRoot.activeElement) el = el.shadowRoot.activeElement;
+  if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA')) {
+    if (el.tagName === 'INPUT' && (el.type || '').toLowerCase() === 'password') return { text: '' };
+    const start = el.selectionStart;
+    const end = el.selectionEnd;
+    if (typeof start === 'number' && typeof end === 'number' && end > start) {
+      const selected = String(el.value || '').slice(start, end);
+      if (cut && !el.readOnly && !el.disabled) {
+        try {
+          el.setRangeText('', start, end, 'start');
+          el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+        } catch {}
+      }
+      return { text: selected };
+    }
+  }
+  const sel = window.getSelection ? window.getSelection() : null;
+  const text = sel ? sel.toString() : '';
+  if (cut && text && sel && sel.rangeCount > 0) {
+    try { document.execCommand('delete'); } catch {}
+  }
+  return { text };
+})"#;
 
 async fn ws_screencast(
     State(state): State<Arc<ServerState>>,
@@ -2050,11 +2201,28 @@ async fn ws_screencast(
         query.max_fps,
         query.every_nth_frame,
     );
+    let initial_viewport = match (query.vw, query.vh) {
+        (Some(vw), Some(vh)) => Some(clamp_viewport_spec(
+            vw as u64,
+            vh as u64,
+            query.dpr.unwrap_or(1.0),
+        )),
+        _ => None,
+    };
     let shutdown = state.shutdown.clone();
     let app = state.app.clone();
     let online = state.online.clone();
     ws.on_upgrade(move |socket| async move {
-        run_screencast(app, socket, ws_url, config, online, shutdown).await;
+        run_screencast(
+            app,
+            socket,
+            ws_url,
+            config,
+            initial_viewport,
+            online,
+            shutdown,
+        )
+        .await;
     })
 }
 
@@ -2170,6 +2338,12 @@ fn target_id_from_ws_url(ws_url: &str) -> Option<String> {
         .map(|seg| seg.to_string())
 }
 
+#[derive(Clone, Copy)]
+enum ProbeTask {
+    InputSync { seq: u64 },
+    Clipboard { cut: bool },
+}
+
 enum PendingCdpCmd {
     CaptureScreenshot {
         expected_seq: u64,
@@ -2177,16 +2351,28 @@ enum PendingCdpCmd {
         width: u32,
         height: u32,
     },
-    GetWindowForViewport {
-        width: u32,
-        height: u32,
-        mobile: bool,
+    GetLayoutMetrics,
+    GetFrameTreeForProbe {
+        task: ProbeTask,
+        tried_reset: bool,
     },
-    SetWindowBounds {
-        width: u32,
-        height: u32,
-        mobile: bool,
+    CreateIsolatedWorldForProbe {
+        task: ProbeTask,
+        tried_reset: bool,
     },
+    EvalIsolatedProbe {
+        task: ProbeTask,
+        tried_reset: bool,
+    },
+}
+
+fn probe_expression(task: ProbeTask) -> String {
+    match task {
+        ProbeTask::InputSync { .. } => JS_PROBE_INPUTS.to_string(),
+        ProbeTask::Clipboard { cut } => {
+            format!("({JS_CLIPBOARD_READ})({})", if cut { "true" } else { "false" })
+        }
+    }
 }
 
 fn schedule_still_capture(
@@ -2207,6 +2393,7 @@ async fn run_screencast(
     socket: WebSocket,
     ws_url: String,
     mut config: ScreencastConfig,
+    initial_viewport: Option<(u32, u32, f64)>,
     online: Arc<AtomicUsize>,
     mut shutdown: watch::Receiver<bool>,
 ) {
@@ -2252,6 +2439,40 @@ async fn run_screencast(
         .map_err(|error| error.to_string())
     }
 
+    async fn start_probe(
+        cdp_tx: &mut futures_util::stream::SplitSink<
+            tokio_tungstenite::WebSocketStream<
+                tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+            >,
+            tokio_tungstenite::tungstenite::Message,
+        >,
+        next_id: &mut u64,
+        isolated_ctx_id: Option<i64>,
+        pending_cmds: &mut HashMap<u64, PendingCdpCmd>,
+        task: ProbeTask,
+        tried_reset: bool,
+    ) {
+        if let Some(ctx_id) = isolated_ctx_id {
+            if let Ok(cmd_id) = cdp_command(
+                cdp_tx,
+                next_id,
+                "Runtime.evaluate",
+                json!({
+                    "expression": probe_expression(task),
+                    "contextId": ctx_id,
+                    "returnByValue": true,
+                    "awaitPromise": false,
+                }),
+            )
+            .await
+            {
+                pending_cmds.insert(cmd_id, PendingCdpCmd::EvalIsolatedProbe { task, tried_reset });
+            }
+        } else if let Ok(cmd_id) = cdp_command(cdp_tx, next_id, "Page.getFrameTree", json!({})).await {
+            pending_cmds.insert(cmd_id, PendingCdpCmd::GetFrameTreeForProbe { task, tried_reset });
+        }
+    }
+
     let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<RemoteMessage>();
     let (frame_tx, mut frame_rx) = watch::channel::<Option<Bytes>>(None);
     let mut writer_handle = tokio::spawn(async move {
@@ -2282,9 +2503,42 @@ async fn run_screencast(
         let _ = remote_tx.close().await;
     });
 
-    let page_target_id = target_id_from_ws_url(&ws_url);
-    let mut viewport = (config.max_width, 1200u32);
+    let _ = target_id_from_ws_url(&ws_url);
+    let mut pending_cmds: HashMap<u64, PendingCdpCmd> = HashMap::new();
+    let mut viewport = (config.max_width, 800u32);
+    let mut metrics_overridden = false;
+    let mut isolated_ctx_id: Option<i64> = None;
+
+    let _ = cdp_command(
+        &mut cdp_tx,
+        &mut next_id,
+        "Emulation.setFocusEmulationEnabled",
+        json!({ "enabled": true }),
+    )
+    .await;
     let _ = cdp_command(&mut cdp_tx, &mut next_id, "Page.enable", json!({})).await;
+
+    if let Some((vw, vh, dpr)) = initial_viewport {
+        viewport = (vw, vh);
+        metrics_overridden = true;
+        let _ = cdp_command(
+            &mut cdp_tx,
+            &mut next_id,
+            "Emulation.setDeviceMetricsOverride",
+            json!({
+                "width": vw,
+                "height": vh,
+                "deviceScaleFactor": dpr,
+                "mobile": false,
+            }),
+        )
+        .await;
+    } else if let Ok(cmd_id) =
+        cdp_command(&mut cdp_tx, &mut next_id, "Page.getLayoutMetrics", json!({})).await
+    {
+        pending_cmds.insert(cmd_id, PendingCdpCmd::GetLayoutMetrics);
+    }
+
     let _ = cdp_command(
         &mut cdp_tx,
         &mut next_id,
@@ -2295,10 +2549,35 @@ async fn run_screencast(
     let _ = ctrl_tx.send(text_message(&json!({ "type": "ready", "targetId": ws_url })));
 
     let mut motion_seq: u64 = 0;
+    let mut click_seq: u64 = 0;
     let mut force_still_capture = false;
     let mut still_deadline: Option<tokio::time::Instant> = None;
-    schedule_still_capture(&mut still_deadline, config.quality, STILL_INITIAL_CAPTURE_MS);
-    let mut pending_cmds: HashMap<u64, PendingCdpCmd> = HashMap::new();
+    let mut input_probe_deadline: Option<tokio::time::Instant> =
+        Some(tokio::time::Instant::now() + Duration::from_millis(120));
+
+    // 首帧 0ms 立即抓拍，静态页无需等待 Screencast 节流或 320ms 延迟。
+    if let Ok(cmd_id) = cdp_command(
+        &mut cdp_tx,
+        &mut next_id,
+        "Page.captureScreenshot",
+        json!({
+            "format": "jpeg",
+            "quality": config.quality.max(75),
+            "optimizeForSpeed": true,
+        }),
+    )
+    .await
+    {
+        pending_cmds.insert(
+            cmd_id,
+            PendingCdpCmd::CaptureScreenshot {
+                expected_seq: motion_seq,
+                force: true,
+                width: viewport.0,
+                height: viewport.1,
+            },
+        );
+    }
 
     let mut ws_ping_tick = tokio::time::interval_at(
         tokio::time::Instant::now() + WS_KEEPALIVE_INTERVAL,
@@ -2349,6 +2628,32 @@ async fn run_screencast(
                         );
                     }
                 }
+                start_probe(
+                    &mut cdp_tx,
+                    &mut next_id,
+                    isolated_ctx_id,
+                    &mut pending_cmds,
+                    ProbeTask::InputSync { seq: click_seq },
+                    false,
+                )
+                .await;
+            }
+            _ = async {
+                match input_probe_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                input_probe_deadline = None;
+                start_probe(
+                    &mut cdp_tx,
+                    &mut next_id,
+                    isolated_ctx_id,
+                    &mut pending_cmds,
+                    ProbeTask::InputSync { seq: click_seq },
+                    false,
+                )
+                .await;
             }
             _ = ws_ping_tick.tick() => {
                 if ctrl_tx.send(RemoteMessage::Ping(Vec::new().into())).is_err() {
@@ -2393,80 +2698,134 @@ async fn run_screencast(
                                     }
                                 }
                             }
-                            PendingCdpCmd::GetWindowForViewport { width, height, mobile } => {
-                                let window_id = if message.get("error").is_none() {
-                                    message
-                                        .get("result")
-                                        .and_then(|r| r.get("windowId"))
-                                        .and_then(Value::as_i64)
-                                } else {
-                                    None
-                                };
-                                if let Some(window_id) = window_id {
+                            PendingCdpCmd::GetLayoutMetrics => {
+                                if message.get("error").is_none() {
+                                    let w = message
+                                        .pointer("/result/cssLayoutViewport/clientWidth")
+                                        .and_then(Value::as_u64)
+                                        .unwrap_or(viewport.0 as u64)
+                                        .clamp(360, 2560) as u32;
+                                    let h = message
+                                        .pointer("/result/cssLayoutViewport/clientHeight")
+                                        .and_then(Value::as_u64)
+                                        .unwrap_or(viewport.1 as u64)
+                                        .clamp(360, 2400) as u32;
+                                    viewport = (w, h);
+                                }
+                            }
+                            PendingCdpCmd::GetFrameTreeForProbe { task, tried_reset } => {
+                                if let Some(frame_id) = message
+                                    .pointer("/result/frameTree/frame/id")
+                                    .and_then(Value::as_str)
+                                    .filter(|id| !id.is_empty())
+                                {
                                     if let Ok(next_cmd) = cdp_command(
                                         &mut cdp_tx,
                                         &mut next_id,
-                                        "Browser.setWindowBounds",
+                                        "Page.createIsolatedWorld",
                                         json!({
-                                            "windowId": window_id,
-                                            "bounds": {
-                                                "width": width,
-                                                "height": height,
-                                                "windowState": "normal",
-                                            }
+                                            "frameId": frame_id,
+                                            "worldName": "xiya_remote_hud",
+                                            "grantUniveralAccess": true,
                                         }),
                                     )
                                     .await
                                     {
                                         pending_cmds.insert(
                                             next_cmd,
-                                            PendingCdpCmd::SetWindowBounds { width, height, mobile },
+                                            PendingCdpCmd::CreateIsolatedWorldForProbe { task, tried_reset },
                                         );
                                     }
-                                } else {
-                                    let _ = cdp_command(
-                                        &mut cdp_tx,
-                                        &mut next_id,
-                                        "Emulation.setDeviceMetricsOverride",
-                                        json!({
-                                            "width": width,
-                                            "height": height,
-                                            "deviceScaleFactor": if mobile { 2 } else { 1 },
-                                            "mobile": mobile,
-                                        }),
-                                    )
-                                    .await;
-                                    force_still_capture = true;
-                                    still_deadline = Some(
-                                        tokio::time::Instant::now() + Duration::from_millis(150),
-                                    );
                                 }
                             }
-                            PendingCdpCmd::SetWindowBounds { width, height, mobile } => {
-                                if message.get("error").is_some() || mobile {
-                                    let _ = cdp_command(
+                            PendingCdpCmd::CreateIsolatedWorldForProbe { task, tried_reset } => {
+                                if let Some(ctx_id) = message
+                                    .pointer("/result/executionContextId")
+                                    .and_then(Value::as_i64)
+                                {
+                                    isolated_ctx_id = Some(ctx_id);
+                                    if let Ok(next_cmd) = cdp_command(
                                         &mut cdp_tx,
                                         &mut next_id,
-                                        "Emulation.setDeviceMetricsOverride",
+                                        "Runtime.evaluate",
                                         json!({
-                                            "width": width,
-                                            "height": height,
-                                            "deviceScaleFactor": if mobile { 2 } else { 1 },
-                                            "mobile": mobile,
+                                            "expression": probe_expression(task),
+                                            "contextId": ctx_id,
+                                            "returnByValue": true,
+                                            "awaitPromise": false,
                                         }),
                                     )
-                                    .await;
+                                    .await
+                                    {
+                                        pending_cmds.insert(
+                                            next_cmd,
+                                            PendingCdpCmd::EvalIsolatedProbe { task, tried_reset },
+                                        );
+                                    }
                                 }
-                                force_still_capture = true;
-                                still_deadline = Some(
-                                    tokio::time::Instant::now() + Duration::from_millis(150),
-                                );
+                            }
+                            PendingCdpCmd::EvalIsolatedProbe { task, tried_reset } => {
+                                let has_err = message.get("error").is_some()
+                                    || message.pointer("/result/exceptionDetails").is_some();
+                                if has_err {
+                                    isolated_ctx_id = None;
+                                    if !tried_reset {
+                                        start_probe(
+                                            &mut cdp_tx,
+                                            &mut next_id,
+                                            None,
+                                            &mut pending_cmds,
+                                            task,
+                                            true,
+                                        )
+                                        .await;
+                                    }
+                                } else {
+                                    let val = message
+                                        .pointer("/result/result/value")
+                                        .cloned()
+                                        .unwrap_or(Value::Null);
+                                    match task {
+                                        ProbeTask::InputSync { seq } => {
+                                            let _ = ctrl_tx.send(text_message(&json!({
+                                                "type": "inputSync",
+                                                "seq": seq,
+                                                "active": val.get("active").cloned().unwrap_or(Value::Null),
+                                                "rects": val.get("rects").cloned().unwrap_or_else(|| json!([])),
+                                            })));
+                                        }
+                                        ProbeTask::Clipboard { .. } => {
+                                            let clip_text = val
+                                                .get("text")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or_default();
+                                            let _ = ctrl_tx.send(text_message(&json!({
+                                                "type": "clipboard",
+                                                "text": clip_text,
+                                            })));
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                     continue;
                 }
-                if message.get("method").and_then(Value::as_str) != Some("Page.screencastFrame") {
+                let method = message.get("method").and_then(Value::as_str).unwrap_or_default();
+                if method == "Page.frameNavigated" {
+                    if message.pointer("/params/frame/parentId").is_none() {
+                        isolated_ctx_id = None;
+                        force_still_capture = true;
+                        still_deadline = Some(
+                            tokio::time::Instant::now() + Duration::from_millis(220),
+                        );
+                        input_probe_deadline = Some(
+                            tokio::time::Instant::now() + Duration::from_millis(260),
+                        );
+                    }
+                    continue;
+                }
+                if method != "Page.screencastFrame" {
                     continue;
                 }
                 let params = message.get("params").cloned().unwrap_or_else(|| json!({}));
@@ -2542,6 +2901,12 @@ async fn run_screencast(
                         let _ = cdp_command(&mut cdp_tx, &mut next_id, "Input.dispatchMouseEvent", params).await;
                         motion_seq = motion_seq.wrapping_add(1);
                         schedule_still_capture(&mut still_deadline, config.quality, STILL_IDLE_DEBOUNCE_MS);
+                        if action == "up" {
+                            click_seq = click_seq.wrapping_add(1);
+                            input_probe_deadline = Some(
+                                tokio::time::Instant::now() + Duration::from_millis(55),
+                            );
+                        }
                     }
                     "wheel" => {
                         let (x, y) = clamp_point(
@@ -2568,6 +2933,21 @@ async fn run_screencast(
                         let text = truncate_utf8_bytes(raw, MAX_PASTE_BYTES);
                         if !text.is_empty() {
                             let _ = cdp_command(&mut cdp_tx, &mut next_id, "Input.insertText", json!({ "text": text })).await;
+                            motion_seq = motion_seq.wrapping_add(1);
+                            schedule_still_capture(&mut still_deadline, config.quality, STILL_IDLE_DEBOUNCE_MS);
+                        }
+                    }
+                    "copy" | "cut" => {
+                        start_probe(
+                            &mut cdp_tx,
+                            &mut next_id,
+                            isolated_ctx_id,
+                            &mut pending_cmds,
+                            ProbeTask::Clipboard { cut: kind == "cut" },
+                            false,
+                        )
+                        .await;
+                        if kind == "cut" {
                             motion_seq = motion_seq.wrapping_add(1);
                             schedule_still_capture(&mut still_deadline, config.quality, STILL_IDLE_DEBOUNCE_MS);
                         }
@@ -2608,21 +2988,25 @@ async fn run_screencast(
                         }
                     }
                     "setViewport" => {
-                        let width = command
-                            .get("width")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(1280)
-                            .clamp(360, 2560) as u32;
-                        let height = command
-                            .get("height")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(800)
-                            .clamp(360, 2160) as u32;
-                        let mobile = command
-                            .get("mobile")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
+                        let (width, height, dpr) = clamp_viewport_spec(
+                            command.get("width").and_then(Value::as_u64).unwrap_or(1280),
+                            command.get("height").and_then(Value::as_u64).unwrap_or(800),
+                            command.get("dpr").and_then(Value::as_f64).unwrap_or(1.0),
+                        );
                         viewport = (width, height);
+                        metrics_overridden = true;
+                        let _ = cdp_command(
+                            &mut cdp_tx,
+                            &mut next_id,
+                            "Emulation.setDeviceMetricsOverride",
+                            json!({
+                                "width": width,
+                                "height": height,
+                                "deviceScaleFactor": dpr,
+                                "mobile": false,
+                            }),
+                        )
+                        .await;
                         let _ = cdp_command(
                             &mut cdp_tx,
                             &mut next_id,
@@ -2630,28 +3014,47 @@ async fn run_screencast(
                             start_screencast_params(config, viewport.1),
                         )
                         .await;
-                        let get_window_params = match page_target_id.as_deref() {
-                            Some(tid) => json!({ "targetId": tid }),
-                            None => json!({}),
-                        };
-                        if let Ok(cmd_id) = cdp_command(
+                        motion_seq = motion_seq.wrapping_add(1);
+                        force_still_capture = true;
+                        still_deadline = Some(
+                            tokio::time::Instant::now() + Duration::from_millis(80),
+                        );
+                        input_probe_deadline = Some(
+                            tokio::time::Instant::now() + Duration::from_millis(110),
+                        );
+                    }
+                    "clearViewport" => {
+                        if metrics_overridden {
+                            let _ = cdp_command(
+                                &mut cdp_tx,
+                                &mut next_id,
+                                "Emulation.clearDeviceMetricsOverride",
+                                json!({}),
+                            )
+                            .await;
+                            metrics_overridden = false;
+                        }
+                        if let Ok(cmd_id) =
+                            cdp_command(&mut cdp_tx, &mut next_id, "Page.getLayoutMetrics", json!({}))
+                                .await
+                        {
+                            pending_cmds.insert(cmd_id, PendingCdpCmd::GetLayoutMetrics);
+                        }
+                        let _ = cdp_command(
                             &mut cdp_tx,
                             &mut next_id,
-                            "Browser.getWindowForTarget",
-                            get_window_params,
+                            "Page.startScreencast",
+                            start_screencast_params(config, viewport.1),
                         )
-                        .await
-                        {
-                            pending_cmds.insert(
-                                cmd_id,
-                                PendingCdpCmd::GetWindowForViewport {
-                                    width,
-                                    height,
-                                    mobile,
-                                },
-                            );
-                        }
+                        .await;
                         motion_seq = motion_seq.wrapping_add(1);
+                        force_still_capture = true;
+                        still_deadline = Some(
+                            tokio::time::Instant::now() + Duration::from_millis(80),
+                        );
+                        input_probe_deadline = Some(
+                            tokio::time::Instant::now() + Duration::from_millis(110),
+                        );
                     }
                     "configure" | "quality" => {
                         config.apply_configure(&command);
@@ -2670,7 +3073,16 @@ async fn run_screencast(
         }
     }
 
-    // 断连回收：立即停止编码，避免后台持续耗 CPU。
+    // 断连回收：还原宿主机浏览器视口并立即停止编码，避免后台持续耗 CPU。
+    if metrics_overridden {
+        let _ = cdp_command(
+            &mut cdp_tx,
+            &mut next_id,
+            "Emulation.clearDeviceMetricsOverride",
+            json!({}),
+        )
+        .await;
+    }
     let _ = cdp_command(&mut cdp_tx, &mut next_id, "Page.stopScreencast", json!({})).await;
     let _ = cdp_tx.close().await;
     let _ = ctrl_tx.send(text_message(&json!({ "type": "closed" })));
@@ -3187,5 +3599,203 @@ mod tests {
 
         assert_eq!(truncate_utf8_bytes("hello你好", 7), "hello");
         assert_eq!(truncate_utf8_bytes("hello你好", 8), "hello你");
+    }
+
+    #[test]
+    fn viewport_spec_clamping_and_remote_ui_v3_invariants() {
+        assert_eq!(clamp_viewport_spec(100, 100, 0.2), (360, 360, 1.0));
+        assert_eq!(clamp_viewport_spec(393, 852, 2.0), (393, 852, 2.0));
+        assert_eq!(clamp_viewport_spec(9999, 9999, 5.0), (2560, 2400, 2.0));
+        assert_eq!(clamp_viewport_spec(1920, 1080, f64::NAN), (1920, 1080, 1.0));
+
+        assert!(REMOTE_UI.contains("id=\"ime-proxy\""));
+        assert!(REMOTE_UI.contains("id=\"desktop-edge-pill\""));
+        assert!(REMOTE_UI.contains("id=\"desktop-hud\""));
+        assert!(REMOTE_UI.contains("id=\"mobile-edge-tab\""));
+        assert!(REMOTE_UI.contains("id=\"mobile-hud-sheet\""));
+        assert!(REMOTE_UI.contains("inputSync"));
+        assert!(REMOTE_UI.contains("visualViewport"));
+        assert!(!REMOTE_UI.contains("class=\"composer\""));
+        assert!(!REMOTE_UI.contains(">滚动模式<"));
+    }
+
+    #[tokio::test]
+    async fn e2e_remote_viewport_override_and_isolated_input_probe() {
+        use tokio::io::AsyncWriteExt;
+
+        let local_kernel = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "../../../kernel/148.0.7778.215/ungoogled-chromium_148.0.7778.215-1.1_windows_x64/chrome.exe",
+        );
+        let kernel = std::env::var_os("XIYA_E2E_KERNEL")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_file())
+            .or_else(|| local_kernel.is_file().then_some(local_kernel));
+        let Some(kernel_path) = kernel else {
+            eprintln!("未找到本地 Chromium 内核，跳过 Remote Console 3.0 真实视口与输入探测验证");
+            return;
+        };
+
+        let http_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("绑定测试 HTTP 端口失败");
+        let http_port = http_listener.local_addr().unwrap().port();
+        let server_task = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut socket, _)) = http_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let body = "<!doctype html><html><body style=\"margin:0;padding:16px\"><input id=\"q\" type=\"search\" style=\"width:240px;height:44px;display:block;margin-bottom:12px\"><button id=\"btn\" style=\"width:120px;height:40px;display:block\">Go</button></body></html>";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("xiya-remote3-e2e-{}", std::process::id()));
+        let cdp_listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let cdp_port = cdp_listener.local_addr().unwrap().port();
+        drop(cdp_listener);
+
+        let mut cmd = tokio::process::Command::new(&kernel_path);
+        cmd.args([
+            "--headless=new",
+            "--window-size=1280,800",
+            "--disable-gpu",
+            "--no-proxy-server",
+            "--no-first-run",
+            "--no-default-browser-check",
+            &format!("--remote-debugging-port={cdp_port}"),
+            &format!("--user-data-dir={}", dir.display()),
+            "about:blank",
+        ])
+        .kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = cmd.spawn().expect("启动测试 Chromium 失败");
+
+        let outcome: Result<(), String> = async {
+            let browser_ws = cdp::wait_cdp_ready(cdp_port, cdp::DEFAULT_CDP_TIMEOUT).await?;
+            let page_ws = cdp::wait_page_ws(cdp_port, cdp::DEFAULT_CDP_TIMEOUT).await?;
+            let mut page = cdp::CdpClient::connect(&page_ws).await?;
+            let _ = page.call("Page.enable", json!({})).await;
+            let _ = page
+                .call("Emulation.setFocusEmulationEnabled", json!({ "enabled": true }))
+                .await;
+            page.call(
+                "Emulation.setDeviceMetricsOverride",
+                json!({ "width": 393, "height": 852, "deviceScaleFactor": 2.0, "mobile": false }),
+            )
+            .await?;
+            page.call(
+                "Page.navigate",
+                json!({ "url": format!("http://127.0.0.1:{http_port}/") }),
+            )
+            .await?;
+
+            let mut ready = false;
+            for _ in 0..25 {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                if let Ok(val) = cdp::eval_in_isolated_world_client(
+                    &mut page,
+                    "(() => ({ href: location.href, ready: document.readyState, w: innerWidth, h: innerHeight }))()",
+                    false,
+                )
+                .await
+                {
+                    if val["href"].as_str().unwrap_or_default().contains("127.0.0.1")
+                        && val["ready"] == "complete"
+                    {
+                        assert_eq!(val["w"], 393);
+                        assert_eq!(val["h"], 852);
+                        ready = true;
+                        break;
+                    }
+                }
+            }
+            if !ready {
+                return Err("Remote Console 3.0 测试页未能加载完成".to_string());
+            }
+
+            let shot = page
+                .call(
+                    "Page.captureScreenshot",
+                    json!({ "format": "jpeg", "quality": 75, "optimizeForSpeed": true }),
+                )
+                .await?;
+            assert!(shot["data"].as_str().is_some_and(|s| !s.is_empty()));
+
+            let initial = cdp::eval_in_isolated_world_client(&mut page, JS_PROBE_INPUTS, false).await?;
+            let rects = initial["rects"].as_array().ok_or("缺少 rects 数组")?;
+            assert!(!rects.is_empty(), "应识别到可见 search 输入框: {initial}");
+            let r = rects[0].as_array().unwrap();
+            assert_eq!(r[4].as_str(), Some("search"));
+            let click_x = r[0].as_f64().unwrap() + r[2].as_f64().unwrap() * 0.5;
+            let click_y = r[1].as_f64().unwrap() + r[3].as_f64().unwrap() * 0.5;
+
+            for evt in ["mousePressed", "mouseReleased"] {
+                page.call(
+                    "Input.dispatchMouseEvent",
+                    json!({
+                        "type": evt,
+                        "x": click_x,
+                        "y": click_y,
+                        "button": "left",
+                        "buttons": if evt == "mousePressed" { 1 } else { 0 },
+                        "clickCount": 1
+                    }),
+                )
+                .await?;
+            }
+            let focused = cdp::eval_in_isolated_world_client(&mut page, JS_PROBE_INPUTS, false).await?;
+            assert_eq!(focused["active"]["editable"], json!(true));
+            assert_eq!(focused["active"]["mode"], json!("search"));
+
+            // 点击下方非输入按钮 -> 应失焦为 editable=false
+            for evt in ["mousePressed", "mouseReleased"] {
+                page.call(
+                    "Input.dispatchMouseEvent",
+                    json!({
+                        "type": evt,
+                        "x": 60.0,
+                        "y": 90.0,
+                        "button": "left",
+                        "buttons": if evt == "mousePressed" { 1 } else { 0 },
+                        "clickCount": 1
+                    }),
+                )
+                .await?;
+            }
+            let blurred = cdp::eval_in_isolated_world_client(&mut page, JS_PROBE_INPUTS, false).await?;
+            assert_eq!(blurred["active"]["editable"], json!(false));
+
+            drop(page);
+            let mut browser = cdp::CdpClient::connect(&browser_ws).await?;
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                browser.call("Browser.close", json!({})),
+            )
+            .await;
+            Ok(())
+        }
+        .await;
+
+        server_task.abort();
+        if tokio::time::timeout(Duration::from_secs(4), child.wait())
+            .await
+            .is_err()
+        {
+            let _ = child.kill().await;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        outcome.expect("Remote Console 3.0 手机视口覆盖、首帧截图与隔离世界输入聚焦检测应全部通过");
     }
 }

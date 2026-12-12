@@ -291,7 +291,7 @@ export function createXiyaAgentClient({
           {
             protocolVersion: MCP_VERSION,
             capabilities: {},
-            clientInfo: { name: 'xiya-agent-sdk', version: '0.2.8' },
+            clientInfo: { name: 'xiya-agent-sdk', version: '0.2.9' },
           },
           undefined,
           false,
