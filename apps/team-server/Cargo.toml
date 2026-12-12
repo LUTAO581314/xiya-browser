@@ -1,6 +1,6 @@
 [package]
 name = "xiya-team-server"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 license = "AGPL-3.0"
 description = "Self-hosted team collaboration server for Xiya (zero-knowledge metadata + encrypted snapshots)"

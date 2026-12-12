@@ -47,6 +47,7 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
+    .tcp_nodelay(true)
     .await?;
     Ok(())
 }

@@ -392,3 +392,369 @@ async fn relay_host_rejects_viewer_and_host_id_hijack() {
         .expect("owner may take over");
     drop(host_stream);
 }
+
+fn encode_bin_frame(kind: u8, stream_id: u64, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(9 + payload.len());
+    out.push(kind);
+    out.extend_from_slice(&stream_id.to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+fn decode_bin_frame(data: &[u8]) -> (u8, u64, &[u8]) {
+    assert!(data.len() >= 9, "binary frame too short: {}", data.len());
+    let kind = data[0];
+    let id = u64::from_be_bytes(data[1..9].try_into().unwrap());
+    (kind, id, &data[9..])
+}
+
+#[tokio::test]
+async fn relay_ws_bin_v1_negotiation_and_xyf1_binary_roundtrip() {
+    let server = TestServer::start().await;
+    let owner = server.login_owner().await;
+    let host_id = "bin-pc";
+    let mut host_ws = connect_host_ws(&server.addr, &owner, host_id)
+        .await
+        .expect("host connect");
+
+    // 1) hello -> hello_ack negotiation for ws_bin_v1
+    host_ws
+        .send(Message::Text(
+            json!({
+                "type": "hello",
+                "hostId": host_id,
+                "caps": ["ws_bin_v1"],
+            })
+            .to_string(),
+        ))
+        .await
+        .expect("send hello");
+
+    let ack_msg = tokio::time::timeout(Duration::from_secs(5), host_ws.next())
+        .await
+        .expect("hello_ack timeout")
+        .expect("host stream ended")
+        .expect("ws error");
+    let Message::Text(ack_text) = ack_msg else {
+        panic!("expected text hello_ack, got {ack_msg:?}");
+    };
+    let ack: Value = serde_json::from_str(&ack_text).expect("hello_ack json");
+    assert_eq!(ack["type"], "hello_ack");
+    assert_eq!(ack["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(ack["caps"], json!(["ws_bin_v1"]));
+
+    // 2) Connect viewer WebSocket
+    let browser_url = format!(
+        "ws://{}/relay/{host_id}/remote/ws/screencast/tab1",
+        server.addr
+    );
+    let (browser_ws, _) = tokio_tungstenite::connect_async(
+        browser_url
+            .into_client_request()
+            .expect("browser ws request"),
+    )
+    .await
+    .expect("browser ws connect");
+    let (mut browser_sink, mut browser_in) = browser_ws.split();
+
+    // Host receives ws_open and responds ws_open_result
+    let open_msg = tokio::time::timeout(Duration::from_secs(5), host_ws.next())
+        .await
+        .expect("ws_open timeout")
+        .expect("host closed")
+        .expect("ws_open error");
+    let Message::Text(open_text) = open_msg else {
+        panic!("expected ws_open text, got {open_msg:?}");
+    };
+    let open: Value = serde_json::from_str(&open_text).expect("ws_open json");
+    assert_eq!(open["type"], "ws_open");
+    let stream_id = open["id"].as_u64().expect("stream id");
+
+    host_ws
+        .send(Message::Text(
+            json!({"type": "ws_open_result", "id": stream_id, "ok": true}).to_string(),
+        ))
+        .await
+        .expect("send ws_open_result");
+
+    // 3) Host -> Viewer raw Message::Binary (0x02) carrying an XYF1 frame
+    let mut xyf1_payload = Vec::from(&b"XYF1\x01\x00\x00\x00"[..]);
+    xyf1_payload.extend_from_slice(&1280u16.to_be_bytes());
+    xyf1_payload.extend_from_slice(&800u16.to_be_bytes());
+    xyf1_payload.extend_from_slice(&1700000000000u64.to_be_bytes());
+    xyf1_payload.extend_from_slice(b"\xff\xd8\xff\xe0FAKEJPEG");
+
+    host_ws
+        .send(Message::Binary(encode_bin_frame(
+            0x02,
+            stream_id,
+            &xyf1_payload,
+        )))
+        .await
+        .expect("send host 0x02 binary");
+
+    let viewer_bin = tokio::time::timeout(Duration::from_secs(5), browser_in.next())
+        .await
+        .expect("viewer binary timeout")
+        .expect("viewer closed")
+        .expect("viewer ws error");
+    assert_eq!(viewer_bin, Message::Binary(xyf1_payload.clone()));
+
+    // 4) Host -> Viewer UTF-8 text via 0x04 binary frame
+    let ctrl_json = r#"{"type":"pong","ts":12345}"#;
+    host_ws
+        .send(Message::Binary(encode_bin_frame(
+            0x04,
+            stream_id,
+            ctrl_json.as_bytes(),
+        )))
+        .await
+        .expect("send host 0x04 text");
+
+    let viewer_txt = tokio::time::timeout(Duration::from_secs(5), browser_in.next())
+        .await
+        .expect("viewer text timeout")
+        .expect("viewer closed")
+        .expect("viewer ws error");
+    assert_eq!(viewer_txt, Message::Text(ctrl_json.to_string()));
+
+    // 5) Viewer -> Host raw Message::Binary (0x01) and Message::Text (0x03)
+    let viewer_bytes = b"XYF1-viewer-bin".to_vec();
+    browser_sink
+        .send(Message::Binary(viewer_bytes.clone()))
+        .await
+        .expect("send viewer binary");
+    browser_sink
+        .send(Message::Text(r#"{"type":"click","x":42,"y":84}"#.to_string()))
+        .await
+        .expect("send viewer text");
+
+    let mut saw_01 = false;
+    let mut saw_03 = false;
+    for _ in 0..4 {
+        if saw_01 && saw_03 {
+            break;
+        }
+        let msg = tokio::time::timeout(Duration::from_secs(5), host_ws.next())
+            .await
+            .expect("host recv timeout")
+            .expect("host closed")
+            .expect("host ws error");
+        if let Message::Binary(raw) = msg {
+            let (kind, id, payload) = decode_bin_frame(&raw);
+            assert_eq!(id, stream_id);
+            match kind {
+                0x01 => {
+                    assert_eq!(payload, viewer_bytes.as_slice());
+                    saw_01 = true;
+                }
+                0x03 => {
+                    assert_eq!(payload, br#"{"type":"click","x":42,"y":84}"#);
+                    saw_03 = true;
+                }
+                other => panic!("unexpected binary kind: {other:#x}"),
+            }
+        }
+    }
+    assert!(saw_01 && saw_03, "saw_01={saw_01}, saw_03={saw_03}");
+
+    drop(browser_sink);
+    drop(host_ws);
+}
+
+#[tokio::test]
+async fn relay_legacy_host_without_hello_uses_json_ws_frame() {
+    let server = TestServer::start().await;
+    let owner = server.login_owner().await;
+    let host_id = "legacy-pc";
+    let mut host_ws = connect_host_ws(&server.addr, &owner, host_id)
+        .await
+        .expect("legacy host connect");
+
+    // Deliberately do NOT send `hello` (<= v0.2.5 compatibility).
+    let browser_url = format!("ws://{}/relay/{host_id}/remote/ws/legacy", server.addr);
+    let (browser_ws, _) = tokio_tungstenite::connect_async(
+        browser_url
+            .into_client_request()
+            .expect("browser ws request"),
+    )
+    .await
+    .expect("browser ws connect");
+    let (mut browser_sink, mut browser_in) = browser_ws.split();
+
+    let open_msg = tokio::time::timeout(Duration::from_secs(5), host_ws.next())
+        .await
+        .expect("ws_open timeout")
+        .expect("host closed")
+        .expect("ws error");
+    let Message::Text(open_text) = open_msg else {
+        panic!("expected text ws_open, got {open_msg:?}");
+    };
+    let open: Value = serde_json::from_str(&open_text).expect("ws_open json");
+    let stream_id = open["id"].as_u64().expect("stream id");
+
+    host_ws
+        .send(Message::Text(
+            json!({"type": "ws_open_result", "id": stream_id, "ok": true}).to_string(),
+        ))
+        .await
+        .expect("send ws_open_result");
+
+    // Viewer sends a binary frame (ignored in legacy mode) then a text frame (JSON ws_frame).
+    browser_sink
+        .send(Message::Binary(b"ignored-in-legacy".to_vec()))
+        .await
+        .expect("send binary");
+    browser_sink
+        .send(Message::Text("legacy-hello".to_string()))
+        .await
+        .expect("send text");
+
+    let host_msg = tokio::time::timeout(Duration::from_secs(5), host_ws.next())
+        .await
+        .expect("host ws_frame timeout")
+        .expect("host closed")
+        .expect("ws error");
+    let Message::Text(host_text) = host_msg else {
+        panic!("legacy host must receive JSON text ws_frame, got {host_msg:?}");
+    };
+    let frame: Value = serde_json::from_str(&host_text).expect("ws_frame json");
+    assert_eq!(frame["type"], "ws_frame");
+    assert_eq!(frame["id"], stream_id);
+    assert_eq!(frame["text"], "legacy-hello");
+
+    host_ws
+        .send(Message::Text(
+            json!({"type": "ws_frame", "id": stream_id, "text": "legacy-ack"}).to_string(),
+        ))
+        .await
+        .expect("send legacy ws_frame reply");
+
+    let reply = tokio::time::timeout(Duration::from_secs(5), browser_in.next())
+        .await
+        .expect("viewer reply timeout")
+        .expect("viewer closed")
+        .expect("ws error");
+    assert_eq!(reply, Message::Text("legacy-ack".to_string()));
+
+    drop(browser_sink);
+    drop(host_ws);
+}
+
+#[tokio::test]
+async fn relay_high_priority_text_not_blocked_by_queued_binary_frames() {
+    let server = TestServer::start().await;
+    let owner = server.login_owner().await;
+    let host_id = "prio-pc";
+    let mut host_ws = connect_host_ws(&server.addr, &owner, host_id)
+        .await
+        .expect("host connect");
+
+    host_ws
+        .send(Message::Text(
+            json!({"type": "hello", "hostId": host_id, "caps": ["ws_bin_v1"]}).to_string(),
+        ))
+        .await
+        .expect("send hello");
+    let _ = tokio::time::timeout(Duration::from_secs(5), host_ws.next())
+        .await
+        .expect("hello_ack timeout");
+
+    let browser_url = format!("ws://{}/relay/{host_id}/remote/ws/stream", server.addr);
+    let (browser_ws, _) = tokio_tungstenite::connect_async(
+        browser_url
+            .into_client_request()
+            .expect("browser ws request"),
+    )
+    .await
+    .expect("browser ws connect");
+    let (mut browser_sink, mut browser_in) = browser_ws.split();
+
+    let open_msg = tokio::time::timeout(Duration::from_secs(5), host_ws.next())
+        .await
+        .expect("ws_open timeout")
+        .expect("host closed")
+        .expect("ws error");
+    let open: Value = serde_json::from_str(open_msg.to_text().expect("text")).expect("json");
+    let stream_id = open["id"].as_u64().expect("stream id");
+
+    host_ws
+        .send(Message::Text(
+            json!({"type": "ws_open_result", "id": stream_id, "ok": true}).to_string(),
+        ))
+        .await
+        .expect("send ws_open_result");
+
+    // Viewer blasts 30 x 64 KiB binary frames followed immediately by a high-priority text frame.
+    let big_chunk = vec![0xABu8; 64 * 1024];
+    for _ in 0..30 {
+        browser_sink
+            .send(Message::Binary(big_chunk.clone()))
+            .await
+            .expect("send binary burst");
+    }
+    browser_sink
+        .send(Message::Text(r#"{"type":"urgent-input"}"#.to_string()))
+        .await
+        .expect("send urgent text");
+
+    // Host must promptly observe the 0x03 text frame without stalling behind all 30 binary frames.
+    let mut saw_urgent_text = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let Ok(Some(Ok(msg))) = tokio::time::timeout(remaining, host_ws.next()).await else {
+            break;
+        };
+        if let Message::Binary(raw) = msg {
+            let (kind, id, payload) = decode_bin_frame(&raw);
+            assert_eq!(id, stream_id);
+            if kind == 0x03 && payload == br#"{"type":"urgent-input"}"# {
+                saw_urgent_text = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        saw_urgent_text,
+        "high-priority 0x03 text frame was not delivered promptly"
+    );
+
+    // Host blasts 30 x 64 KiB binary frames (0x02) + urgent 0x04 control frame to viewer.
+    for i in 0u8..30 {
+        let mut frame = vec![i; 64 * 1024];
+        frame[0] = i;
+        host_ws
+            .send(Message::Binary(encode_bin_frame(0x02, stream_id, &frame)))
+            .await
+            .expect("send host binary burst");
+    }
+    host_ws
+        .send(Message::Binary(encode_bin_frame(
+            0x04,
+            stream_id,
+            br#"{"type":"urgent-ctrl"}"#,
+        )))
+        .await
+        .expect("send urgent 0x04 ctrl");
+
+    let mut saw_viewer_ctrl = false;
+    let viewer_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < viewer_deadline {
+        let remaining = viewer_deadline.saturating_duration_since(tokio::time::Instant::now());
+        let Ok(Some(Ok(msg))) = tokio::time::timeout(remaining, browser_in.next()).await else {
+            break;
+        };
+        if msg == Message::Text(r#"{"type":"urgent-ctrl"}"#.to_string()) {
+            saw_viewer_ctrl = true;
+            break;
+        }
+    }
+    assert!(
+        saw_viewer_ctrl,
+        "high-priority 0x04 ctrl frame did not reach viewer promptly"
+    );
+
+    drop(browser_sink);
+    drop(host_ws);
+}

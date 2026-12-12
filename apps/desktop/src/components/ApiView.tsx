@@ -800,6 +800,7 @@ function RemoteMonitoringPanel() {
       hostId: editing ? current.hostId : next.hostId,
       running: next.running,
       connected: next.connected,
+      binaryMode: next.binaryMode,
       reconnects: next.reconnects,
       lastError: next.lastError,
       relayUrl: next.relayUrl
@@ -1302,6 +1303,18 @@ function RemoteMonitoringPanel() {
               <span className={relay?.connected ? 'xiya-status-dot-live' : 'xiya-status-dot'} />
               {relayStateText}
             </span>
+            {relay?.connected && (
+              <span
+                className="xiya-badge border font-medium"
+                style={
+                  relay.binaryMode
+                    ? { background: 'var(--accent-soft)', borderColor: 'var(--accent-border)', color: 'var(--accent)' }
+                    : { background: 'var(--bg-chip)', borderColor: 'var(--border)', color: 'var(--text-secondary)' }
+                }
+              >
+                {relay.binaryMode ? '⚡ 原生二进制流' : 'JSON 兼容流'}
+              </span>
+            )}
             <span className="xiya-badge tabular-nums bg-[var(--bg-chip)] border border-[var(--border)] text-[var(--muted)]">
               累计重连 {relayReconnects} 次
             </span>
@@ -1309,6 +1322,9 @@ function RemoteMonitoringPanel() {
         </div>
         <p className="text-xs text-[var(--muted)]">
           主机主动外连 team-server，公网零暴露；需先在「团队管理」连接服务端（同一账号 Token）。
+        </p>
+        <p className="text-xs text-[var(--muted)]">
+          提示：Clash / FlClash 用户建议将 Team Server 域名（如 <code className="font-mono">DOMAIN-SUFFIX,bairui.site,DIRECT</code>）设为 <code className="font-mono">DIRECT</code> 直连，避免双重代理转发造成延迟。
         </p>
         {!teamConnected && (
           <p role="status" className="text-xs text-[var(--muted)]">请先在团队管理中连接服务端</p>

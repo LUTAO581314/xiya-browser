@@ -546,6 +546,8 @@ export interface RelayStatus {
   running: boolean;
   /** 是否已连上 team-server 隧道 */
   connected: boolean;
+  /** 是否启用原生二进制流转发 */
+  binaryMode?: boolean;
   /** 累计重连次数 */
   reconnects: number;
   /** 最近一次错误，无错误为 null */

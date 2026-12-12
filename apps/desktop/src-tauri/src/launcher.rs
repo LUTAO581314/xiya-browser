@@ -16,12 +16,25 @@ use crate::models::{
 };
 use crate::proxy_bridge::{check_proxy_ip, start_proxy_bridge, ProxyBridgeHandle};
 
+pub fn canonicalize_iana_timezone(tz: &str) -> String {
+    let trimmed = tz.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "asia/saigon" => "Asia/Ho_Chi_Minh".to_string(),
+        "asia/calcutta" => "Asia/Kolkata".to_string(),
+        "asia/katmandu" => "Asia/Kathmandu".to_string(),
+        "asia/rangoon" => "Asia/Yangon".to_string(),
+        "europe/kiev" => "Europe/Kyiv".to_string(),
+        _ => trimmed.to_string(),
+    }
+}
+
 pub fn country_to_locale(country_code: &str) -> Option<(&'static str, &'static str)> {
     match country_code.trim().to_uppercase().as_str() {
         "US" => Some(("en-US", "en-US,en")),
         "GB" => Some(("en-GB", "en-GB,en-US,en")),
         "CA" => Some(("en-CA", "en-CA,en-US,en")),
         "AU" => Some(("en-AU", "en-AU,en-US,en")),
+        "NZ" => Some(("en-NZ", "en-NZ,en-US,en")),
         "JP" => Some(("ja-JP", "ja-JP,ja,en-US,en")),
         "KR" => Some(("ko-KR", "ko-KR,ko,en-US,en")),
         "VN" => Some(("vi-VN", "vi-VN,vi,en-US,en")),
@@ -29,51 +42,370 @@ pub fn country_to_locale(country_code: &str) -> Option<(&'static str, &'static s
         "ID" => Some(("id-ID", "id-ID,id,en-US,en")),
         "MY" => Some(("ms-MY", "ms-MY,ms,en-US,en")),
         "SG" => Some(("en-SG", "en-SG,en-US,en,zh-CN")),
+        "PH" => Some(("en-PH", "en-PH,en-US,en")),
+        "KH" => Some(("km-KH", "km-KH,km,en-US,en")),
+        "MM" => Some(("my-MM", "my-MM,my,en-US,en")),
+        "LA" => Some(("lo-LA", "lo-LA,lo,en-US,en")),
+        "IN" => Some(("en-IN", "en-IN,hi-IN,en-US,en")),
+        "PK" => Some(("en-PK", "en-PK,ur-PK,en-US,en")),
+        "BD" => Some(("bn-BD", "bn-BD,bn,en-US,en")),
+        "LK" => Some(("si-LK", "si-LK,ta-LK,en-US,en")),
+        "NP" => Some(("ne-NP", "ne-NP,ne,en-US,en")),
         "TW" => Some(("zh-TW", "zh-TW,zh,en-US,en")),
         "HK" => Some(("zh-HK", "zh-HK,zh,en-US,en")),
+        "MO" => Some(("zh-MO", "zh-MO,zh-HK,zh,en-US,en")),
         "CN" => Some(("zh-CN", "zh-CN,zh,en-US,en")),
         "DE" => Some(("de-DE", "de-DE,de,en-US,en")),
         "FR" => Some(("fr-FR", "fr-FR,fr,en-US,en")),
         "ES" => Some(("es-ES", "es-ES,es,en-US,en")),
         "IT" => Some(("it-IT", "it-IT,it,en-US,en")),
         "NL" => Some(("nl-NL", "nl-NL,nl,en-US,en")),
-        "BR" => Some(("pt-BR", "pt-BR,pt,en-US,en")),
-        "MX" => Some(("es-MX", "es-MX,es,en-US,en")),
-        "CL" => Some(("es-CL", "es-CL,es,en-US,en")),
-        "PH" => Some(("en-PH", "en-PH,en-US,en")),
-        "IN" => Some(("en-IN", "en-IN,hi-IN,en-US,en")),
-        "RU" => Some(("ru-RU", "ru-RU,ru,en-US,en")),
-        "TR" => Some(("tr-TR", "tr-TR,tr,en-US,en")),
+        "BE" => Some(("nl-BE", "nl-BE,fr-BE,en-US,en")),
+        "CH" => Some(("de-CH", "de-CH,fr-CH,en-US,en")),
+        "AT" => Some(("de-AT", "de-AT,de,en-US,en")),
+        "SE" => Some(("sv-SE", "sv-SE,sv,en-US,en")),
+        "NO" => Some(("nb-NO", "nb-NO,no,en-US,en")),
+        "DK" => Some(("da-DK", "da-DK,da,en-US,en")),
+        "FI" => Some(("fi-FI", "fi-FI,fi,en-US,en")),
+        "IE" => Some(("en-IE", "en-IE,en-GB,en-US,en")),
+        "PT" => Some(("pt-PT", "pt-PT,pt,en-US,en")),
+        "GR" => Some(("el-GR", "el-GR,el,en-US,en")),
+        "CZ" => Some(("cs-CZ", "cs-CZ,cs,en-US,en")),
+        "HU" => Some(("hu-HU", "hu-HU,hu,en-US,en")),
+        "RO" => Some(("ro-RO", "ro-RO,ro,en-US,en")),
         "PL" => Some(("pl-PL", "pl-PL,pl,en-US,en")),
         "UA" => Some(("uk-UA", "uk-UA,uk,en-US,en")),
+        "RU" => Some(("ru-RU", "ru-RU,ru,en-US,en")),
+        "TR" => Some(("tr-TR", "tr-TR,tr,en-US,en")),
+        "IL" => Some(("he-IL", "he-IL,he,en-US,en")),
         "AE" => Some(("ar-AE", "ar-AE,ar,en-US,en")),
         "SA" => Some(("ar-SA", "ar-SA,ar,en-US,en")),
+        "QA" => Some(("ar-QA", "ar-QA,ar,en-US,en")),
+        "KW" => Some(("ar-KW", "ar-KW,ar,en-US,en")),
+        "EG" => Some(("ar-EG", "ar-EG,ar,en-US,en")),
+        "ZA" => Some(("en-ZA", "en-ZA,en-US,en")),
+        "NG" => Some(("en-NG", "en-NG,en-US,en")),
+        "KE" => Some(("en-KE", "en-KE,sw-KE,en-US,en")),
+        "BR" => Some(("pt-BR", "pt-BR,pt,en-US,en")),
+        "MX" => Some(("es-MX", "es-MX,es,en-US,en")),
+        "AR" => Some(("es-AR", "es-AR,es,en-US,en")),
+        "CL" => Some(("es-CL", "es-CL,es,en-US,en")),
+        "CO" => Some(("es-CO", "es-CO,es,en-US,en")),
+        "PE" => Some(("es-PE", "es-PE,es,en-US,en")),
         _ => None,
     }
 }
 
-pub fn resolve_effective_profile(profile: &Profile, ip_check: Option<&IpCheckResult>) -> Profile {
-    let mut effective = profile.clone();
-    if let Some(chk) = ip_check {
-        if chk.ok {
-            if profile.auto_timezone_by_ip {
-                if let Some(ref tz) = chk.timezone {
-                    if !tz.trim().is_empty() {
-                        effective.timezone = tz.trim().to_string();
-                    }
-                }
-            }
-            if profile.auto_lang_by_ip {
-                if let Some(ref country) = chk.country {
-                    if let Some((lang, accept_lang)) = country_to_locale(country) {
-                        effective.lang = lang.to_string();
-                        effective.accept_lang = accept_lang.to_string();
-                    }
+pub fn country_to_timezone(country_code: &str) -> Option<&'static str> {
+    match country_code.trim().to_uppercase().as_str() {
+        "US" => Some("America/New_York"),
+        "GB" => Some("Europe/London"),
+        "CA" => Some("America/Toronto"),
+        "AU" => Some("Australia/Sydney"),
+        "NZ" => Some("Pacific/Auckland"),
+        "JP" => Some("Asia/Tokyo"),
+        "KR" => Some("Asia/Seoul"),
+        "VN" => Some("Asia/Ho_Chi_Minh"),
+        "TH" => Some("Asia/Bangkok"),
+        "ID" => Some("Asia/Jakarta"),
+        "MY" => Some("Asia/Kuala_Lumpur"),
+        "SG" => Some("Asia/Singapore"),
+        "PH" => Some("Asia/Manila"),
+        "KH" => Some("Asia/Phnom_Penh"),
+        "MM" => Some("Asia/Yangon"),
+        "LA" => Some("Asia/Vientiane"),
+        "IN" => Some("Asia/Kolkata"),
+        "PK" => Some("Asia/Karachi"),
+        "BD" => Some("Asia/Dhaka"),
+        "LK" => Some("Asia/Colombo"),
+        "NP" => Some("Asia/Kathmandu"),
+        "TW" => Some("Asia/Taipei"),
+        "HK" => Some("Asia/Hong_Kong"),
+        "MO" => Some("Asia/Macau"),
+        "CN" => Some("Asia/Shanghai"),
+        "DE" => Some("Europe/Berlin"),
+        "FR" => Some("Europe/Paris"),
+        "ES" => Some("Europe/Madrid"),
+        "IT" => Some("Europe/Rome"),
+        "NL" => Some("Europe/Amsterdam"),
+        "BE" => Some("Europe/Brussels"),
+        "CH" => Some("Europe/Zurich"),
+        "AT" => Some("Europe/Vienna"),
+        "SE" => Some("Europe/Stockholm"),
+        "NO" => Some("Europe/Oslo"),
+        "DK" => Some("Europe/Copenhagen"),
+        "FI" => Some("Europe/Helsinki"),
+        "IE" => Some("Europe/Dublin"),
+        "PT" => Some("Europe/Lisbon"),
+        "GR" => Some("Europe/Athens"),
+        "CZ" => Some("Europe/Prague"),
+        "HU" => Some("Europe/Budapest"),
+        "RO" => Some("Europe/Bucharest"),
+        "PL" => Some("Europe/Warsaw"),
+        "UA" => Some("Europe/Kyiv"),
+        "RU" => Some("Europe/Moscow"),
+        "TR" => Some("Europe/Istanbul"),
+        "IL" => Some("Asia/Jerusalem"),
+        "AE" => Some("Asia/Dubai"),
+        "SA" => Some("Asia/Riyadh"),
+        "QA" => Some("Asia/Qatar"),
+        "KW" => Some("Asia/Kuwait"),
+        "EG" => Some("Africa/Cairo"),
+        "ZA" => Some("Africa/Johannesburg"),
+        "NG" => Some("Africa/Lagos"),
+        "KE" => Some("Africa/Nairobi"),
+        "BR" => Some("America/Sao_Paulo"),
+        "MX" => Some("America/Mexico_City"),
+        "AR" => Some("America/Argentina/Buenos_Aires"),
+        "CL" => Some("America/Santiago"),
+        "CO" => Some("America/Bogota"),
+        "PE" => Some("America/Lima"),
+        _ => None,
+    }
+}
+
+fn valid_two_letter_country(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.len() == 2 && trimmed.bytes().all(|b| b.is_ascii_alphabetic()) {
+        Some(trimmed.to_ascii_uppercase())
+    } else {
+        None
+    }
+}
+
+fn strip_host_tld(host: &str) -> String {
+    let trimmed = host.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('[')
+        || trimmed.parse::<std::net::Ipv4Addr>().is_ok()
+    {
+        return String::new();
+    }
+    let parts: Vec<&str> = trimmed.split('.').filter(|s| !s.is_empty()).collect();
+    if parts.len() >= 2 {
+        parts[..parts.len() - 1].join(".")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn is_ambiguous_country_token(cc: &str) -> bool {
+    matches!(
+        cc,
+        "AM" | "AS" | "AT" | "BE" | "BY" | "DO" | "ID" | "IN" | "IS" | "IT" | "ME" | "MY" | "NO"
+            | "SO" | "TO" | "US"
+    )
+}
+
+fn is_safe_leading_country_token(cc: &str) -> bool {
+    matches!(
+        cc,
+        "AE" | "BR" | "DE" | "FR" | "GB" | "HK" | "JP" | "KR" | "MX" | "NL" | "PH" | "PL" | "RU"
+            | "SG" | "TH" | "TR" | "TW" | "VN" | "ZA"
+    )
+}
+
+fn infer_country_from_delimited_text(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let tokens: Vec<&str> = trimmed
+        .split(|c: char| matches!(c, '-' | '_' | '.' | ':' | '=' | '@' | '/' | '|'))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    for pair in tokens.windows(2) {
+        let key = pair[0].to_ascii_lowercase();
+        if matches!(
+            key.as_str(),
+            "country" | "region" | "geo" | "loc" | "cc" | "zone"
+        ) {
+            let val = pair[1];
+            let bytes = val.as_bytes();
+            if bytes.len() >= 2
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1].is_ascii_alphabetic()
+                && (bytes.len() == 2 || bytes[2..].iter().all(|b| b.is_ascii_digit()))
+            {
+                let cc = val[..2].to_ascii_uppercase();
+                if country_to_timezone(&cc).is_some() {
+                    return Some(cc);
                 }
             }
         }
     }
+    for (idx, tok) in tokens.iter().enumerate() {
+        if tok.len() != 2 || !tok.bytes().all(|b| b.is_ascii_alphabetic()) {
+            continue;
+        }
+        let cc = tok.to_ascii_uppercase();
+        if country_to_timezone(&cc).is_none() {
+            continue;
+        }
+        if idx > 0 && idx + 1 < tokens.len() {
+            if !is_ambiguous_country_token(&cc) || cc == "US" {
+                return Some(cc);
+            }
+        } else if idx == tokens.len() - 1 && tokens.len() >= 2 {
+            if !is_ambiguous_country_token(&cc) {
+                return Some(cc);
+            }
+        } else if idx == 0 && tokens.len() >= 2 {
+            if is_safe_leading_country_token(&cc) {
+                return Some(cc);
+            }
+            if cc == "US" {
+                let next = tokens[1].to_ascii_lowercase();
+                if next.bytes().all(|b| b.is_ascii_digit())
+                    || matches!(
+                        next.as_str(),
+                        "east" | "west" | "central" | "north" | "south" | "proxy" | "node" | "res"
+                            | "dc"
+                    )
+                {
+                    return Some("US".to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn infer_proxy_country(proxy: &ProxyConfig) -> Option<String> {
+    if let Some(chk) = proxy.last_check.as_ref().filter(|c| c.ok) {
+        if let Some(cc) = valid_two_letter_country(chk.country.as_deref()) {
+            return Some(cc);
+        }
+    }
+    if let Some(cc) = valid_two_letter_country(Some(&proxy.expected_country)) {
+        return Some(cc);
+    }
+    let label = proxy.label.trim();
+    if !label.is_empty() {
+        let bytes = label.as_bytes();
+        if bytes.len() >= 4
+            && bytes[0] == b'['
+            && bytes[3] == b']'
+            && bytes[1].is_ascii_alphabetic()
+            && bytes[2].is_ascii_alphabetic()
+        {
+            let cc = label[1..3].to_ascii_uppercase();
+            if country_to_timezone(&cc).is_some() {
+                return Some(cc);
+            }
+        }
+        if bytes.len() >= 2
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1].is_ascii_alphabetic()
+            && (bytes.len() == 2
+                || matches!(
+                    bytes[2],
+                    b' ' | b'\t' | b'_' | b'-' | b'.' | b'|' | b':' | b'/'
+                ))
+        {
+            let cc = label[..2].to_ascii_uppercase();
+            if country_to_timezone(&cc).is_some() {
+                return Some(cc);
+            }
+        }
+    }
+    if let Some(cc) = infer_country_from_delimited_text(&proxy.username) {
+        return Some(cc);
+    }
+    let host_body = strip_host_tld(&proxy.host);
+    if let Some(cc) = infer_country_from_delimited_text(&host_body) {
+        return Some(cc);
+    }
+    for (kw, cc) in [
+        ("印度尼西亚", "ID"),
+        ("泰国", "TH"),
+        ("越南", "VN"),
+        ("印度", "IN"),
+        ("日本", "JP"),
+        ("韩国", "KR"),
+        ("美国", "US"),
+        ("英国", "GB"),
+        ("德国", "DE"),
+        ("法国", "FR"),
+        ("新加坡", "SG"),
+        ("马来西亚", "MY"),
+        ("印尼", "ID"),
+        ("菲律宾", "PH"),
+        ("台湾", "TW"),
+        ("香港", "HK"),
+        ("巴西", "BR"),
+        ("墨西哥", "MX"),
+    ] {
+        if label.contains(kw) {
+            return Some(cc.to_string());
+        }
+    }
+    None
+}
+
+pub fn resolve_effective_profile_with_proxy(
+    profile: &Profile,
+    proxy: Option<&ProxyConfig>,
+    ip_check: Option<&IpCheckResult>,
+) -> Profile {
+    let mut effective = profile.clone();
+    if !effective.timezone.trim().is_empty() {
+        effective.timezone = canonicalize_iana_timezone(&effective.timezone);
+    }
+    let ok_check = ip_check.filter(|chk| chk.ok);
+    let inferred_country = || proxy.and_then(infer_proxy_country);
+
+    if profile.auto_timezone_by_ip {
+        let mut resolved_tz: Option<String> = None;
+        if let Some(chk) = ok_check {
+            if let Some(ref tz) = chk.timezone {
+                let canon = canonicalize_iana_timezone(tz);
+                if !canon.is_empty() {
+                    resolved_tz = Some(canon);
+                }
+            }
+            if resolved_tz.is_none() {
+                if let Some(ref cc) = chk.country {
+                    resolved_tz = country_to_timezone(cc).map(str::to_string);
+                }
+            }
+        }
+        if resolved_tz.is_none() {
+            if let Some(cc) = inferred_country() {
+                resolved_tz = country_to_timezone(&cc).map(str::to_string);
+            }
+        }
+        if let Some(tz) = resolved_tz {
+            effective.timezone = tz;
+        }
+    }
+
+    if profile.auto_lang_by_ip {
+        let mut resolved_locale: Option<(&'static str, &'static str)> = None;
+        if let Some(chk) = ok_check {
+            if let Some(ref cc) = chk.country {
+                resolved_locale = country_to_locale(cc);
+            }
+        }
+        if resolved_locale.is_none() {
+            if let Some(cc) = inferred_country() {
+                resolved_locale = country_to_locale(&cc);
+            }
+        }
+        if let Some((lang, accept_lang)) = resolved_locale {
+            effective.lang = lang.to_string();
+            effective.accept_lang = accept_lang.to_string();
+        }
+    }
+
     effective
+}
+
+pub fn resolve_effective_profile(profile: &Profile, ip_check: Option<&IpCheckResult>) -> Profile {
+    resolve_effective_profile_with_proxy(profile, None, ip_check)
 }
 
 pub fn apply_chromium_preferences(user_data_dir: &Path, profile: &Profile) -> Result<(), String> {
@@ -591,7 +923,8 @@ pub async fn launch_profile_session(
             )
         });
 
-    let effective_profile = resolve_effective_profile(profile, resolved_check.as_ref());
+    let effective_profile =
+        resolve_effective_profile_with_proxy(profile, proxy, resolved_check.as_ref());
     let kernel_exe = resolve_kernel_executable(&settings.kernel_version)?;
     let user_data_dir = data_dir.join("profiles").join(&profile.id);
     fs::create_dir_all(&user_data_dir)
@@ -625,8 +958,13 @@ pub async fn launch_profile_session(
         &ext_paths,
     );
 
-    let child = Command::new(&kernel_exe)
-        .args(&args)
+    let mut cmd = Command::new(&kernel_exe);
+    cmd.args(&args);
+    let tz_env = effective_profile.timezone.trim();
+    if !tz_env.is_empty() {
+        cmd.env("TZ", tz_env);
+    }
+    let child = cmd
         .spawn()
         .map_err(|e| format!("启动浏览器内核失败 ({}): {e}", kernel_exe.display()))?;
     let pid = child.id();
@@ -678,12 +1016,24 @@ pub async fn launch_profile_session(
                         session.ws_endpoint = Some(ws_endpoint.clone());
                     }
                 }
-                if effective_profile.spoof_focus_visibility || resolved_geo.is_some() {
+                let tz_override = {
+                    let tz = effective_profile.timezone.trim();
+                    if tz.is_empty() {
+                        None
+                    } else {
+                        Some(tz)
+                    }
+                };
+                if effective_profile.spoof_focus_visibility
+                    || resolved_geo.is_some()
+                    || tz_override.is_some()
+                {
                     if let Ok(page_ws) = cdp::wait_page_ws(port, cdp::DEFAULT_CDP_TIMEOUT).await {
-                        if let Err(err) = cdp::apply_emulation_overrides(
+                        if let Err(err) = cdp::apply_emulation_overrides_full(
                             &page_ws,
                             effective_profile.spoof_focus_visibility,
                             resolved_geo,
+                            tz_override,
                         )
                         .await
                         {
@@ -1371,5 +1721,133 @@ mod tests {
             assert!(dlat.abs() <= 0.008);
             assert!(dlon.abs() <= 0.008);
         }
+    }
+
+    #[test]
+    fn canonicalize_iana_timezone_maps_deprecated_aliases() {
+        assert_eq!(canonicalize_iana_timezone("Asia/Saigon"), "Asia/Ho_Chi_Minh");
+        assert_eq!(canonicalize_iana_timezone("Asia/Calcutta"), "Asia/Kolkata");
+        assert_eq!(canonicalize_iana_timezone("Asia/Katmandu"), "Asia/Kathmandu");
+        assert_eq!(canonicalize_iana_timezone("Asia/Rangoon"), "Asia/Yangon");
+        assert_eq!(canonicalize_iana_timezone("Europe/Kiev"), "Europe/Kyiv");
+        assert_eq!(canonicalize_iana_timezone("Asia/Bangkok"), "Asia/Bangkok");
+    }
+
+    #[test]
+    fn country_maps_cover_60_plus_countries() {
+        let codes = [
+            "US", "GB", "CA", "AU", "NZ", "JP", "KR", "VN", "TH", "ID", "MY", "SG", "PH", "KH",
+            "MM", "LA", "IN", "PK", "BD", "LK", "NP", "TW", "HK", "MO", "CN", "DE", "FR", "ES",
+            "IT", "NL", "BE", "CH", "AT", "SE", "NO", "DK", "FI", "IE", "PT", "GR", "CZ", "HU",
+            "RO", "PL", "UA", "RU", "TR", "IL", "AE", "SA", "QA", "KW", "EG", "ZA", "NG", "KE",
+            "BR", "MX", "AR", "CL", "CO", "PE",
+        ];
+        assert!(codes.len() >= 60);
+        for cc in codes {
+            assert!(country_to_timezone(cc).is_some(), "missing tz for {cc}");
+            assert!(country_to_locale(cc).is_some(), "missing locale for {cc}");
+        }
+    }
+
+    #[test]
+    fn infer_proxy_country_supports_labels_tokens_and_chinese_names() {
+        let base = ProxyConfig {
+            id: "px".into(),
+            label: String::new(),
+            proxy_type: "socks5".into(),
+            host: "1.2.3.4".into(),
+            port: 1080,
+            username: String::new(),
+            password: String::new(),
+            expected_country: String::new(),
+            last_check: None,
+        };
+
+        let mut p = base.clone();
+        p.label = "in SOCKS5 103.1.2.3".into();
+        assert_eq!(infer_proxy_country(&p).as_deref(), Some("IN"));
+
+        p.label = "vn SOCKS5 14.1.2.3".into();
+        assert_eq!(infer_proxy_country(&p).as_deref(), Some("VN"));
+
+        p.label = "th SOCKS5 49.1.2.3".into();
+        assert_eq!(infer_proxy_country(&p).as_deref(), Some("TH"));
+
+        p.label = "[TH] 曼谷家宽".into();
+        assert_eq!(infer_proxy_country(&p).as_deref(), Some("TH"));
+
+        p.label = "印度尼西亚专线".into();
+        assert_eq!(infer_proxy_country(&p).as_deref(), Some("ID"));
+
+        p.label = "泰国节点".into();
+        assert_eq!(infer_proxy_country(&p).as_deref(), Some("TH"));
+
+        p.label = "未命名节点".into();
+        p.username = "acct-country-vn-sess1".into();
+        assert_eq!(infer_proxy_country(&p).as_deref(), Some("VN"));
+
+        p.username.clear();
+        p.host = "jp-res.proxy.example.com".into();
+        assert_eq!(infer_proxy_country(&p).as_deref(), Some("JP"));
+    }
+
+    #[test]
+    fn resolve_effective_profile_with_proxy_falls_back_when_check_missing_or_failed() {
+        let mut prof = sample_profile();
+        prof.timezone = "America/New_York".into();
+        prof.lang = "en-US".into();
+        prof.accept_lang = "en-US,en".into();
+        prof.auto_timezone_by_ip = true;
+        prof.auto_lang_by_ip = true;
+
+        let in_proxy = ProxyConfig {
+            id: "px-in".into(),
+            label: "in SOCKS5 103.1.2.3".into(),
+            proxy_type: "socks5".into(),
+            host: "103.1.2.3".into(),
+            port: 1080,
+            username: String::new(),
+            password: String::new(),
+            expected_country: String::new(),
+            last_check: None,
+        };
+
+        // No check yet -> falls back to proxy inferred country IN
+        let eff = resolve_effective_profile_with_proxy(&prof, Some(&in_proxy), None);
+        assert_eq!(eff.timezone, "Asia/Kolkata");
+        assert_eq!(eff.lang, "en-IN");
+        assert_eq!(eff.accept_lang, "en-IN,hi-IN,en-US,en");
+
+        // Deprecated alias in ip_check -> canonicalized
+        let vn_check = IpCheckResult {
+            ok: true,
+            exit_ip: Some("14.1.2.3".into()),
+            country: Some("VN".into()),
+            timezone: Some("Asia/Saigon".into()),
+            latitude: None,
+            longitude: None,
+            latency_ms: 50,
+            checked_at: "2026-12-12T00:00:00Z".into(),
+            error: None,
+        };
+        let eff_vn = resolve_effective_profile(&prof, Some(&vn_check));
+        assert_eq!(eff_vn.timezone, "Asia/Ho_Chi_Minh");
+        assert_eq!(eff_vn.lang, "vi-VN");
+
+        // Check with country only -> falls back to country_to_timezone
+        let th_check = IpCheckResult {
+            ok: true,
+            exit_ip: Some("49.1.2.3".into()),
+            country: Some("TH".into()),
+            timezone: None,
+            latitude: None,
+            longitude: None,
+            latency_ms: 50,
+            checked_at: "2026-12-12T00:00:00Z".into(),
+            error: None,
+        };
+        let eff_th = resolve_effective_profile(&prof, Some(&th_check));
+        assert_eq!(eff_th.timezone, "Asia/Bangkok");
+        assert_eq!(eff_th.lang, "th-TH");
     }
 }

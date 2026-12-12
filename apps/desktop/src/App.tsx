@@ -120,6 +120,12 @@ export default function App() {
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const refreshVersion = useRef(0);
   const teamRefreshVersion = useRef(0);
+  const prevTeamSessionRef = useRef<{
+    serverUrl: string;
+    userId: string;
+    role: string;
+    allowedGroupsJson: string;
+  } | null>(null);
   const teamCatalogVersion = useRef(0);
   const activeTeamCatalogScope = useRef('');
   const activeTeamSyncScope = useRef('');
@@ -169,15 +175,79 @@ export default function App() {
     refresh();
   }, [refresh]);
 
+  const runTeamSyncAll = useCallback(async (silent: boolean): Promise<TeamSyncAllResult | null> => {
+    if (syncAllPromiseRef.current) {
+      return syncAllPromiseRef.current;
+    }
+    const scopeAtStart = activeTeamSyncScope.current;
+    const catalogScopeAtStart = activeTeamCatalogScope.current;
+    let task: Promise<TeamSyncAllResult | null> | null = null;
+    task = (async (): Promise<TeamSyncAllResult | null> => {
+      try {
+        const res = await api.teamSyncAll();
+        if (activeTeamSyncScope.current === scopeAtStart && scopeAtStart !== '') {
+          ++teamRefreshVersion.current;
+          setTeamStatus(res.status);
+          if (catalogScopeAtStart) {
+            ++teamCatalogVersion.current;
+            setTeamCatalog({ scope: catalogScopeAtStart, resources: res.resources });
+          }
+          await refresh();
+        }
+        if (!silent) {
+          const summary = `同步完成：环境 ${res.profilesSynced} 个，导入资源 ${res.resourcesImported} 项，跳过 ${res.resourcesSkipped} 项`;
+          if (res.errors.length > 0) {
+            notify(`${summary}（${res.errors[0]}）`, 'err');
+          } else {
+            notify(summary);
+          }
+        }
+        return res;
+      } catch (e) {
+        if (!silent) notify(String(e), 'err');
+        return null;
+      } finally {
+        if (syncAllPromiseRef.current === task) {
+          syncAllPromiseRef.current = null;
+        }
+      }
+    })();
+    syncAllPromiseRef.current = task;
+    return task;
+  }, [notify, refresh]);
+
   const refreshTeam = useCallback(async () => {
     const version = ++teamRefreshVersion.current;
     try {
       const status = await api.getTeamStatus();
-      if (version === teamRefreshVersion.current) setTeamStatus(status);
+      if (version !== teamRefreshVersion.current) return;
+      setTeamStatus(status);
+      if (status.enabled && status.loggedIn) {
+        const nextSession = {
+          serverUrl: status.serverUrl,
+          userId: status.userId,
+          role: status.role,
+          allowedGroupsJson: JSON.stringify(status.allowedGroups)
+        };
+        const prev = prevTeamSessionRef.current;
+        if (
+          prev &&
+          prev.serverUrl === nextSession.serverUrl &&
+          prev.userId === nextSession.userId &&
+          (prev.role !== nextSession.role || prev.allowedGroupsJson !== nextSession.allowedGroupsJson)
+        ) {
+          notify(`团队权限已实时同步更新：${status.role}`);
+          void runTeamSyncAll(true);
+          void refresh();
+        }
+        prevTeamSessionRef.current = nextSession;
+      } else {
+        prevTeamSessionRef.current = null;
+      }
     } catch {
       // 团队服务不可达时保持上次状态，由团队页面展示错误
     }
-  }, []);
+  }, [notify, refresh, runTeamSyncAll]);
 
   // 团队同步（拉取 / 登录 / 退出）后同时刷新团队状态与环境列表，避免列表残缺需要重启。
   const refreshTeamAndData = useCallback(async () => {
@@ -236,47 +306,6 @@ export default function App() {
       clearInterval(timer);
     };
   }, [teamLoggedIn, teamCatalogScope]);
-
-  const runTeamSyncAll = useCallback(async (silent: boolean): Promise<TeamSyncAllResult | null> => {
-    if (syncAllPromiseRef.current) {
-      return syncAllPromiseRef.current;
-    }
-    const scopeAtStart = activeTeamSyncScope.current;
-    const catalogScopeAtStart = activeTeamCatalogScope.current;
-    let task: Promise<TeamSyncAllResult | null> | null = null;
-    task = (async (): Promise<TeamSyncAllResult | null> => {
-      try {
-        const res = await api.teamSyncAll();
-        if (activeTeamSyncScope.current === scopeAtStart && scopeAtStart !== '') {
-          ++teamRefreshVersion.current;
-          setTeamStatus(res.status);
-          if (catalogScopeAtStart) {
-            ++teamCatalogVersion.current;
-            setTeamCatalog({ scope: catalogScopeAtStart, resources: res.resources });
-          }
-          await refresh();
-        }
-        if (!silent) {
-          const summary = `同步完成：环境 ${res.profilesSynced} 个，导入资源 ${res.resourcesImported} 项，跳过 ${res.resourcesSkipped} 项`;
-          if (res.errors.length > 0) {
-            notify(`${summary}（${res.errors[0]}）`, 'err');
-          } else {
-            notify(summary);
-          }
-        }
-        return res;
-      } catch (e) {
-        if (!silent) notify(String(e), 'err');
-        return null;
-      } finally {
-        if (syncAllPromiseRef.current === task) {
-          syncAllPromiseRef.current = null;
-        }
-      }
-    })();
-    syncAllPromiseRef.current = task;
-    return task;
-  }, [notify, refresh]);
 
   // 登录且配置 Vault Key 后：激活时静默全量同步一次，此后每 30 秒静默同步
   useEffect(() => {
@@ -510,11 +539,14 @@ export default function App() {
     });
   };
 
-  const handleCreateProfile = async (input: CreateProfileInput) => {
+  const handleCreateProfile = async (input: CreateProfileInput, shareToTeam?: boolean) => {
     try {
       const created = await api.createProfile(input);
       setAppState((prev) => (prev ? { ...prev, profiles: [created, ...prev.profiles] } : prev));
       notify(`已创建环境「${created.name}」`);
+      if (shareToTeam && teamLoggedIn) {
+        await handleShareProfiles([created.id], created.group || undefined);
+      }
     } catch (e) {
       notify(String(e), 'err');
     }
@@ -534,6 +566,18 @@ export default function App() {
     profileUpdates.current.set(id, save);
     try {
       await save;
+      const teamProfiles = teamStatus?.profiles ?? [];
+      if (
+        teamLoggedIn &&
+        (teamStatus?.role === 'owner' || teamStatus?.role === 'admin') &&
+        teamStatus?.vaultKeySet &&
+        teamProfiles.some((m) => m.profileId === id)
+      ) {
+        void api.teamShareProfiles([id]).then((res) => {
+          ++teamRefreshVersion.current;
+          setTeamStatus(res.status);
+        }).catch(() => {});
+      }
     } catch (e) {
       notify(String(e), 'err');
       throw e;
@@ -1157,6 +1201,7 @@ export default function App() {
           defaultGroup={activeGroup}
           proxies={proxies}
           useSystemFontFallback={settings.useSystemFontFallback}
+          teamCanShare={Boolean(teamLoggedIn && (teamStatus?.role === 'owner' || teamStatus?.role === 'admin'))}
           onClose={() => setShowNewProfile(false)}
           onCreate={handleCreateProfile}
           onTestProxy={handleTestProxy}

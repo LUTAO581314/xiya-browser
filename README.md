@@ -1,14 +1,14 @@
 # Xiya Browser（希雅浏览器）
 
 <p>
-  <img src="https://img.shields.io/badge/version-v0.2.5-4f8cff?style=flat-square" alt="Version v0.2.5" />
+  <img src="https://img.shields.io/badge/version-v0.2.7-4f8cff?style=flat-square" alt="Version v0.2.7" />
   <img src="https://img.shields.io/badge/license-AGPL--3.0-22c55e?style=flat-square" alt="License AGPL-3.0" />
   <img src="https://img.shields.io/badge/platform-Windows%20x64%20%2B%20Linux%20Server-0078d4?style=flat-square" alt="Platform Windows x64 + Linux Server" />
   <img src="https://img.shields.io/badge/stack-Tauri%202%20%2B%20Rust%20%2B%20React-f59e0b?style=flat-square" alt="Tech Stack" />
   <img src="https://img.shields.io/badge/kernel-FingerprintChromium%20148-38bdf8?style=flat-square" alt="Kernel FingerprintChromium 148" />
 </p>
 
-开源、免费、可商用的多账号指纹浏览器桌面客户端（基于 **Tauri 2 + Rust + React**，底层内核默认锁定经过 M0 全项实测通过的 **FingerprintChromium `148.0.7778.215`**）。支持单机全功能指纹环境、25 工具闭环 Local REST API / MCP + 物理级 AI 拟人化控号护栏、自托管 E2EE 全量团队协作与团队协同视频派单中心（Team Server v0.5.0），以及低延迟弱网自适应移动端远程监工。
+开源、免费、可商用的多账号指纹浏览器桌面客户端（基于 **Tauri 2 + Rust + React**，底层内核默认锁定经过 M0 全项实测通过的 **FingerprintChromium `148.0.7778.215`**）。支持单机全功能指纹环境、25 工具闭环 Local REST API / MCP + 物理级 AI 拟人化控号护栏、代理 IP 自动时区语言对齐、自托管 E2EE 全量团队协作与团队协同视频派单中心（Team Server v0.6.0），以及原生二进制零拷贝流移动端远程监工台 2.0。
 
 ## 核心能力总览
 
@@ -16,9 +16,9 @@
 |---|---|---|
 | **M1** | 单机指纹桌面端 | 双主题 UI（暗夜 / 日照）、自定义分组、独立用户目录与 `--fingerprint` 种子、高熵跨平台一致性体检、硬代理熔断转发桥（Kill-Switch）、MV3 扩展挂载、DPAPI 本地加密 |
 | **M2+** | 25 工具闭环 MCP & AI 防风控 | `127.0.0.1` Local REST API / MCP 25 工具闭环、官方 `xiya-agent-sdk.mjs`（WindMouse / 高斯采样 / 对数正态打字 / 惯性滚轮 + 团队派单与 `page_upload_files`）、无 `Runtime.enable` AXTree 与完整 `StorageState`、失焦保活欺骗与 AI 配额护栏 |
-| **M3+** | 自托管 E2EE 团队协作与协同中心（Server v0.5.0） | 微信一键接入码（`xiya-team://v1/...`）、全量 Cookie/历史/书签/代理/扩展打包共享与 30s 静默同步、动态「团队协同」频道沟通与待发视频派单池（64 KiB 流式上传 + 72h 自动清理）、Argon2id + 4 角色 RBAC、环境独占锁、29 类操作五维责任追踪与 CSV 导出、1H1G Linux 静态服务端 |
-| **M4** | 远程监工台与告警推送 | Tailscale / 局域网多地址分类与虚拟网卡自动过滤、零膨胀 `frameAck` 投屏 + 弱网自适应清晰度 + `TCP_NODELAY`、IP 失败限流、5 渠道 Webhook 告警推送 |
-| **M5** | Team Server 反向中继 | 桌面端主动外连 `/api/v1/relay/host`，公网零端口暴露；手机/笔记本免装 VPN 直接通过 `/relay/<hostId>/remote` 远程控屏接管 |
+| **M3+** | 自托管 E2EE 团队协作与协同中心（Server v0.6.0） | 微信一键接入码（`xiya-team://v1/...`）、角色/分组权限秒级热同步（`/auth/me`）、全量 Cookie/历史/书签/代理/扩展容错共享与 30s 静默同步、动态「团队协同」频道与派单池（64 KiB 流式上传 + 72h 清理）、Argon2id + 4 角色 RBAC、环境独占锁、29 类审计与 CSV、1H1G Linux 静态服务端 |
+| **M4** | 远程监工台 2.0（Manus / Codex 式接管） | Codex 式 16:10 实时缩略图巡检墙、`XYF1` 二进制无损帧 + 280ms 高清静止帧重绘、视口一键适配与适宽铺满/双指缩放、桌面悬停/物理按键/Ctrl+V 粘贴、Tailscale / 局域网多地址与 5 渠道 Webhook |
+| **M5** | Team Server v0.6.0 二进制反向中继 | 桌面端主动外连 `/api/v1/relay/host`（`ws_bin_v1` 9B 零拷贝二进制隧道 + 优先队列 + `TCP_NODELAY`，自动兼容 v0.5.0 JSON），公网零端口暴露；手机/电脑免装 VPN 直接通过 `/relay/<hostId>/remote` 远程控屏接管 |
 
 ## 系统架构
 
@@ -36,9 +36,9 @@ flowchart LR
 
 前往 [GitHub Releases 最新版本](https://github.com/LUTAO581314/xiya-browser/releases/latest) 下载开箱即用安装包：
 
-- **`Xiya-Browser-0.2.5-windows-x64.msi`**：Windows x64 一体化桌面安装包，已内置 `FingerprintChromium 148.0.7778.215` 内核与许可证声明，安装后可从开始菜单直接启动。
-- **`Xiya-Team-Server-0.5.0-linux-x86_64`** & **`install-linux-1c1g.sh`**：静态编译的 `x86_64-unknown-linux-musl` 服务端与 1 核 1G Linux VPS 一键部署脚本（自动配置 Swap、`systemd` 内存上限、流式零 OOM 快照与 72h 媒体池自动清理）。
-- **`Xiya-Team-Server-0.5.0-windows-x64.exe`**：Windows x64 独立服务端（桌面端「团队管理」亦内置免命令行一键开服）。
+- **`Xiya-Browser-0.2.7-windows-x64.msi`**：Windows x64 一体化桌面安装包，已内置 `FingerprintChromium 148.0.7778.215` 内核与许可证声明，安装后可从开始菜单直接启动。
+- **`Xiya-Team-Server-0.6.0-linux-x86_64`** & **`install-linux-1c1g.sh`**：静态编译的 `x86_64-unknown-linux-musl` 服务端与 1 核 1G Linux VPS 一键部署脚本（支持 `ws_bin_v1` 原生二进制中继、全链路 `TCP_NODELAY`、自动 Swap、`systemd` 内存上限、流式零 OOM 快照与 Nginx `128m` 大文件建议配置）。
+- **`Xiya-Team-Server-0.6.0-windows-x64.exe`**：Windows x64 独立服务端（桌面端「团队管理」亦内置免命令行一键开服）。
 - **`SHA256SUMS.txt`**：发行包 SHA-256 校验文件，安装前可用 `Get-FileHash -Algorithm SHA256` 或 `sha256sum -c` 核对完整性。
 
 ## 核心特性

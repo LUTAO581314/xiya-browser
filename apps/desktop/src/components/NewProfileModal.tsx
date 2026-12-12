@@ -14,6 +14,7 @@ import {
   alignCrossPlatformDraft,
   generateFingerprintForProxy,
   isWindowsDesktop,
+  resolveLocaleForProxy,
   type SpoofDisableField
 } from '../utils/fingerprintOptions';
 
@@ -22,8 +23,9 @@ interface Props {
   defaultGroup: string;
   proxies: ProxyView[];
   useSystemFontFallback: boolean;
+  teamCanShare?: boolean;
   onClose: () => void;
-  onCreate: (input: CreateProfileInput) => Promise<void>;
+  onCreate: (input: CreateProfileInput, shareToTeam?: boolean) => Promise<void>;
   onTestProxy?: (id: string) => Promise<IpCheckResult | null>;
 }
 
@@ -39,11 +41,14 @@ const PLATFORM_SUGGESTIONS = [
   'Shopee'
 ];
 
-export function NewProfileModal({ groups, defaultGroup, proxies, useSystemFontFallback, onClose, onCreate, onTestProxy }: Props) {
+export function NewProfileModal({ groups, defaultGroup, proxies, useSystemFontFallback, teamCanShare = false, onClose, onCreate, onTestProxy }: Props) {
+  const initialProxy = proxies[0] ?? null;
+  const initialLocale = resolveLocaleForProxy(initialProxy);
   const [name, setName] = useState('');
   const [group, setGroup] = useState(defaultGroup !== 'ALL' ? defaultGroup : '');
   const [platform, setPlatform] = useState('');
-  const [proxyId, setProxyId] = useState(proxies[0]?.id || '');
+  const [proxyId, setProxyId] = useState(initialProxy?.id || '');
+  const [shareToTeam, setShareToTeam] = useState(true);
   const [generatingFp, setGeneratingFp] = useState(false);
   const [generatedBanner, setGeneratedBanner] = useState<string | null>(null);
   const [seed, setSeed] = useState(() => String(Math.floor(100000 + Math.random() * 899999)));
@@ -60,9 +65,9 @@ export function NewProfileModal({ groups, defaultGroup, proxies, useSystemFontFa
   const [autoTimezoneByIp, setAutoTimezoneByIp] = useState(true);
   const [autoLangByIp, setAutoLangByIp] = useState(true);
   const [spoofFocusVisibility, setSpoofFocusVisibility] = useState(true);
-  const [lang, setLang] = useState('en-US');
-  const [acceptLang, setAcceptLang] = useState('en-US,en');
-  const [timezone, setTimezone] = useState('America/New_York');
+  const [lang, setLang] = useState(() => initialLocale?.lang ?? 'en-US');
+  const [acceptLang, setAcceptLang] = useState(() => initialLocale?.acceptLang ?? 'en-US,en');
+  const [timezone, setTimezone] = useState(() => initialLocale?.timezone ?? 'America/New_York');
 
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [webrtcPolicy, setWebrtcPolicy] = useState('disable_non_proxied_udp');
@@ -176,7 +181,7 @@ export function NewProfileModal({ groups, defaultGroup, proxies, useSystemFontFa
         accountPassword,
         cookies: cookies.trim(),
         note
-      });
+      }, teamCanShare ? shareToTeam : undefined);
       onClose();
     } finally {
       setSubmitting(false);
@@ -262,7 +267,19 @@ export function NewProfileModal({ groups, defaultGroup, proxies, useSystemFontFa
               <span className="text-[var(--muted)]">绑定代理</span>
               <select
                 value={proxyId}
-                onChange={(e) => setProxyId(e.target.value)}
+                onChange={(e) => {
+                  const nextId = e.target.value;
+                  setProxyId(nextId);
+                  const nextProxy = proxies.find((px) => px.id === nextId) || null;
+                  const loc = resolveLocaleForProxy(nextProxy);
+                  if (loc) {
+                    if (autoTimezoneByIp) setTimezone(loc.timezone);
+                    if (autoLangByIp) {
+                      setLang(loc.lang);
+                      setAcceptLang(loc.acceptLang);
+                    }
+                  }
+                }}
                 className="xiya-select w-full px-3 py-2"
               >
                 <option value="">暂不绑定（直连）</option>
@@ -430,7 +447,14 @@ export function NewProfileModal({ groups, defaultGroup, proxies, useSystemFontFa
                   <input
                     type="checkbox"
                     checked={autoTimezoneByIp}
-                    onChange={(e) => setAutoTimezoneByIp(e.target.checked)}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      setAutoTimezoneByIp(checked);
+                      if (checked) {
+                        const loc = resolveLocaleForProxy(selectedProxy);
+                        if (loc) setTimezone(loc.timezone);
+                      }
+                    }}
                     style={{ accentColor: 'var(--accent)' }}
                   />
                   <span>基于代理 IP 自动同步时区</span>
@@ -439,7 +463,17 @@ export function NewProfileModal({ groups, defaultGroup, proxies, useSystemFontFa
                   <input
                     type="checkbox"
                     checked={autoLangByIp}
-                    onChange={(e) => setAutoLangByIp(e.target.checked)}
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      setAutoLangByIp(checked);
+                      if (checked) {
+                        const loc = resolveLocaleForProxy(selectedProxy);
+                        if (loc) {
+                          setLang(loc.lang);
+                          setAcceptLang(loc.acceptLang);
+                        }
+                      }
+                    }}
                     style={{ accentColor: 'var(--accent)' }}
                   />
                   <span>基于代理 IP 自动同步语言</span>
@@ -743,6 +777,24 @@ export function NewProfileModal({ groups, defaultGroup, proxies, useSystemFontFa
               className="xiya-input w-full px-3 py-2"
             />
           </label>
+          {teamCanShare && (
+            <label className="xiya-subtle p-3 flex items-center justify-between gap-3 cursor-pointer">
+              <div className="space-y-0.5">
+                <div className="font-semibold text-[var(--accent)]">
+                  创建后自动共享到团队（连同绑定代理与指纹自动同步给授权成员）
+                </div>
+                <div className="text-[var(--muted)]">
+                  授权成员无需等待手动上传即可同步此环境、代理与指纹配置
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={shareToTeam}
+                onChange={(e) => setShareToTeam(e.target.checked)}
+                style={{ accentColor: 'var(--accent)' }}
+              />
+            </label>
+          )}
           </div>
 
           {/* Sticky Action Footer */}

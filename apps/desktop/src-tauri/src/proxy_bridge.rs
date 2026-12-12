@@ -694,6 +694,51 @@ struct IpWhoTz {
     id: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+struct IpApiCoResponse {
+    ip: Option<String>,
+    country_code: Option<String>,
+    timezone: Option<String>,
+    latitude: Option<f64>,
+    longitude: Option<f64>,
+    error: Option<bool>,
+    reason: Option<String>,
+}
+
+fn finalize_ip_check_success(
+    exit_ip: Option<String>,
+    country: Option<String>,
+    timezone: Option<String>,
+    latitude: Option<f64>,
+    longitude: Option<f64>,
+    latency_ms: u64,
+    checked_at: String,
+) -> IpCheckResult {
+    let normalized_country = country
+        .map(|c| c.trim().to_ascii_uppercase())
+        .filter(|c| c.len() == 2 && c.bytes().all(|b| b.is_ascii_alphabetic()));
+    let normalized_tz = timezone
+        .map(|t| crate::launcher::canonicalize_iana_timezone(&t))
+        .filter(|t| !t.is_empty())
+        .or_else(|| {
+            normalized_country
+                .as_deref()
+                .and_then(crate::launcher::country_to_timezone)
+                .map(str::to_string)
+        });
+    IpCheckResult {
+        ok: true,
+        exit_ip: exit_ip.map(|ip| ip.trim().to_string()).filter(|ip| !ip.is_empty()),
+        country: normalized_country,
+        timezone: normalized_tz,
+        latitude,
+        longitude,
+        latency_ms,
+        checked_at,
+        error: None,
+    }
+}
+
 pub async fn check_proxy_ip(proxy: &ProxyConfig) -> IpCheckResult {
     let started = Instant::now();
     let checked_at = chrono::Utc::now().to_rfc3339();
@@ -725,7 +770,7 @@ pub async fn check_proxy_ip(proxy: &ProxyConfig) -> IpCheckResult {
 
     let client = match reqwest::Client::builder()
         .proxy(rq_proxy)
-        .timeout(std::time::Duration::from_secs(12))
+        .connect_timeout(std::time::Duration::from_secs(5))
         .build()
     {
         Ok(c) => c,
@@ -744,77 +789,101 @@ pub async fn check_proxy_ip(proxy: &ProxyConfig) -> IpCheckResult {
         }
     };
 
-    // Primary: ip-api.com
-    if let Ok(resp) = client
-        .get("http://ip-api.com/json/?fields=status,countryCode,timezone,lat,lon,query")
+    let per_req_timeout = std::time::Duration::from_secs(6);
+    let mut errors: Vec<String> = Vec::new();
+
+    // Provider 1: ipwho.is
+    match client
+        .get("https://ipwho.is/")
+        .timeout(per_req_timeout)
         .send()
         .await
     {
-        if let Ok(body) = resp.json::<IpApiResponse>().await {
-            if body.status.as_deref() == Some("success") {
-                return IpCheckResult {
-                    ok: true,
-                    exit_ip: body.query,
-                    country: body.country_code,
-                    timezone: body.timezone,
-                    latitude: body.lat,
-                    longitude: body.lon,
-                    latency_ms: started.elapsed().as_millis() as u64,
+        Ok(resp) => match resp.json::<IpWhoIsResponse>().await {
+            Ok(body) if body.success == Some(true) => {
+                return finalize_ip_check_success(
+                    body.ip,
+                    body.country_code,
+                    body.timezone.and_then(|t| t.id),
+                    body.latitude,
+                    body.longitude,
+                    started.elapsed().as_millis() as u64,
                     checked_at,
-                    error: None,
-                };
+                );
             }
-        }
+            Ok(_) => errors.push("ipwho.is 返回失败状态".to_string()),
+            Err(e) => errors.push(format!("解析 ipwho.is 响应失败: {e}")),
+        },
+        Err(e) => errors.push(format!("请求 ipwho.is 失败: {e}")),
     }
 
-    // Fallback: ipwho.is
-    match client.get("https://ipwho.is/").send().await {
-        Ok(resp) => match resp.json::<IpWhoIsResponse>().await {
-            Ok(body) if body.success == Some(true) => IpCheckResult {
-                ok: true,
-                exit_ip: body.ip,
-                country: body.country_code,
-                timezone: body.timezone.and_then(|t| t.id),
-                latitude: body.latitude,
-                longitude: body.longitude,
-                latency_ms: started.elapsed().as_millis() as u64,
-                checked_at,
-                error: None,
-            },
-            Ok(_) => IpCheckResult {
-                ok: false,
-                exit_ip: None,
-                country: None,
-                timezone: None,
-                latitude: None,
-                longitude: None,
-                latency_ms: started.elapsed().as_millis() as u64,
-                checked_at,
-                error: Some("IP 归属地接口返回失败状态".to_string()),
-            },
-            Err(e) => IpCheckResult {
-                ok: false,
-                exit_ip: None,
-                country: None,
-                timezone: None,
-                latitude: None,
-                longitude: None,
-                latency_ms: started.elapsed().as_millis() as u64,
-                checked_at,
-                error: Some(format!("解析出口 IP 响应失败: {e}")),
-            },
+    // Provider 2: ipapi.co
+    match client
+        .get("https://ipapi.co/json/")
+        .timeout(per_req_timeout)
+        .send()
+        .await
+    {
+        Ok(resp) => match resp.json::<IpApiCoResponse>().await {
+            Ok(body) if body.error != Some(true) && (body.ip.is_some() || body.country_code.is_some()) => {
+                return finalize_ip_check_success(
+                    body.ip,
+                    body.country_code,
+                    body.timezone,
+                    body.latitude,
+                    body.longitude,
+                    started.elapsed().as_millis() as u64,
+                    checked_at,
+                );
+            }
+            Ok(body) => {
+                let reason = body.reason.unwrap_or_else(|| "返回失败状态".to_string());
+                errors.push(format!("ipapi.co {reason}"));
+            }
+            Err(e) => errors.push(format!("解析 ipapi.co 响应失败: {e}")),
         },
-        Err(e) => IpCheckResult {
-            ok: false,
-            exit_ip: None,
-            country: None,
-            timezone: None,
-            latitude: None,
-            longitude: None,
-            latency_ms: started.elapsed().as_millis() as u64,
-            checked_at,
-            error: Some(format!("请求代理出口 IP 失败: {e}")),
+        Err(e) => errors.push(format!("请求 ipapi.co 失败: {e}")),
+    }
+
+    // Provider 3: ip-api.com
+    match client
+        .get("http://ip-api.com/json/?fields=status,countryCode,timezone,lat,lon,query")
+        .timeout(per_req_timeout)
+        .send()
+        .await
+    {
+        Ok(resp) => match resp.json::<IpApiResponse>().await {
+            Ok(body) if body.status.as_deref() == Some("success") => {
+                return finalize_ip_check_success(
+                    body.query,
+                    body.country_code,
+                    body.timezone,
+                    body.lat,
+                    body.lon,
+                    started.elapsed().as_millis() as u64,
+                    checked_at,
+                );
+            }
+            Ok(_) => errors.push("ip-api.com 返回失败状态".to_string()),
+            Err(e) => errors.push(format!("解析 ip-api.com 响应失败: {e}")),
         },
+        Err(e) => errors.push(format!("请求 ip-api.com 失败: {e}")),
+    }
+
+    IpCheckResult {
+        ok: false,
+        exit_ip: None,
+        country: None,
+        timezone: None,
+        latitude: None,
+        longitude: None,
+        latency_ms: started.elapsed().as_millis() as u64,
+        checked_at,
+        error: Some(if errors.is_empty() {
+            "请求代理出口 IP 失败".to_string()
+        } else {
+            errors.join("；")
+        }),
     }
 }
 

@@ -4,14 +4,16 @@
 //! (`GET /api/v1/relay/host?hostId=<id>`), authenticated with a regular team
 //! session token. team-server then exposes public HTTP and WebSocket entry
 //! points under `/relay/<hostId>/remote...` and multiplexes those requests
-//! over the host tunnel as JSON text frames (binary frames are ignored).
+//! over the host tunnel.
 //!
-//! The protocol is intentionally tiny so the desktop side can be implemented
-//! independently. Every failure path is logged with an `[relay]` prefix and
-//! never panics.
+//! Hosts advertising `"ws_bin_v1"` in their `"hello"` caps upgrade WebSocket
+//! relay traffic to zero-copy 9-byte binary frames (`[kind: u8][stream_id: u64 BE][payload...]`)
+//! with biased dual-priority outbound queues; legacy hosts continue using JSON
+//! `ws_frame` text frames. Every failure path is logged with an `[relay]`
+//! prefix and never panics.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -24,7 +26,7 @@ use axum::Json;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Map, Value};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch, Notify};
 
 use crate::auth::AuthedUser;
 use crate::rbac;
@@ -42,6 +44,14 @@ const HOST_PING_INTERVAL: Duration = Duration::from_secs(20);
 const HOST_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 /// Maximum accepted `hostId` length.
 const MAX_HOST_ID_LEN: usize = 64;
+/// Binary tunnel capability negotiated during `hello` / `hello_ack`.
+const BIN_CAP_V1: &str = "ws_bin_v1";
+/// Fixed 9-byte binary tunnel header: `[kind: u8][stream_id: u64 BE]`.
+const BIN_HEADER_LEN: usize = 9;
+const BIN_KIND_VIEWER_TO_HOST_BIN: u8 = 0x01;
+const BIN_KIND_HOST_TO_VIEWER_BIN: u8 = 0x02;
+const BIN_KIND_VIEWER_TO_HOST_TEXT: u8 = 0x03;
+const BIN_KIND_HOST_TO_VIEWER_TEXT: u8 = 0x04;
 
 const HOP_BY_HOP_HEADERS: [&str; 8] = [
     "connection",
@@ -65,10 +75,95 @@ pub struct RelayHub {
     next_generation: AtomicU64,
 }
 
+/// Coalescing outbound queue for host-bound binary media frames (`0x01`),
+/// keyed by `stream_id` so un-flushed stale frames are overwritten instead of piling up.
+#[derive(Default)]
+pub(crate) struct MediaCoalesceQueue {
+    state: Mutex<MediaQueueState>,
+    notify: Notify,
+}
+
+#[derive(Default)]
+struct MediaQueueState {
+    frames: HashMap<u64, Bytes>,
+    order: VecDeque<u64>,
+}
+
+impl MediaCoalesceQueue {
+    pub(crate) fn push(&self, stream_id: u64, frame: Bytes) {
+        {
+            let mut guard = lock_unpoisoned(&self.state);
+            if !guard.frames.contains_key(&stream_id) {
+                guard.order.push_back(stream_id);
+            }
+            guard.frames.insert(stream_id, frame);
+        }
+        self.notify.notify_one();
+    }
+
+    fn try_pop(&self) -> Option<Bytes> {
+        let mut guard = lock_unpoisoned(&self.state);
+        while let Some(stream_id) = guard.order.pop_front() {
+            if let Some(frame) = guard.frames.remove(&stream_id) {
+                return Some(frame);
+            }
+        }
+        None
+    }
+
+    async fn next_frame(&self) -> Bytes {
+        loop {
+            if let Some(frame) = self.try_pop() {
+                return frame;
+            }
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            if let Some(frame) = self.try_pop() {
+                return frame;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// Single-slot coalescing outbound buffer for viewer-bound binary media frames (`0x02`).
+#[derive(Default)]
+pub(crate) struct LatestFrameSlot {
+    frame: Mutex<Option<Bytes>>,
+    notify: Notify,
+}
+
+impl LatestFrameSlot {
+    pub(crate) fn push(&self, frame: Bytes) {
+        *lock_unpoisoned(&self.frame) = Some(frame);
+        self.notify.notify_one();
+    }
+
+    fn try_take(&self) -> Option<Bytes> {
+        lock_unpoisoned(&self.frame).take()
+    }
+
+    async fn next_frame(&self) -> Bytes {
+        loop {
+            if let Some(frame) = self.try_take() {
+                return frame;
+            }
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            if let Some(frame) = self.try_take() {
+                return frame;
+            }
+            notified.await;
+        }
+    }
+}
+
 /// Everything team-server needs to talk to one connected host.
 #[derive(Clone)]
 pub struct HostHandle {
-    tx: mpsc::UnboundedSender<Value>,
+    ctrl_tx: mpsc::UnboundedSender<Message>,
+    media_queue: Arc<MediaCoalesceQueue>,
+    supports_bin: Arc<AtomicBool>,
     pending: Arc<Mutex<HashMap<u64, Pending>>>,
     next_id: Arc<AtomicU64>,
     /// Monotonic id of this connection, used to avoid unregistering a newer one.
@@ -77,10 +172,35 @@ pub struct HostHandle {
     owner_user_id: String,
 }
 
+impl HostHandle {
+    fn send_ctrl_json(&self, frame: &Value) -> Result<(), ()> {
+        self.ctrl_tx
+            .send(Message::Text(frame.to_string()))
+            .map_err(|_| ())
+    }
+
+    fn supports_bin(&self) -> bool {
+        self.supports_bin.load(Ordering::Acquire)
+    }
+}
+
+/// High-priority control/text outbound events delivered to a public WebSocket viewer.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ViewerCtrl {
+    Text(String),
+    Close,
+}
+
+#[derive(Clone)]
+pub(crate) struct ViewerOutbound {
+    ctrl_tx: mpsc::UnboundedSender<ViewerCtrl>,
+    media: Arc<LatestFrameSlot>,
+}
+
 /// In-flight relayed call, waiting for the host's answer.
 pub(crate) enum Pending {
     Http(oneshot::Sender<HostResponse>),
-    Ws(mpsc::UnboundedSender<Value>),
+    Ws(ViewerOutbound),
 }
 
 /// A response payload received from the host.
@@ -123,7 +243,9 @@ impl RelayHub {
         host_id: &str,
         owner_user_id: &str,
         role: &str,
-        tx: mpsc::UnboundedSender<Value>,
+        ctrl_tx: mpsc::UnboundedSender<Message>,
+        media_queue: Arc<MediaCoalesceQueue>,
+        supports_bin: Arc<AtomicBool>,
         pending: Arc<Mutex<HashMap<u64, Pending>>>,
         next_id: Arc<AtomicU64>,
     ) -> Result<u64, &'static str> {
@@ -137,7 +259,9 @@ impl RelayHub {
         }
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed) + 1;
         let handle = HostHandle {
-            tx,
+            ctrl_tx,
+            media_queue,
+            supports_bin,
             pending,
             next_id,
             generation,
@@ -217,12 +341,19 @@ async fn host_connection(
     let (mut sink, mut stream) = socket.split();
     let pending: Arc<Mutex<HashMap<u64, Pending>>> = Arc::new(Mutex::new(HashMap::new()));
     let next_id = Arc::new(AtomicU64::new(1));
-    let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+    let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<Message>();
+    // Keep only a weak sender on the connection task so replacing this HostHandle
+    // in RelayHub immediately closes `ctrl_rx` and tears down the old connection.
+    let ctrl_weak = ctrl_tx.downgrade();
+    let media_queue = Arc::new(MediaCoalesceQueue::default());
+    let supports_bin = Arc::new(AtomicBool::new(false));
     let generation = match relay.register(
         &host_id,
         &owner_user_id,
         &role,
-        tx,
+        ctrl_tx,
+        media_queue.clone(),
+        supports_bin.clone(),
         pending.clone(),
         next_id.clone(),
     ) {
@@ -236,99 +367,156 @@ async fn host_connection(
     };
     eprintln!("[relay] host connected hostId={host_id} generation={generation}");
 
-    let mut last_seen = tokio::time::Instant::now();
-    let mut ping_interval = tokio::time::interval(HOST_PING_INTERVAL);
-    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // The first interval tick completes immediately; skip it so the first
-    // heartbeat is sent after one full interval.
-    ping_interval.tick().await;
+    let started_at = tokio::time::Instant::now();
+    let last_seen_ms = Arc::new(AtomicU64::new(0));
+    let (stop_tx, stop_rx) = watch::channel(false);
 
-    loop {
-        tokio::select! {
-            outbound = rx.recv() => {
-                let Some(frame) = outbound else {
-                    // The registry dropped our sender: a newer connection (or
-                    // hub teardown) closed this tunnel.
-                    eprintln!("[relay] host connection replaced hostId={host_id}");
-                    break;
-                };
-                if sink.send(Message::Text(frame.to_string())).await.is_err() {
-                    eprintln!("[relay] failed to write to host socket hostId={host_id}");
-                    break;
-                }
-            }
-            incoming = stream.next() => {
-                let Some(message) = incoming else {
-                    eprintln!("[relay] host websocket stream ended hostId={host_id}");
-                    break;
-                };
-                match message {
-                    Ok(message) => {
-                        last_seen = tokio::time::Instant::now();
+    let reader_fut = {
+        let host_id = host_id.clone();
+        let pending = pending.clone();
+        let supports_bin = supports_bin.clone();
+        let last_seen_ms = last_seen_ms.clone();
+        let stop_tx = stop_tx.clone();
+        let mut stop_rx = stop_rx.clone();
+        async move {
+            loop {
+                tokio::select! {
+                    _ = stop_rx.changed() => break,
+                    incoming = stream.next() => {
+                        let Some(message) = incoming else {
+                            eprintln!("[relay] host websocket stream ended hostId={host_id}");
+                            break;
+                        };
                         match message {
-                            Message::Text(text) => {
-                                if text.len() > MAX_FRAME_BYTES {
-                                    eprintln!(
-                                        "[relay] oversized host frame hostId={host_id} len={}",
-                                        text.len()
-                                    );
-                                    break;
-                                }
-                                match serde_json::from_str::<Value>(&text) {
-                                    Ok(frame) => {
-                                        if let Some(reply) = handle_host_frame(&pending, &frame) {
-                                            if sink
-                                                .send(Message::Text(reply.to_string()))
-                                                .await
-                                                .is_err()
-                                            {
-                                                eprintln!(
-                                                    "[relay] failed to reply pong hostId={host_id}"
-                                                );
-                                                break;
+                            Ok(message) => {
+                                last_seen_ms.store(
+                                    started_at.elapsed().as_millis() as u64,
+                                    Ordering::Relaxed,
+                                );
+                                match message {
+                                    Message::Text(text) => {
+                                        if text.len() > MAX_FRAME_BYTES {
+                                            eprintln!(
+                                                "[relay] oversized host frame hostId={host_id} len={}",
+                                                text.len()
+                                            );
+                                            break;
+                                        }
+                                        match serde_json::from_str::<Value>(&text) {
+                                            Ok(frame) => {
+                                                if let Some(reply) = handle_host_frame(
+                                                    &pending,
+                                                    &supports_bin,
+                                                    &frame,
+                                                ) {
+                                                    if let Some(tx) = ctrl_weak.upgrade() {
+                                                        if tx.send(Message::Text(reply.to_string())).is_err() {
+                                                            eprintln!(
+                                                                "[relay] failed to queue host control reply hostId={host_id}"
+                                                            );
+                                                            break;
+                                                        }
+                                                    } else {
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            Err(error) => {
+                                                eprintln!("[relay] invalid host frame json: {error}")
                                             }
                                         }
                                     }
-                                    Err(error) => {
-                                        eprintln!("[relay] invalid host frame json: {error}")
+                                    Message::Binary(data) => {
+                                        if data.len() > MAX_FRAME_BYTES + BIN_HEADER_LEN {
+                                            eprintln!(
+                                                "[relay] oversized host binary frame hostId={host_id} len={}",
+                                                data.len()
+                                            );
+                                            break;
+                                        }
+                                        if supports_bin.load(Ordering::Acquire) {
+                                            handle_host_binary(&pending, data);
+                                        }
                                     }
+                                    Message::Ping(_) | Message::Pong(_) => {
+                                        // Liveness only; tungstenite answers pings itself.
+                                    }
+                                    Message::Close(_) => break,
                                 }
                             }
-                            Message::Binary(_) => {
-                                // Binary frames are not part of the protocol.
+                            Err(error) => {
+                                eprintln!("[relay] host websocket error: {error}");
+                                break;
                             }
-                            Message::Ping(_) | Message::Pong(_) => {
-                                // Liveness only; tungstenite answers pings itself.
-                            }
-                            Message::Close(_) => break,
                         }
                     }
-                    Err(error) => {
-                        eprintln!("[relay] host websocket error: {error}");
+                }
+            }
+            let _ = stop_tx.send(true);
+        }
+    };
+
+    let writer_fut = {
+        let host_id = host_id.clone();
+        let mut stop_rx = stop_rx;
+        async move {
+            let mut ping_interval = tokio::time::interval(HOST_PING_INTERVAL);
+            ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // The first interval tick completes immediately; skip it so the first
+            // heartbeat is sent after one full interval.
+            ping_interval.tick().await;
+
+            loop {
+                tokio::select! {
+                    biased;
+                    outbound = ctrl_rx.recv() => {
+                        let Some(msg) = outbound else {
+                            // The registry dropped our sender: a newer connection (or
+                            // hub teardown) closed this tunnel.
+                            eprintln!("[relay] host connection replaced hostId={host_id}");
+                            break;
+                        };
+                        if sink.send(msg).await.is_err() {
+                            eprintln!("[relay] failed to write to host socket hostId={host_id}");
+                            break;
+                        }
+                    }
+                    _ = stop_rx.changed() => {
                         break;
+                    }
+                    media_frame = media_queue.next_frame() => {
+                        if sink.send(Message::Binary(media_frame.to_vec())).await.is_err() {
+                            eprintln!("[relay] failed to write binary frame to host socket hostId={host_id}");
+                            break;
+                        }
+                    }
+                    _ = ping_interval.tick() => {
+                        let idle_ms = (started_at.elapsed().as_millis() as u64)
+                            .saturating_sub(last_seen_ms.load(Ordering::Relaxed));
+                        if idle_ms >= HOST_IDLE_TIMEOUT.as_millis() as u64 {
+                            eprintln!(
+                                "[relay] host idle timeout after {}s hostId={host_id}",
+                                HOST_IDLE_TIMEOUT.as_secs()
+                            );
+                            break;
+                        }
+                        let ping = json!({"type": "ping"}).to_string();
+                        if sink.send(Message::Text(ping)).await.is_err() {
+                            eprintln!("[relay] failed to send heartbeat hostId={host_id}");
+                            break;
+                        }
                     }
                 }
             }
-            _ = ping_interval.tick() => {
-                if last_seen.elapsed() >= HOST_IDLE_TIMEOUT {
-                    eprintln!(
-                        "[relay] host idle timeout after {}s hostId={host_id}",
-                        HOST_IDLE_TIMEOUT.as_secs()
-                    );
-                    break;
-                }
-                let ping = json!({"type": "ping"}).to_string();
-                if sink.send(Message::Text(ping)).await.is_err() {
-                    eprintln!("[relay] failed to send heartbeat hostId={host_id}");
-                    break;
-                }
-            }
+            let _ = stop_tx.send(true);
+            let _ = sink.close().await;
         }
-    }
+    };
+
+    tokio::join!(reader_fut, writer_fut);
 
     relay.unregister(&host_id, generation);
     close_pending(&pending);
-    let _ = sink.close().await;
     eprintln!("[relay] host disconnected hostId={host_id}");
 }
 
@@ -346,8 +534,12 @@ fn close_pending(pending: &Mutex<HashMap<u64, Pending>>) {
 }
 
 /// Dispatch one JSON frame received from the host to the waiting caller.
-/// Returns a frame to send back to the host (currently only `pong`).
-fn handle_host_frame(pending: &Mutex<HashMap<u64, Pending>>, frame: &Value) -> Option<Value> {
+/// Returns a high-priority control frame to send back to the host (`hello_ack` or `pong`).
+fn handle_host_frame(
+    pending: &Mutex<HashMap<u64, Pending>>,
+    supports_bin: &AtomicBool,
+    frame: &Value,
+) -> Option<Value> {
     let kind = frame.get("type").and_then(Value::as_str).unwrap_or_default();
     match kind {
         "hello" => {
@@ -355,6 +547,20 @@ fn handle_host_frame(pending: &Mutex<HashMap<u64, Pending>>, frame: &Value) -> O
                 .get("hostId")
                 .and_then(Value::as_str)
                 .unwrap_or("<unknown>");
+            let wants_bin = frame
+                .get("caps")
+                .and_then(Value::as_array)
+                .map(|caps| caps.iter().any(|cap| cap.as_str() == Some(BIN_CAP_V1)))
+                .unwrap_or(false);
+            if wants_bin {
+                supports_bin.store(true, Ordering::Release);
+                eprintln!("[relay] hello from host hostId={host} caps=[{BIN_CAP_V1}]");
+                return Some(json!({
+                    "type": "hello_ack",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "caps": [BIN_CAP_V1],
+                }));
+            }
             eprintln!("[relay] hello from host hostId={host}");
             return None;
         }
@@ -392,12 +598,25 @@ fn handle_host_frame(pending: &Mutex<HashMap<u64, Pending>>, frame: &Value) -> O
             }
         }
         "ws_frame" => {
+            let Some(text) = frame.get("text").and_then(Value::as_str) else {
+                eprintln!("[relay] host ws_frame without text id={id}");
+                return None;
+            };
+            if text.len() > MAX_FRAME_BYTES {
+                eprintln!(
+                    "[relay] oversized host websocket frame id={id} len={}",
+                    text.len()
+                );
+                return None;
+            }
             let guard = lock_unpoisoned(pending);
             match guard.get(&id) {
-                Some(Pending::Ws(tx)) => {
-                    // Forward the wire frame unchanged; the public pump reads
-                    // `type`/`id`/`text`.
-                    if tx.send(frame.clone()).is_err() {
+                Some(Pending::Ws(outbound)) => {
+                    if outbound
+                        .ctrl_tx
+                        .send(ViewerCtrl::Text(text.to_string()))
+                        .is_err()
+                    {
                         eprintln!("[relay] public websocket already closed id={id}");
                     }
                 }
@@ -409,8 +628,8 @@ fn handle_host_frame(pending: &Mutex<HashMap<u64, Pending>>, frame: &Value) -> O
         "ws_close" => {
             let entry = lock_unpoisoned(pending).remove(&id);
             match entry {
-                Some(Pending::Ws(tx)) => {
-                    if tx.send(frame.clone()).is_err() {
+                Some(Pending::Ws(outbound)) => {
+                    if outbound.ctrl_tx.send(ViewerCtrl::Close).is_err() {
                         eprintln!("[relay] public websocket already closed id={id}");
                     }
                 }
@@ -423,8 +642,8 @@ fn handle_host_frame(pending: &Mutex<HashMap<u64, Pending>>, frame: &Value) -> O
             let ok = frame.get("ok").and_then(Value::as_bool).unwrap_or(false);
             if !ok {
                 let entry = lock_unpoisoned(pending).remove(&id);
-                if let Some(Pending::Ws(tx)) = entry {
-                    let _ = tx.send(json!({"type": "ws_close", "id": id}));
+                if let Some(Pending::Ws(outbound)) = entry {
+                    let _ = outbound.ctrl_tx.send(ViewerCtrl::Close);
                 }
                 eprintln!("[relay] host refused websocket upgrade id={id}");
             }
@@ -432,6 +651,69 @@ fn handle_host_frame(pending: &Mutex<HashMap<u64, Pending>>, frame: &Value) -> O
         other => eprintln!("[relay] unknown host frame type={other}"),
     }
     None
+}
+
+/// Dispatch one 9-byte binary tunnel frame (`[kind: u8][stream_id: u64 BE][payload...]`)
+/// received from a `ws_bin_v1` host directly to the matching viewer WebSocket.
+fn handle_host_binary(pending: &Mutex<HashMap<u64, Pending>>, data: Vec<u8>) {
+    if data.len() < BIN_HEADER_LEN {
+        eprintln!(
+            "[relay] ignoring truncated binary host frame len={}",
+            data.len()
+        );
+        return;
+    }
+    let kind = data[0];
+    let id = u64::from_be_bytes([
+        data[1], data[2], data[3], data[4], data[5], data[6], data[7], data[8],
+    ]);
+    match kind {
+        BIN_KIND_HOST_TO_VIEWER_BIN => {
+            let mut buf = Bytes::from(data);
+            let payload = buf.split_off(BIN_HEADER_LEN);
+            let guard = lock_unpoisoned(pending);
+            match guard.get(&id) {
+                Some(Pending::Ws(outbound)) => {
+                    outbound.media.push(payload);
+                }
+                Some(Pending::Http(_)) | None => {
+                    eprintln!("[relay] host binary media frame for unknown id={id}");
+                }
+            }
+        }
+        BIN_KIND_HOST_TO_VIEWER_TEXT => {
+            let Ok(text) = std::str::from_utf8(&data[BIN_HEADER_LEN..]) else {
+                eprintln!("[relay] invalid utf-8 in host binary text frame id={id}");
+                return;
+            };
+            let guard = lock_unpoisoned(pending);
+            match guard.get(&id) {
+                Some(Pending::Ws(outbound)) => {
+                    if outbound
+                        .ctrl_tx
+                        .send(ViewerCtrl::Text(text.to_owned()))
+                        .is_err()
+                    {
+                        eprintln!("[relay] public websocket already closed id={id}");
+                    }
+                }
+                Some(Pending::Http(_)) | None => {
+                    eprintln!("[relay] host binary text frame for unknown id={id}");
+                }
+            }
+        }
+        other => {
+            eprintln!("[relay] unknown host binary frame kind={other:#x} id={id}");
+        }
+    }
+}
+
+fn encode_bin_frame(kind: u8, stream_id: u64, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(BIN_HEADER_LEN + payload.len());
+    out.push(kind);
+    out.extend_from_slice(&stream_id.to_be_bytes());
+    out.extend_from_slice(payload);
+    out
 }
 
 impl HostResponse {
@@ -534,7 +816,7 @@ pub(crate) async fn relay_http(
         "headers": forwarded_headers(&headers),
         "body": encode_body(&body),
     });
-    if handle.tx.send(frame).is_err() {
+    if handle.send_ctrl_json(&frame).is_err() {
         lock_unpoisoned(&handle.pending).remove(&id);
         state.relay.unregister(&host_id, handle.generation);
         eprintln!("[relay] host vanished before request hostId={host_id}");
@@ -640,8 +922,15 @@ async fn public_ws(
     };
 
     let id = handle.next_id.fetch_add(1, Ordering::Relaxed);
-    let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
-    lock_unpoisoned(&handle.pending).insert(id, Pending::Ws(tx));
+    let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<ViewerCtrl>();
+    let media_slot = Arc::new(LatestFrameSlot::default());
+    lock_unpoisoned(&handle.pending).insert(
+        id,
+        Pending::Ws(ViewerOutbound {
+            ctrl_tx,
+            media: media_slot.clone(),
+        }),
+    );
 
     let open = json!({
         "type": "ws_open",
@@ -649,7 +938,7 @@ async fn public_ws(
         "path": path,
         "headers": headers,
     });
-    if handle.tx.send(open).is_err() {
+    if handle.send_ctrl_json(&open).is_err() {
         lock_unpoisoned(&handle.pending).remove(&id);
         eprintln!("[relay] host vanished before websocket open hostId={host_id}");
         let _ = socket.send(Message::Close(None)).await;
@@ -657,80 +946,119 @@ async fn public_ws(
     }
 
     let (mut sender, mut receiver) = socket.split();
-    let mut host_closed = false;
-    loop {
-        tokio::select! {
-            incoming = receiver.next() => {
-                match incoming {
-                    Some(Ok(Message::Text(text))) => {
-                        if text.len() > MAX_FRAME_BYTES {
-                            eprintln!(
-                                "[relay] oversized browser frame id={id} len={}",
-                                text.len()
-                            );
-                            break;
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let host_closed = AtomicBool::new(false);
+
+    let reader_fut = {
+        let handle = handle.clone();
+        let host_closed = &host_closed;
+        let stop_tx = stop_tx.clone();
+        let mut stop_rx = stop_rx.clone();
+        async move {
+            loop {
+                tokio::select! {
+                    _ = stop_rx.changed() => break,
+                    incoming = receiver.next() => {
+                        match incoming {
+                            Some(Ok(Message::Text(text))) => {
+                                if text.len() > MAX_FRAME_BYTES {
+                                    eprintln!(
+                                        "[relay] oversized browser frame id={id} len={}",
+                                        text.len()
+                                    );
+                                    break;
+                                }
+                                let msg = if handle.supports_bin() {
+                                    Message::Binary(encode_bin_frame(
+                                        BIN_KIND_VIEWER_TO_HOST_TEXT,
+                                        id,
+                                        text.as_bytes(),
+                                    ))
+                                } else {
+                                    Message::Text(
+                                        json!({"type": "ws_frame", "id": id, "text": text}).to_string(),
+                                    )
+                                };
+                                if handle.ctrl_tx.send(msg).is_err() {
+                                    host_closed.store(true, Ordering::Release);
+                                    break;
+                                }
+                            }
+                            Some(Ok(Message::Binary(data))) => {
+                                if handle.supports_bin() {
+                                    if data.len() > MAX_FRAME_BYTES {
+                                        eprintln!(
+                                            "[relay] oversized browser binary frame id={id} len={}",
+                                            data.len()
+                                        );
+                                        break;
+                                    }
+                                    let frame = Bytes::from(encode_bin_frame(
+                                        BIN_KIND_VIEWER_TO_HOST_BIN,
+                                        id,
+                                        &data,
+                                    ));
+                                    handle.media_queue.push(id, frame);
+                                }
+                            }
+                            Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => {}
+                            Some(Ok(Message::Close(_))) | None => break,
+                            Some(Err(error)) => {
+                                eprintln!("[relay] browser websocket error id={id}: {error}");
+                                break;
+                            }
                         }
-                        if handle
-                            .tx
-                            .send(json!({"type": "ws_frame", "id": id, "text": text}))
-                            .is_err()
-                        {
-                            host_closed = true;
-                            break;
-                        }
-                    }
-                    Some(Ok(Message::Binary(_))) => {}
-                    Some(Ok(Message::Ping(_))) | Some(Ok(Message::Pong(_))) => {}
-                    Some(Ok(Message::Close(_))) | None => break,
-                    Some(Err(error)) => {
-                        eprintln!("[relay] browser websocket error id={id}: {error}");
-                        break;
                     }
                 }
             }
-            outbound = rx.recv() => {
-                match outbound {
-                    Some(frame) => {
-                        match frame.get("type").and_then(Value::as_str) {
-                            Some("ws_frame") => {
-                                let Some(text) = frame.get("text").and_then(Value::as_str) else {
-                                    eprintln!("[relay] host ws_frame without text id={id}");
-                                    continue;
-                                };
-                                if text.len() > MAX_FRAME_BYTES {
-                                    eprintln!(
-                                        "[relay] oversized host websocket frame id={id} len={}",
-                                        text.len()
-                                    );
-                                    continue;
-                                }
-                                if sender.send(Message::Text(text.to_string())).await.is_err() {
+            let _ = stop_tx.send(true);
+        }
+    };
+
+    let writer_fut = {
+        let host_closed = &host_closed;
+        let mut stop_rx = stop_rx;
+        async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    outbound = ctrl_rx.recv() => {
+                        match outbound {
+                            Some(ViewerCtrl::Text(text)) => {
+                                if sender.send(Message::Text(text)).await.is_err() {
                                     eprintln!("[relay] browser socket closed while writing id={id}");
                                     break;
                                 }
                             }
-                            Some("ws_close") => {
-                                host_closed = true;
+                            Some(ViewerCtrl::Close) | None => {
+                                // Host connection went away or explicitly closed the stream.
+                                host_closed.store(true, Ordering::Release);
                                 break;
                             }
-                            _ => {}
                         }
                     }
-                    None => {
-                        // Host connection went away; close the browser side.
-                        host_closed = true;
+                    _ = stop_rx.changed() => {
                         break;
+                    }
+                    media_payload = media_slot.next_frame() => {
+                        if sender.send(Message::Binary(media_payload.to_vec())).await.is_err() {
+                            eprintln!("[relay] browser socket closed while writing binary id={id}");
+                            break;
+                        }
                     }
                 }
             }
+            let _ = stop_tx.send(true);
+            let _ = sender.send(Message::Close(None)).await;
         }
-    }
+    };
+
+    tokio::join!(reader_fut, writer_fut);
 
     lock_unpoisoned(&handle.pending).remove(&id);
-    if !host_closed {
-        let _ = handle.tx.send(json!({"type": "ws_close", "id": id}));
+    if !host_closed.load(Ordering::Acquire) {
+        let _ = handle.send_ctrl_json(&json!({"type": "ws_close", "id": id}));
     }
-    let _ = sender.send(Message::Close(None)).await;
     eprintln!("[relay] public websocket closed id={id} hostId={host_id}");
 }
 
@@ -1009,23 +1337,27 @@ mod tests {
     #[test]
     fn host_registry_replaces_duplicate_host() {
         let hub = RelayHub::default();
-        let (old_tx, mut old_rx) = mpsc::unbounded_channel::<Value>();
+        let (old_tx, mut old_rx) = mpsc::unbounded_channel::<Message>();
         hub.register(
             "my-pc",
             "user-a",
             "member",
             old_tx,
+            Arc::new(MediaCoalesceQueue::default()),
+            Arc::new(AtomicBool::new(false)),
             Arc::new(Mutex::new(HashMap::new())),
             Arc::new(AtomicU64::new(1)),
         )
         .expect("old registration");
 
-        let (new_tx, mut new_rx) = mpsc::unbounded_channel::<Value>();
+        let (new_tx, mut new_rx) = mpsc::unbounded_channel::<Message>();
         hub.register(
             "my-pc",
             "user-a",
             "member",
             new_tx.clone(),
+            Arc::new(MediaCoalesceQueue::default()),
+            Arc::new(AtomicBool::new(false)),
             Arc::new(Mutex::new(HashMap::new())),
             Arc::new(AtomicU64::new(1)),
         )
@@ -1039,14 +1371,16 @@ mod tests {
 
         // Only the new handle is kept.
         let handle = hub.resolve("my-pc").expect("host is registered");
-        assert!(handle.tx.same_channel(&new_tx));
+        assert!(handle.ctrl_tx.same_channel(&new_tx));
         assert_eq!(lock_unpoisoned(&hub.hosts).len(), 1);
 
         handle
-            .tx
-            .send(json!({"type": "ping"}))
+            .send_ctrl_json(&json!({"type": "ping"}))
             .expect("new host channel is open");
-        assert_eq!(new_rx.try_recv().expect("frame")["type"], "ping");
+        let Message::Text(text) = new_rx.try_recv().expect("frame") else {
+            panic!("expected text frame");
+        };
+        assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["type"], "ping");
 
         // Removing with a stale generation must not evict the new connection.
         let stale_generation = handle.generation.saturating_sub(1);
@@ -1067,6 +1401,7 @@ mod tests {
 
         // A `resp` frame must remove the pending entry and fill the receiver.
         let pending = Mutex::new(HashMap::new());
+        let supports_bin = AtomicBool::new(false);
         let (tx, mut rx) = oneshot::channel();
         pending.lock().expect("lock").insert(7, Pending::Http(tx));
 
@@ -1078,7 +1413,7 @@ mod tests {
             "setCookie": ["s=1; Path=/remote"],
             "body": encode_body(br#"{"ok":true}"#),
         });
-        let _ = handle_host_frame(&pending, &frame);
+        let _ = handle_host_frame(&pending, &supports_bin, &frame);
 
         assert!(pending.lock().expect("lock").is_empty());
         let response = rx.try_recv().expect("pending request was filled");
@@ -1091,36 +1426,158 @@ mod tests {
         );
 
         // Unknown ids are ignored without panicking.
-        let _ = handle_host_frame(&pending, &json!({"type": "resp", "id": 999, "status": 200}));
-        let _ = handle_host_frame(&pending, &json!({"type": "ws_close", "id": 999}));
+        let _ = handle_host_frame(
+            &pending,
+            &supports_bin,
+            &json!({"type": "resp", "id": 999, "status": 200}),
+        );
+        let _ = handle_host_frame(
+            &pending,
+            &supports_bin,
+            &json!({"type": "ws_close", "id": 999}),
+        );
     }
 
     #[test]
     fn host_ping_gets_pong_reply() {
         let pending = Mutex::new(HashMap::new());
-        let reply = handle_host_frame(&pending, &json!({"type": "ping"}));
+        let supports_bin = AtomicBool::new(false);
+        let reply = handle_host_frame(&pending, &supports_bin, &json!({"type": "ping"}));
         assert_eq!(reply.expect("ping must be answered")["type"], "pong");
 
         // A pong from the host is liveness-only and produces no reply.
-        assert!(handle_host_frame(&pending, &json!({"type": "pong"})).is_none());
+        assert!(handle_host_frame(&pending, &supports_bin, &json!({"type": "pong"})).is_none());
     }
 
     #[test]
     fn pending_websocket_frames_are_routed() {
         let pending = Mutex::new(HashMap::new());
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        pending.lock().expect("lock").insert(3, Pending::Ws(tx));
+        let supports_bin = AtomicBool::new(false);
+        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
+        let media = Arc::new(LatestFrameSlot::default());
+        pending.lock().expect("lock").insert(
+            3,
+            Pending::Ws(ViewerOutbound {
+                ctrl_tx,
+                media: media.clone(),
+            }),
+        );
 
         let _ = handle_host_frame(
             &pending,
+            &supports_bin,
             &json!({"type": "ws_frame", "id": 3, "text": "hello"}),
         );
-        assert_eq!(rx.try_recv().expect("frame")["text"], "hello");
+        assert_eq!(
+            ctrl_rx.try_recv().expect("frame"),
+            ViewerCtrl::Text("hello".to_string())
+        );
 
-        let _ = handle_host_frame(&pending, &json!({"type": "ws_close", "id": 3}));
+        let _ = handle_host_frame(
+            &pending,
+            &supports_bin,
+            &json!({"type": "ws_close", "id": 3}),
+        );
         assert!(pending.lock().expect("lock").get(&3).is_none());
-        assert_eq!(rx.try_recv().expect("close frame")["type"], "ws_close");
-        assert!(rx.try_recv().is_err());
+        assert_eq!(ctrl_rx.try_recv().expect("close frame"), ViewerCtrl::Close);
+        assert!(ctrl_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn hello_negotiates_ws_bin_v1_and_routes_binary_frames() {
+        let pending = Mutex::new(HashMap::new());
+        let supports_bin = AtomicBool::new(false);
+
+        // Legacy hello without ws_bin_v1 keeps supports_bin false.
+        assert!(handle_host_frame(
+            &pending,
+            &supports_bin,
+            &json!({"type": "hello", "hostId": "pc-1"})
+        )
+        .is_none());
+        assert!(!supports_bin.load(Ordering::Acquire));
+
+        // hello with ws_bin_v1 sets supports_bin and returns hello_ack.
+        let ack = handle_host_frame(
+            &pending,
+            &supports_bin,
+            &json!({"type": "hello", "hostId": "pc-1", "caps": ["ws_bin_v1"]}),
+        )
+        .expect("hello_ack expected");
+        assert!(supports_bin.load(Ordering::Acquire));
+        assert_eq!(ack["type"], "hello_ack");
+        assert_eq!(ack["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(ack["caps"], json!(["ws_bin_v1"]));
+
+        // Register a pending WS stream 42 and route 0x02 (binary) + 0x04 (text).
+        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel();
+        let media = Arc::new(LatestFrameSlot::default());
+        pending.lock().expect("lock").insert(
+            42,
+            Pending::Ws(ViewerOutbound {
+                ctrl_tx,
+                media: media.clone(),
+            }),
+        );
+
+        handle_host_binary(&pending, encode_bin_frame(BIN_KIND_HOST_TO_VIEWER_BIN, 42, b"XYF1old"));
+        handle_host_binary(&pending, encode_bin_frame(BIN_KIND_HOST_TO_VIEWER_BIN, 42, b"XYF1new"));
+        // LatestFrameSlot coalesces stale binary frame for stream 42.
+        assert_eq!(media.try_take().as_deref(), Some(b"XYF1new".as_slice()));
+        assert!(media.try_take().is_none());
+
+        handle_host_binary(
+            &pending,
+            encode_bin_frame(BIN_KIND_HOST_TO_VIEWER_TEXT, 42, br#"{"type":"pong"}"#),
+        );
+        assert_eq!(
+            ctrl_rx.try_recv().expect("text frame"),
+            ViewerCtrl::Text(r#"{"type":"pong"}"#.to_string())
+        );
+    }
+
+    #[test]
+    fn media_coalesce_queue_overwrites_stale_frames_per_stream() {
+        let queue = MediaCoalesceQueue::default();
+        queue.push(10, Bytes::from_static(b"s10-old"));
+        queue.push(20, Bytes::from_static(b"s20-only"));
+        queue.push(10, Bytes::from_static(b"s10-new"));
+
+        assert_eq!(queue.try_pop().as_deref(), Some(b"s10-new".as_slice()));
+        assert_eq!(queue.try_pop().as_deref(), Some(b"s20-only".as_slice()));
+        assert!(queue.try_pop().is_none());
+    }
+
+    #[tokio::test]
+    async fn biased_select_preempts_media_with_ctrl() {
+        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<ViewerCtrl>();
+        let media = LatestFrameSlot::default();
+
+        // Queue a media frame first, then a high-priority control frame.
+        media.push(Bytes::from_static(b"media-frame"));
+        ctrl_tx
+            .send(ViewerCtrl::Text("urgent-ctrl".to_string()))
+            .expect("send ctrl");
+
+        let mut order = Vec::new();
+        for _ in 0..2 {
+            tokio::select! {
+                biased;
+                ctrl = ctrl_rx.recv() => {
+                    order.push(format!("ctrl:{:?}", ctrl.unwrap()));
+                }
+                frame = media.next_frame() => {
+                    order.push(format!("media:{}", String::from_utf8_lossy(&frame)));
+                }
+            }
+        }
+        assert_eq!(
+            order,
+            vec![
+                "ctrl:Text(\"urgent-ctrl\")".to_string(),
+                "media:media-frame".to_string()
+            ]
+        );
     }
 
     /// End-to-end test: a fake desktop host answers one relayed HTTP request.
@@ -1259,8 +1716,17 @@ mod tests {
         let pending: Arc<Mutex<HashMap<u64, Pending>>> = Arc::new(Mutex::new(HashMap::new()));
         let next_id = Arc::new(AtomicU64::new(1));
         let (tx, _rx) = mpsc::unbounded_channel();
-        hub.register("my-pc", "user-a", "member", tx, pending.clone(), next_id.clone())
-            .expect("first registration");
+        hub.register(
+            "my-pc",
+            "user-a",
+            "member",
+            tx,
+            Arc::new(MediaCoalesceQueue::default()),
+            Arc::new(AtomicBool::new(false)),
+            pending.clone(),
+            next_id.clone(),
+        )
+        .expect("first registration");
 
         assert_eq!(
             hub.check_register("my-pc", "user-b", "member"),
@@ -1273,6 +1739,8 @@ mod tests {
                 "user-b",
                 "member",
                 tx2,
+                Arc::new(MediaCoalesceQueue::default()),
+                Arc::new(AtomicBool::new(false)),
                 pending.clone(),
                 next_id.clone()
             )
@@ -1289,6 +1757,8 @@ mod tests {
                 "user-c",
                 "owner",
                 tx3,
+                Arc::new(MediaCoalesceQueue::default()),
+                Arc::new(AtomicBool::new(false)),
                 pending.clone(),
                 next_id.clone()
             )
@@ -1297,7 +1767,16 @@ mod tests {
         // the same user may reconnect with its own hostId.
         let (tx4, _rx4) = mpsc::unbounded_channel();
         assert!(hub
-            .register("my-pc", "user-c", "operator", tx4, pending, next_id)
+            .register(
+                "my-pc",
+                "user-c",
+                "operator",
+                tx4,
+                Arc::new(MediaCoalesceQueue::default()),
+                Arc::new(AtomicBool::new(false)),
+                pending,
+                next_id
+            )
             .is_ok());
     }
 }

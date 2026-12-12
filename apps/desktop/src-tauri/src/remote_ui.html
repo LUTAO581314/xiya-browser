@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="dark">
 <meta name="referrer" content="no-referrer">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'self' ws: wss:; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; base-uri 'none'; form-action 'none'">
 <title>Xiya 远程监工台</title>
 <!--
   单文件 · 零外部依赖 · 可离线内网使用。
@@ -321,6 +321,86 @@
     transition: border-color .15s ease;
   }
   .profile-card:hover { border-color: #31435e; }
+  .profile-card-needs-human {
+    border-color: rgba(245, 158, 11, .75);
+    animation: amber-pulse 2.2s ease-in-out infinite;
+  }
+  @keyframes amber-pulse {
+    0%, 100% { box-shadow: 0 0 0 0 rgba(245, 158, 11, .28), 0 4px 18px rgba(0, 0, 0, .18); }
+    50% { box-shadow: 0 0 0 4px rgba(245, 158, 11, .18), 0 6px 24px rgba(245, 158, 11, .22); }
+  }
+  .profile-thumb-wrap {
+    position: relative;
+    width: 100%;
+    aspect-ratio: 16 / 10;
+    margin-top: 12px;
+    border: 1px solid #1e2a3c;
+    border-radius: 10px;
+    overflow: hidden;
+    background: #070b12;
+    cursor: pointer;
+  }
+  .profile-thumb-placeholder {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 12.5px;
+    color: #64748b;
+  }
+  .profile-thumb {
+    position: relative;
+    z-index: 1;
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    transition: transform .18s ease;
+  }
+  .profile-thumb-wrap:hover .profile-thumb { transform: scale(1.015); }
+  .profile-thumb-wrap.is-error .profile-thumb { opacity: 0; }
+  .profile-thumb-badge {
+    position: absolute;
+    right: 8px;
+    bottom: 8px;
+    z-index: 2;
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: rgba(7, 10, 15, .78);
+    border: 1px solid rgba(79, 140, 255, .45);
+    color: #dbeafe;
+    font-size: 11.5px;
+    font-weight: 650;
+    backdrop-filter: blur(6px);
+  }
+  .profile-active-tab {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin-top: 10px;
+    padding: 8px 10px;
+    border: 1px solid #1c2636;
+    border-radius: 9px;
+    background: #0a0f17;
+    min-width: 0;
+  }
+  .profile-active-title {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text);
+  }
+  .profile-active-url {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: #93b4da;
+  }
   .profile-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
   .profile-title-wrap { min-width: 0; }
   .profile-name {
@@ -464,6 +544,11 @@
     overflow: hidden;
     background: #000;
   }
+  .viewer-stage.stage-scrollable {
+    align-items: flex-start;
+    justify-content: flex-start;
+    overflow: auto;
+  }
   #screen-canvas {
     display: block;
     width: 100%;
@@ -600,6 +685,11 @@
   .toast-ok { border-color: rgba(34, 197, 94, .45); background: #0f2418; color: #bbf7d0; }
   .toast-error { border-color: rgba(239, 68, 68, .5); background: #2a1114; color: #fecaca; }
 
+  .viewer-controls .input-select { width: auto; min-height: 32px; font-size: 12.5px; padding: 0 8px; }
+  .viewer-controls-right { display: flex; align-items: center; gap: 6px; margin-left: auto; flex-wrap: wrap; }
+  @media (min-width: 768px) and (pointer: fine) {
+    .viewer-screen:not(.composer-open) .composer { display: none; }
+  }
   @media (min-width: 760px) {
     .profile-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
   }
@@ -762,6 +852,7 @@
           <h2 id="v-profile-name">环境</h2>
           <span id="v-takeover-chip" class="chip chip-ok">自动运行</span>
           <span id="v-conn-chip" class="chip chip-muted conn-chip">连接中…</span>
+          <span id="v-still-badge" class="chip chip-ok" hidden>✨ 高清静止帧</span>
         </div>
         <p id="v-profile-meta" class="muted"></p>
       </div>
@@ -786,12 +877,14 @@
         <label class="vt-label" for="v-quality">清晰度</label>
         <select id="v-quality" class="input-select" aria-label="投屏清晰度">
           <option value="auto" selected>自适应</option>
-          <option value="eco">省流极速</option>
-          <option value="balanced">均衡</option>
-          <option value="hd">高清</option>
+          <option value="uhd">超清原画</option>
+          <option value="hd">高清流畅</option>
+          <option value="sd">均衡省流</option>
+          <option value="eco">弱网极速</option>
         </select>
       </div>
-      <button id="btn-keyboard" class="btn" type="button" title="聚焦隐藏输入框，打开软键盘并向远程页面输入">⌨ 键盘</button>
+      <button id="btn-fit-screen" class="btn" type="button" title="让远程浏览器窗口适配当前屏幕">🖥 适配屏幕</button>
+      <button id="btn-keyboard" class="btn" type="button" title="展开/收起底部输入栏，或呼出虚拟键盘">⌨ 键盘</button>
     </div>
   </header>
 
@@ -814,6 +907,15 @@
       <button id="mode-touch" class="seg-btn" type="button" aria-pressed="false">触控模式</button>
     </div>
     <span id="mode-hint" class="muted">单指滑动滚动页面 · 轻点点击</span>
+    <div class="viewer-controls-right">
+      <select id="v-scale" class="input-select" aria-label="显示缩放模式">
+        <option value="contain" selected>适应窗口</option>
+        <option value="fit-width">适宽铺满</option>
+        <option value="1.5">150%</option>
+        <option value="2">200%</option>
+      </select>
+      <button id="btn-credentials" class="btn btn-sm" type="button" hidden>🔐 复制账号密码</button>
+    </div>
   </div>
 
   <div id="credential-panel" class="credential-panel" hidden>
@@ -833,7 +935,6 @@
     <div class="composer-row">
       <input id="text-input" class="input-text" type="text" placeholder="输入文字，发送到远程页面…" aria-label="发送文字到远程页面" autocomplete="off" autocapitalize="off" spellcheck="false">
       <button id="btn-send-text" class="btn btn-primary" type="button">发送</button>
-      <button id="btn-credentials" class="btn" type="button" hidden>🔐 复制账号密码</button>
     </div>
     <div class="composer-row composer-keys">
       <button class="btn btn-sm key-btn" type="button" data-key="Enter">⏎ 回车</button>
@@ -867,18 +968,22 @@
     cookieBotStop: REMOTE_BASE + '/api/cookie-bot/stop'
   };
   var QUALITY_PRESETS = {
-    eco: { label: '省流极速', quality: 42, maxWidth: 860, maxFps: 8 },
-    balanced: { label: '均衡', quality: 65, maxWidth: 1280, maxFps: 12 },
-    hd: { label: '高清', quality: 85, maxWidth: 1600, maxFps: 20 }
+    uhd: { label: '超清原画', quality: 85, maxWidth: 1920, maxHeight: 1600, maxFps: 24, everyNthFrame: 1 },
+    hd: { label: '高清流畅', quality: 72, maxWidth: 1440, maxHeight: 1400, maxFps: 20, everyNthFrame: 1 },
+    sd: { label: '均衡省流', quality: 58, maxWidth: 1200, maxHeight: 1200, maxFps: 15, everyNthFrame: 2 },
+    eco: { label: '弱网极速', quality: 48, maxWidth: 1024, maxHeight: 1100, maxFps: 10, everyNthFrame: 2 }
   };
   var AUTO_TIERS = {
-    init: { label: '自适应', quality: 65, maxWidth: 1280, maxFps: 12 },
-    low: { label: '自适应·省流', quality: 42, maxWidth: 860, maxFps: 8 },
-    high: { label: '自适应·高清', quality: 68, maxWidth: 1280, maxFps: 15 }
+    init: { label: '自适应', quality: 72, maxWidth: 1440, maxHeight: 1400, maxFps: 20, everyNthFrame: 1 },
+    high: { label: '自适应·超清', quality: 85, maxWidth: 1920, maxHeight: 1600, maxFps: 24, everyNthFrame: 1 },
+    low: { label: '自适应·省流', quality: 58, maxWidth: 1200, maxHeight: 1200, maxFps: 15, everyNthFrame: 2 },
+    eco: { label: '自适应·极速', quality: 48, maxWidth: 1024, maxHeight: 1100, maxFps: 10, everyNthFrame: 2 }
   };
   var RECONNECT_DELAYS = [800, 1600, 3200, 5000, 5000, 5000];
   var MAX_RECONNECT_RETRIES = 6;
-  var POINTER_THROTTLE_MS = 33;
+  var DRAG_THROTTLE_MS = 22;
+  var HOVER_THROTTLE_MS = 75;
+  var THUMB_REFRESH_MS = 4000;
   var PING_INTERVAL_MS = 5000;
   var VIEWER_KEYS = ['Enter', 'Backspace', 'Tab', 'Escape', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'];
 
@@ -892,7 +997,11 @@
     routeSeq: 0,
     sessionSeq: 0,
     quality: 'auto',
+    scaleMode: 'contain',
     mode: 'scroll',
+    composerOpen: false,
+    thumbTick: Date.now(),
+    thumbTimer: 0,
     loginBusy: false,
     loginRetryAt: 0,
     loginTimer: 0,
@@ -902,8 +1011,9 @@
   var ui = {};
   var overviewRequest = null;
 
-  var pointerState = { down: false, button: 0, x: 0, y: 0, lastMoveAt: 0 };
+  var pointerState = { down: false, button: 0, x: 0, y: 0, lastMoveAt: 0, lastHoverAt: 0 };
   var touchState = null;
+  var pinchState = null;
   var lastTap = { time: 0, x: 0, y: 0 };
   var hiddenKbComposing = false;
   var pendingCompositionText = '';
@@ -952,8 +1062,23 @@
 
   function normalizeQualityMode(value) {
     var mode = safeString(value);
-    if (mode === 'eco' || mode === 'balanced' || mode === 'hd') return mode;
+    if (mode === 'balanced') return 'sd';
+    if (mode === 'eco' || mode === 'sd' || mode === 'hd' || mode === 'uhd') return mode;
     return 'auto';
+  }
+
+  function isDesktopFinePointer() {
+    return typeof window.matchMedia === 'function' &&
+      window.matchMedia('(min-width: 768px) and (pointer: fine)').matches;
+  }
+
+  function applyComposerVisibility() {
+    if (!ui.viewerScreen) return;
+    if (isDesktopFinePointer()) {
+      ui.viewerScreen.classList.toggle('composer-open', !!state.composerOpen);
+    } else {
+      ui.viewerScreen.classList.add('composer-open');
+    }
   }
 
   function qualityLabel(mode) {
@@ -985,12 +1110,42 @@
     if (ui.boot) ui.boot.hidden = true;
   }
 
+  function stopOverviewThumbTimer() {
+    if (state.thumbTimer) {
+      clearInterval(state.thumbTimer);
+      state.thumbTimer = 0;
+    }
+  }
+
+  function refreshOverviewThumbnails() {
+    if (state.screen !== 'overview' || !state.authed || document.visibilityState !== 'visible') return;
+    state.thumbTick = Date.now();
+    if (!ui.profileGrid) return;
+    var imgs = ui.profileGrid.querySelectorAll('img.profile-thumb');
+    Array.prototype.forEach.call(imgs, function (img) {
+      var id = img.getAttribute('data-profile-id');
+      if (!id) return;
+      img.src = REMOTE_BASE + '/api/profiles/' + encodeURIComponent(id) + '/thumbnail?t=' + state.thumbTick;
+    });
+  }
+
+  function startOverviewThumbTimer() {
+    stopOverviewThumbTimer();
+    if (state.screen !== 'overview' || !state.authed) return;
+    state.thumbTimer = window.setInterval(refreshOverviewThumbnails, THUMB_REFRESH_MS);
+  }
+
   function showScreen(name) {
     state.screen = name;
     ui.loginScreen.hidden = name !== 'login';
     ui.overviewScreen.hidden = name !== 'overview';
     ui.viewerScreen.hidden = name !== 'viewer';
     document.body.classList.toggle('viewer-open', name === 'viewer');
+    if (name === 'overview') {
+      startOverviewThumbTimer();
+    } else {
+      stopOverviewThumbTimer();
+    }
   }
 
   /* ------------------------------------------------------------------ *
@@ -1177,6 +1332,9 @@
       group: safeString(p.group),
       platform: safeString(p.platform),
       startUrl: safeString(p.startUrl),
+      activeTitle: safeString(p.activeTitle),
+      activeUrl: safeString(p.activeUrl),
+      hasThumbnail: p.hasThumbnail === true,
       running: p.running === true,
       mode: safeString(p.mode),
       cdpPort: numOr(p.cdpPort, 0),
@@ -1263,6 +1421,7 @@
   function renderOverview() {
     var data = state.overview;
     if (!data) return;
+    state.thumbTick = Date.now();
     var host = data.host;
     var profiles = data.profiles;
     var online = host.online > 0;
@@ -1372,14 +1531,23 @@
     var group = ui.filterGroup.value;
     var status = ui.filterStatus.value;
     var q = ui.filterQ.value.trim().toLowerCase();
-    return state.overview.profiles.filter(function (p) {
+    var filtered = state.overview.profiles.filter(function (p) {
       if (group && (p.group || '默认') !== group) return false;
       if (status === 'running' && !p.running) return false;
       if (status === 'needsHuman' && !p.needsHuman) return false;
       if (!q) return true;
-      var haystack = [p.name, p.group, p.platform, p.startUrl, p.proxyLabel, p.mode].join('\n').toLowerCase();
+      var haystack = [p.name, p.group, p.platform, p.startUrl, p.activeTitle, p.activeUrl, p.proxyLabel, p.mode].join('\n').toLowerCase();
       return haystack.indexOf(q) >= 0;
     });
+    filtered.sort(function (a, b) {
+      if (a.needsHuman !== b.needsHuman) return a.needsHuman ? -1 : 1;
+      if (a.running !== b.running) return a.running ? -1 : 1;
+      var aAgent = a.running && a.mode === 'agent';
+      var bAgent = b.running && b.mode === 'agent';
+      if (aAgent !== bAgent) return aAgent ? -1 : 1;
+      return 0;
+    });
+    return filtered;
   }
 
   function renderCards() {
@@ -1432,7 +1600,7 @@
   }
 
   function renderProfileCard(p) {
-    var card = make('article', 'profile-card');
+    var card = make('article', 'profile-card' + (p.needsHuman ? ' profile-card-needs-human' : ''));
 
     var head = make('div', 'profile-head');
     var titleWrap = make('div', 'profile-title-wrap');
@@ -1450,13 +1618,45 @@
     head.appendChild(profileStatusBadge(p));
     card.appendChild(head);
 
-    var urlRow = make('div', 'profile-url');
-    urlRow.appendChild(make('span', 'url-label', '起始页'));
-    var urlText = p.startUrl || '未设置起始页';
-    var urlValue = make('span', 'url-value', urlText);
-    urlValue.title = urlText;
-    urlRow.appendChild(urlValue);
-    card.appendChild(urlRow);
+    var canView = p.running && p.mode === 'agent';
+    if (canView && (p.hasThumbnail || p.cdpPort)) {
+      var thumbWrap = make('div', 'profile-thumb-wrap');
+      thumbWrap.title = '点击立即接管「' + p.name + '」';
+      thumbWrap.appendChild(make('div', 'profile-thumb-placeholder', '正在获取画面快照…'));
+      var img = make('img', 'profile-thumb');
+      img.alt = p.name + ' 实时预览';
+      img.decoding = 'async';
+      img.setAttribute('data-profile-id', p.id);
+      img.onload = function () { thumbWrap.classList.remove('is-error'); };
+      img.onerror = function () { thumbWrap.classList.add('is-error'); };
+      img.src = REMOTE_BASE + '/api/profiles/' + encodeURIComponent(p.id) + '/thumbnail?t=' + state.thumbTick;
+      thumbWrap.appendChild(img);
+      thumbWrap.appendChild(make('span', 'profile-thumb-badge', p.needsHuman ? '⚡ 立即接管' : '🖥 实时投屏'));
+      thumbWrap.addEventListener('click', function () { openProfile(p.id); });
+      card.appendChild(thumbWrap);
+    }
+
+    if (canView && (p.activeTitle || p.activeUrl)) {
+      var tabBox = make('div', 'profile-active-tab');
+      if (p.activeTitle) {
+        var tabTitle = make('span', 'profile-active-title', p.activeTitle);
+        tabTitle.title = p.activeTitle;
+        tabBox.appendChild(tabTitle);
+      }
+      var tabUrlText = p.activeUrl || p.startUrl || 'about:blank';
+      var tabUrl = make('span', 'profile-active-url', tabUrlText);
+      tabUrl.title = tabUrlText;
+      tabBox.appendChild(tabUrl);
+      card.appendChild(tabBox);
+    } else {
+      var urlRow = make('div', 'profile-url');
+      urlRow.appendChild(make('span', 'url-label', '起始页'));
+      var urlText = p.startUrl || '未设置起始页';
+      var urlValue = make('span', 'url-value', urlText);
+      urlValue.title = urlText;
+      urlRow.appendChild(urlValue);
+      card.appendChild(urlRow);
+    }
 
     var info = make('div', 'profile-info');
     info.appendChild(make('span', '', '模式 ' + modeLabel(p.mode)));
@@ -1468,47 +1668,42 @@
     var thisBusy = state.busy && state.busy.profileId === p.id ? state.busy.action : '';
     var actions = make('div', 'card-actions');
 
-    var startBtn = make('button', 'btn btn-primary', '启动(CDP)');
-    startBtn.type = 'button';
-    var startDisabled = false;
-    var startTitle = '启动 CDP 模式，之后可远程查看与接管';
-    if (!p.supported) {
-      startDisabled = true;
-      startTitle = '当前环境不支持远程启动（可能未安装 Chrome/Chromium 或平台不受支持）';
-    } else if (p.running) {
-      startDisabled = true;
-      if (p.mode !== 'agent') {
+    if (canView) {
+      var takeoverBtn = make('button', 'btn ' + (p.needsHuman ? 'btn-warn' : 'btn-primary'), '立即接管');
+      takeoverBtn.type = 'button';
+      takeoverBtn.title = '打开单窗口投屏，立即接管操作';
+      takeoverBtn.addEventListener('click', function () { openProfile(p.id); });
+      actions.appendChild(takeoverBtn);
+    } else {
+      var startBtn = make('button', 'btn btn-primary', '启动(CDP)');
+      startBtn.type = 'button';
+      var startDisabled = false;
+      var startTitle = '启动 CDP 模式，之后可远程查看与接管';
+      if (!p.supported) {
+        startDisabled = true;
+        startTitle = '当前环境不支持远程启动（可能未安装 Chrome/Chromium 或平台不受支持）';
+      } else if (p.running) {
+        startDisabled = true;
         startBtn.textContent = '需 CDP 模式';
         startTitle = '环境正在以手动模式运行，请先在桌面端停止，再以 CDP 模式启动';
-      } else {
-        startBtn.textContent = '已在运行';
-        startTitle = '环境已经在运行';
+      } else if (busy) {
+        startDisabled = true;
+        if (thisBusy === 'launch') startBtn.textContent = '启动中…';
+        startTitle = '其他操作正在进行';
       }
-    } else if (busy) {
-      startDisabled = true;
-      if (thisBusy === 'launch') startBtn.textContent = '启动中…';
-      startTitle = '其他操作正在进行';
-    }
-    startBtn.disabled = startDisabled;
-    startBtn.title = startTitle;
-    if (!startDisabled) {
-      startBtn.addEventListener('click', function () { launchProfile(p.id); });
-    }
-    actions.appendChild(startBtn);
+      startBtn.disabled = startDisabled;
+      startBtn.title = startTitle;
+      if (!startDisabled) {
+        startBtn.addEventListener('click', function () { launchProfile(p.id); });
+      }
+      actions.appendChild(startBtn);
 
-    var canView = p.running && p.mode === 'agent';
-    var viewBtn = make('button', 'btn', '远程查看');
-    viewBtn.type = 'button';
-    viewBtn.disabled = !canView;
-    if (canView) {
-      viewBtn.title = '打开单窗口投屏，可点击、滚动并输入文字';
-      viewBtn.addEventListener('click', function () { openProfile(p.id); });
-    } else if (!p.running) {
-      viewBtn.title = '环境未运行，请先启动';
-    } else {
-      viewBtn.title = '手动运行模式不支持远程查看，请以 CDP 模式启动';
+      var viewBtn = make('button', 'btn', '远程查看');
+      viewBtn.type = 'button';
+      viewBtn.disabled = true;
+      viewBtn.title = !p.running ? '环境未运行，请先启动' : '手动运行模式不支持远程查看，请以 CDP 模式启动';
+      actions.appendChild(viewBtn);
     }
-    actions.appendChild(viewBtn);
 
     var stopBtn = make('button', 'btn btn-danger', '停止');
     stopBtn.type = 'button';
@@ -1672,9 +1867,12 @@
       reconnectTimer: 0,
       reconnectAttempts: 0,
       mode: state.mode,
+      scaleMode: state.scaleMode,
+      zoom: 1,
       deviceWidth: 1280,
       deviceHeight: 800,
       latestFrame: null,
+      currentObjectUrl: '',
       decoding: false,
       gotFrame: false,
       needsHuman: profile.needsHuman === true,
@@ -1682,12 +1880,16 @@
       targetsTimer: 0
     };
     state.viewer = view;
+    state.composerOpen = !isDesktopFinePointer();
+    applyComposerVisibility();
     showScreen('viewer');
 
     setText(ui.vName, profile.name);
     setText(ui.vMeta, profileViewerMeta(profile));
     ui.vUrl.value = profile.startUrl || '';
     ui.vQuality.value = view.qualityMode;
+    ui.vScale.value = view.scaleMode;
+    ui.vStillBadge.hidden = true;
     ui.credentialPanel.hidden = true;
     ui.credUser.value = '';
     ui.credPass.value = '';
@@ -1702,15 +1904,23 @@
     await loadTargets(false);
   }
 
+  function revokeViewObjectUrl(view) {
+    if (!view || !view.currentObjectUrl) return;
+    try { URL.revokeObjectURL(view.currentObjectUrl); } catch (err) { /* ignore */ }
+    view.currentObjectUrl = '';
+  }
+
   function closeViewer() {
     var view = state.viewer;
     if (!view) return;
     view.closing = true;
     view.wsSeq += 1;
     closeSocket(view);
+    revokeViewObjectUrl(view);
     if (view.targetsTimer) clearTimeout(view.targetsTimer);
     view.targetsTimer = 0;
     state.viewer = null;
+    if (ui.vStillBadge) ui.vStillBadge.hidden = true;
     if (ui.credentialPanel) {
       ui.credentialPanel.hidden = true;
       ui.credUser.value = '';
@@ -1760,44 +1970,58 @@
     sendRemote({ type: 'ping', ts: Date.now() }, true);
   }
 
+  function sendConfigureParams(view, params, silent) {
+    return sendRemote({
+      type: 'configure',
+      quality: params.quality,
+      maxWidth: params.maxWidth,
+      maxHeight: params.maxHeight,
+      maxFps: params.maxFps,
+      everyNthFrame: params.everyNthFrame || 1
+    }, silent);
+  }
+
   function maybeAdaptQuality(view, rtt) {
     if (!view || view.qualityMode !== 'auto' || !view.ws || view.ws.readyState !== WebSocket.OPEN) return;
     var now = Date.now();
-    if (rtt > 240) {
+    if (rtt > 650) {
       view.autoLowStreak += 1;
       view.autoHighStreak = 0;
-    } else if (rtt < 110) {
+    } else if (rtt < 220) {
       view.autoHighStreak += 1;
       view.autoLowStreak = 0;
     } else {
+      // 220ms-650ms (including 350-600ms relay RTT) stays steady without false downgrade.
       view.autoHighStreak = 0;
       view.autoLowStreak = 0;
       return;
     }
 
     var cooldownOk = !view.autoLastSwitchAt || now - view.autoLastSwitchAt >= 10000;
-    if (view.autoTier !== 'low' && view.autoLowStreak >= 2 && (cooldownOk || rtt > 360)) {
-      view.autoTier = 'low';
-      view.autoLowStreak = 0;
-      view.autoLastSwitchAt = now;
-      var low = AUTO_TIERS.low;
-      sendRemote({
-        type: 'configure',
-        quality: low.quality,
-        maxWidth: low.maxWidth,
-        maxFps: low.maxFps
-      }, true);
-    } else if (view.autoTier !== 'high' && view.autoHighStreak >= 2 && cooldownOk) {
-      view.autoTier = 'high';
-      view.autoHighStreak = 0;
-      view.autoLastSwitchAt = now;
-      var high = AUTO_TIERS.high;
-      sendRemote({
-        type: 'configure',
-        quality: high.quality,
-        maxWidth: high.maxWidth,
-        maxFps: high.maxFps
-      }, true);
+    if (!cooldownOk) return;
+
+    if (view.autoLowStreak >= 3) {
+      var nextDown = null;
+      if (view.autoTier === 'high') nextDown = 'init';
+      else if (view.autoTier === 'init') nextDown = 'low';
+      else if (view.autoTier === 'low') nextDown = 'eco';
+      if (nextDown) {
+        view.autoTier = nextDown;
+        view.autoLowStreak = 0;
+        view.autoLastSwitchAt = now;
+        sendConfigureParams(view, AUTO_TIERS[nextDown], true);
+      }
+    } else if (view.autoHighStreak >= 3) {
+      var nextUp = null;
+      if (view.autoTier === 'eco') nextUp = 'low';
+      else if (view.autoTier === 'low') nextUp = 'init';
+      else if (view.autoTier === 'init') nextUp = 'high';
+      if (nextUp) {
+        view.autoTier = nextUp;
+        view.autoHighStreak = 0;
+        view.autoLastSwitchAt = now;
+        sendConfigureParams(view, AUTO_TIERS[nextUp], true);
+      }
     }
   }
 
@@ -1830,9 +2054,11 @@
     ui.btnPageBack.disabled = busy;
     ui.btnPageReload.disabled = busy;
     ui.btnCredentials.disabled = busy;
+    if (ui.btnFitScreen) ui.btnFitScreen.disabled = busy;
     ui.btnBack.disabled = false;
     ui.vTarget.disabled = busy || !view || view.loadingTargets || !view.targets.length;
     ui.vQuality.disabled = false;
+    if (ui.vScale) ui.vScale.disabled = false;
   }
 
   function setMode(mode) {
@@ -2006,18 +2232,22 @@
     var query = '?targetId=' + encodeURIComponent(view.targetId) +
       '&quality=' + encodeURIComponent(params.quality) +
       '&maxWidth=' + encodeURIComponent(params.maxWidth) +
-      '&maxFps=' + encodeURIComponent(params.maxFps);
+      '&maxHeight=' + encodeURIComponent(params.maxHeight || 1400) +
+      '&maxFps=' + encodeURIComponent(params.maxFps) +
+      '&everyNthFrame=' + encodeURIComponent(params.everyNthFrame || 1);
     var url = proto + '//' + location.host + REMOTE_BASE + '/ws/screencast/' +
       encodeURIComponent(view.profileId) + query;
 
     var socket;
     try {
       socket = new WebSocket(url);
+      socket.binaryType = 'arraybuffer';
     } catch (err) {
       scheduleReconnect(view);
       return;
     }
     view.ws = socket;
+    if (ui.vStillBadge) ui.vStillBadge.hidden = true;
 
     socket.onopen = function () {
       if (state.viewer !== view || view.wsSeq !== seq) return;
@@ -2049,6 +2279,7 @@
   function closeSocket(view) {
     if (!view) return;
     clearViewerTimers(view);
+    revokeViewObjectUrl(view);
     if (!view.ws) return;
     var socket = view.ws;
     view.ws = null;
@@ -2059,7 +2290,39 @@
     try { socket.close(); } catch (err) { /* ignore */ }
   }
 
+  function parseXyf1Frame(buffer, view) {
+    if (!(buffer instanceof ArrayBuffer) || buffer.byteLength < 20) return null;
+    var dv = new DataView(buffer);
+    if (dv.getUint8(0) !== 0x58 || dv.getUint8(1) !== 0x59 ||
+        dv.getUint8(2) !== 0x46 || dv.getUint8(3) !== 0x31) {
+      return null;
+    }
+    var flags = dv.getUint8(4);
+    var width = dv.getUint16(8, false) || view.deviceWidth;
+    var height = dv.getUint16(10, false) || view.deviceHeight;
+    var tsMs = dv.getUint32(12, false) * 4294967296 + dv.getUint32(16, false);
+    var jpeg = new Uint8Array(buffer, 20);
+    return {
+      seq: 0,
+      blob: new Blob([jpeg], { type: 'image/jpeg' }),
+      width: Math.min(Math.max(1, width), 10000),
+      height: Math.min(Math.max(1, height), 10000),
+      tsMs: tsMs,
+      stillHq: (flags & 1) !== 0
+    };
+  }
+
   function handleSocketMessage(view, event) {
+    if (event.data instanceof ArrayBuffer) {
+      var binFrame = parseXyf1Frame(event.data, view);
+      if (!binFrame) return;
+      view.deviceWidth = binFrame.width;
+      view.deviceHeight = binFrame.height;
+      view.latestFrame = binFrame;
+      if (!view.gotFrame) showViewerOverlay('正在接收画面…', '首帧即将到达', '', null);
+      decodeNextFrame(view);
+      return;
+    }
     if (typeof event.data !== 'string') return;
     var msg;
     try { msg = JSON.parse(event.data); } catch (err) { return; }
@@ -2067,15 +2330,16 @@
 
     if (msg.type === 'frame') {
       if (typeof msg.data !== 'string' || !msg.data) return;
-      var width = Math.floor(numOr(msg.deviceWidth, view.deviceWidth));
-      var height = Math.floor(numOr(msg.deviceHeight, view.deviceHeight));
+      var width = Math.floor(numOr(msg.width, numOr(msg.deviceWidth, view.deviceWidth)));
+      var height = Math.floor(numOr(msg.height, numOr(msg.deviceHeight, view.deviceHeight)));
       if (width > 0) view.deviceWidth = Math.min(width, 10000);
       if (height > 0) view.deviceHeight = Math.min(height, 10000);
       view.latestFrame = {
         seq: numOr(msg.seq, 0),
         data: msg.data,
         width: view.deviceWidth,
-        height: view.deviceHeight
+        height: view.deviceHeight,
+        stillHq: msg.still === true
       };
       if (!view.gotFrame) showViewerOverlay('正在接收画面…', '首帧即将到达', '', null);
       decodeNextFrame(view);
@@ -2114,43 +2378,61 @@
     view.decoding = true;
     var img = new Image();
     img.decoding = 'async';
+    var objectUrl = frame.blob ? URL.createObjectURL(frame.blob) : '';
     img.onload = function () {
       view.decoding = false;
-      if (state.viewer !== view) return;
+      var prevUrl = view.currentObjectUrl;
+      if (objectUrl) {
+        view.currentObjectUrl = objectUrl;
+      }
+      if (prevUrl && prevUrl !== objectUrl) {
+        try { URL.revokeObjectURL(prevUrl); } catch (err) { /* ignore */ }
+      }
+      if (state.viewer !== view) {
+        revokeViewObjectUrl(view);
+        return;
+      }
       drawFrame(view, img, frame);
       if (frame.seq > 0) sendRemote({ type: 'frameAck', seq: frame.seq }, true);
       if (view.latestFrame) decodeNextFrame(view);
     };
     img.onerror = function () {
       view.decoding = false;
+      if (objectUrl) {
+        try { URL.revokeObjectURL(objectUrl); } catch (err) { /* ignore */ }
+      }
       if (state.viewer !== view) return;
       if (frame.seq > 0) sendRemote({ type: 'frameAck', seq: frame.seq }, true);
       if (view.latestFrame) decodeNextFrame(view);
     };
-    img.src = 'data:image/jpeg;base64,' + frame.data;
+    img.src = objectUrl || ('data:image/jpeg;base64,' + frame.data);
   }
 
   function drawFrame(view, img, frame) {
     var canvas = ui.canvas;
-    var width = Math.max(1, Math.round(frame.width));
-    var height = Math.max(1, Math.round(frame.height));
-    if (canvas.width !== width || canvas.height !== height) {
-      canvas.width = width;
-      canvas.height = height;
-      view.deviceWidth = width;
-      view.deviceHeight = height;
-      fitCanvas();
+    var logicalW = Math.max(1, Math.round(frame.width));
+    var logicalH = Math.max(1, Math.round(frame.height));
+    var renderW = Math.max(1, img.naturalWidth || logicalW);
+    var renderH = Math.max(1, img.naturalHeight || logicalH);
+    var dimsChanged = view.deviceWidth !== logicalW || view.deviceHeight !== logicalH || !view.gotFrame;
+    view.deviceWidth = logicalW;
+    view.deviceHeight = logicalH;
+    if (canvas.width !== renderW || canvas.height !== renderH) {
+      canvas.width = renderW;
+      canvas.height = renderH;
     }
+    if (dimsChanged) fitCanvas();
     var ctx = canvas.getContext('2d');
     if (!ctx) return;
     try {
-      ctx.drawImage(img, 0, 0, width, height);
+      ctx.drawImage(img, 0, 0, renderW, renderH);
     } catch (err) {
       return;
     }
     view.gotFrame = true;
     view.reconnectAttempts = 0;
     view.lastFrameAt = Date.now();
+    if (ui.vStillBadge) ui.vStillBadge.hidden = !frame.stillHq;
     if (!ui.viewerOverlay.hidden && view.ws && view.ws.readyState === WebSocket.OPEN) {
       hideViewerOverlay();
     }
@@ -2161,16 +2443,29 @@
 
   function fitCanvas() {
     var view = state.viewer;
-    if (!view) return;
+    if (!view || !ui.stage) return;
     var availW = Math.max(1, ui.stage.clientWidth - 12);
     var availH = Math.max(1, ui.stage.clientHeight - 12);
     var dw = Math.max(1, view.deviceWidth);
     var dh = Math.max(1, view.deviceHeight);
-    var scale = Math.min(availW / dw, availH / dh);
+    var mode = view.scaleMode || 'contain';
+    var zoom = isFinite(view.zoom) ? Math.min(3, Math.max(0.5, view.zoom)) : 1;
+    var baseScale;
+    if (mode === 'fit-width') {
+      baseScale = availW / dw;
+    } else if (mode === '1.5') {
+      baseScale = 1.5;
+    } else if (mode === '2') {
+      baseScale = 2;
+    } else {
+      baseScale = Math.min(availW / dw, availH / dh);
+    }
+    var scale = baseScale * zoom;
     var width = Math.max(1, Math.floor(dw * scale));
     var height = Math.max(1, Math.floor(dh * scale));
     ui.canvas.style.width = width + 'px';
     ui.canvas.style.height = height + 'px';
+    ui.stage.classList.toggle('stage-scrollable', width > availW + 2 || height > availH + 2);
   }
 
   function showViewerOverlay(title, detail, actionLabel, actionFn) {
@@ -2296,25 +2591,63 @@
     ui.vQuality.value = mode;
     var params = currentQualityParams(view);
     if (view.ws && view.ws.readyState === WebSocket.OPEN) {
-      var sent = sendRemote({
-        type: 'configure',
-        quality: params.quality,
-        maxWidth: params.maxWidth,
-        maxFps: params.maxFps
-      }, false);
+      var sent = sendConfigureParams(view, params, false);
       if (sent) showToast('清晰度已切换为 ' + qualityLabel(mode), 'ok');
     } else {
       showToast('将在连接建立后使用 ' + qualityLabel(mode), 'info');
     }
   }
 
+  function handleScaleChange() {
+    var view = state.viewer;
+    if (!view || !ui.vScale) return;
+    var mode = safeString(ui.vScale.value);
+    if (mode !== 'contain' && mode !== 'fit-width' && mode !== '1.5' && mode !== '2') {
+      mode = 'contain';
+    }
+    state.scaleMode = mode;
+    view.scaleMode = mode;
+    view.zoom = 1;
+    fitCanvas();
+  }
+
+  function fitScreenViewport() {
+    var view = state.viewer;
+    if (!view || !ui.stage) return;
+    var mobile = !isDesktopFinePointer();
+    var stageW = Math.max(360, Math.floor(ui.stage.clientWidth - 8));
+    var stageH = Math.max(360, Math.floor(ui.stage.clientHeight - 8));
+    var width, height;
+    if (mobile) {
+      width = Math.min(480, Math.max(360, stageW));
+      height = Math.min(960, Math.max(600, Math.round(width * (stageH / Math.max(1, stageW)))));
+    } else {
+      width = Math.min(2560, Math.max(640, stageW));
+      height = Math.min(2160, Math.max(480, stageH));
+    }
+    if (sendRemote({ type: 'setViewport', width: width, height: height, mobile: mobile }, false)) {
+      showToast('已适配远程视口 ' + width + '×' + height, 'ok');
+    }
+  }
+
   function focusKeyboard() {
     if (!state.viewer) return;
+    if (isDesktopFinePointer()) {
+      state.composerOpen = !state.composerOpen;
+      applyComposerVisibility();
+      fitCanvas();
+      if (state.composerOpen) {
+        try { ui.textInput.focus(); } catch (err) { /* ignore */ }
+      } else {
+        try { ui.canvas.focus({ preventScroll: true }); } catch (err2) { /* ignore */ }
+      }
+      return;
+    }
     ui.kb.value = '';
     try {
       ui.kb.focus({ preventScroll: true });
-    } catch (err) {
-      try { ui.kb.focus(); } catch (err2) { /* ignore */ }
+    } catch (err3) {
+      try { ui.kb.focus(); } catch (err4) { /* ignore */ }
     }
     showToast('键盘已就绪，输入将发送到远程页面', 'ok');
   }
@@ -2420,9 +2753,16 @@
     return 'left';
   }
 
+  function eventModifiers(event) {
+    return (event.altKey ? 1 : 0) |
+      (event.ctrlKey ? 2 : 0) |
+      (event.metaKey ? 4 : 0) |
+      (event.shiftKey ? 8 : 0);
+  }
+
   function sendMouseUpAt(point) {
     if (!point) return;
-    sendRemote({ type: 'mouse', action: 'up', x: point.x, y: point.y, button: 'left', clickCount: 1 }, true);
+    sendRemote({ type: 'mouse', action: 'up', x: point.x, y: point.y, button: 'left', clickCount: 1, modifiers: 0 }, true);
   }
 
   function bindCanvasPointer() {
@@ -2439,22 +2779,30 @@
       var count = event.detail >= 2 ? 2 : 1;
       sendRemote({
         type: 'mouse', action: 'down', x: point.x, y: point.y,
-        button: mouseButtonName(event.button), clickCount: count
+        button: mouseButtonName(event.button), clickCount: count,
+        modifiers: eventModifiers(event)
       }, true);
     });
 
     ui.canvas.addEventListener('mousemove', function (event) {
-      if (!state.viewer || !pointerState.down) return;
+      if (!state.viewer) return;
       var now = Date.now();
-      if (now - pointerState.lastMoveAt < POINTER_THROTTLE_MS) return;
-      pointerState.lastMoveAt = now;
+      if (pointerState.down) {
+        if (now - pointerState.lastMoveAt < DRAG_THROTTLE_MS) return;
+        pointerState.lastMoveAt = now;
+      } else {
+        if (now - pointerState.lastHoverAt < HOVER_THROTTLE_MS) return;
+        pointerState.lastHoverAt = now;
+      }
       var point = pointFromClient(event.clientX, event.clientY);
       if (!point) return;
       pointerState.x = point.x;
       pointerState.y = point.y;
       sendRemote({
         type: 'mouse', action: 'move', x: point.x, y: point.y,
-        button: mouseButtonName(pointerState.button), clickCount: 1
+        button: pointerState.down ? mouseButtonName(pointerState.button) : 'none',
+        clickCount: pointerState.down ? 1 : 0,
+        modifiers: eventModifiers(event)
       }, true);
     });
 
@@ -2464,7 +2812,8 @@
       pointerState.down = false;
       sendRemote({
         type: 'mouse', action: 'up', x: point.x, y: point.y,
-        button: mouseButtonName(pointerState.button), clickCount: 1
+        button: mouseButtonName(pointerState.button), clickCount: 1,
+        modifiers: eventModifiers(event)
       }, true);
     });
 
@@ -2473,21 +2822,29 @@
       pointerState.down = false;
       sendRemote({
         type: 'mouse', action: 'up', x: pointerState.x, y: pointerState.y,
-        button: mouseButtonName(pointerState.button), clickCount: 1
+        button: mouseButtonName(pointerState.button), clickCount: 1, modifiers: 0
       }, true);
     });
 
     ui.canvas.addEventListener('contextmenu', function (event) { event.preventDefault(); });
 
     ui.canvas.addEventListener('wheel', function (event) {
-      if (!state.viewer) return;
+      var view = state.viewer;
+      if (!view) return;
       event.preventDefault();
+      if (event.ctrlKey || event.metaKey) {
+        var factorZoom = event.deltaY < 0 ? 1.1 : 0.9;
+        view.zoom = Math.min(3, Math.max(0.5, (view.zoom || 1) * factorZoom));
+        fitCanvas();
+        return;
+      }
       var point = pointFromClient(event.clientX, event.clientY);
       if (!point) return;
       var factor = event.deltaMode === 1 ? 16 : (event.deltaMode === 2 ? ui.canvas.clientHeight : 1);
       sendRemote({
         type: 'wheel', x: point.x, y: point.y,
-        deltaX: event.deltaX * factor, deltaY: event.deltaY * factor
+        deltaX: event.deltaX * factor, deltaY: event.deltaY * factor,
+        modifiers: eventModifiers(event)
       }, true);
     }, { passive: false });
   }
@@ -2497,14 +2854,29 @@
     touchState = null;
   }
 
+  function touchDistance(t1, t2) {
+    return Math.hypot(t1.clientX - t2.clientX, t1.clientY - t2.clientY);
+  }
+
   function bindCanvasTouch() {
     ui.canvas.addEventListener('touchstart', function (event) {
       var view = state.viewer;
       if (!view) return;
-      if (event.touches.length !== 1) {
+      if (event.touches.length === 2) {
         abortTouch();
+        event.preventDefault();
+        pinchState = {
+          startDist: Math.max(10, touchDistance(event.touches[0], event.touches[1])),
+          startZoom: view.zoom || 1
+        };
         return;
       }
+      if (event.touches.length !== 1) {
+        abortTouch();
+        pinchState = null;
+        return;
+      }
+      pinchState = null;
       event.preventDefault();
       var touch = event.touches[0];
       var point = pointFromClient(touch.clientX, touch.clientY);
@@ -2524,7 +2896,7 @@
       if (view.mode === 'touch') {
         sendRemote({
           type: 'mouse', action: 'down', x: point.x, y: point.y,
-          button: 'left', clickCount: 1
+          button: 'left', clickCount: 1, modifiers: 0
         }, true);
         touchState.pressed = true;
       }
@@ -2532,7 +2904,16 @@
 
     ui.canvas.addEventListener('touchmove', function (event) {
       var view = state.viewer;
-      if (!view || !touchState) return;
+      if (!view) return;
+      if (event.touches.length === 2 && pinchState) {
+        event.preventDefault();
+        var dist = touchDistance(event.touches[0], event.touches[1]);
+        var nextZoom = pinchState.startZoom * (dist / pinchState.startDist);
+        view.zoom = Math.min(3, Math.max(0.5, nextZoom));
+        fitCanvas();
+        return;
+      }
+      if (!touchState) return;
       if (event.touches.length !== 1) {
         abortTouch();
         return;
@@ -2549,12 +2930,12 @@
       if (!point) return;
       touchState.point = point;
       var now = Date.now();
-      if (now - touchState.lastMoveAt < POINTER_THROTTLE_MS) return;
+      if (now - touchState.lastMoveAt < DRAG_THROTTLE_MS) return;
       touchState.lastMoveAt = now;
       if (view.mode === 'touch') {
         sendRemote({
           type: 'mouse', action: 'move', x: point.x, y: point.y,
-          button: 'left', clickCount: 1
+          button: 'left', clickCount: 1, modifiers: 0
         }, true);
       } else if (touchState.moved) {
         var cw = ui.canvas.clientWidth || 1;
@@ -2562,7 +2943,7 @@
         var dx = (touch.clientX - touchState.lastX) * scale;
         var dy = (touch.clientY - touchState.lastY) * scale;
         if (dx || dy) {
-          sendRemote({ type: 'wheel', x: point.x, y: point.y, deltaX: -dx, deltaY: -dy }, true);
+          sendRemote({ type: 'wheel', x: point.x, y: point.y, deltaX: -dx, deltaY: -dy, modifiers: 0 }, true);
         }
       }
       touchState.lastX = touch.clientX;
@@ -2570,6 +2951,9 @@
     }, { passive: false });
 
     ui.canvas.addEventListener('touchend', function (event) {
+      if (pinchState && event.touches.length < 2) {
+        pinchState = null;
+      }
       if (!touchState) return;
       event.preventDefault();
       var view = state.viewer;
@@ -2586,8 +2970,8 @@
             Math.abs(point.x - lastTap.x) < 24 &&
             Math.abs(point.y - lastTap.y) < 24;
           var count = isDouble ? 2 : 1;
-          sendRemote({ type: 'mouse', action: 'down', x: point.x, y: point.y, button: 'left', clickCount: count }, true);
-          sendRemote({ type: 'mouse', action: 'up', x: point.x, y: point.y, button: 'left', clickCount: count }, true);
+          sendRemote({ type: 'mouse', action: 'down', x: point.x, y: point.y, button: 'left', clickCount: count, modifiers: 0 }, true);
+          sendRemote({ type: 'mouse', action: 'up', x: point.x, y: point.y, button: 'left', clickCount: count, modifiers: 0 }, true);
           lastTap = { time: now, x: point.x, y: point.y };
         }
       }
@@ -2595,6 +2979,7 @@
     }, { passive: false });
 
     ui.canvas.addEventListener('touchcancel', function () {
+      pinchState = null;
       abortTouch();
     });
   }
@@ -2602,6 +2987,30 @@
   /* ------------------------------------------------------------------ *
    * 键盘与文字输入
    * ------------------------------------------------------------------ */
+  var KEY_VK_MAP = {
+    Backspace: 8, Tab: 9, Enter: 13, Shift: 16, Control: 17, Alt: 18,
+    Pause: 19, CapsLock: 20, Escape: 27, Esc: 27, ' ': 32, PageUp: 33,
+    PageDown: 34, End: 35, Home: 36, ArrowLeft: 37, ArrowUp: 38,
+    ArrowRight: 39, ArrowDown: 40, Insert: 45, Delete: 46, Meta: 91,
+    ContextMenu: 93, F1: 112, F2: 113, F3: 114, F4: 115, F5: 116, F6: 117,
+    F7: 118, F8: 119, F9: 120, F10: 121, F11: 122, F12: 123,
+    ';': 186, ':': 186, '=': 187, '+': 187, ',': 188, '<': 188,
+    '-': 189, '_': 189, '.': 190, '>': 190, '/': 191, '?': 191,
+    '`': 192, '~': 192, '[': 219, '{': 219, '\\': 220, '|': 220,
+    ']': 221, '}': 221, "'": 222, '"': 222
+  };
+
+  function windowsVkForEvent(event) {
+    if (typeof event.keyCode === 'number' && event.keyCode > 0) return event.keyCode;
+    var key = event.key || '';
+    if (KEY_VK_MAP[key]) return KEY_VK_MAP[key];
+    if (key.length === 1) {
+      var code = key.toUpperCase().charCodeAt(0);
+      if ((code >= 48 && code <= 57) || (code >= 65 && code <= 90)) return code;
+    }
+    return 0;
+  }
+
   function normalizeKey(key) {
     if (!key) return '';
     if (key === 'Esc') key = 'Escape';
@@ -2623,10 +3032,10 @@
     }
   }
 
-  function sendKeyToRemote(key) {
+  function sendKeyToRemote(key, modifiers) {
     var normalized = normalizeKey(key);
     if (!normalized) return false;
-    return sendRemote({ type: 'key', key: normalized }, false);
+    return sendRemote({ type: 'key', key: normalized, modifiers: modifiers || 0 }, false);
   }
 
   function sendTextToRemote(text) {
@@ -2702,17 +3111,60 @@
 
   function handleGlobalKeydown(event) {
     if (state.screen !== 'viewer' || !state.viewer) return;
-    if (event.defaultPrevented) return;
-    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.defaultPrevented || event.isComposing) return;
     if (isFormTarget(event.target)) return;
-    var key = normalizeKey(event.key);
-    if (key) {
-      if (sendKeyToRemote(key)) event.preventDefault();
+    var mods = eventModifiers(event);
+    var key = event.key || '';
+    if (!key) return;
+    // 让浏览器原生的 paste 事件接管 Ctrl+V / Cmd+V，随后由 handleGlobalPaste 发送 paste 消息。
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && key.toLowerCase() === 'v') {
       return;
     }
-    if (event.isComposing) return;
-    if (event.key && event.key.length === 1) {
-      if (sendTextToRemote(event.key)) event.preventDefault();
+    var payload = {
+      type: 'keydown',
+      key: key === 'Esc' ? 'Escape' : key,
+      code: event.code || '',
+      windowsVirtualKeyCode: windowsVkForEvent(event),
+      modifiers: mods
+    };
+    if (!event.ctrlKey && !event.metaKey && !event.altKey && key.length === 1) {
+      payload.text = key;
+    }
+    if (sendRemote(payload, true)) {
+      event.preventDefault();
+    }
+  }
+
+  function handleGlobalKeyup(event) {
+    if (state.screen !== 'viewer' || !state.viewer) return;
+    if (event.defaultPrevented || event.isComposing) return;
+    if (isFormTarget(event.target)) return;
+    var key = event.key || '';
+    if (!key) return;
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && key.toLowerCase() === 'v') {
+      return;
+    }
+    var payload = {
+      type: 'keyup',
+      key: key === 'Esc' ? 'Escape' : key,
+      code: event.code || '',
+      windowsVirtualKeyCode: windowsVkForEvent(event),
+      modifiers: eventModifiers(event)
+    };
+    if (sendRemote(payload, true)) {
+      event.preventDefault();
+    }
+  }
+
+  function handleGlobalPaste(event) {
+    if (state.screen !== 'viewer' || !state.viewer) return;
+    if (isFormTarget(event.target)) return;
+    var clip = event.clipboardData || window.clipboardData;
+    var text = clip ? clip.getData('text') : '';
+    if (!text) return;
+    event.preventDefault();
+    if (sendRemote({ type: 'paste', text: text }, false)) {
+      showToast('已粘贴到远程页面', 'ok');
     }
   }
 
@@ -2757,6 +3209,7 @@
       vMeta: byId('v-profile-meta'),
       vTakeoverChip: byId('v-takeover-chip'),
       vConnChip: byId('v-conn-chip'),
+      vStillBadge: byId('v-still-badge'),
       vTakeoverBanner: byId('v-takeover-banner'),
       btnTakeover: byId('btn-takeover'),
       vTarget: byId('v-target'),
@@ -2765,6 +3218,7 @@
       vUrl: byId('v-url'),
       btnGo: byId('btn-go'),
       vQuality: byId('v-quality'),
+      btnFitScreen: byId('btn-fit-screen'),
       btnKeyboard: byId('btn-keyboard'),
 
       stage: byId('viewer-stage'),
@@ -2777,6 +3231,7 @@
       modeScroll: byId('mode-scroll'),
       modeTouch: byId('mode-touch'),
       modeHint: byId('mode-hint'),
+      vScale: byId('v-scale'),
 
       credentialPanel: byId('credential-panel'),
       credUser: byId('cred-user'),
@@ -2791,6 +3246,7 @@
   }
 
   function handleViewportResize() {
+    applyComposerVisibility();
     if (state.viewer) fitCanvas();
   }
 
@@ -2826,6 +3282,8 @@
       }
     });
     ui.vQuality.addEventListener('change', handleQualityChange);
+    if (ui.vScale) ui.vScale.addEventListener('change', handleScaleChange);
+    if (ui.btnFitScreen) ui.btnFitScreen.addEventListener('click', fitScreenViewport);
     ui.btnKeyboard.addEventListener('click', focusKeyboard);
 
     ui.modeScroll.addEventListener('click', function () { setMode('scroll'); });
@@ -2863,7 +3321,14 @@
       if (state.viewer) closeSocket(state.viewer);
     });
     document.addEventListener('visibilitychange', function () {
-      if (document.visibilityState !== 'visible') return;
+      if (document.visibilityState !== 'visible') {
+        stopOverviewThumbTimer();
+        return;
+      }
+      if (state.screen === 'overview') {
+        refreshOverviewThumbnails();
+        startOverviewThumbTimer();
+      }
       var view = state.viewer;
       if (!view || view.closing) return;
       if (!view.ws || view.ws.readyState !== WebSocket.OPEN) {
@@ -2882,11 +3347,14 @@
       }
     });
     document.addEventListener('keydown', handleGlobalKeydown);
+    document.addEventListener('keyup', handleGlobalKeyup);
+    window.addEventListener('paste', handleGlobalPaste);
   }
 
   function init() {
     initUI();
     bindEvents();
+    applyComposerVisibility();
     setMode(state.mode);
     updateCredentialVisibility();
     renderLoginButton();

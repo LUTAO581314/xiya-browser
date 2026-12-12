@@ -8,7 +8,8 @@
 //!
 //! 连接带心跳与指数退避重连（1s → 60s），所有状态通过 `get_relay_status` 暴露给前端。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -18,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::async_runtime::JoinHandle;
 use tauri::{AppHandle, Emitter, Manager};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, Notify};
 use tokio::time::{sleep_until, timeout_at, Instant};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
@@ -78,6 +79,7 @@ pub struct Status {
     host_id: String,
     running: bool,
     connected: bool,
+    pub binary_mode: bool,
     reconnects: u64,
     last_error: Option<String>,
     relay_url: Option<String>,
@@ -94,6 +96,7 @@ struct Runtime {
     task: Option<JoinHandle<()>>,
     running: bool,
     connected: bool,
+    binary_mode: bool,
     reconnects: u64,
     last_error: Option<String>,
 }
@@ -116,6 +119,7 @@ impl Runtime {
         }
         self.running = false;
         self.connected = false;
+        self.binary_mode = false;
     }
 }
 
@@ -212,9 +216,14 @@ fn lock_runtime(rt: &Arc<Mutex<Runtime>>) -> std::sync::MutexGuard<'_, Runtime> 
 fn set_connected(rt: &Arc<Mutex<Runtime>>, connected: bool) {
     let mut runtime = lock_runtime(rt);
     runtime.connected = connected;
+    runtime.binary_mode = false;
     if connected {
         runtime.last_error = None;
     }
+}
+
+fn set_binary_mode(rt: &Arc<Mutex<Runtime>>, enabled: bool) {
+    lock_runtime(rt).binary_mode = enabled;
 }
 
 fn set_error(rt: &Arc<Mutex<Runtime>>, error: impl Into<String>) {
@@ -234,11 +243,12 @@ pub fn build_status(app: &AppHandle) -> Result<Status, String> {
             state.team.server_url.clone(),
         ))
     })?;
-    let (running, connected, reconnects, last_error) = {
+    let (running, connected, binary_mode, reconnects, last_error) = {
         let runtime = lock_runtime(&ctx.relay.inner);
         (
             runtime.running,
             runtime.connected,
+            runtime.binary_mode,
             runtime.reconnects,
             runtime.last_error.clone(),
         )
@@ -251,6 +261,7 @@ pub fn build_status(app: &AppHandle) -> Result<Status, String> {
         host_id: config.host_id,
         running,
         connected,
+        binary_mode,
         reconnects,
         last_error,
         relay_url,
@@ -286,6 +297,7 @@ pub fn restart(app: &AppHandle) {
         runtime.task = Some(handle);
         runtime.running = true;
         runtime.connected = false;
+        runtime.binary_mode = false;
         runtime.last_error = None;
     }
     let _ = app.emit(EVENT_NAME, ());
@@ -390,6 +402,7 @@ async fn run_loop(
     let mut runtime = lock_runtime(&runtime);
     runtime.running = false;
     runtime.connected = false;
+    runtime.binary_mode = false;
     drop(runtime);
     let _ = app.emit(EVENT_NAME, ());
 }
@@ -429,6 +442,146 @@ where
         .map_err(|error| format!("写入中继连接失败：{error}"))
 }
 
+const BIN_KIND_SERVER_TO_HOST_BINARY: u8 = 0x01;
+const BIN_KIND_HOST_TO_SERVER_BINARY: u8 = 0x02;
+const BIN_KIND_SERVER_TO_HOST_TEXT: u8 = 0x03;
+const BIN_KIND_HOST_TO_SERVER_TEXT: u8 = 0x04;
+const BIN_HEADER_LEN: usize = 9;
+const XYF1_MAGIC: &[u8; 4] = b"XYF1";
+const XYF1_HEADER_LEN: usize = 20;
+
+#[derive(Clone)]
+struct OutboundSender {
+    ctrl: mpsc::UnboundedSender<WsMessage>,
+    media: Arc<Mutex<MediaCoalescer>>,
+    notify: Arc<Notify>,
+}
+
+#[derive(Default)]
+struct MediaCoalescer {
+    order: VecDeque<u64>,
+    frames: HashMap<u64, WsMessage>,
+}
+
+struct MediaReceiver {
+    media: Arc<Mutex<MediaCoalescer>>,
+    notify: Arc<Notify>,
+}
+
+struct OutboundReceiver {
+    ctrl: mpsc::UnboundedReceiver<WsMessage>,
+    media: MediaReceiver,
+}
+
+fn outbound_channel() -> (OutboundSender, OutboundReceiver) {
+    let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
+    let media = Arc::new(Mutex::new(MediaCoalescer::default()));
+    let notify = Arc::new(Notify::new());
+    (
+        OutboundSender {
+            ctrl: ctrl_tx,
+            media: media.clone(),
+            notify: notify.clone(),
+        },
+        OutboundReceiver {
+            ctrl: ctrl_rx,
+            media: MediaReceiver { media, notify },
+        },
+    )
+}
+
+impl OutboundSender {
+    fn send_ctrl(&self, msg: WsMessage) {
+        let _ = self.ctrl.send(msg);
+    }
+
+    fn send_ctrl_json(&self, value: Value) {
+        self.send_ctrl(WsMessage::Text(value.to_string()));
+    }
+
+    fn send_media(&self, id: u64, msg: WsMessage) {
+        let mut coalescer = self.media.lock().unwrap_or_else(|p| p.into_inner());
+        if !coalescer.frames.contains_key(&id) {
+            coalescer.order.push_back(id);
+        }
+        coalescer.frames.insert(id, msg);
+        drop(coalescer);
+        self.notify.notify_one();
+    }
+}
+
+impl MediaReceiver {
+    fn pop_media(&self) -> Option<WsMessage> {
+        let mut coalescer = self.media.lock().unwrap_or_else(|p| p.into_inner());
+        while let Some(id) = coalescer.order.pop_front() {
+            if let Some(msg) = coalescer.frames.remove(&id) {
+                return Some(msg);
+            }
+        }
+        None
+    }
+
+    async fn next_media(&self) -> WsMessage {
+        loop {
+            let notified = self.notify.notified();
+            if let Some(msg) = self.pop_media() {
+                return msg;
+            }
+            notified.await;
+        }
+    }
+}
+
+enum LocalWsCmd {
+    Text(String),
+    Binary(Vec<u8>),
+    Close,
+}
+
+fn encode_binary_tunnel(kind: u8, id: u64, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(BIN_HEADER_LEN + payload.len());
+    out.push(kind);
+    out.extend_from_slice(&id.to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+fn decode_binary_tunnel(bytes: &[u8]) -> Option<(u8, u64, &[u8])> {
+    if bytes.len() < BIN_HEADER_LEN {
+        return None;
+    }
+    let kind = bytes[0];
+    let id = u64::from_be_bytes(bytes[1..BIN_HEADER_LEN].try_into().ok()?);
+    Some((kind, id, &bytes[BIN_HEADER_LEN..]))
+}
+
+fn transcode_xyf1_to_legacy_json(bytes: &[u8]) -> Option<Value> {
+    if bytes.len() < XYF1_HEADER_LEN || &bytes[0..4] != XYF1_MAGIC {
+        return None;
+    }
+    let flags = bytes[4];
+    let width = u16::from_be_bytes([bytes[8], bytes[9]]);
+    let height = u16::from_be_bytes([bytes[10], bytes[11]]);
+    let ts_ms = u64::from_be_bytes(bytes[12..20].try_into().ok()?);
+    let jpeg = &bytes[XYF1_HEADER_LEN..];
+    Some(json!({
+        "type": "frame",
+        "format": "jpeg",
+        "width": width,
+        "height": height,
+        "ts": ts_ms,
+        "still": (flags & 1) != 0,
+        "data": base64::engine::general_purpose::STANDARD.encode(jpeg),
+    }))
+}
+
+fn hello_ack_supports_binary(value: &Value) -> bool {
+    value
+        .get("caps")
+        .and_then(Value::as_array)
+        .is_some_and(|caps| caps.iter().any(|cap| cap.as_str() == Some("ws_bin_v1")))
+}
+
 async fn serve(
     app: AppHandle,
     runtime: Arc<Mutex<Runtime>>,
@@ -438,17 +591,21 @@ async fn serve(
 ) {
     let (mut sink, mut incoming) = stream.split();
     let mut last_seen = Instant::now();
-    let hello = WsMessage::Text(json!({ "type": "hello", "hostId": host_id }).to_string());
+    let hello = WsMessage::Text(
+        json!({ "type": "hello", "hostId": host_id, "caps": ["ws_bin_v1"] }).to_string(),
+    );
     if let Err(error) = send_before_idle(&mut sink, hello, idle_deadline(last_seen)).await {
         set_error(&runtime, error);
         return;
     }
-    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
-    let mut ws_channels: HashMap<u64, mpsc::UnboundedSender<Value>> = HashMap::new();
+    let (out_tx, mut out_rx) = outbound_channel();
+    let binary_mode = Arc::new(AtomicBool::new(false));
+    let mut ws_channels: HashMap<u64, mpsc::UnboundedSender<LocalWsCmd>> = HashMap::new();
     let mut heartbeat = tokio::time::interval(Duration::from_secs(HEARTBEAT_SECS));
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
+            biased;
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
                     break;
@@ -458,8 +615,8 @@ async fn serve(
                 set_error(&runtime, idle_error());
                 break;
             }
-            Some(frame) = out_rx.recv() => {
-                if let Err(error) = send_before_idle(&mut sink, WsMessage::Text(frame.to_string()), idle_deadline(last_seen)).await {
+            Some(msg) = out_rx.ctrl.recv() => {
+                if let Err(error) = send_before_idle(&mut sink, msg, idle_deadline(last_seen)).await {
                     set_error(&runtime, error);
                     break;
                 }
@@ -470,7 +627,18 @@ async fn serve(
                 }
                 match message {
                     Some(Ok(WsMessage::Text(text))) => {
-                        handle_host_frame(&app, &runtime, &out_tx, &mut ws_channels, &text).await;
+                        handle_host_frame(
+                            &app,
+                            &runtime,
+                            &binary_mode,
+                            &out_tx,
+                            &mut ws_channels,
+                            &text,
+                        )
+                        .await;
+                    }
+                    Some(Ok(WsMessage::Binary(bytes))) => {
+                        handle_binary_tunnel_frame(&bytes, &mut ws_channels);
                     }
                     Some(Ok(WsMessage::Ping(payload))) => {
                         if let Err(error) = send_before_idle(&mut sink, WsMessage::Pong(payload), idle_deadline(last_seen)).await {
@@ -487,20 +655,50 @@ async fn serve(
                 }
             }
             _ = heartbeat.tick() => {
-                let _ = out_tx.send(json!({ "type": "ping" }));
+                out_tx.send_ctrl_json(json!({ "type": "ping" }));
+            }
+            msg = out_rx.media.next_media() => {
+                if let Err(error) = send_before_idle(&mut sink, msg, idle_deadline(last_seen)).await {
+                    set_error(&runtime, error);
+                    break;
+                }
             }
         }
     }
     for (_, sender) in ws_channels.drain() {
-        let _ = sender.send(json!({ "type": "ws_close" }));
+        let _ = sender.send(LocalWsCmd::Close);
+    }
+}
+
+fn handle_binary_tunnel_frame(
+    bytes: &[u8],
+    ws_channels: &mut HashMap<u64, mpsc::UnboundedSender<LocalWsCmd>>,
+) {
+    let Some((kind, id, payload)) = decode_binary_tunnel(bytes) else {
+        return;
+    };
+    let Some(sender) = ws_channels.get(&id) else {
+        return;
+    };
+    match kind {
+        BIN_KIND_SERVER_TO_HOST_BINARY => {
+            let _ = sender.send(LocalWsCmd::Binary(payload.to_vec()));
+        }
+        BIN_KIND_SERVER_TO_HOST_TEXT => {
+            if let Ok(text) = std::str::from_utf8(payload) {
+                let _ = sender.send(LocalWsCmd::Text(text.to_string()));
+            }
+        }
+        _ => {}
     }
 }
 
 async fn handle_host_frame(
     app: &AppHandle,
     runtime: &Arc<Mutex<Runtime>>,
-    out_tx: &mpsc::UnboundedSender<Value>,
-    ws_channels: &mut HashMap<u64, mpsc::UnboundedSender<Value>>,
+    binary_mode: &Arc<AtomicBool>,
+    out_tx: &OutboundSender,
+    ws_channels: &mut HashMap<u64, mpsc::UnboundedSender<LocalWsCmd>>,
     text: &str,
 ) {
     let value: Value = match serde_json::from_str(text) {
@@ -511,8 +709,15 @@ async fn handle_host_frame(
         }
     };
     match value.get("type").and_then(Value::as_str) {
+        Some("hello_ack") => {
+            if hello_ack_supports_binary(&value) {
+                binary_mode.store(true, Ordering::Release);
+                set_binary_mode(runtime, true);
+                let _ = app.emit(EVENT_NAME, ());
+            }
+        }
         Some("ping") => {
-            let _ = out_tx.send(json!({ "type": "pong" }));
+            out_tx.send_ctrl_json(json!({ "type": "pong" }));
         }
         Some("pong") => {}
         Some("req") => {
@@ -520,7 +725,7 @@ async fn handle_host_frame(
             let sender = out_tx.clone();
             tauri::async_runtime::spawn(async move {
                 let response = proxy_http(&app, &value).await;
-                let _ = sender.send(response);
+                sender.send_ctrl_json(response);
             });
         }
         Some("ws_open") => {
@@ -533,21 +738,27 @@ async fn handle_host_frame(
             ws_channels.insert(id, tx);
             let app = app.clone();
             let out = out_tx.clone();
+            let bin = binary_mode.clone();
             tauri::async_runtime::spawn(async move {
-                open_local_ws(app, id, value, rx, out).await;
+                open_local_ws(app, id, value, rx, out, bin).await;
             });
         }
         Some("ws_frame") => {
             if let Some(id) = value.get("id").and_then(Value::as_u64) {
                 if let Some(sender) = ws_channels.get(&id) {
-                    let _ = sender.send(value);
+                    let text = value
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let _ = sender.send(LocalWsCmd::Text(text));
                 }
             }
         }
         Some("ws_close") => {
             if let Some(id) = value.get("id").and_then(Value::as_u64) {
                 if let Some(sender) = ws_channels.remove(&id) {
-                    let _ = sender.send(value);
+                    let _ = sender.send(LocalWsCmd::Close);
                 }
             }
         }
@@ -687,26 +898,27 @@ async fn open_local_ws(
     app: AppHandle,
     id: u64,
     frame: Value,
-    mut inbound: mpsc::UnboundedReceiver<Value>,
-    out: mpsc::UnboundedSender<Value>,
+    mut inbound: mpsc::UnboundedReceiver<LocalWsCmd>,
+    out: OutboundSender,
+    binary_mode: Arc<AtomicBool>,
 ) {
     let path = frame
         .get("path")
         .and_then(Value::as_str)
         .unwrap_or("");
     if !path.starts_with("/remote") {
-        let _ = out.send(json!({ "type": "ws_open_result", "id": id, "ok": false }));
+        out.send_ctrl_json(json!({ "type": "ws_open_result", "id": id, "ok": false }));
         return;
     }
     let Some(target) = local_target(&app) else {
-        let _ = out.send(json!({ "type": "ws_open_result", "id": id, "ok": false }));
+        out.send_ctrl_json(json!({ "type": "ws_open_result", "id": id, "ok": false }));
         return;
     };
     let endpoint = format!("ws://{target}{path}");
     let mut request = match endpoint.into_client_request() {
         Ok(request) => request,
         Err(_) => {
-            let _ = out.send(json!({ "type": "ws_open_result", "id": id, "ok": false }));
+            out.send_ctrl_json(json!({ "type": "ws_open_result", "id": id, "ok": false }));
             return;
         }
     };
@@ -732,26 +944,25 @@ async fn open_local_ws(
     }
     match tokio_tungstenite::connect_async_with_config(request, None, true).await {
         Ok((stream, _response)) => {
-            let _ = out.send(json!({ "type": "ws_open_result", "id": id, "ok": true }));
+            out.send_ctrl_json(json!({ "type": "ws_open_result", "id": id, "ok": true }));
             let (mut sink, mut incoming) = stream.split();
             loop {
                 tokio::select! {
                     command = inbound.recv() => {
                         match command {
-                            Some(command) => {
-                                match command.get("type").and_then(Value::as_str) {
-                                    Some("ws_frame") => {
-                                        let text = command.get("text").and_then(Value::as_str).unwrap_or("");
-                                        if sink.send(WsMessage::Text(text.to_string())).await.is_err() {
-                                            break;
-                                        }
-                                    }
-                                    Some("ws_close") => {
-                                        let _ = sink.send(WsMessage::Close(None)).await;
-                                        break;
-                                    }
-                                    _ => {}
+                            Some(LocalWsCmd::Text(text)) => {
+                                if sink.send(WsMessage::Text(text)).await.is_err() {
+                                    break;
                                 }
+                            }
+                            Some(LocalWsCmd::Binary(bytes)) => {
+                                if sink.send(WsMessage::Binary(bytes)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Some(LocalWsCmd::Close) => {
+                                let _ = sink.send(WsMessage::Close(None)).await;
+                                break;
                             }
                             None => break,
                         }
@@ -759,14 +970,40 @@ async fn open_local_ws(
                     message = incoming.next() => {
                         match message {
                             Some(Ok(WsMessage::Text(text))) => {
-                                let _ = out.send(json!({ "type": "ws_frame", "id": id, "text": text }));
+                                if binary_mode.load(Ordering::Acquire) {
+                                    let packet = encode_binary_tunnel(
+                                        BIN_KIND_HOST_TO_SERVER_TEXT,
+                                        id,
+                                        text.as_bytes(),
+                                    );
+                                    out.send_ctrl(WsMessage::Binary(packet));
+                                } else {
+                                    out.send_ctrl_json(json!({ "type": "ws_frame", "id": id, "text": text }));
+                                }
+                            }
+                            Some(Ok(WsMessage::Binary(bytes))) => {
+                                if binary_mode.load(Ordering::Acquire) {
+                                    let packet = encode_binary_tunnel(
+                                        BIN_KIND_HOST_TO_SERVER_BINARY,
+                                        id,
+                                        &bytes,
+                                    );
+                                    out.send_media(id, WsMessage::Binary(packet));
+                                } else if let Some(frame_json) = transcode_xyf1_to_legacy_json(&bytes) {
+                                    let wrapped = json!({
+                                        "type": "ws_frame",
+                                        "id": id,
+                                        "text": frame_json.to_string(),
+                                    });
+                                    out.send_media(id, WsMessage::Text(wrapped.to_string()));
+                                }
                             }
                             Some(Ok(WsMessage::Close(_))) | None => {
-                                let _ = out.send(json!({ "type": "ws_close", "id": id }));
+                                out.send_ctrl_json(json!({ "type": "ws_close", "id": id }));
                                 break;
                             }
                             Some(Err(_)) => {
-                                let _ = out.send(json!({ "type": "ws_close", "id": id }));
+                                out.send_ctrl_json(json!({ "type": "ws_close", "id": id }));
                                 break;
                             }
                             Some(Ok(_)) => {}
@@ -776,7 +1013,7 @@ async fn open_local_ws(
             }
         }
         Err(error) => {
-            let _ = out.send(json!({
+            out.send_ctrl_json(json!({
                 "type": "ws_open_result",
                 "id": id,
                 "ok": false,
@@ -918,5 +1155,89 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error, idle_error());
+    }
+
+    #[test]
+    fn binary_tunnel_encodes_and_decodes_all_kinds() {
+        for (kind, id, payload) in [
+            (BIN_KIND_SERVER_TO_HOST_BINARY, 42u64, b"\x01\x02\x03".as_slice()),
+            (BIN_KIND_HOST_TO_SERVER_BINARY, 99u64, b"XYF1...".as_slice()),
+            (BIN_KIND_SERVER_TO_HOST_TEXT, 7u64, br#"{"type":"ping"}"#.as_slice()),
+            (BIN_KIND_HOST_TO_SERVER_TEXT, 123456789u64, br#"{"type":"ready"}"#.as_slice()),
+        ] {
+            let encoded = encode_binary_tunnel(kind, id, payload);
+            assert_eq!(encoded.len(), BIN_HEADER_LEN + payload.len());
+            assert_eq!(encoded[0], kind);
+            assert_eq!(&encoded[1..9], &id.to_be_bytes());
+            let (dkind, did, dpayload) = decode_binary_tunnel(&encoded).expect("valid tunnel frame");
+            assert_eq!(dkind, kind);
+            assert_eq!(did, id);
+            assert_eq!(dpayload, payload);
+        }
+        assert!(decode_binary_tunnel(&[0x01; 8]).is_none());
+    }
+
+    #[test]
+    fn xyf1_transcodes_to_legacy_json_for_v050_fallback() {
+        let jpeg = [0xffu8, 0xd8, 0xff, 0xe0, 0x12, 0x34];
+        let mut xyf1 = Vec::with_capacity(XYF1_HEADER_LEN + jpeg.len());
+        xyf1.extend_from_slice(XYF1_MAGIC);
+        xyf1.push(0x01); // still_hq
+        xyf1.extend_from_slice(&[0u8; 3]);
+        xyf1.extend_from_slice(&1440u16.to_be_bytes());
+        xyf1.extend_from_slice(&900u16.to_be_bytes());
+        xyf1.extend_from_slice(&1_733_980_000_123u64.to_be_bytes());
+        xyf1.extend_from_slice(&jpeg);
+
+        let legacy = transcode_xyf1_to_legacy_json(&xyf1).expect("valid XYF1");
+        assert_eq!(legacy["type"], "frame");
+        assert_eq!(legacy["format"], "jpeg");
+        assert_eq!(legacy["width"], 1440);
+        assert_eq!(legacy["height"], 900);
+        assert_eq!(legacy["ts"], 1_733_980_000_123u64);
+        assert_eq!(legacy["still"], true);
+        assert_eq!(
+            legacy["data"],
+            base64::engine::general_purpose::STANDARD.encode(jpeg)
+        );
+
+        let mut motion = xyf1.clone();
+        motion[4] = 0x00;
+        let legacy_motion = transcode_xyf1_to_legacy_json(&motion).expect("valid XYF1 motion");
+        assert_eq!(legacy_motion["still"], false);
+
+        assert!(transcode_xyf1_to_legacy_json(b"BAD1").is_none());
+        assert!(transcode_xyf1_to_legacy_json(b"XYF1short").is_none());
+    }
+
+    #[test]
+    fn hello_ack_detects_ws_bin_v1_capability() {
+        assert!(hello_ack_supports_binary(&json!({
+            "type": "hello_ack",
+            "caps": ["ws_bin_v1"]
+        })));
+        assert!(!hello_ack_supports_binary(&json!({
+            "type": "hello_ack",
+            "caps": []
+        })));
+        assert!(!hello_ack_supports_binary(&json!({ "type": "hello_ack" })));
+    }
+
+    #[tokio::test]
+    async fn outbound_queue_coalesces_media_and_prioritizes_ctrl() {
+        let (tx, mut rx) = outbound_channel();
+        tx.send_media(1, WsMessage::Binary(vec![1]));
+        tx.send_media(1, WsMessage::Binary(vec![2]));
+        tx.send_media(2, WsMessage::Binary(vec![3]));
+        tx.send_ctrl_json(json!({ "type": "pong" }));
+
+        let first = rx.ctrl.recv().await.unwrap();
+        assert!(matches!(first, WsMessage::Text(t) if t.contains("pong")));
+
+        let m1 = rx.media.next_media().await;
+        let m2 = rx.media.next_media().await;
+        assert_eq!(m1, WsMessage::Binary(vec![2]));
+        assert_eq!(m2, WsMessage::Binary(vec![3]));
+        assert!(rx.media.pop_media().is_none());
     }
 }

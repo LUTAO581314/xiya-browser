@@ -216,7 +216,39 @@ export function ProfilesView({
     if (!teamConnected) return null;
     const meta = teamProfilesById.get(profileId);
     const hasTemplate = teamResourceCreators.has(profileId);
-    if (!meta && !hasTemplate) return null;
+    if (!meta && !hasTemplate) {
+      if (!teamManager) return null;
+      return (
+        <span className="inline-flex items-center gap-1 shrink-0">
+          <span
+            className="xiya-badge shrink-0"
+            style={{ background: 'var(--bg-chip)', color: 'var(--muted)', borderColor: 'var(--border)' }}
+            title="尚未共享到团队，授权成员暂不可见"
+          >
+            仅本机
+          </span>
+          {onShareProfiles && (
+            <button
+              type="button"
+              disabled={sharingProfileId !== null}
+              onClick={(e) => {
+                e.stopPropagation();
+                void runShareProfiles([profileId]);
+              }}
+              title="一键共享此环境到团队（含绑定代理、Cookie 与指纹）"
+              className="xiya-badge cursor-pointer transition hover:opacity-80 disabled:opacity-40"
+              style={{
+                background: 'var(--accent-soft)',
+                color: 'var(--accent)',
+                borderColor: 'var(--accent-border)'
+              }}
+            >
+              {sharingProfileId === profileId ? '共享中…' : '共享'}
+            </button>
+          )}
+        </span>
+      );
+    }
     if (meta && meta.snapshotRevision > 0) {
       return (
         <span

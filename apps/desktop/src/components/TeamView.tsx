@@ -947,7 +947,10 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
       const list = await api.teamUpdateMember(member.id, input);
       applyMembers(list);
       await onRefresh();
-      setMessage({ tone: 'ok', text: `已更新成员 @${member.username}。` });
+      setMessage({
+        tone: 'ok',
+        text: `已更新成员 @${member.username}。成员在线客户端将在数秒内自动同步新角色与分组权限（无需重新登录）。`
+      });
     });
     setSavingMemberId(null);
   }

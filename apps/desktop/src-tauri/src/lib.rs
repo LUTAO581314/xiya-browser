@@ -35,7 +35,7 @@ use crate::extensions::{
 use crate::kernel::{list_kernels as kernel_list, resolve_kernel_executable, resolve_kernel_root};
 use crate::launcher::{
     close_profile_session, format_cli_preview, launch_profile_session, list_running_sessions,
-    resolve_effective_profile, shutdown_all_sessions_blocking, SessionManager,
+    resolve_effective_profile_with_proxy, shutdown_all_sessions_blocking, SessionManager,
 };
 use crate::models::{
     AppSettings, AppStateResponse, ExtensionItem, IpCheckResult, KernelInfo, PersistedState,
@@ -107,7 +107,8 @@ async fn get_app_state(ctx: State<'_, AppContext>) -> Result<AppStateResponse, S
     let before = next.extensions.len();
     scan_data_extensions(&ctx.data_dir, &mut next.extensions);
     let labels_upgraded = upgrade_default_proxy_labels(&mut next.proxies);
-    if next.extensions.len() != before || labels_upgraded {
+    let profiles_healed = heal_unaligned_proxy_profiles(&mut next.profiles, &next.proxies);
+    if next.extensions.len() != before || labels_upgraded || profiles_healed {
         save_state(&ctx.data_dir, &next)?;
         *guard = Ok(next.clone());
     }
@@ -225,6 +226,127 @@ async fn create_profile(
     create_profile_in(&ctx, input)
 }
 
+fn align_profile_with_proxy(
+    profile: &mut Profile,
+    proxy: &ProxyConfig,
+    explicit_tz: bool,
+    explicit_lang: bool,
+) {
+    let target_cc = launcher::infer_proxy_country(proxy);
+    if profile.auto_timezone_by_ip && !explicit_tz {
+        let resolved_tz = proxy
+            .last_check
+            .as_ref()
+            .filter(|c| c.ok)
+            .and_then(|c| {
+                c.timezone
+                    .as_deref()
+                    .map(launcher::canonicalize_iana_timezone)
+                    .filter(|t| !t.is_empty())
+                    .or_else(|| {
+                        c.country
+                            .as_deref()
+                            .and_then(launcher::country_to_timezone)
+                            .map(str::to_string)
+                    })
+            })
+            .or_else(|| {
+                target_cc
+                    .as_deref()
+                    .and_then(launcher::country_to_timezone)
+                    .map(str::to_string)
+            });
+        if let Some(tz) = resolved_tz {
+            profile.timezone = tz;
+        }
+    }
+    if profile.auto_lang_by_ip && !explicit_lang {
+        if let Some((lang, accept_lang)) =
+            target_cc.as_deref().and_then(launcher::country_to_locale)
+        {
+            profile.lang = lang.to_string();
+            profile.accept_lang = accept_lang.to_string();
+        }
+    }
+}
+
+fn heal_unaligned_proxy_profiles(profiles: &mut [Profile], proxies: &[ProxyConfig]) -> bool {
+    let mut changed = false;
+    for profile in profiles.iter_mut() {
+        let Some(proxy) = profile
+            .proxy_id
+            .as_ref()
+            .and_then(|pid| proxies.iter().find(|p| &p.id == pid))
+        else {
+            continue;
+        };
+        let target_cc = launcher::infer_proxy_country(proxy);
+        if profile.auto_timezone_by_ip {
+            let current_tz = profile.timezone.trim();
+            let canon_current = launcher::canonicalize_iana_timezone(current_tz);
+            if !current_tz.is_empty() && canon_current != current_tz {
+                profile.timezone = canon_current;
+                changed = true;
+            }
+            let resolved_tz = proxy
+                .last_check
+                .as_ref()
+                .filter(|c| c.ok)
+                .and_then(|c| {
+                    c.timezone
+                        .as_deref()
+                        .map(launcher::canonicalize_iana_timezone)
+                        .filter(|t| !t.is_empty())
+                        .or_else(|| {
+                            c.country
+                                .as_deref()
+                                .and_then(launcher::country_to_timezone)
+                                .map(str::to_string)
+                        })
+                })
+                .or_else(|| {
+                    target_cc
+                        .as_deref()
+                        .and_then(launcher::country_to_timezone)
+                        .map(str::to_string)
+                });
+            let tz_now = profile.timezone.trim();
+            if tz_now.is_empty()
+                || (tz_now == "America/New_York" && target_cc.as_deref() != Some("US"))
+            {
+                if let Some(target_tz) = resolved_tz {
+                    if target_tz != tz_now {
+                        profile.timezone = target_tz;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if profile.auto_lang_by_ip {
+            if let Some((target_lang, target_accept)) =
+                target_cc.as_deref().and_then(launcher::country_to_locale)
+            {
+                let lang_now = profile.lang.trim();
+                let accept_now = profile.accept_lang.trim();
+                if lang_now.is_empty()
+                    || (lang_now == "en-US"
+                        && (accept_now.is_empty()
+                            || accept_now == "en-US,en"
+                            || accept_now == "en-US")
+                        && target_lang != "en-US")
+                {
+                    if profile.lang != target_lang || profile.accept_lang != target_accept {
+                        profile.lang = target_lang.to_string();
+                        profile.accept_lang = target_accept.to_string();
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    changed
+}
+
 fn create_profile_in(ctx: &AppContext, input: CreateProfileInput) -> Result<Profile, String> {
     let name = input.name.trim().to_string();
     if name.is_empty() {
@@ -233,6 +355,9 @@ fn create_profile_in(ctx: &AppContext, input: CreateProfileInput) -> Result<Prof
     let id = format!("prof-{}", &uuid::Uuid::new_v4().to_string()[..8]);
     let uuid = uuid::Uuid::new_v4().to_string();
     let now = local_timestamp();
+    let input_tz = input.timezone.clone();
+    let input_lang = input.lang.clone();
+    let input_accept_lang = input.accept_lang.clone();
     let lang = input
         .lang
         .filter(|s| !s.trim().is_empty())
@@ -334,6 +459,28 @@ fn create_profile_in(ctx: &AppContext, input: CreateProfileInput) -> Result<Prof
                 return Err("所选代理不存在，请重新选择".to_string());
             }
         }
+        if let Some(proxy) = profile
+            .proxy_id
+            .as_ref()
+            .and_then(|pid| state.proxies.iter().find(|p| &p.id == pid))
+            .cloned()
+        {
+            let target_cc = launcher::infer_proxy_country(&proxy);
+            let raw_tz = input_tz.as_deref().map(str::trim).unwrap_or("");
+            let explicit_tz = !raw_tz.is_empty()
+                && !(raw_tz == "America/New_York" && target_cc.as_deref() != Some("US"));
+            let target_primary_lang = target_cc
+                .as_deref()
+                .and_then(launcher::country_to_locale)
+                .map(|(l, _)| l);
+            let raw_lang = input_lang.as_deref().map(str::trim).unwrap_or("");
+            let raw_accept = input_accept_lang.as_deref().map(str::trim).unwrap_or("");
+            let explicit_lang = (!raw_lang.is_empty()
+                && !(raw_lang == "en-US" && target_primary_lang != Some("en-US")))
+                || (!raw_accept.is_empty()
+                    && !(raw_accept == "en-US,en" && target_primary_lang != Some("en-US")));
+            align_profile_with_proxy(&mut profile, &proxy, explicit_tz, explicit_lang);
+        }
         let report = consistency::validate_and_align_profile(
             &mut profile,
             &state.settings.kernel_version,
@@ -361,7 +508,20 @@ fn update_profile_in(
     profile_id: String,
     updates: serde_json::Map<String, serde_json::Value>,
 ) -> Result<Profile, String> {
+    let explicit_tz = updates
+        .get("timezone")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+    let explicit_lang = updates
+        .get("lang")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty())
+        || updates
+            .get("acceptLang")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty());
     let (updated, changed_fields) = ctx.change(|state| {
+        let proxies_snapshot = state.proxies.clone();
         let slot = state
             .profiles
             .iter_mut()
@@ -394,13 +554,13 @@ fn update_profile_in(
         if updated.name.is_empty() {
             return Err("环境名称不能为空".to_string());
         }
-        if updated.proxy_id != slot.proxy_id
-            && updated
-                .proxy_id
-                .as_ref()
-                .is_some_and(|id| !state.proxies.iter().any(|proxy| &proxy.id == id))
-        {
-            return Err("所选代理已删除，请重新选择".to_string());
+        if updated.proxy_id != slot.proxy_id {
+            if let Some(id) = updated.proxy_id.as_ref() {
+                let Some(proxy) = proxies_snapshot.iter().find(|proxy| &proxy.id == id) else {
+                    return Err("所选代理已删除，请重新选择".to_string());
+                };
+                align_profile_with_proxy(&mut updated, proxy, explicit_tz, explicit_lang);
+            }
         }
         let report = consistency::validate_and_align_profile(
             &mut updated,
@@ -449,17 +609,27 @@ pub(crate) fn bind_proxy_in(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
     ctx.change(|state| {
-        if let Some(ref pid) = cleaned {
-            if !state.proxies.iter().any(|proxy| &proxy.id == pid) {
-                return Err(format!("找不到代理: {pid}"));
-            }
-        }
+        let matched_proxy = if let Some(ref pid) = cleaned {
+            Some(
+                state
+                    .proxies
+                    .iter()
+                    .find(|proxy| &proxy.id == pid)
+                    .cloned()
+                    .ok_or_else(|| format!("找不到代理: {pid}"))?,
+            )
+        } else {
+            None
+        };
         let slot = state
             .profiles
             .iter_mut()
             .find(|p| p.id == profile_id)
             .ok_or_else(|| format!("找不到环境: {profile_id}"))?;
         slot.proxy_id = cleaned;
+        if let Some(proxy) = matched_proxy.as_ref() {
+            align_profile_with_proxy(slot, proxy, false, false);
+        }
         Ok(slot.clone())
     })
 }
@@ -886,12 +1056,23 @@ async fn launch_profile_inner(
         .unwrap_or((None, None));
 
     if launch.is_ok() || proxy_check.is_some() {
+        let effective_after_launch = launch.as_ref().ok().map(|_| {
+            let check_ref = proxy_check
+                .as_ref()
+                .or_else(|| proxy.as_ref().and_then(|p| p.last_check.as_ref()));
+            resolve_effective_profile_with_proxy(&profile, proxy.as_ref(), check_ref)
+        });
         let saved = ctx.change(|state| {
             if let (Some(proxy), Some(check)) = (&proxy, proxy_check) {
                 update_cached_check(&mut state.proxies, proxy, check);
             }
             if let Ok((view, notes)) = &launch {
                 if let Some(p) = state.profiles.iter_mut().find(|p| p.id == profile_id) {
+                    if let Some(ref eff) = effective_after_launch {
+                        p.timezone = eff.timezone.clone();
+                        p.lang = eff.lang.clone();
+                        p.accept_lang = eff.accept_lang.clone();
+                    }
                     let now = local_timestamp();
                     p.last_launch = Some(now.clone());
                     p.sessions += 1;
@@ -1290,7 +1471,7 @@ pub(crate) async fn export_profile_cookies_in(
     save: bool,
 ) -> Result<serde_json::Value, String> {
     let _lifecycle = ctx.profile_lifecycle.lock().await;
-    team_sync::ensure_cookie_export_allowed(ctx)?;
+    team_sync::ensure_cookie_export_allowed_async(ctx).await?;
     let profile_name = ctx.read(|state| {
         state
             .profiles
@@ -1377,12 +1558,12 @@ async fn get_profile_cli_preview(
                 .join(&guard.settings.kernel_version)
                 .join("chrome.exe")
         });
-        let last_check = prof
+        let proxy_opt = prof
             .proxy_id
             .as_ref()
-            .and_then(|pid| guard.proxies.iter().find(|x| &x.id == pid))
-            .and_then(|px| px.last_check.as_ref());
-        let effective_prof = resolve_effective_profile(prof, last_check);
+            .and_then(|pid| guard.proxies.iter().find(|x| &x.id == pid));
+        let last_check = proxy_opt.and_then(|px| px.last_check.as_ref());
+        let effective_prof = resolve_effective_profile_with_proxy(prof, proxy_opt, last_check);
         let user_data_dir = ctx.data_dir.join("profiles").join(&effective_prof.id);
         let ext_paths = resolve_profile_extension_paths(
             &effective_prof.platform,
@@ -1425,7 +1606,7 @@ async fn create_proxy(
     ctx: State<'_, AppContext>,
     input: CreateProxyInput,
 ) -> Result<ProxyView, String> {
-    team_sync::ensure_proxy_manage_allowed(&ctx)?;
+    team_sync::ensure_proxy_manage_allowed_async(&ctx).await?;
     let proxy = proxy_from_input(format!("px-{}", uuid::Uuid::new_v4()), input, None)?;
     ctx.change(|state| {
         let view = ProxyView::from(&proxy);
@@ -1595,7 +1776,7 @@ async fn update_proxy(
     proxy_id: String,
     input: CreateProxyInput,
 ) -> Result<ProxyView, String> {
-    team_sync::ensure_proxy_manage_allowed(&ctx)?;
+    team_sync::ensure_proxy_manage_allowed_async(&ctx).await?;
     ctx.change(|state| {
         let slot = state
             .proxies
@@ -1609,7 +1790,7 @@ async fn update_proxy(
 
 #[tauri::command]
 async fn delete_proxy(ctx: State<'_, AppContext>, proxy_id: String) -> Result<(), String> {
-    team_sync::ensure_proxy_manage_allowed(&ctx)?;
+    team_sync::ensure_proxy_manage_allowed_async(&ctx).await?;
     ctx.change(|state| {
         state.proxies.retain(|p| p.id != proxy_id);
         for profile in &mut state.profiles {
@@ -1641,6 +1822,15 @@ async fn test_proxy_in(ctx: &AppContext, proxy_id: String) -> Result<IpCheckResu
     ctx.change(|state| {
         if !update_cached_check(&mut state.proxies, &proxy, result.clone()) {
             return Err("代理配置已变更，请重新测活".to_string());
+        }
+        if result.ok {
+            if let Some(updated_proxy) = state.proxies.iter().find(|p| p.id == proxy_id).cloned() {
+                for profile in &mut state.profiles {
+                    if profile.proxy_id.as_deref() == Some(proxy_id.as_str()) {
+                        align_profile_with_proxy(profile, &updated_proxy, false, false);
+                    }
+                }
+            }
         }
         Ok(result)
     })
@@ -2124,5 +2314,150 @@ mod tests {
         assert_eq!(proxies[1].label, "US SOCKS5 203.0.113.45");
         assert_eq!(proxies[2].label, "日本主号");
         assert!(!upgrade_default_proxy_labels(&mut proxies));
+    }
+
+    #[test]
+    fn create_update_bind_and_self_heal_align_proxy_tz_locale() {
+        let dir = std::env::temp_dir().join(format!("xiya-lib-tz-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let proxies = vec![
+            ProxyConfig {
+                id: "px-in".into(),
+                label: "in SOCKS5 103.1.2.3".into(),
+                proxy_type: "socks5".into(),
+                host: "103.1.2.3".into(),
+                port: 1080,
+                username: String::new(),
+                password: String::new(),
+                expected_country: String::new(),
+                last_check: None,
+            },
+            ProxyConfig {
+                id: "px-vn".into(),
+                label: "vn SOCKS5 14.1.2.3".into(),
+                proxy_type: "socks5".into(),
+                host: "14.1.2.3".into(),
+                port: 1080,
+                username: String::new(),
+                password: String::new(),
+                expected_country: String::new(),
+                last_check: None,
+            },
+            ProxyConfig {
+                id: "px-th".into(),
+                label: "th SOCKS5 49.1.2.3".into(),
+                proxy_type: "socks5".into(),
+                host: "49.1.2.3".into(),
+                port: 1080,
+                username: String::new(),
+                password: String::new(),
+                expected_country: String::new(),
+                last_check: None,
+            },
+        ];
+        let ctx = AppContext {
+            data_dir: dir.clone(),
+            persisted: Arc::new(Mutex::new(Ok(PersistedState {
+                groups: vec!["default".into()],
+                proxies: proxies.clone(),
+                ..Default::default()
+            }))),
+            sessions: SessionManager::default(),
+            profile_lifecycle: Arc::new(tokio::sync::Mutex::new(())),
+            local_api: Default::default(),
+            remote_console: Default::default(),
+            relay: Default::default(),
+            local_team_server: Default::default(),
+            team: Default::default(),
+        };
+
+        let make_input = |name: &str, proxy_id: &str| CreateProfileInput {
+            name: name.into(),
+            group: None,
+            platform: None,
+            window_color: None,
+            tags: None,
+            note: None,
+            account_username: None,
+            account_password: None,
+            cookies: None,
+            totp_secret: None,
+            seed: None,
+            os: None,
+            os_version: None,
+            brand: None,
+            brand_version: None,
+            user_agent: None,
+            cpu_cores: None,
+            device_memory: None,
+            lang: Some("en-US".into()),
+            accept_lang: Some("en-US,en".into()),
+            timezone: Some("America/New_York".into()),
+            auto_timezone_by_ip: Some(true),
+            auto_lang_by_ip: Some(true),
+            geolocation_mode: None,
+            screen_width: None,
+            screen_height: None,
+            hardware_acceleration: None,
+            proxy_id: Some(proxy_id.into()),
+            extension_ids: None,
+            start_url: None,
+            default_mode: None,
+            clear_on_close: None,
+            disable_canvas_spoof: None,
+            disable_webgl_spoof: None,
+            disable_audio_spoof: None,
+            disable_client_rects_spoof: None,
+            disable_font_spoof: None,
+            webrtc_policy: None,
+            do_not_track: None,
+            port_scan_protection: None,
+            spoof_focus_visibility: None,
+            custom_args: None,
+        };
+
+        let p_in = create_profile_in(&ctx, make_input("IN-1", "px-in")).unwrap();
+        assert_eq!(p_in.timezone, "Asia/Kolkata");
+        assert_eq!(p_in.lang, "en-IN");
+
+        let p_vn = create_profile_in(&ctx, make_input("VN-1", "px-vn")).unwrap();
+        assert_eq!(p_vn.timezone, "Asia/Ho_Chi_Minh");
+        assert_eq!(p_vn.lang, "vi-VN");
+
+        let p_th = create_profile_in(&ctx, make_input("TH-1", "px-th")).unwrap();
+        assert_eq!(p_th.timezone, "Asia/Bangkok");
+        assert_eq!(p_th.lang, "th-TH");
+
+        // Explicit non-default timezone is preserved.
+        let mut custom_input = make_input("IN-Custom", "px-in");
+        custom_input.timezone = Some("Asia/Tokyo".into());
+        let p_custom = create_profile_in(&ctx, custom_input).unwrap();
+        assert_eq!(p_custom.timezone, "Asia/Tokyo");
+
+        // bind_proxy_in re-aligns timezone & lang.
+        let rebound = bind_proxy_in(&ctx, &p_in.id, Some("px-vn".into())).unwrap();
+        assert_eq!(rebound.timezone, "Asia/Ho_Chi_Minh");
+        assert_eq!(rebound.lang, "vi-VN");
+
+        // update_profile_in changing proxyId re-aligns timezone & lang.
+        let mut updates = serde_json::Map::new();
+        updates.insert("proxyId".into(), serde_json::json!("px-th"));
+        let updated = update_profile_in(&ctx, p_in.id.clone(), updates).unwrap();
+        assert_eq!(updated.timezone, "Asia/Bangkok");
+        assert_eq!(updated.lang, "th-TH");
+
+        // heal_unaligned_proxy_profiles fixes stale America/New_York & en-US on disk.
+        let mut stale = p_in.clone();
+        stale.proxy_id = Some("px-in".into());
+        stale.timezone = "America/New_York".into();
+        stale.lang = "en-US".into();
+        stale.accept_lang = "en-US,en".into();
+        let mut profiles = vec![stale];
+        assert!(heal_unaligned_proxy_profiles(&mut profiles, &proxies));
+        assert_eq!(profiles[0].timezone, "Asia/Kolkata");
+        assert_eq!(profiles[0].lang, "en-IN");
+        assert!(!heal_unaligned_proxy_profiles(&mut profiles, &proxies));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

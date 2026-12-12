@@ -1004,11 +1004,12 @@ async fn seed_search_engine_in_settings(
     }
 }
 
-/// 在页面级目标上应用焦点/可见性伪装与地理位置覆盖（绝不调用 `Runtime.enable`）。
-pub async fn apply_emulation_overrides_on_client(
+/// 在页面级目标上应用焦点/可见性伪装、地理位置覆盖与时区覆盖（绝不调用 `Runtime.enable`）。
+pub async fn apply_emulation_overrides_on_client_full(
     client: &mut CdpClient,
     spoof_focus: bool,
     geo: Option<(f64, f64)>,
+    timezone: Option<&str>,
 ) -> Result<(), String> {
     if spoof_focus {
         client
@@ -1027,7 +1028,40 @@ pub async fn apply_emulation_overrides_on_client(
             )
             .await?;
     }
+    if let Some(tz) = timezone.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Err(err) = client
+            .call("Emulation.setTimezoneOverride", json!({ "timezoneId": tz }))
+            .await
+        {
+            if !err.contains("Timezone override is already in effect") {
+                return Err(err);
+            }
+        }
+    }
     Ok(())
+}
+
+/// 在页面级目标上应用焦点/可见性伪装与地理位置覆盖（绝不调用 `Runtime.enable`）。
+pub async fn apply_emulation_overrides_on_client(
+    client: &mut CdpClient,
+    spoof_focus: bool,
+    geo: Option<(f64, f64)>,
+) -> Result<(), String> {
+    apply_emulation_overrides_on_client_full(client, spoof_focus, geo, None).await
+}
+
+pub async fn apply_emulation_overrides_full(
+    page_ws: &str,
+    spoof_focus: bool,
+    geo: Option<(f64, f64)>,
+    timezone: Option<&str>,
+) -> Result<(), String> {
+    let tz = timezone.map(str::trim).filter(|s| !s.is_empty());
+    if !spoof_focus && geo.is_none() && tz.is_none() {
+        return Ok(());
+    }
+    let mut client = CdpClient::connect(page_ws).await?;
+    apply_emulation_overrides_on_client_full(&mut client, spoof_focus, geo, tz).await
 }
 
 pub async fn apply_emulation_overrides(
@@ -1035,11 +1069,7 @@ pub async fn apply_emulation_overrides(
     spoof_focus: bool,
     geo: Option<(f64, f64)>,
 ) -> Result<(), String> {
-    if !spoof_focus && geo.is_none() {
-        return Ok(());
-    }
-    let mut client = CdpClient::connect(page_ws).await?;
-    apply_emulation_overrides_on_client(&mut client, spoof_focus, geo).await
+    apply_emulation_overrides_full(page_ws, spoof_focus, geo, None).await
 }
 
 /// 在隔离执行上下文（Isolated World）中执行 JS 表达式，全程不触发主世界 `Runtime.enable`。

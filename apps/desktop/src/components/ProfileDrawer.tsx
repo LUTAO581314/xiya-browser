@@ -46,7 +46,8 @@ import {
   WEBRTC_OPTIONS,
   alignCrossPlatformDraft,
   generateFingerprintForProxy,
-  isWindowsDesktop
+  isWindowsDesktop,
+  resolveLocaleForProxy
 } from '../utils/fingerprintOptions';
 
 type DrawerTab = 'overview' | 'fingerprint' | 'network' | 'startup' | 'data' | 'security' | 'activity';
@@ -105,7 +106,7 @@ function buildFpDraft(p: Profile): FingerprintDraft {
     brandVersion: p.brandVersion || '',
     userAgent: p.userAgent || '',
     autoTimezoneByIp: p.autoTimezoneByIp ?? true,
-    autoLangByIp: p.autoLangByIp ?? false,
+    autoLangByIp: p.autoLangByIp ?? true,
     timezone: p.timezone || 'America/New_York',
     lang: p.lang || 'en-US',
     acceptLang: p.acceptLang || 'en-US,en',
@@ -408,8 +409,12 @@ export function ProfileDrawer({
       ? '当前团队角色为 viewer，仅可查看，禁止启动环境'
       : '';
 
+  const canDrawerTeamSync = Boolean(
+    teamConnected && ((teamManager && onShareProfiles) || (!session && teamOperator && onPushProfileSnapshot))
+  );
+
   const handleDrawerTeamSync = async () => {
-    if (teamSyncBusy || session) return;
+    if (teamSyncBusy || !canDrawerTeamSync) return;
     setTeamSyncBusy(true);
     try {
       if (teamManager && onShareProfiles) {
@@ -675,7 +680,7 @@ export function ProfileDrawer({
           >
             {session?.mode === 'agent' ? '重启为人工模式' : session ? '重启为自动化模式' : '以自动化模式启动'}
           </button>
-          {teamConnected && !session && ((teamManager && onShareProfiles) || (teamOperator && onPushProfileSnapshot)) && (
+          {canDrawerTeamSync && (
             <button
               type="button"
               disabled={teamSyncBusy}
@@ -1438,7 +1443,20 @@ export function ProfileDrawer({
             <div className="text-[var(--muted)]">选择绑定代理（Rust 本地代理桥自动处理账密）</div>
             <select
               value={profile.proxyId || ''}
-              onChange={(e) => void saveUpdates({ proxyId: e.target.value || null })}
+              onChange={(e) => {
+                const nextId = e.target.value || null;
+                const nextProxy = nextId ? proxies.find((px) => px.id === nextId) || null : null;
+                const loc = resolveLocaleForProxy(nextProxy);
+                const updates: Partial<Profile> = { proxyId: nextId };
+                if (loc) {
+                  if (profile.autoTimezoneByIp) updates.timezone = loc.timezone;
+                  if (profile.autoLangByIp) {
+                    updates.lang = loc.lang;
+                    updates.acceptLang = loc.acceptLang;
+                  }
+                }
+                void saveUpdates(updates);
+              }}
               className="xiya-select w-full px-2 py-1 text-xs cursor-pointer"
             >
               <option value="" style={{ background: 'var(--bg-surface)', color: 'var(--text)' }}>

@@ -11,23 +11,24 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message as RemoteMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Path, Query, State};
-use axum::http::header::{AUTHORIZATION, COOKIE, SET_COOKIE};
+use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, COOKIE, SET_COOKIE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use futures_util::{SinkExt, StreamExt};
 use subtle::ConstantTimeEq;
 use tauri::{AppHandle, Emitter, Manager, State as TauriState};
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::cdp;
@@ -103,10 +104,17 @@ fn new_token() -> String {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone)]
+struct CachedThumbnail {
+    jpeg: Bytes,
+    captured_at: Instant,
+}
+
+#[derive(Clone)]
 pub struct Controller {
     inner: Arc<Mutex<Runtime>>,
     /// 全部远程登录会话；重启服务时保留，重置口令时整体清空。
     session_store: Arc<SessionStore>,
+    thumbnail_cache: Arc<Mutex<HashMap<String, CachedThumbnail>>>,
     pub(crate) online: Arc<AtomicUsize>,
 }
 
@@ -115,6 +123,7 @@ impl Default for Controller {
         Self {
             inner: Arc::new(Mutex::new(Runtime::default())),
             session_store: Arc::new(SessionStore::new()),
+            thumbnail_cache: Arc::new(Mutex::new(HashMap::new())),
             online: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -380,8 +389,40 @@ pub(crate) struct ScreencastState {
     pub last_frame: Option<(u32, u32)>,
 }
 
+const XYF1_MAGIC: &[u8; 4] = b"XYF1";
+const XYF1_FLAG_STILL_HQ: u8 = 0x01;
+
+fn current_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub(crate) fn encode_xyf1_frame(
+    still_hq: bool,
+    width: u32,
+    height: u32,
+    ts_ms: u64,
+    jpeg: &[u8],
+) -> Bytes {
+    let flags = if still_hq { XYF1_FLAG_STILL_HQ } else { 0 };
+    let w = width.clamp(1, u16::MAX as u32) as u16;
+    let h = height.clamp(1, u16::MAX as u32) as u16;
+    let mut buf = Vec::with_capacity(20 + jpeg.len());
+    buf.extend_from_slice(XYF1_MAGIC);
+    buf.push(flags);
+    buf.extend_from_slice(&[0u8; 3]);
+    buf.extend_from_slice(&w.to_be_bytes());
+    buf.extend_from_slice(&h.to_be_bytes());
+    buf.extend_from_slice(&ts_ms.to_be_bytes());
+    buf.extend_from_slice(jpeg);
+    Bytes::from(buf)
+}
+
 impl ScreencastState {
     /// 处理一条 `Page.screencastFrame` 事件：返回 `(ack params, 要转发给远程端的 frame 消息)`。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn handle_frame(&mut self, params: &Value) -> Result<(Value, Value), String> {
         let data = params
             .get("data")
@@ -424,29 +465,92 @@ impl ScreencastState {
             }),
         ))
     }
+
+    /// 处理一条 `Page.screencastFrame` 事件并直接编码为 `XYF1` 二进制帧。
+    pub fn handle_frame_binary(
+        &mut self,
+        params: &Value,
+    ) -> Result<(Value, Bytes, (u32, u32)), String> {
+        let data = params
+            .get("data")
+            .and_then(Value::as_str)
+            .filter(|data| !data.is_empty())
+            .ok_or_else(|| "CDP 帧缺少 data 字段".to_string())?;
+        let session_id = params
+            .get("sessionId")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| "CDP 帧缺少 sessionId".to_string())?;
+        let jpeg = base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .map_err(|_| "CDP 帧 JPEG base64 解码失败".to_string())?;
+        let metadata = params.get("metadata");
+        let device_width = metadata
+            .and_then(|m| m.get("deviceWidth"))
+            .and_then(Value::as_u64)
+            .unwrap_or(1280)
+            .clamp(1, u16::MAX as u64) as u32;
+        let device_height = metadata
+            .and_then(|m| m.get("deviceHeight"))
+            .and_then(Value::as_u64)
+            .unwrap_or(800)
+            .clamp(1, u16::MAX as u64) as u32;
+        self.frames += 1;
+        self.acks += 1;
+        self.last_session_id = Some(session_id);
+        self.last_frame = Some((device_width, device_height));
+        let xyf1 = encode_xyf1_frame(false, device_width, device_height, current_unix_ms(), &jpeg);
+        Ok((json!({ "sessionId": session_id }), xyf1, (device_width, device_height)))
+    }
 }
 
 const DEFAULT_SCREENCAST_QUALITY: u8 = 65;
 const DEFAULT_SCREENCAST_MAX_WIDTH: u32 = 1280;
 const DEFAULT_SCREENCAST_MAX_FPS: u8 = 12;
+const SCREENCAST_MAX_HEIGHT_MIN: u32 = 800;
+const SCREENCAST_MAX_HEIGHT_MAX: u32 = 2200;
+#[cfg_attr(not(test), allow(dead_code))]
 const SCREENCAST_MAX_IN_FLIGHT: u64 = 2;
+#[cfg_attr(not(test), allow(dead_code))]
 const SCREENCAST_STALL_TIMEOUT: Duration = Duration::from_millis(1500);
+#[allow(dead_code)]
 const SCREENCAST_FLUSH_TICK: Duration = Duration::from_millis(30);
 const WS_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
+const STILL_INITIAL_CAPTURE_MS: u64 = 320;
+const STILL_IDLE_DEBOUNCE_MS: u64 = 280;
+const STILL_REFILL_MAX_QUALITY: u8 = 88;
+const STILL_CAPTURE_QUALITY: u8 = 90;
+const MAX_PASTE_BYTES: usize = 64 * 1024;
+const THUMBNAIL_TTL: Duration = Duration::from_secs(3);
+const OVERVIEW_CDP_TIMEOUT: Duration = Duration::from_millis(350);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ScreencastConfig {
     pub quality: u8,
     pub max_width: u32,
+    pub max_height: Option<u32>,
     pub max_fps: u8,
+    pub every_nth_frame: u8,
 }
 
 impl ScreencastConfig {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn from_query(quality: Option<u8>, max_width: Option<u32>, max_fps: Option<u8>) -> Self {
+        Self::from_query_full(quality, max_width, None, max_fps, None)
+    }
+
+    pub fn from_query_full(
+        quality: Option<u8>,
+        max_width: Option<u32>,
+        max_height: Option<u32>,
+        max_fps: Option<u8>,
+        every_nth_frame: Option<u8>,
+    ) -> Self {
         Self {
             quality: quality.unwrap_or(DEFAULT_SCREENCAST_QUALITY).clamp(20, 95),
             max_width: max_width.unwrap_or(DEFAULT_SCREENCAST_MAX_WIDTH).clamp(320, 3840),
+            max_height: max_height.map(|h| h.clamp(SCREENCAST_MAX_HEIGHT_MIN, SCREENCAST_MAX_HEIGHT_MAX)),
             max_fps: max_fps.unwrap_or(DEFAULT_SCREENCAST_MAX_FPS).clamp(2, 30),
+            every_nth_frame: every_nth_frame.unwrap_or(1).clamp(1, 5),
         }
     }
 
@@ -457,17 +561,33 @@ impl ScreencastConfig {
         if let Some(max_width) = command.get("maxWidth").and_then(Value::as_u64) {
             self.max_width = max_width.clamp(320, 3840) as u32;
         }
+        if let Some(max_height) = command.get("maxHeight").and_then(Value::as_u64) {
+            self.max_height = Some(
+                (max_height as u32).clamp(SCREENCAST_MAX_HEIGHT_MIN, SCREENCAST_MAX_HEIGHT_MAX),
+            );
+        }
         if let Some(max_fps) = command.get("maxFps").and_then(Value::as_u64) {
             self.max_fps = max_fps.clamp(2, 30) as u8;
         }
+        if let Some(every_nth) = command.get("everyNthFrame").and_then(Value::as_u64) {
+            self.every_nth_frame = every_nth.clamp(1, 5) as u8;
+        }
     }
 
+    pub fn effective_max_height(self, viewport_height: u32) -> u32 {
+        self.max_height
+            .unwrap_or(viewport_height)
+            .clamp(SCREENCAST_MAX_HEIGHT_MIN, SCREENCAST_MAX_HEIGHT_MAX)
+    }
+
+    #[allow(dead_code)]
     pub fn min_frame_interval(self) -> Duration {
         Duration::from_millis(1000 / self.max_fps.clamp(2, 30) as u64)
     }
 }
 
 /// 弱网零膨胀帧调度器：始终只保留最新一帧，按帧率上限与客户端 ACK 窗口放行。
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct ScreencastPacer {
     pub client_acked_seq: u64,
     pub last_sent_seq: u64,
@@ -476,6 +596,7 @@ pub(crate) struct ScreencastPacer {
     pub last_sent_at: Option<Instant>,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 impl ScreencastPacer {
     pub fn new(min_frame_interval: Duration) -> Self {
         Self {
@@ -874,6 +995,7 @@ struct ServerState {
     ctx: AppContext,
     config: RemoteConsoleConfig,
     sessions: Arc<SessionStore>,
+    thumbnail_cache: Arc<Mutex<HashMap<String, CachedThumbnail>>>,
     limiter: LoginLimiter,
     online: Arc<AtomicUsize>,
     shutdown: watch::Receiver<bool>,
@@ -1094,6 +1216,7 @@ fn restart(app: &AppHandle) {
         ctx: (*ctx).clone(),
         config,
         sessions: ctx.remote_console.session_store.clone(),
+        thumbnail_cache: ctx.remote_console.thumbnail_cache.clone(),
         limiter: LoginLimiter::new(),
         online: ctx.remote_console.online.clone(),
         shutdown: shutdown_rx,
@@ -1299,10 +1422,12 @@ async fn serve(state: Arc<ServerState>, listener: TcpListener) {
         .route("/remote/api/login", post(api_login))
         .route("/remote/api/logout", post(api_logout))
         .route("/remote/api/overview", get(api_overview))
+        .route("/remote/api/profiles", get(api_profiles))
         .route("/remote/api/profiles/{id}/launch", post(api_launch))
         .route("/remote/api/profiles/{id}/close", post(api_close))
         .route("/remote/api/profiles/{id}/takeover", post(api_takeover))
         .route("/remote/api/profiles/{id}/targets", get(api_targets))
+        .route("/remote/api/profiles/{id}/thumbnail", get(api_thumbnail))
         .route("/remote/api/profiles/{id}/navigate", post(api_navigate))
         .route("/remote/api/profiles/{id}/reload", post(api_reload))
         .route("/remote/api/profiles/{id}/back", post(api_back))
@@ -1394,45 +1519,94 @@ async fn api_logout(
     response
 }
 
+async fn fetch_active_tab_info(client: &reqwest::Client, cdp_port: u16) -> Option<(String, String)> {
+    let response = client
+        .get(format!("http://127.0.0.1:{cdp_port}/json/list"))
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let bytes = response.bytes().await.ok()?;
+    let targets = targets_from_list(&bytes).ok()?;
+    let first = targets.first()?;
+    let title = first.get("title").and_then(Value::as_str).unwrap_or("").to_string();
+    let url = first.get("url").and_then(Value::as_str).unwrap_or("").to_string();
+    Some((title, url))
+}
+
+async fn build_profiles_payload(state: &ServerState) -> Vec<Value> {
+    let sessions = list_running_sessions(&state.ctx.sessions).await;
+    let tab_client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(OVERVIEW_CDP_TIMEOUT)
+        .build()
+        .ok();
+    let tab_futures = sessions.iter().filter_map(|view| {
+        if view.mode != "agent" {
+            return None;
+        }
+        let port = view.cdp_port?;
+        let client = tab_client.as_ref()?.clone();
+        let profile_id = view.profile_id.clone();
+        Some(async move {
+            let info = fetch_active_tab_info(&client, port).await;
+            (profile_id, info)
+        })
+    });
+    let tab_results: HashMap<String, (String, String)> = futures_util::future::join_all(tab_futures)
+        .await
+        .into_iter()
+        .filter_map(|(id, info)| info.map(|v| (id, v)))
+        .collect();
+
+    state
+        .ctx
+        .read(|persisted| {
+            let profiles: Vec<Value> = persisted
+                .profiles
+                .iter()
+                .map(|profile| {
+                    let running = sessions.iter().find(|view| view.profile_id == profile.id);
+                    let proxy_label = profile
+                        .proxy_id
+                        .as_ref()
+                        .and_then(|proxy_id| persisted.proxies.iter().find(|proxy| &proxy.id == proxy_id))
+                        .map(|proxy| format!("{}:{}", proxy.host, proxy.port))
+                        .unwrap_or_default();
+                    let is_agent = running.is_some_and(|view| view.mode == "agent" && view.cdp_port.is_some());
+                    let tab = tab_results.get(&profile.id);
+                    json!({
+                        "id": profile.id,
+                        "name": profile.name,
+                        "group": profile.group,
+                        "platform": profile.platform,
+                        "startUrl": profile.start_url,
+                        "running": running.is_some(),
+                        "mode": running.map(|view| view.mode.clone()),
+                        "cdpPort": running.and_then(|view| view.cdp_port),
+                        "needsHuman": running.map(|view| view.needs_human).unwrap_or(false),
+                        "proxyLabel": proxy_label,
+                        "supported": true,
+                        "activeTitle": tab.map(|(title, _)| title.as_str()),
+                        "activeUrl": tab.map(|(_, url)| url.as_str()),
+                        "hasThumbnail": is_agent,
+                    })
+                })
+                .collect();
+            Ok(profiles)
+        })
+        .unwrap_or_default()
+}
+
 async fn api_overview(State(state): State<Arc<ServerState>>, headers: HeaderMap) -> Response {
     if let Err(response) = check_auth(&state, &headers) {
         return response;
     }
-    let sessions = list_running_sessions(&state.ctx.sessions).await;
-    let ctx = &state.ctx;
+    let payload = build_profiles_payload(&state).await;
     let cookie_bot = crate::cookie_bot::snapshot_shared(&state.app.state::<crate::cookie_bot::CookieBotManager>());
-    let payload = ctx.read(|persisted| {
-        let profiles: Vec<Value> = persisted
-            .profiles
-            .iter()
-            .map(|profile| {
-                let running = sessions
-                    .iter()
-                    .find(|view| view.profile_id == profile.id);
-                let proxy_label = profile
-                    .proxy_id
-                    .as_ref()
-                    .and_then(|proxy_id| persisted.proxies.iter().find(|proxy| &proxy.id == proxy_id))
-                    .map(|proxy| format!("{}:{}", proxy.host, proxy.port))
-                    .unwrap_or_default();
-                json!({
-                    "id": profile.id,
-                    "name": profile.name,
-                    "group": profile.group,
-                    "platform": profile.platform,
-                    "startUrl": profile.start_url,
-                    "running": running.is_some(),
-                    "mode": running.map(|view| view.mode.clone()),
-                    "cdpPort": running.and_then(|view| view.cdp_port),
-                    "needsHuman": running.map(|view| view.needs_human).unwrap_or(false),
-                    "proxyLabel": proxy_label,
-                    "supported": true,
-                })
-            })
-            .collect();
-        Ok(profiles)
-    })
-    .unwrap_or_default();
     json_response(
         StatusCode::OK,
         json!({
@@ -1454,6 +1628,14 @@ async fn api_overview(State(state): State<Arc<ServerState>>, headers: HeaderMap)
             },
         }),
     )
+}
+
+async fn api_profiles(State(state): State<Arc<ServerState>>, headers: HeaderMap) -> Response {
+    if let Err(response) = check_auth(&state, &headers) {
+        return response;
+    }
+    let payload = build_profiles_payload(&state).await;
+    json_response(StatusCode::OK, json!({ "profiles": payload }))
 }
 
 fn profile_not_found(id: &str) -> Response {
@@ -1496,8 +1678,11 @@ async fn api_close(
     if let Err(response) = check_auth(&state, &headers) {
         return response;
     }
-    match crate::close_profile_in(&state.ctx, profile_id).await {
+    match crate::close_profile_in(&state.ctx, profile_id.clone()).await {
         Ok(closed) => {
+            if let Ok(mut cache) = state.thumbnail_cache.lock() {
+                cache.remove(&profile_id);
+            }
             let _ = state.app.emit("local-api-state-changed", ());
             json_response(StatusCode::OK, json!({ "closed": closed }))
         }
@@ -1576,6 +1761,76 @@ async fn page_ws_for(
     } else {
         cdp::wait_page_ws(port, cdp::DEFAULT_CDP_TIMEOUT).await
     }
+}
+
+fn jpeg_response(jpeg: Bytes) -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "image/jpeg")
+        .header(CACHE_CONTROL, "private, max-age=2")
+        .body(Body::from(jpeg))
+        .unwrap_or_else(|_| error_response(StatusCode::INTERNAL_SERVER_ERROR, "缩略图响应构建失败"))
+}
+
+async fn api_thumbnail(
+    State(state): State<Arc<ServerState>>,
+    Path(profile_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(response) = check_auth(&state, &headers) {
+        return response;
+    }
+    if let Ok(mut cache) = state.thumbnail_cache.lock() {
+        cache.retain(|_, entry| entry.captured_at.elapsed() < THUMBNAIL_TTL);
+        if let Some(cached) = cache.get(&profile_id) {
+            return jpeg_response(cached.jpeg.clone());
+        }
+    }
+    let port = match active_agent_port(&state.ctx.sessions, &profile_id).await {
+        Ok(port) => port,
+        Err(error) => return error_response(StatusCode::NOT_FOUND, error),
+    };
+    let ws_url = match cdp::wait_page_ws(port, Duration::from_millis(800)).await {
+        Ok(ws_url) => ws_url,
+        Err(error) => return error_response(StatusCode::BAD_GATEWAY, error),
+    };
+    let capture = async {
+        let mut client = cdp::CdpClient::connect(&ws_url).await?;
+        let result = client
+            .call(
+                "Page.captureScreenshot",
+                json!({
+                    "format": "jpeg",
+                    "quality": 55,
+                    "optimizeForSpeed": true,
+                }),
+            )
+            .await?;
+        let data = result
+            .get("data")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "浏览器未返回缩略图数据".to_string())?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .map_err(|_| "缩略图解码失败".to_string())?;
+        Ok::<Bytes, String>(Bytes::from(bytes))
+    };
+    let jpeg = match tokio::time::timeout(Duration::from_millis(2500), capture).await {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(error)) => return error_response(StatusCode::BAD_GATEWAY, error),
+        Err(_) => return error_response(StatusCode::GATEWAY_TIMEOUT, "获取缩略图超时"),
+    };
+    if let Ok(mut cache) = state.thumbnail_cache.lock() {
+        cache.insert(
+            profile_id,
+            CachedThumbnail {
+                jpeg: jpeg.clone(),
+                captured_at: Instant::now(),
+            },
+        );
+    }
+    jpeg_response(jpeg)
 }
 
 async fn api_targets(
@@ -1767,7 +2022,11 @@ struct ScreencastQuery {
     #[serde(default)]
     max_width: Option<u32>,
     #[serde(default)]
+    max_height: Option<u32>,
+    #[serde(default)]
     max_fps: Option<u8>,
+    #[serde(default)]
+    every_nth_frame: Option<u8>,
 }
 
 async fn ws_screencast(
@@ -1784,7 +2043,13 @@ async fn ws_screencast(
         Ok(ws_url) => ws_url,
         Err(error) => return error_response(StatusCode::BAD_REQUEST, error),
     };
-    let config = ScreencastConfig::from_query(query.quality, query.max_width, query.max_fps);
+    let config = ScreencastConfig::from_query_full(
+        query.quality,
+        query.max_width,
+        query.max_height,
+        query.max_fps,
+        query.every_nth_frame,
+    );
     let shutdown = state.shutdown.clone();
     let app = state.app.clone();
     let online = state.online.clone();
@@ -1825,6 +2090,118 @@ fn key_descriptor(key: &str) -> Option<(i64, &'static str)> {
     })
 }
 
+pub(crate) fn parse_modifiers(command: &Value) -> u32 {
+    (command.get("modifiers").and_then(Value::as_u64).unwrap_or(0) as u32) & 0x0f
+}
+
+pub(crate) fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+pub(crate) fn build_cdp_key_event(event_type: &str, command: &Value) -> Option<Value> {
+    let key = command
+        .get("key")
+        .and_then(Value::as_str)
+        .filter(|k| !k.is_empty())?;
+    let modifiers = parse_modifiers(command);
+    let fallback = key_descriptor(key);
+    let code = command
+        .get("code")
+        .and_then(Value::as_str)
+        .filter(|c| !c.is_empty())
+        .or_else(|| fallback.map(|(_, name)| name))
+        .unwrap_or("");
+    let vk = command
+        .get("windowsVirtualKeyCode")
+        .and_then(Value::as_i64)
+        .or_else(|| fallback.map(|(vk, _)| vk))
+        .unwrap_or(0);
+    let mut params = json!({
+        "type": event_type,
+        "key": key,
+        "code": code,
+        "windowsVirtualKeyCode": vk,
+        "nativeVirtualKeyCode": vk,
+        "modifiers": modifiers,
+    });
+    if event_type == "keyDown" {
+        let suppress_text = (modifiers & 0x06) != 0; // Ctrl or Meta held
+        let text = if suppress_text {
+            ""
+        } else if let Some(explicit) = command.get("text").and_then(Value::as_str) {
+            explicit
+        } else if key == "Enter" {
+            "\r"
+        } else if key.chars().count() == 1 {
+            key
+        } else {
+            ""
+        };
+        params["text"] = json!(text);
+        if key == "Enter" && !suppress_text {
+            params["unmodifiedText"] = json!("\r");
+        }
+    }
+    Some(params)
+}
+
+pub(crate) fn start_screencast_params(config: ScreencastConfig, viewport_height: u32) -> Value {
+    json!({
+        "format": "jpeg",
+        "quality": config.quality,
+        "maxWidth": config.max_width,
+        "maxHeight": config.effective_max_height(viewport_height),
+        "everyNthFrame": config.every_nth_frame,
+    })
+}
+
+fn target_id_from_ws_url(ws_url: &str) -> Option<String> {
+    ws_url
+        .rsplit('/')
+        .next()
+        .filter(|seg| !seg.is_empty())
+        .map(|seg| seg.to_string())
+}
+
+enum PendingCdpCmd {
+    CaptureScreenshot {
+        expected_seq: u64,
+        force: bool,
+        width: u32,
+        height: u32,
+    },
+    GetWindowForViewport {
+        width: u32,
+        height: u32,
+        mobile: bool,
+    },
+    SetWindowBounds {
+        width: u32,
+        height: u32,
+        mobile: bool,
+    },
+}
+
+fn schedule_still_capture(
+    still_deadline: &mut Option<tokio::time::Instant>,
+    quality: u8,
+    delay_ms: u64,
+) {
+    if quality < STILL_REFILL_MAX_QUALITY {
+        *still_deadline =
+            Some(tokio::time::Instant::now() + Duration::from_millis(delay_ms));
+    } else {
+        *still_deadline = None;
+    }
+}
+
 async fn run_screencast(
     app: AppHandle,
     socket: WebSocket,
@@ -1851,7 +2228,6 @@ async fn run_screencast(
     let (mut cdp_tx, mut cdp_rx) = cdp_ws.split();
     let mut next_id: u64 = 1;
     let mut tracker = ScreencastState::default();
-    let mut pacer = ScreencastPacer::new(config.min_frame_interval());
     // 跟踪按键状态：部分滑块/拖拽控件在 mousemove 期间会校验 e.buttons === 1。
     let mut mouse_buttons: u32 = 0;
 
@@ -1865,32 +2241,65 @@ async fn run_screencast(
         next_id: &mut u64,
         method: &str,
         params: Value,
-    ) -> Result<(), String> {
+    ) -> Result<u64, String> {
         let id = *next_id;
         *next_id += 1;
         tx.send(tokio_tungstenite::tungstenite::Message::Text(
             json!({ "id": id, "method": method, "params": params }).to_string(),
         ))
         .await
+        .map(|()| id)
         .map_err(|error| error.to_string())
     }
 
-    let _ = cdp_command(&mut cdp_tx, &mut next_id, "Page.enable", json!({})).await;
-    let start_params = json!({
-        "format": "jpeg",
-        "quality": config.quality,
-        "maxWidth": config.max_width,
-        "maxHeight": 900,
-        "everyNthFrame": 1,
+    let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<RemoteMessage>();
+    let (frame_tx, mut frame_rx) = watch::channel::<Option<Bytes>>(None);
+    let mut writer_handle = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                maybe_ctrl = ctrl_rx.recv() => {
+                    let Some(msg) = maybe_ctrl else {
+                        break;
+                    };
+                    if remote_tx.send(msg).await.is_err() {
+                        break;
+                    }
+                }
+                changed = frame_rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    let frame = frame_rx.borrow_and_update().clone();
+                    if let Some(bytes) = frame {
+                        if remote_tx.send(RemoteMessage::Binary(bytes)).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let _ = remote_tx.close().await;
     });
-    let _ = cdp_command(&mut cdp_tx, &mut next_id, "Page.startScreencast", start_params).await;
-    let _ = remote_tx
-        .send(text_message(&json!({ "type": "ready", "targetId": ws_url })))
-        .await;
 
-    let mut viewport = (config.max_width, 900u32);
-    let mut flush_tick = tokio::time::interval(SCREENCAST_FLUSH_TICK);
-    flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let page_target_id = target_id_from_ws_url(&ws_url);
+    let mut viewport = (config.max_width, 1200u32);
+    let _ = cdp_command(&mut cdp_tx, &mut next_id, "Page.enable", json!({})).await;
+    let _ = cdp_command(
+        &mut cdp_tx,
+        &mut next_id,
+        "Page.startScreencast",
+        start_screencast_params(config, viewport.1),
+    )
+    .await;
+    let _ = ctrl_tx.send(text_message(&json!({ "type": "ready", "targetId": ws_url })));
+
+    let mut motion_seq: u64 = 0;
+    let mut force_still_capture = false;
+    let mut still_deadline: Option<tokio::time::Instant> = None;
+    schedule_still_capture(&mut still_deadline, config.quality, STILL_INITIAL_CAPTURE_MS);
+    let mut pending_cmds: HashMap<u64, PendingCdpCmd> = HashMap::new();
+
     let mut ws_ping_tick = tokio::time::interval_at(
         tokio::time::Instant::now() + WS_KEEPALIVE_INTERVAL,
         WS_KEEPALIVE_INTERVAL,
@@ -1904,15 +2313,45 @@ async fn run_screencast(
                     break 'outer;
                 }
             }
-            _ = flush_tick.tick() => {
-                if let Some(frame) = pacer.try_flush(Instant::now()) {
-                    if remote_tx.send(text_message(&frame)).await.is_err() {
-                        break 'outer;
+            _ = &mut writer_handle => {
+                break 'outer;
+            }
+            _ = async {
+                match still_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                still_deadline = None;
+                let force = force_still_capture;
+                force_still_capture = false;
+                if force || config.quality < STILL_REFILL_MAX_QUALITY {
+                    if let Ok(cmd_id) = cdp_command(
+                        &mut cdp_tx,
+                        &mut next_id,
+                        "Page.captureScreenshot",
+                        json!({
+                            "format": "jpeg",
+                            "quality": STILL_CAPTURE_QUALITY,
+                            "optimizeForSpeed": true,
+                        }),
+                    )
+                    .await
+                    {
+                        pending_cmds.insert(
+                            cmd_id,
+                            PendingCdpCmd::CaptureScreenshot {
+                                expected_seq: motion_seq,
+                                force,
+                                width: viewport.0,
+                                height: viewport.1,
+                            },
+                        );
                     }
                 }
             }
             _ = ws_ping_tick.tick() => {
-                if remote_tx.send(RemoteMessage::Ping(Vec::new().into())).await.is_err() {
+                if ctrl_tx.send(RemoteMessage::Ping(Vec::new().into())).is_err() {
                     break 'outer;
                 }
             }
@@ -1925,23 +2364,120 @@ async fn run_screencast(
                 let Ok(message) = serde_json::from_str::<Value>(&text) else {
                     continue;
                 };
+                if let Some(cmd_id) = message.get("id").and_then(Value::as_u64) {
+                    if let Some(pending) = pending_cmds.remove(&cmd_id) {
+                        match pending {
+                            PendingCdpCmd::CaptureScreenshot {
+                                expected_seq,
+                                force,
+                                width,
+                                height,
+                            } => {
+                                if message.get("error").is_none() && (force || motion_seq == expected_seq) {
+                                    if let Some(data) = message
+                                        .get("result")
+                                        .and_then(|r| r.get("data"))
+                                        .and_then(Value::as_str)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        if let Ok(jpeg) = base64::engine::general_purpose::STANDARD.decode(data) {
+                                            let xyf1 = encode_xyf1_frame(
+                                                true,
+                                                width,
+                                                height,
+                                                current_unix_ms(),
+                                                &jpeg,
+                                            );
+                                            let _ = frame_tx.send_replace(Some(xyf1));
+                                        }
+                                    }
+                                }
+                            }
+                            PendingCdpCmd::GetWindowForViewport { width, height, mobile } => {
+                                let window_id = if message.get("error").is_none() {
+                                    message
+                                        .get("result")
+                                        .and_then(|r| r.get("windowId"))
+                                        .and_then(Value::as_i64)
+                                } else {
+                                    None
+                                };
+                                if let Some(window_id) = window_id {
+                                    if let Ok(next_cmd) = cdp_command(
+                                        &mut cdp_tx,
+                                        &mut next_id,
+                                        "Browser.setWindowBounds",
+                                        json!({
+                                            "windowId": window_id,
+                                            "bounds": {
+                                                "width": width,
+                                                "height": height,
+                                                "windowState": "normal",
+                                            }
+                                        }),
+                                    )
+                                    .await
+                                    {
+                                        pending_cmds.insert(
+                                            next_cmd,
+                                            PendingCdpCmd::SetWindowBounds { width, height, mobile },
+                                        );
+                                    }
+                                } else {
+                                    let _ = cdp_command(
+                                        &mut cdp_tx,
+                                        &mut next_id,
+                                        "Emulation.setDeviceMetricsOverride",
+                                        json!({
+                                            "width": width,
+                                            "height": height,
+                                            "deviceScaleFactor": if mobile { 2 } else { 1 },
+                                            "mobile": mobile,
+                                        }),
+                                    )
+                                    .await;
+                                    force_still_capture = true;
+                                    still_deadline = Some(
+                                        tokio::time::Instant::now() + Duration::from_millis(150),
+                                    );
+                                }
+                            }
+                            PendingCdpCmd::SetWindowBounds { width, height, mobile } => {
+                                if message.get("error").is_some() || mobile {
+                                    let _ = cdp_command(
+                                        &mut cdp_tx,
+                                        &mut next_id,
+                                        "Emulation.setDeviceMetricsOverride",
+                                        json!({
+                                            "width": width,
+                                            "height": height,
+                                            "deviceScaleFactor": if mobile { 2 } else { 1 },
+                                            "mobile": mobile,
+                                        }),
+                                    )
+                                    .await;
+                                }
+                                force_still_capture = true;
+                                still_deadline = Some(
+                                    tokio::time::Instant::now() + Duration::from_millis(150),
+                                );
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if message.get("method").and_then(Value::as_str) != Some("Page.screencastFrame") {
                     continue;
                 }
                 let params = message.get("params").cloned().unwrap_or_else(|| json!({}));
-                match tracker.handle_frame(&params) {
-                    Ok((ack, frame)) => {
-                        // 必须先 ack Chrome，再走本地节奏调度；否则 Chrome 发完几帧后停止推送。
+                match tracker.handle_frame_binary(&params) {
+                    Ok((ack, xyf1_bytes, (width, height))) => {
+                        // 立即 ack Chrome 并写入单槽 watch，慢客户端绝不拖垮 CDP 推送。
                         let _ = cdp_command(&mut cdp_tx, &mut next_id, "Page.screencastFrameAck", ack).await;
-                        if let Some((width, height)) = tracker.last_frame {
-                            viewport = (width, height);
-                        }
-                        pacer.push_frame(frame);
-                        if let Some(out_frame) = pacer.try_flush(Instant::now()) {
-                            if remote_tx.send(text_message(&out_frame)).await.is_err() {
-                                break 'outer;
-                            }
-                        }
+                        viewport = (width, height);
+                        let _ = frame_tx.send_replace(Some(xyf1_bytes));
+                        motion_seq = motion_seq.wrapping_add(1);
+                        schedule_still_capture(&mut still_deadline, config.quality, STILL_IDLE_DEBOUNCE_MS);
                     }
                     Err(_) => continue,
                 }
@@ -1960,19 +2496,10 @@ async fn run_screencast(
                 };
                 let kind = command.get("type").and_then(Value::as_str).unwrap_or_default();
                 match kind {
-                    "frameAck" => {
-                        if let Some(seq) = command.get("seq").and_then(Value::as_u64) {
-                            pacer.ack(seq);
-                            if let Some(out_frame) = pacer.try_flush(Instant::now()) {
-                                if remote_tx.send(text_message(&out_frame)).await.is_err() {
-                                    break 'outer;
-                                }
-                            }
-                        }
-                    }
+                    "frameAck" => {}
                     "ping" => {
                         let pong = pong_for_ping(&command);
-                        if remote_tx.send(text_message(&pong)).await.is_err() {
+                        if ctrl_tx.send(text_message(&pong)).is_err() {
                             break 'outer;
                         }
                     }
@@ -1988,16 +2515,21 @@ async fn run_screencast(
                             .get("button")
                             .and_then(Value::as_str)
                             .unwrap_or(if action == "move" { "none" } else { "left" });
-                        let click_count = command.get("clickCount").and_then(Value::as_u64).unwrap_or(1);
                         let event_type = match action {
                             "down" => "mousePressed",
                             "up" => "mouseReleased",
                             _ => "mouseMoved",
                         };
                         // down/move/up 统一维护按下的位掩码：move 期间保留 buttons=1，
-                        // 让校验 e.buttons === 1 的滑块/拖拽控件正常工作。
+                        // 让校验 e.buttons === 1 的滑块/拖拽控件正常工作；悬停时为 0。
                         mouse_buttons = apply_mouse_mask(mouse_buttons, action, button);
                         let buttons = mouse_buttons;
+                        let click_count = if action == "move" && buttons == 0 {
+                            0
+                        } else {
+                            command.get("clickCount").and_then(Value::as_u64).unwrap_or(1)
+                        };
+                        let modifiers = parse_modifiers(&command);
                         let params = json!({
                             "type": event_type,
                             "x": x,
@@ -2005,9 +2537,11 @@ async fn run_screencast(
                             "button": button,
                             "buttons": buttons,
                             "clickCount": click_count,
-                            "modifiers": 0,
+                            "modifiers": modifiers,
                         });
                         let _ = cdp_command(&mut cdp_tx, &mut next_id, "Input.dispatchMouseEvent", params).await;
+                        motion_seq = motion_seq.wrapping_add(1);
+                        schedule_still_capture(&mut still_deadline, config.quality, STILL_IDLE_DEBOUNCE_MS);
                     }
                     "wheel" => {
                         let (x, y) = clamp_point(
@@ -2016,24 +2550,31 @@ async fn run_screencast(
                             viewport.0,
                             viewport.1,
                         );
+                        let modifiers = parse_modifiers(&command);
                         let params = json!({
                             "type": "mouseWheel",
                             "x": x,
                             "y": y,
                             "deltaX": command.get("deltaX").and_then(Value::as_f64).unwrap_or(0.0),
                             "deltaY": command.get("deltaY").and_then(Value::as_f64).unwrap_or(0.0),
-                            "modifiers": 0,
+                            "modifiers": modifiers,
                         });
                         let _ = cdp_command(&mut cdp_tx, &mut next_id, "Input.dispatchMouseEvent", params).await;
+                        motion_seq = motion_seq.wrapping_add(1);
+                        schedule_still_capture(&mut still_deadline, config.quality, STILL_IDLE_DEBOUNCE_MS);
                     }
-                    "text" => {
-                        let text = command.get("text").and_then(Value::as_str).unwrap_or_default();
+                    "text" | "paste" => {
+                        let raw = command.get("text").and_then(Value::as_str).unwrap_or_default();
+                        let text = truncate_utf8_bytes(raw, MAX_PASTE_BYTES);
                         if !text.is_empty() {
                             let _ = cdp_command(&mut cdp_tx, &mut next_id, "Input.insertText", json!({ "text": text })).await;
+                            motion_seq = motion_seq.wrapping_add(1);
+                            schedule_still_capture(&mut still_deadline, config.quality, STILL_IDLE_DEBOUNCE_MS);
                         }
                     }
                     "key" => {
                         let key = command.get("key").and_then(Value::as_str).unwrap_or_default();
+                        let modifiers = parse_modifiers(&command);
                         if let Some((code, name)) = key_descriptor(key) {
                             let down = json!({
                                 "type": "keyDown",
@@ -2041,7 +2582,8 @@ async fn run_screencast(
                                 "code": name,
                                 "windowsVirtualKeyCode": code,
                                 "nativeVirtualKeyCode": code,
-                                "text": if key == "Enter" { "\r" } else { "" },
+                                "modifiers": modifiers,
+                                "text": if key == "Enter" && (modifiers & 0x06) == 0 { "\r" } else { "" },
                             });
                             let up = json!({
                                 "type": "keyUp",
@@ -2049,22 +2591,78 @@ async fn run_screencast(
                                 "code": name,
                                 "windowsVirtualKeyCode": code,
                                 "nativeVirtualKeyCode": code,
+                                "modifiers": modifiers,
                             });
                             let _ = cdp_command(&mut cdp_tx, &mut next_id, "Input.dispatchKeyEvent", down).await;
                             let _ = cdp_command(&mut cdp_tx, &mut next_id, "Input.dispatchKeyEvent", up).await;
+                            motion_seq = motion_seq.wrapping_add(1);
+                            schedule_still_capture(&mut still_deadline, config.quality, STILL_IDLE_DEBOUNCE_MS);
                         }
+                    }
+                    "keydown" | "keyup" => {
+                        let cdp_type = if kind == "keydown" { "keyDown" } else { "keyUp" };
+                        if let Some(params) = build_cdp_key_event(cdp_type, &command) {
+                            let _ = cdp_command(&mut cdp_tx, &mut next_id, "Input.dispatchKeyEvent", params).await;
+                            motion_seq = motion_seq.wrapping_add(1);
+                            schedule_still_capture(&mut still_deadline, config.quality, STILL_IDLE_DEBOUNCE_MS);
+                        }
+                    }
+                    "setViewport" => {
+                        let width = command
+                            .get("width")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(1280)
+                            .clamp(360, 2560) as u32;
+                        let height = command
+                            .get("height")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(800)
+                            .clamp(360, 2160) as u32;
+                        let mobile = command
+                            .get("mobile")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        viewport = (width, height);
+                        let _ = cdp_command(
+                            &mut cdp_tx,
+                            &mut next_id,
+                            "Page.startScreencast",
+                            start_screencast_params(config, viewport.1),
+                        )
+                        .await;
+                        let get_window_params = match page_target_id.as_deref() {
+                            Some(tid) => json!({ "targetId": tid }),
+                            None => json!({}),
+                        };
+                        if let Ok(cmd_id) = cdp_command(
+                            &mut cdp_tx,
+                            &mut next_id,
+                            "Browser.getWindowForTarget",
+                            get_window_params,
+                        )
+                        .await
+                        {
+                            pending_cmds.insert(
+                                cmd_id,
+                                PendingCdpCmd::GetWindowForViewport {
+                                    width,
+                                    height,
+                                    mobile,
+                                },
+                            );
+                        }
+                        motion_seq = motion_seq.wrapping_add(1);
                     }
                     "configure" | "quality" => {
                         config.apply_configure(&command);
-                        pacer.set_min_frame_interval(config.min_frame_interval());
-                        let params = json!({
-                            "format": "jpeg",
-                            "quality": config.quality,
-                            "maxWidth": config.max_width,
-                            "maxHeight": 900,
-                            "everyNthFrame": 1,
-                        });
-                        let _ = cdp_command(&mut cdp_tx, &mut next_id, "Page.startScreencast", params).await;
+                        let _ = cdp_command(
+                            &mut cdp_tx,
+                            &mut next_id,
+                            "Page.startScreencast",
+                            start_screencast_params(config, viewport.1),
+                        )
+                        .await;
+                        schedule_still_capture(&mut still_deadline, config.quality, STILL_IDLE_DEBOUNCE_MS);
                     }
                     _ => {}
                 }
@@ -2075,10 +2673,10 @@ async fn run_screencast(
     // 断连回收：立即停止编码，避免后台持续耗 CPU。
     let _ = cdp_command(&mut cdp_tx, &mut next_id, "Page.stopScreencast", json!({})).await;
     let _ = cdp_tx.close().await;
-    let _ = remote_tx
-        .send(text_message(&json!({ "type": "closed" })))
-        .await;
-    let _ = remote_tx.close().await;
+    let _ = ctrl_tx.send(text_message(&json!({ "type": "closed" })));
+    drop(ctrl_tx);
+    drop(frame_tx);
+    let _ = tokio::time::timeout(Duration::from_millis(500), writer_handle).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -2507,5 +3105,87 @@ mod tests {
             access_url_from(&cfg, 18950, &only_virtual).as_deref(),
             Some("http://127.0.0.1:18950/remote")
         );
+    }
+
+    #[test]
+    fn xyf1_encoding_and_binary_screencast_frame_work() {
+        let jpeg = [0xffu8, 0xd8, 0xff, 0xd9];
+        let encoded = encode_xyf1_frame(true, 1920, 1080, 1_733_980_000_001, &jpeg);
+        assert_eq!(encoded.len(), 20 + jpeg.len());
+        assert_eq!(&encoded[0..4], b"XYF1");
+        assert_eq!(encoded[4], XYF1_FLAG_STILL_HQ);
+        assert_eq!(&encoded[5..8], &[0, 0, 0]);
+        assert_eq!(u16::from_be_bytes([encoded[8], encoded[9]]), 1920);
+        assert_eq!(u16::from_be_bytes([encoded[10], encoded[11]]), 1080);
+        assert_eq!(
+            u64::from_be_bytes(encoded[12..20].try_into().unwrap()),
+            1_733_980_000_001
+        );
+        assert_eq!(&encoded[20..], &jpeg);
+
+        let mut tracker = ScreencastState::default();
+        let raw_b64 = base64::engine::general_purpose::STANDARD.encode(jpeg);
+        let (ack, bin, dims) = tracker
+            .handle_frame_binary(&json!({
+                "data": raw_b64,
+                "sessionId": 42,
+                "metadata": { "deviceWidth": 1440, "deviceHeight": 1050 }
+            }))
+            .unwrap();
+        assert_eq!(ack, json!({ "sessionId": 42 }));
+        assert_eq!(dims, (1440, 1050));
+        assert_eq!(&bin[0..4], b"XYF1");
+        assert_eq!(bin[4], 0x00);
+        assert_eq!(u16::from_be_bytes([bin[8], bin[9]]), 1440);
+        assert_eq!(u16::from_be_bytes([bin[10], bin[11]]), 1050);
+        assert_eq!(&bin[20..], &jpeg);
+    }
+
+    #[test]
+    fn dynamic_max_height_and_key_modifiers_work() {
+        let mut cfg = ScreencastConfig::from_query_full(None, None, None, None, None);
+        assert_eq!(cfg.effective_max_height(500), 800);
+        assert_eq!(cfg.effective_max_height(1440), 1440);
+        assert_eq!(cfg.effective_max_height(3000), 2200);
+
+        cfg.apply_configure(&json!({
+            "maxHeight": 1600,
+            "everyNthFrame": 2,
+        }));
+        assert_eq!(cfg.effective_max_height(900), 1600);
+        assert_eq!(cfg.every_nth_frame, 2);
+
+        let start = start_screencast_params(cfg, 900);
+        assert_eq!(start["maxHeight"], 1600);
+        assert_eq!(start["everyNthFrame"], 2);
+
+        let ctrl_v = build_cdp_key_event(
+            "keyDown",
+            &json!({
+                "key": "v",
+                "code": "KeyV",
+                "windowsVirtualKeyCode": 86,
+                "modifiers": 2,
+            }),
+        )
+        .unwrap();
+        assert_eq!(ctrl_v["modifiers"], 2);
+        assert_eq!(ctrl_v["text"], "");
+        assert_eq!(ctrl_v["windowsVirtualKeyCode"], 86);
+
+        let plain_a = build_cdp_key_event(
+            "keyDown",
+            &json!({
+                "key": "a",
+                "code": "KeyA",
+                "windowsVirtualKeyCode": 65,
+                "modifiers": 0,
+            }),
+        )
+        .unwrap();
+        assert_eq!(plain_a["text"], "a");
+
+        assert_eq!(truncate_utf8_bytes("hello你好", 7), "hello");
+        assert_eq!(truncate_utf8_bytes("hello你好", 8), "hello你");
     }
 }

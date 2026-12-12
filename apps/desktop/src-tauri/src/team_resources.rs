@@ -356,11 +356,7 @@ async fn publish_resource_in(
     resource_id: String,
     group: String,
 ) -> Result<ResourceMeta, String> {
-    let cfg = config(ctx)?;
-    require_login(&cfg)?;
-    if !can_register_profile(&cfg.role) {
-        return Err("仅 Owner 或 Admin 可以发布团队资源".into());
-    }
+    let cfg = super::ensure_admin_role_async(ctx, "仅 Owner 或 Admin 可以发布团队资源").await?;
     let client = http_for_cfg(&cfg, 120)?;
     publish_one(ctx, &cfg, &client, kind, &resource_id, group.trim(), None).await
 }

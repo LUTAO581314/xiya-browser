@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="0.5.0"
+VERSION="0.6.0"
 BINARY_NAME="Xiya-Team-Server-${VERSION}-linux-x86_64"
 RELEASE_BASE="https://github.com/LUTAO581314/xiya-browser/releases/latest/download"
 INSTALL_BIN="/usr/local/bin/xiya-team-server"
@@ -223,6 +223,33 @@ start_and_verify() {
   fail "xiya-team-server failed health check on http://127.0.0.1:18900/health"
 }
 
+print_nginx_snippet() {
+  cat <<'EOF'
+
+[xiya-team-server] Recommended Nginx reverse-proxy snippet (Relay & Media Pool):
+server {
+    listen 443 ssl http2;
+    server_name team.example.com;
+
+    client_max_body_size 128m;
+
+    location / {
+        proxy_pass http://127.0.0.1:18900;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_read_timeout 3600s;
+    }
+}
+EOF
+}
+
 main() {
   log "Detected Linux distro: $(detect_distro)"
   install_prereqs
@@ -236,6 +263,7 @@ main() {
   log "Service: systemctl status xiya-team-server"
   log "Logs:    journalctl -u xiya-team-server -f"
   log "Config:  ${ENV_FILE}"
+  print_nginx_snippet
 }
 
 main "$@"
