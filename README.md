@@ -1,7 +1,7 @@
 # Xiya Browser（希雅浏览器）
 
 <p>
-  <img src="https://img.shields.io/badge/version-v0.2.7-4f8cff?style=flat-square" alt="Version v0.2.7" />
+  <img src="https://img.shields.io/badge/version-v0.2.8-4f8cff?style=flat-square" alt="Version v0.2.8" />
   <img src="https://img.shields.io/badge/license-AGPL--3.0-22c55e?style=flat-square" alt="License AGPL-3.0" />
   <img src="https://img.shields.io/badge/platform-Windows%20x64%20%2B%20Linux%20Server-0078d4?style=flat-square" alt="Platform Windows x64 + Linux Server" />
   <img src="https://img.shields.io/badge/stack-Tauri%202%20%2B%20Rust%20%2B%20React-f59e0b?style=flat-square" alt="Tech Stack" />
@@ -36,7 +36,7 @@ flowchart LR
 
 前往 [GitHub Releases 最新版本](https://github.com/LUTAO581314/xiya-browser/releases/latest) 下载开箱即用安装包：
 
-- **`Xiya-Browser-0.2.7-windows-x64.msi`**：Windows x64 一体化桌面安装包，已内置 `FingerprintChromium 148.0.7778.215` 内核与许可证声明，安装后可从开始菜单直接启动。
+- **`Xiya-Browser-0.2.8-windows-x64.msi`**：Windows x64 一体化桌面安装包，已内置 `FingerprintChromium 148.0.7778.215` 内核与许可证声明，安装后可从开始菜单直接启动。
 - **`Xiya-Team-Server-0.6.0-linux-x86_64`** & **`install-linux-1c1g.sh`**：静态编译的 `x86_64-unknown-linux-musl` 服务端与 1 核 1G Linux VPS 一键部署脚本（支持 `ws_bin_v1` 原生二进制中继、全链路 `TCP_NODELAY`、自动 Swap、`systemd` 内存上限、流式零 OOM 快照与 Nginx `128m` 大文件建议配置）。
 - **`Xiya-Team-Server-0.6.0-windows-x64.exe`**：Windows x64 独立服务端（桌面端「团队管理」亦内置免命令行一键开服）。
 - **`SHA256SUMS.txt`**：发行包 SHA-256 校验文件，安装前可用 `Get-FileHash -Algorithm SHA256` 或 `sha256sum -c` 核对完整性。

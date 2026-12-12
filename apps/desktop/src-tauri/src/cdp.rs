@@ -347,6 +347,16 @@ impl CdpClient {
 
     /// 发送一条 CDP 命令并等待同 id 的响应，自动跳过事件消息。
     pub async fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.call_with_timeout(method, params, COMMAND_TIMEOUT).await
+    }
+
+    /// 发送一条 CDP 命令并按指定超时等待同 id 的响应，自动跳过事件消息。
+    pub async fn call_with_timeout(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
         self.next_id = self.next_id.wrapping_add(1);
         let id = self.next_id;
         let payload = json!({ "id": id, "method": method, "params": params });
@@ -355,7 +365,7 @@ impl CdpClient {
             .await
             .map_err(|e| format!("发送 CDP 命令 {method} 失败: {e}"))?;
 
-        let deadline = Instant::now() + COMMAND_TIMEOUT;
+        let deadline = Instant::now() + timeout;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -736,6 +746,44 @@ pub fn count_exported_cookies(json_text: &str) -> usize {
         .unwrap_or(0)
 }
 
+/// 从 CDP `exceptionDetails` 中提取真实异常描述，避免仅显示 `"Uncaught"`。
+pub(crate) fn extract_cdp_exception_message(exception: &Value) -> String {
+    if let Some(desc) = exception
+        .pointer("/exception/description")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(first_line) = desc.lines().next().map(str::trim).filter(|s| !s.is_empty()) {
+            return first_line.to_string();
+        }
+        return desc.to_string();
+    }
+    if let Some(val) = exception.pointer("/exception/value") {
+        if let Some(text) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            return text.to_string();
+        }
+        if !val.is_null() {
+            return val.to_string();
+        }
+    }
+    exception
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("页面脚本执行异常")
+        .to_string()
+}
+
+/// 统计当前浏览器实例中的 Cookie 总数（非致命，失败时返回 `None`）。
+pub async fn count_browser_cookies(cdp_port: u16) -> Option<usize> {
+    let browser_ws = wait_cdp_ready(cdp_port, Duration::from_secs(3)).await.ok()?;
+    let mut browser = CdpClient::connect(&browser_ws).await.ok()?;
+    let res = browser.call("Storage.getCookies", json!({})).await.ok()?;
+    res.get("cookies").and_then(Value::as_array).map(Vec::len)
+}
+
 /// 执行一段页面脚本并返回 JSON 字符串结果（字符串结果会二次解析）。
 pub async fn evaluate_json(client: &mut CdpClient, expression: &str) -> Result<Value, String> {
     let result = client
@@ -749,10 +797,7 @@ pub async fn evaluate_json(client: &mut CdpClient, expression: &str) -> Result<V
         )
         .await?;
     if let Some(exception) = result.get("exceptionDetails") {
-        let text = exception
-            .get("text")
-            .and_then(Value::as_str)
-            .unwrap_or("页面脚本执行异常");
+        let text = extract_cdp_exception_message(exception);
         return Err(format!("页面脚本执行失败: {text}"));
     }
     let value = result
@@ -763,19 +808,61 @@ pub async fn evaluate_json(client: &mut CdpClient, expression: &str) -> Result<V
     Ok(value)
 }
 
-/// 有头窗口内按分段平滑滚动，模拟人工浏览。
-pub async fn smooth_scroll(client: &mut CdpClient, steps: usize) -> Result<(), String> {
-    let steps = steps.clamp(1, 12);
-    let expression = "(() => { \
-         const doc = document.documentElement; \
-         const total = Math.max((document.body && document.body.scrollHeight) || 0, doc ? doc.scrollHeight : 0); \
-         const view = Math.max(window.innerHeight || 0, 1); \
-         const step = Math.max(240, Math.floor(Math.max(total - view, 0) / __STEPS__)); \
-         window.scrollBy({ top: step, left: 0, behavior: 'smooth' }); \
-         return JSON.stringify({ y: Math.round(window.scrollY || 0), height: total }); }})()"
-        .replace("__STEPS__", &steps.to_string());
-    evaluate_json(client, &expression).await?;
+/// 通过原生 CDP 物理输入事件（WindMouse 轨迹 + 分段惯性滚轮）模拟单步真实浏览，
+/// 全程不向主世界注入脚本，避免严格 CSP 报错与行为风控检测。
+pub async fn human_warmup_browse_step(
+    client: &mut CdpClient,
+    cursor: &mut (f64, f64),
+    delta_y: f64,
+) -> Result<(), String> {
+    let mut rng = humanizer::SplitMix64::from_os();
+    let target_x = 240.0 + (rng.next_u64() % 621) as f64;
+    let target_y = 180.0 + (rng.next_u64() % 361) as f64;
+    let path = humanizer::wind_mouse_path(*cursor, (target_x, target_y));
+    for step in &path {
+        if step.delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(step.delay_ms.clamp(1, 6))).await;
+        }
+        client
+            .call(
+                "Input.dispatchMouseEvent",
+                json!({
+                    "type": "mouseMoved",
+                    "x": step.x,
+                    "y": step.y,
+                    "pointerType": "mouse"
+                }),
+            )
+            .await?;
+    }
+    *cursor = (target_x, target_y);
+
+    let cx = target_x.round() as i32;
+    let cy = target_y.round() as i32;
+    let scroll_steps = humanizer::inertial_scroll_steps(delta_y, 0.0);
+    for step in &scroll_steps {
+        client
+            .call(
+                "Input.dispatchMouseEvent",
+                json!({
+                    "type": "mouseWheel",
+                    "x": cx,
+                    "y": cy,
+                    "deltaX": step.dx,
+                    "deltaY": step.dy
+                }),
+            )
+            .await?;
+        tokio::time::sleep(Duration::from_millis(step.delay_ms.clamp(8, 35))).await;
+    }
     Ok(())
+}
+
+/// 有头窗口内按分段平滑滚动，模拟人工浏览（使用原生 CDP `mouseWheel` + `mouseMoved`）。
+pub async fn smooth_scroll(client: &mut CdpClient, steps: usize) -> Result<(), String> {
+    let mut cursor = (480.0_f64, 340.0_f64);
+    let delta_y = (steps.clamp(1, 12) as f64) * 220.0;
+    human_warmup_browse_step(client, &mut cursor, delta_y).await
 }
 
 /// Chromium does not persist a selection for the factory default. Once a profile
@@ -1110,11 +1197,7 @@ pub async fn eval_in_isolated_world_client(
         )
         .await?;
     if let Some(exception) = eval_res.get("exceptionDetails") {
-        let text = exception
-            .pointer("/exception/description")
-            .or_else(|| exception.get("text"))
-            .and_then(Value::as_str)
-            .unwrap_or("隔离世界脚本执行异常");
+        let text = extract_cdp_exception_message(exception);
         return Err(format!("页面隔离执行失败: {text}"));
     }
     Ok(eval_res
@@ -2562,5 +2645,174 @@ mod tests {
         assert!(Path::new(&ok[0]).is_absolute());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_cdp_exception_unmasks_v8_description() {
+        let ex = json!({
+            "text": "Uncaught",
+            "exception": {
+                "type": "object",
+                "subtype": "error",
+                "description": "SyntaxError: Unexpected token '}'\n    at <anonymous>:1:1"
+            }
+        });
+        assert_eq!(
+            extract_cdp_exception_message(&ex),
+            "SyntaxError: Unexpected token '}'"
+        );
+
+        let val_only = json!({
+            "text": "Uncaught",
+            "exception": { "value": "EvalError: Refused under CSP" }
+        });
+        assert_eq!(
+            extract_cdp_exception_message(&val_only),
+            "EvalError: Refused under CSP"
+        );
+    }
+
+    #[tokio::test]
+    async fn smooth_scroll_and_isolated_eval_succeed_under_strict_csp() {
+        use tokio::io::AsyncWriteExt;
+
+        let local_kernel = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "../../../kernel/148.0.7778.215/ungoogled-chromium_148.0.7778.215-1.1_windows_x64/chrome.exe",
+        );
+        let kernel = std::env::var_os("XIYA_E2E_KERNEL")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_file())
+            .or_else(|| local_kernel.is_file().then_some(local_kernel));
+        let Some(kernel_path) = kernel else {
+            eprintln!("未找到本地 Chromium 内核，跳过严格 CSP 真实内核滚动验证");
+            return;
+        };
+
+        let http_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("绑定测试 HTTP 端口失败");
+        let http_port = http_listener.local_addr().unwrap().port();
+        let server_task = tokio::spawn(async move {
+            for _ in 0..8 {
+                let Ok((mut socket, _)) = http_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let body = "<!doctype html><html><body style=\"margin:0;height:4000px\"><h1>CSP Strict Test</h1></body></html>";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+
+        let dir = unique_temp_dir("csp-scroll-e2e");
+        let cdp_listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let cdp_port = cdp_listener.local_addr().unwrap().port();
+        drop(cdp_listener);
+
+        let mut cmd = tokio::process::Command::new(&kernel_path);
+        cmd.args([
+            "--headless=new",
+            "--window-size=1280,800",
+            "--disable-gpu",
+            "--no-proxy-server",
+            "--no-first-run",
+            "--no-default-browser-check",
+            &format!("--remote-debugging-port={cdp_port}"),
+            &format!("--user-data-dir={}", dir.display()),
+            "about:blank",
+        ])
+        .kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = cmd.spawn().expect("启动测试 Chromium 失败");
+
+        let outcome: Result<(), String> = async {
+            let browser_ws = wait_cdp_ready(cdp_port, DEFAULT_CDP_TIMEOUT).await?;
+            let page_ws = wait_page_ws(cdp_port, DEFAULT_CDP_TIMEOUT).await?;
+            let mut page = CdpClient::connect(&page_ws).await?;
+            let _ = page.call("Page.enable", json!({})).await;
+            let _ = page
+                .call(
+                    "Emulation.setDeviceMetricsOverride",
+                    json!({ "width": 1280, "height": 800, "deviceScaleFactor": 1.0, "mobile": false }),
+                )
+                .await;
+            page.call(
+                "Page.navigate",
+                json!({ "url": format!("http://127.0.0.1:{http_port}/") }),
+            )
+            .await?;
+
+            let mut ready = false;
+            for _ in 0..25 {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                if let Ok(val) = eval_in_isolated_world_client(
+                    &mut page,
+                    "(() => ({ href: location.href, ready: document.readyState }))()",
+                    false,
+                )
+                .await
+                {
+                    if val["href"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .contains("127.0.0.1")
+                        && val["ready"] == "complete"
+                    {
+                        ready = true;
+                        break;
+                    }
+                }
+            }
+            if !ready {
+                return Err("严格 CSP 测试页未能加载完成".to_string());
+            }
+
+            smooth_scroll(&mut page, 2).await?;
+            let mut cursor = (460.0_f64, 320.0_f64);
+            human_warmup_browse_step(&mut page, &mut cursor, 420.0).await?;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+
+            let y = eval_in_isolated_world_client(
+                &mut page,
+                "Math.round(window.scrollY || 0)",
+                false,
+            )
+            .await?
+            .as_i64()
+            .unwrap_or(0);
+            if y <= 0 {
+                return Err(format!("物理滚轮未产生纵向滚动位移: scrollY={y}"));
+            }
+
+            drop(page);
+            let mut browser = CdpClient::connect(&browser_ws).await?;
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                browser.call("Browser.close", json!({})),
+            )
+            .await;
+            Ok(())
+        }
+        .await;
+
+        server_task.abort();
+        if tokio::time::timeout(Duration::from_secs(4), child.wait())
+            .await
+            .is_err()
+        {
+            let _ = child.kill().await;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        outcome.expect("严格 CSP 页面下的物理滚动与隔离世界求值应全部成功");
     }
 }

@@ -136,9 +136,9 @@ impl CookieBotManager {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ProfileOutcome {
-    Done,
+    Done(String),
     Inspected(InspectionStatus),
     NeedsHuman,
     Cancelled,
@@ -505,11 +505,11 @@ async fn run_cookie_bot(app: AppHandle, plan: Plan, cancel: Arc<AtomicBool>) {
         });
 
         match process_profile(&app, &plan, &profile, &cancel).await {
-            Ok(ProfileOutcome::Done) => manager.mutate(|status| {
-                set_target(status, &profile.id, "done", "已完成并释放窗口");
+            Ok(ProfileOutcome::Done(summary)) => manager.mutate(|status| {
+                set_target(status, &profile.id, "done", summary.clone());
                 push_log(
                     status,
-                    format!("环境「{}」处理完成，窗口已关闭", profile.name),
+                    format!("环境「{}」：{summary}，窗口已关闭", profile.name),
                 );
             }),
             Ok(ProfileOutcome::Inspected(result)) => manager.mutate(|status| {
@@ -585,66 +585,217 @@ async fn process_profile(
             return Err(format!("连接页面级 CDP 失败：{error}"));
         }
     };
+    let _ = client
+        .call("Emulation.setFocusEmulationEnabled", json!({ "enabled": true }))
+        .await;
 
     let outcome = if plan.mode == "keepalive" {
         drive_keepalive(app, &ctx, &manager, &mut client, plan, profile, &view, cancel).await
     } else {
-        drive_warmup(&manager, &mut client, plan, profile, cancel).await
+        drive_warmup(&manager, &mut client, cdp_port, plan, profile, cancel).await
     };
 
     match outcome {
         Ok(ProfileOutcome::NeedsHuman) => Ok(ProfileOutcome::NeedsHuman),
         Ok(other) => {
+            drop(client);
             crate::close_profile_if_current(&ctx, profile.id.clone(), Some(view.pid)).await?;
             Ok(other)
         }
         Err(error) => {
+            drop(client);
             let _ = crate::close_profile_if_current(&ctx, profile.id.clone(), Some(view.pid)).await;
             Err(error)
         }
     }
 }
 
+pub(crate) fn navigation_error_reason(result: &Result<serde_json::Value, String>) -> Option<String> {
+    match result {
+        Err(error) => Some(error.clone()),
+        Ok(value) => value
+            .get("errorText")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("net::ERR_ABORTED"))
+            .map(str::to_string),
+    }
+}
+
+pub(crate) fn format_warmup_summary(
+    succeeded: usize,
+    total: usize,
+    cookie_count: Option<usize>,
+) -> String {
+    let prefix = if succeeded >= total {
+        "已完成预热"
+    } else {
+        "已完成部分预热"
+    };
+    let cookie_part = match cookie_count {
+        Some(n) => format!(" · 累计 {n} 条 Cookie"),
+        None => String::new(),
+    };
+    format!("{prefix}（{succeeded}/{total} 站点{cookie_part}）")
+}
+
+async fn reconnect_warmup_page(cdp_port: u16, client: &mut CdpClient) -> Result<(), String> {
+    let page_ws = cdp::wait_page_ws(cdp_port, Duration::from_secs(5)).await?;
+    let mut fresh = CdpClient::connect(&page_ws).await?;
+    let _ = fresh.call("Page.enable", json!({})).await;
+    let _ = fresh
+        .call("Emulation.setFocusEmulationEnabled", json!({ "enabled": true }))
+        .await;
+    *client = fresh;
+    Ok(())
+}
+
 async fn drive_warmup(
     manager: &CookieBotManager,
     client: &mut CdpClient,
+    cdp_port: u16,
     plan: &Plan,
     profile: &PlanProfile,
     cancel: &AtomicBool,
 ) -> Result<ProfileOutcome, String> {
     let _ = client.call("Page.enable", json!({})).await;
-    for site in &plan.sites {
+    let total_sites = plan.sites.len();
+    let mut cursor = (460.0_f64, 320.0_f64);
+    let mut succeeded_sites = 0usize;
+    let mut failed_sites: Vec<String> = Vec::new();
+
+    for (idx, site) in plan.sites.iter().enumerate() {
         if cancelled(cancel) {
             return Ok(ProfileOutcome::Cancelled);
         }
         manager.mutate(|status| {
-            set_target(status, &profile.id, "visiting", format!("正在浏览 {site}"));
-            push_log(status, format!("打开站点 {site}"));
+            set_target(
+                status,
+                &profile.id,
+                "visiting",
+                format!("正在浏览 ({}/{}) {site}", idx + 1, total_sites),
+            );
+            push_log(status, format!("打开站点 ({}/{}) {site}", idx + 1, total_sites));
         });
-        client
-            .call("Page.navigate", json!({ "url": site }))
+
+        let nav = client
+            .call_with_timeout(
+                "Page.navigate",
+                json!({ "url": site }),
+                Duration::from_secs(35),
+            )
+            .await;
+        if let Some(reason) = navigation_error_reason(&nav) {
+            manager.mutate(|status| {
+                push_log(
+                    status,
+                    format!("站点 {site} 访问失败（{reason}），跳过并继续下一站"),
+                );
+            });
+            failed_sites.push(format!("{site}: {reason}"));
+            if nav.is_err() {
+                let _ = reconnect_warmup_page(cdp_port, client).await;
+            }
+            continue;
+        }
+
+        let mut blocked_error_page = false;
+        for _ in 0..12 {
+            if !sleep_chunked(500, cancel).await {
+                return Ok(ProfileOutcome::Cancelled);
+            }
+            if let Ok(state) = cdp::eval_in_isolated_world_client(
+                client,
+                "(() => ({ href: location.href || '', ready: document.readyState || 'loading' }))()",
+                false,
+            )
             .await
-            .map_err(|error| format!("导航到 {site} 失败：{error}"))?;
-        if !sleep_chunked(1_200, cancel).await {
-            return Ok(ProfileOutcome::Cancelled);
+            {
+                let href = state
+                    .get("href")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                if href.starts_with("chrome-error://") {
+                    blocked_error_page = true;
+                    break;
+                }
+                let ready = state
+                    .get("ready")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                if (ready == "interactive" || ready == "complete")
+                    && !href.is_empty()
+                    && href != "about:blank"
+                {
+                    break;
+                }
+            }
+        }
+        if blocked_error_page {
+            let reason = "代理或网络不可达（chrome-error）";
+            manager.mutate(|status| {
+                push_log(
+                    status,
+                    format!("站点 {site} 访问失败（{reason}），跳过并继续下一站"),
+                );
+            });
+            failed_sites.push(format!("{site}: {reason}"));
+            continue;
         }
 
         let dwell_secs = pseudo_random_between(plan.min_dwell, plan.max_dwell);
-        let segments = 3u64;
+        let segments = if dwell_secs >= 14 { 4u64 } else { 3u64 };
         let per_segment = (dwell_secs * 1_000 / segments).max(500);
-        for _ in 0..segments {
+        let mut site_ok = true;
+        for seg in 0..segments {
             if cancelled(cancel) {
                 return Ok(ProfileOutcome::Cancelled);
             }
-            cdp::smooth_scroll(client, 2)
-                .await
-                .map_err(|error| format!("模拟滚动失败：{error}"))?;
+            let delta_y = if seg + 1 == segments {
+                -(140.0 + pseudo_random_between(0, 100) as f64)
+            } else {
+                260.0 + pseudo_random_between(0, 240) as f64
+            };
+            if let Err(first_err) = cdp::human_warmup_browse_step(client, &mut cursor, delta_y).await
+            {
+                let retry = match reconnect_warmup_page(cdp_port, client).await {
+                    Ok(()) => cdp::human_warmup_browse_step(client, &mut cursor, delta_y).await,
+                    Err(_) => Err(first_err),
+                };
+                if let Err(err) = retry {
+                    manager.mutate(|status| {
+                        push_log(
+                            status,
+                            format!("站点 {site} 浏览中断（{err}），跳过并继续下一站"),
+                        );
+                    });
+                    failed_sites.push(format!("{site}: {err}"));
+                    site_ok = false;
+                    break;
+                }
+            }
             if !sleep_chunked(per_segment, cancel).await {
                 return Ok(ProfileOutcome::Cancelled);
             }
         }
+        if site_ok {
+            succeeded_sites += 1;
+        }
     }
-    Ok(ProfileOutcome::Done)
+
+    if succeeded_sites == 0 {
+        return Err(format!(
+            "全部 {total_sites} 个预热站点均访问失败：{}",
+            failed_sites.join("；")
+        ));
+    }
+
+    let cookie_count = cdp::count_browser_cookies(cdp_port).await;
+    Ok(ProfileOutcome::Done(format_warmup_summary(
+        succeeded_sites,
+        total_sites,
+        cookie_count,
+    )))
 }
 
 async fn drive_keepalive(
@@ -677,25 +828,49 @@ async fn drive_keepalive(
     });
     let _ = client.call("Page.enable", json!({})).await;
     let navigation = client
-        .call("Page.navigate", json!({ "url": target_url }))
+        .call_with_timeout(
+            "Page.navigate",
+            json!({ "url": target_url }),
+            Duration::from_secs(35),
+        )
         .await;
-    if !matches!(navigation, Ok(ref result) if result.get("errorText").is_none()) {
+    if navigation_error_reason(&navigation).is_some() {
         return Ok(ProfileOutcome::Inspected(InspectionStatus::Unknown));
     }
     let mut result = InspectionStatus::Unknown;
-    for _ in 0..8 {
+    for attempt in 0..16 {
         if !sleep_chunked(500, cancel).await {
             return Ok(ProfileOutcome::Cancelled);
         }
-        let snapshot = cdp::evaluate_json(client,
-            "({ url: location.href, title: document.title, ready: document.readyState })",
-        ).await.unwrap_or_default();
-        if snapshot["ready"] != "complete" {
+        let snapshot = cdp::eval_in_isolated_world_client(
+            client,
+            "(() => ({ url: location.href || '', title: document.title || '', ready: document.readyState || 'loading', textSample: (document.body ? (document.body.innerText || '') : '').slice(0, 3000) }))()",
+            false,
+        )
+        .await
+        .unwrap_or_default();
+        let ready = snapshot["ready"].as_str().unwrap_or_default();
+        if ready != "complete" && !(attempt >= 12 && ready == "interactive") {
             continue;
         }
-        if let Some(url) = snapshot["url"].as_str().and_then(|url| reqwest::Url::parse(url).ok()) {
-            result = inspection::classify(&url, snapshot["title"].as_str().unwrap_or_default(),
-                &expected, &plan.success_title, &plan.keywords);
+        let url_str = snapshot["url"].as_str().unwrap_or_default();
+        let title = snapshot["title"].as_str().unwrap_or_default();
+        let text_sample = snapshot["textSample"].as_str().unwrap_or_default();
+        if let Some(url) = reqwest::Url::parse(url_str).ok() {
+            result = inspection::classify(
+                &url,
+                title,
+                &expected,
+                &plan.success_title,
+                &plan.keywords,
+            );
+            if result == InspectionStatus::Unknown {
+                if let Some((anomaly_status, _)) =
+                    inspection::classify_live_anomaly(url_str, title, text_sample)
+                {
+                    result = anomaly_status;
+                }
+            }
             if result != InspectionStatus::Unknown {
                 break;
             }
@@ -955,5 +1130,31 @@ mod tests {
         assert!(value.get("cancelRequested").is_some());
         assert!(value["targets"][0].get("profileId").is_some());
         assert!(value["targets"][0].get("profileName").is_some());
+    }
+
+    #[test]
+    fn navigation_error_and_warmup_summary_helpers() {
+        assert_eq!(navigation_error_reason(&Ok(json!({ "frameId": "f1" }))), None);
+        assert_eq!(
+            navigation_error_reason(&Ok(json!({ "errorText": "net::ERR_ABORTED" }))),
+            None
+        );
+        assert_eq!(
+            navigation_error_reason(&Ok(json!({ "errorText": "net::ERR_TIMED_OUT" }))),
+            Some("net::ERR_TIMED_OUT".to_string())
+        );
+        assert_eq!(
+            navigation_error_reason(&Err("transport closed".to_string())),
+            Some("transport closed".to_string())
+        );
+
+        assert_eq!(
+            format_warmup_summary(3, 3, Some(52)),
+            "已完成预热（3/3 站点 · 累计 52 条 Cookie）"
+        );
+        assert_eq!(
+            format_warmup_summary(2, 3, None),
+            "已完成部分预热（2/3 站点）"
+        );
     }
 }

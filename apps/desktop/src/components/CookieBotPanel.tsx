@@ -79,6 +79,7 @@ export function CookieBotPanel({ profiles, soundAlert }: { profiles: Profile[]; 
   const [error, setError] = useState('');
   const alerted = useRef<Set<string>>(new Set());
   const soundRef = useRef(soundAlert);
+  const logContainerRef = useRef<HTMLPreElement | null>(null);
   soundRef.current = soundAlert;
 
   useEffect(() => {
@@ -115,6 +116,13 @@ export function CookieBotPanel({ profiles, soundAlert }: { profiles: Profile[]; 
   useEffect(() => {
     try { window.localStorage.setItem(SELECTION_KEY, JSON.stringify(selected)); } catch { /* 忽略存储失败 */ }
   }, [selected]);
+
+  useEffect(() => {
+    const el = logContainerRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [status.logs.length]);
 
   const isTauri = api.isTauri();
   const selectedProfiles = profiles.filter((profile) => selected.includes(profile.id));
@@ -421,7 +429,7 @@ export function CookieBotPanel({ profiles, soundAlert }: { profiles: Profile[]; 
               <span>cookie-bot.log</span>
               <span className="tabular-nums">{status.logs.length} lines</span>
             </div>
-            <pre className="max-h-64 overflow-auto p-3 text-xs font-mono leading-relaxed">
+            <pre ref={logContainerRef} className="max-h-64 overflow-auto p-3 text-xs font-mono leading-relaxed">
               {status.logs.join('\n')}
             </pre>
           </div>

@@ -1,5 +1,12 @@
 # 更新记录
 
+## 0.2.8（2026-12-12）
+
+- **Cookie Bot（站点预热 & 登录状态巡检）全链路底层修复与拟人化升级**：
+  - **根治 `模拟滚动失败：页面脚本执行失败: Uncaught`**：修复 `cdp::smooth_scroll` 多余右花括号语法错误，并重构 `cdp::extract_cdp_exception_message` 解析真实 V8 `exception.description`（不再仅暴露笼统的 `"Uncaught"`）。
+  - **零主世界 JS 物理滚动与 CSP 全免疫**：站点预热滚动升级为原生 CDP 物理输入事件（`WindMouse` 轨迹 `mouseMoved` + `humanizer` 分段惯性 `mouseWheel`）并开启后台焦点伪装（`Emulation.setFocusEmulationEnabled`），登录状态巡检与 DOM 就绪检测全面迁移至隔离执行世界（`Page.createIsolatedWorld`），彻底免疫严格 CSP 与反自动化脚本检测。
+  - **高延迟海外代理容错与跨域名异常接管**：`Page.navigate` 超时提升至 35 秒并检查 `errorText` 与 `chrome-error://` 错误页；单站失败时记录日志并自动跳过继续下一站，全部完成前仅在零站成功时判失败并在状态栏汇报成功站点数与累计 Cookie 条数；登录巡检接入 `classify_live_anomaly` 实时捕捉跨域名登录跳转与人机验证弹窗；窗口关闭前先断开 CDP 客户端以确保 SQLite Cookie 落盘，`cookie-bot.log` 终端面板支持自动滚动跟随最新日志。
+
 ## 0.2.7（2026-12-12）
 
 - **远程监工台 2.0（Manus / OpenAI Codex 式接管体验与二进制低延迟引擎，Team Server v0.6.0）**：
