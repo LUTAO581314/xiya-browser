@@ -1123,7 +1123,7 @@ function RemoteMonitoringPanel() {
         <label className="flex items-start justify-between gap-3 cursor-pointer">
           <span className="grid gap-0.5">
             <span className="font-medium">启用远程监工服务</span>
-            <span className="text-xs text-[var(--muted)]">开启后可在 Tailscale/局域网内用手机浏览器访问。</span>
+            <span className="text-xs text-[var(--muted)]">开启后可在 Tailscale/局域网或经 Team Server 反向中继用手机浏览器访问（内置口令限流与跨站请求防护）。</span>
           </span>
           <input
             type="checkbox"

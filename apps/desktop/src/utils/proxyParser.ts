@@ -499,7 +499,7 @@ function stripHostTld(host?: string): string {
 
 function matchExplicitCountryTag(text: string): string | undefined {
   if (!text) return undefined;
-  const re = /(?:^|[-_.])(?:country|region|geo|loc|cc|zone)[-_:=.]([a-z]{2})(?=$|[-_.:0-9])/gi;
+  const re = /(?:^|[-_.])(?:country|region|geo|loc|cc|zone)[:=_.-]([a-z]{2})(?=$|[:_.0-9-])/gi;
   let m: RegExpExecArray | null;
   while ((m = re.exec(text)) !== null) {
     const cc = m[1].toUpperCase();

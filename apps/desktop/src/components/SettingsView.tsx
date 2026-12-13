@@ -509,16 +509,23 @@ export function SettingsView({ settings, kernels, dataDir, dpapiProtected, onUpd
               {dpapiProtected ? '已启用' : '当前不可用'}
             </span>
           </div>
-          <label className="flex items-start justify-between gap-4 pt-3 border-t border-[var(--border)] cursor-pointer">
+          <div className="flex items-start justify-between gap-4 pt-3 border-t border-[var(--border)]">
             <div className="space-y-0.5">
               <div className="font-medium text-[var(--text)]">零遥测（不向任何外部服务器上报使用记录）</div>
-              <div className="text-[var(--muted)]">纯本地离线可控，无强制云账号</div>
+              <div className="text-[var(--muted)]">纯本地离线可控，无强制云账号与任何遥测上报</div>
             </div>
-            <ToggleSwitch
-              checked={settings.zeroTelemetry}
-              onChange={(checked) => patch({ zeroTelemetry: checked })}
-            />
-          </label>
+            <span
+              className="xiya-badge border shrink-0 font-medium"
+              style={{
+                background: 'var(--success-soft)',
+                color: 'var(--success)',
+                borderColor: 'transparent'
+              }}
+            >
+              <span className="xiya-status-dot" style={{ background: 'var(--success)' }} />
+              始终启用
+            </span>
+          </div>
           <label className="flex items-start justify-between gap-4 pt-3 border-t border-[var(--border)] cursor-pointer">
             <div className="space-y-0.5">
               <div className="font-medium text-[var(--text)]">新建环境默认开启「关闭时清除 Cookie 与缓存」</div>

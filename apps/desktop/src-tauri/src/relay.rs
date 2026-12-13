@@ -60,9 +60,7 @@ impl RelayConfig {
     /// 归一化并校验；启用时 hostId 必填。
     pub fn sanitized(&self) -> Result<RelayConfig, String> {
         let host_id = self.host_id.trim().to_string();
-        if self.enabled {
-            validate_host_id(&host_id)?;
-        } else if !host_id.is_empty() {
+        if self.enabled || !host_id.is_empty() {
             validate_host_id(&host_id)?;
         }
         Ok(RelayConfig {
@@ -156,15 +154,11 @@ pub fn relay_base_url(server_url: &str, host_id: &str) -> Option<String> {
     if server.is_empty() {
         return None;
     }
-    let rest = if let Some(rest) = server.strip_prefix("https://") {
-        format!("https://{rest}")
-    } else if let Some(rest) = server.strip_prefix("http://") {
-        format!("http://{rest}")
-    } else {
+    if !server.starts_with("https://") && !server.starts_with("http://") {
         return None;
-    };
+    }
     let host_id = validate_host_id(host_id).ok()?;
-    Some(format!("{rest}/relay/{host_id}/remote"))
+    Some(format!("{server}/relay/{host_id}/remote"))
 }
 
 /// 仅当中继启用且团队服务端地址可用时返回中继访问地址。
@@ -843,15 +837,33 @@ async fn proxy_http(app: &AppHandle, frame: &Value) -> Value {
         Err(error) => return error_response(id, 502, &format!("本地中继客户端创建失败：{error}")),
     };
     let method = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET);
-    let mut request = client.request(method, format!("http://{target}{path}"));
+    let mut request = client
+        .request(method, format!("http://{target}{path}"))
+        .header("x-xiya-relay-via", "1");
+    if let Some(client_ip) = frame
+        .get("clientIp")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|raw| raw.parse::<std::net::IpAddr>().is_ok())
+    {
+        if let Ok(value) = HeaderValue::from_str(client_ip) {
+            request = request.header("x-xiya-relay-client-ip", value);
+        }
+    }
     if let Some(headers) = frame.get("headers").and_then(Value::as_object) {
         for (name, value) in headers {
-            if !forwarded_request_header(name) {
-                continue;
-            }
             if let Some(value) = value.as_str() {
-                if let Ok(value) = HeaderValue::from_str(value) {
-                    request = request.header(name.as_str(), value);
+                if name.eq_ignore_ascii_case("host") {
+                    if let Ok(hv) = HeaderValue::from_str(value) {
+                        request = request.header("x-xiya-forwarded-host", hv);
+                    }
+                    continue;
+                }
+                if !forwarded_request_header(name) {
+                    continue;
+                }
+                if let Ok(hv) = HeaderValue::from_str(value) {
+                    request = request.header(name.as_str(), hv);
                 }
             }
         }
@@ -922,24 +934,24 @@ async fn open_local_ws(
             return;
         }
     };
-    if let Some(cookie) = frame
-        .get("headers")
-        .and_then(Value::as_object)
-        .and_then(|headers| headers.get("cookie"))
-        .and_then(Value::as_str)
-    {
-        if let Ok(value) = HeaderValue::from_str(cookie) {
-            request.headers_mut().insert("cookie", value);
-        }
-    }
-    if let Some(authorization) = frame
-        .get("headers")
-        .and_then(Value::as_object)
-        .and_then(|headers| headers.get("authorization"))
-        .and_then(Value::as_str)
-    {
-        if let Ok(value) = HeaderValue::from_str(authorization) {
-            request.headers_mut().insert("authorization", value);
+    request
+        .headers_mut()
+        .insert("x-xiya-relay-via", HeaderValue::from_static("1"));
+    if let Some(headers) = frame.get("headers").and_then(Value::as_object) {
+        for (src_name, dst_name) in [
+            ("cookie", "cookie"),
+            ("authorization", "authorization"),
+            ("origin", "origin"),
+            ("host", "x-xiya-forwarded-host"),
+        ] {
+            if let Some(raw) = headers.get(src_name).and_then(Value::as_str) {
+                if let (Ok(name), Ok(value)) = (
+                    axum::http::HeaderName::from_bytes(dst_name.as_bytes()),
+                    HeaderValue::from_str(raw),
+                ) {
+                    request.headers_mut().insert(name, value);
+                }
+            }
         }
     }
     match tokio_tungstenite::connect_async_with_config(request, None, true).await {

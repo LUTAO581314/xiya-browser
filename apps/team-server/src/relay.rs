@@ -13,13 +13,14 @@
 //! prefix and never panics.
 
 use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{OriginalUri, Path, Query, State};
+use axum::extract::{ConnectInfo, OriginalUri, Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -781,6 +782,7 @@ impl HostResponse {
 /// Relay a public HTTP request to the connected host and mirror its response.
 pub(crate) async fn relay_http(
     State(state): State<AppState>,
+    connect_info: Option<ConnectInfo<SocketAddr>>,
     method: Method,
     headers: HeaderMap,
     OriginalUri(uri): OriginalUri,
@@ -798,11 +800,20 @@ pub(crate) async fn relay_http(
         );
         return relay_error(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large");
     }
+    let Ok(Ok(_permit)) =
+        tokio::time::timeout(Duration::from_secs(5), state.relay_http_semaphore.acquire()).await
+    else {
+        return relay_error(StatusCode::SERVICE_UNAVAILABLE, "relay_busy");
+    };
     let Some(handle) = state.relay.resolve(&host_id) else {
         eprintln!("[relay] http request for offline host hostId={host_id}");
         return relay_error(StatusCode::NOT_FOUND, "host_offline");
     };
 
+    let client_ip = crate::api::extract_actor_ip_from_headers(
+        &headers,
+        connect_info.map(|ConnectInfo(addr)| addr.ip()),
+    );
     let path = forward_path(&uri, &host_id);
     let id = handle.next_id.fetch_add(1, Ordering::Relaxed);
     let (tx, rx) = oneshot::channel();
@@ -813,6 +824,7 @@ pub(crate) async fn relay_http(
         "id": id,
         "method": method.as_str(),
         "path": path,
+        "clientIp": client_ip,
         "headers": forwarded_headers(&headers),
         "body": encode_body(&body),
     });

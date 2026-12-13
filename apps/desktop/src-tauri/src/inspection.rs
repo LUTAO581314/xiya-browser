@@ -105,36 +105,46 @@ pub(crate) fn classify_live_anomaly(
     }
 
     // 2. 人机验证 / Turnstile / 滑块 / 2FA / 短信 / 频控弹窗
+    //    高精确度指纹短语允许命中正文；常见词汇（captcha/two-factor/rate limit/安全验证）
+    //    仅匹配标题与挑战路由，避免普通科普/账号设置正文误触 NEEDS_HUMAN_TAKEOVER。
     for (marker, label) in [
         ("cf-turnstile", "Cloudflare Turnstile 人机验证"),
         ("verify you are human", "人机身份校验"),
         ("checking your browser", "浏览器风控质检页"),
-        ("recaptcha", "reCAPTCHA 验证码"),
-        ("hcaptcha", "hCaptcha 验证码"),
+        ("challenges.cloudflare.com", "Cloudflare Challenge"),
         ("arkoselabs", "Arkose Labs 挑战"),
         ("funcaptcha", "FunCaptcha 挑战"),
         ("slide to verify", "滑块验证"),
         ("滑块验证", "滑块安全验证"),
         ("拖动滑块", "滑块安全验证"),
-        ("人机验证", "人机安全验证"),
         ("请完成安全验证", "安全验证挑战"),
-        ("安全验证", "安全验证挑战"),
-        ("captcha", "图形/交互验证码"),
-        ("two-factor", "两步验证 (2FA)"),
         ("authenticator code", "身份验证器动态码"),
-        ("sms verification", "短信验证码"),
         ("enter the code sent to", "手机/邮箱验证码"),
-        ("两步验证", "两步验证 (2FA)"),
-        ("短信验证码", "短信验证码"),
         ("too many requests", "请求频次超限提示"),
-        ("rate limit", "平台频控限制弹窗"),
         ("unusual traffic", "异常流量验证"),
         ("temporarily blocked", "临时访问受限"),
         ("请求过于频繁", "请求频次超限提示"),
         ("操作太频繁", "操作频次超限提示"),
-        ("请稍后再试", "平台频控提示"),
     ] {
         if combined.contains(marker) || url_lower.contains(marker) {
+            return Some((Status::Checkpoint, format!("检测到{label}")));
+        }
+    }
+
+    for (marker, label) in [
+        ("recaptcha", "reCAPTCHA 验证码"),
+        ("hcaptcha", "hCaptcha 验证码"),
+        ("captcha", "图形/交互验证码"),
+        ("two-factor", "两步验证 (2FA)"),
+        ("sms verification", "短信验证码"),
+        ("rate limit", "平台频控限制弹窗"),
+        ("人机验证", "人机安全验证"),
+        ("安全验证", "安全验证挑战"),
+        ("两步验证", "两步验证 (2FA)"),
+        ("短信验证码", "短信验证码"),
+        ("请稍后再试", "平台频控提示"),
+    ] {
+        if title_lower.contains(marker) || url_lower.contains(marker) {
             return Some((Status::Checkpoint, format!("检测到{label}")));
         }
     }
@@ -167,13 +177,19 @@ pub(crate) fn classify_live_anomaly(
         "login required",
         "登录已过期",
         "请重新登录",
-        "请先登录",
-        "扫码登录",
     ] {
         if combined.contains(marker) {
             return Some((
                 Status::NeedsLogin,
                 format!("检测到登录态失效提示（{marker}）"),
+            ));
+        }
+    }
+    for title_marker in ["请先登录", "扫码登录"] {
+        if title_lower.contains(title_marker) {
+            return Some((
+                Status::NeedsLogin,
+                format!("检测到登录态失效提示（{title_marker}）"),
             ));
         }
     }
@@ -222,6 +238,15 @@ mod tests {
             classify_live_anomaly("https://example.com/notice", "Notice", "Your account has been disabled for policy violations")
                 .map(|(s, _)| s),
             Some(Status::Restricted)
+        );
+        // Normal article/settings body mentioning 2FA or rate limits must not falsely lock out agent.
+        assert_eq!(
+            classify_live_anomaly(
+                "https://example.com/settings/security",
+                "Security Settings",
+                "Enable two-factor authentication or learn about API rate limit documentation"
+            ),
+            None
         );
         assert_eq!(
             classify_live_anomaly("https://example.com/feed", "Home Feed", "Welcome back!"),

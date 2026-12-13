@@ -1053,7 +1053,7 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
     const csvContent = '\uFEFF' + [headers.map(escapeCsvCell).join(','), ...rows].join('\r\n');
     const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
     const url = URL.createObjectURL(blob);
-    const stamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
+    const stamp = new Date().toISOString().slice(0, 16).replace(/[:T-]/g, '');
     const anchor = document.createElement('a');
     anchor.href = url;
     anchor.download = `xiya-audit-report-${stamp}.csv`;

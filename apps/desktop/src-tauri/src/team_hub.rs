@@ -855,6 +855,73 @@ async fn download_media_to_path(
     Ok((resolved_mime, actual_size, actual_sha))
 }
 
+pub(crate) fn resolve_safe_media_save_path(
+    data_dir: &Path,
+    raw: &str,
+) -> Result<PathBuf, String> {
+    let custom = Path::new(raw.trim());
+    if custom
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("saveAsPath 不能包含上级目录穿越路径 (..)".to_string());
+    }
+    let file_name = custom
+        .file_name()
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| "saveAsPath 必须包含有效的文件名".to_string())?;
+    let downloads_dir = data_dir.join("agent_downloads");
+    let cache_dir = data_dir.join("hub_media_cache");
+    std::fs::create_dir_all(&downloads_dir)
+        .map_err(|e| format!("创建下载沙箱目录失败：{e}"))?;
+    std::fs::create_dir_all(&cache_dir)
+        .map_err(|e| format!("创建媒体缓存目录失败：{e}"))?;
+    let canon_downloads = std::fs::canonicalize(&downloads_dir)
+        .map_err(|e| format!("无法解析下载目录：{e}"))?;
+    let canon_cache = std::fs::canonicalize(&cache_dir)
+        .map_err(|e| format!("无法解析缓存目录：{e}"))?;
+
+    if !custom.is_absolute()
+        && !custom
+            .components()
+            .any(|c| matches!(c, std::path::Component::Prefix(_) | std::path::Component::RootDir))
+    {
+        let joined = canon_downloads.join(custom);
+        if let Some(parent) = joined.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("创建下载子目录失败：{e}"))?;
+            let canon_parent = std::fs::canonicalize(parent)
+                .map_err(|e| format!("无法规范化下载目标目录：{e}"))?;
+            if canon_parent.starts_with(&canon_downloads) {
+                return Ok(canon_parent.join(file_name));
+            }
+        }
+        return Err("相对 saveAsPath 超出下载沙箱范围".to_string());
+    }
+
+    let parent = custom
+        .parent()
+        .ok_or_else(|| "saveAsPath 缺少有效的父目录".to_string())?;
+    if !parent.exists() {
+        return Err(format!(
+            "安全沙箱仅允许保存在 {} 或 {} 目录内",
+            downloads_dir.display(),
+            cache_dir.display()
+        ));
+    }
+    let canon_parent = std::fs::canonicalize(parent)
+        .map_err(|e| format!("无法规范化 saveAsPath 父目录：{e}"))?;
+    if !canon_parent.starts_with(&canon_downloads) && !canon_parent.starts_with(&canon_cache) {
+        return Err(format!(
+            "安全沙箱已拦截越界保存路径：{}，仅允许保存在 {} 或 {} 内",
+            custom.display(),
+            downloads_dir.display(),
+            cache_dir.display()
+        ));
+    }
+    Ok(canon_parent.join(file_name))
+}
+
 pub(crate) async fn download_hub_media_in(
     ctx: &AppContext,
     post_id: Option<String>,
@@ -889,13 +956,7 @@ pub(crate) async fn download_hub_media_in(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        Some(custom) => {
-            let path = PathBuf::from(custom);
-            if path.file_name().is_none() {
-                return Err("saveAsPath 必须包含有效的文件名".to_string());
-            }
-            path
-        }
+        Some(custom) => resolve_safe_media_save_path(&ctx.data_dir, custom)?,
         None => cache_file_path(&ctx.data_dir, &resolved_media_id, &fallback_name),
     };
 

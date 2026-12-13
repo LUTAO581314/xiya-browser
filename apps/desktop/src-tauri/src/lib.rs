@@ -328,18 +328,17 @@ fn heal_unaligned_proxy_profiles(profiles: &mut [Profile], proxies: &[ProxyConfi
             {
                 let lang_now = profile.lang.trim();
                 let accept_now = profile.accept_lang.trim();
-                if lang_now.is_empty()
+                if (lang_now.is_empty()
                     || (lang_now == "en-US"
                         && (accept_now.is_empty()
                             || accept_now == "en-US,en"
                             || accept_now == "en-US")
-                        && target_lang != "en-US")
+                        && target_lang != "en-US"))
+                    && (profile.lang != target_lang || profile.accept_lang != target_accept)
                 {
-                    if profile.lang != target_lang || profile.accept_lang != target_accept {
-                        profile.lang = target_lang.to_string();
-                        profile.accept_lang = target_accept.to_string();
-                        changed = true;
-                    }
+                    profile.lang = target_lang.to_string();
+                    profile.accept_lang = target_accept.to_string();
+                    changed = true;
                 }
             }
         }
@@ -432,7 +431,7 @@ fn create_profile_in(ctx: &AppContext, input: CreateProfileInput) -> Result<Prof
             disable_webgl_spoof: input.disable_webgl_spoof.unwrap_or(false),
             disable_audio_spoof: input.disable_audio_spoof.unwrap_or(false),
             disable_client_rects_spoof: input.disable_client_rects_spoof.unwrap_or(false),
-            disable_font_spoof: input.disable_font_spoof.unwrap_or(true),
+            disable_font_spoof: input.disable_font_spoof.unwrap_or(false),
             webrtc_policy: input
                 .webrtc_policy
                 .filter(|s| !s.trim().is_empty())
@@ -480,6 +479,12 @@ fn create_profile_in(ctx: &AppContext, input: CreateProfileInput) -> Result<Prof
                 || (!raw_accept.is_empty()
                     && !(raw_accept == "en-US,en" && target_primary_lang != Some("en-US")));
             align_profile_with_proxy(&mut profile, &proxy, explicit_tz, explicit_lang);
+        }
+        if input.disable_font_spoof.is_none() {
+            profile.disable_font_spoof = profile
+                .os
+                .trim()
+                .eq_ignore_ascii_case(std::env::consts::OS);
         }
         let report = consistency::validate_and_align_profile(
             &mut profile,
@@ -969,20 +974,47 @@ async fn launch_profile_inner(
     }
     let _lifecycle = ctx.profile_lifecycle.lock().await;
     reap_and_finalize_sessions_locked(ctx).await;
-    let (mut profile, proxy, extensions, settings) = ctx.read(|state| {
-        let prof = state
+    let (mut profile, proxy, extensions, settings, consistency_notes) = ctx.read(|state| {
+        let mut prof = state
             .profiles
             .iter()
             .find(|p| p.id == profile_id)
             .cloned()
             .ok_or_else(|| format!("找不到环境: {profile_id}"))?;
         team_sync::resources::check_launch_dependencies(state, &prof)?;
+        let report =
+            consistency::validate_and_align_profile(&mut prof, &state.settings.kernel_version)?;
+        if !report.ok {
+            return Err(format!("启动前一致性校验失败：{}", report.errors.join("；")));
+        }
         let px = prof
             .proxy_id
             .as_ref()
             .and_then(|pid| state.proxies.iter().find(|x| &x.id == pid).cloned());
-        Ok((prof, px, state.extensions.clone(), state.settings.clone()))
+        Ok((
+            prof,
+            px,
+            state.extensions.clone(),
+            state.settings.clone(),
+            report.auto_fixed,
+        ))
     })?;
+    if !consistency_notes.is_empty() {
+        let aligned = profile.clone();
+        let _ = ctx.change(|state| {
+            if let Some(slot) = state.profiles.iter_mut().find(|p| p.id == profile_id) {
+                slot.os = aligned.os;
+                slot.os_version = aligned.os_version;
+                slot.brand = aligned.brand;
+                slot.brand_version = aligned.brand_version;
+                slot.user_agent = aligned.user_agent;
+                slot.disable_webgl_spoof = aligned.disable_webgl_spoof;
+                slot.disable_font_spoof = aligned.disable_font_spoof;
+                slot.custom_args = aligned.custom_args;
+            }
+            Ok(())
+        });
+    }
 
     let mut switched = false;
     if let Some(active) = list_running_sessions(&ctx.sessions).await.into_iter()
@@ -1940,6 +1972,7 @@ pub fn run() {
         .manage(context)
         .manage(cookie_bot::CookieBotManager::default())
         .setup(|app| {
+            updates::cleanup_stale_temp_installers();
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move { local_api::start(&handle) });
             let remote_handle = app.handle().clone();

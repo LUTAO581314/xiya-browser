@@ -1,60 +1,80 @@
-# Xiya Browser 本地接口
+# Xiya Browser 本地接口与 25-MCP 文档（v0.3.0）
 
-Xiya 在自己的桌面进程内提供 REST 和 MCP。成员、锁、同步目录与审计接口由独立的 Team Server 提供。
+Xiya 在桌面端进程内同时提供 **Local REST API (v1)** 与 **MCP (Model Context Protocol, JSON-RPC 2.0 over HTTP)**；成员、独占锁、团队加密同步与 Team Hub 媒体协同由 `Team Server v0.7.0`（或兼容 `v0.6.0`）提供。
 
-## 地址发现与鉴权
+---
 
-「本地 API 与 MCP」可启用服务、配置实际监听端口和生成 Bearer Token。新配置默认监听 `127.0.0.1:18910`。升级保留已有端口设置，原先的 `0` 继续表示自动分配。固定端口冲突会在面板报错。
+## 1. 地址发现、防重绑定与鉴权
 
-监听后，Xiya 在数据目录写入两个发现文件，正常停止时清理。Windows 的默认目录是 `%LOCALAPPDATA%\XiyaBrowser\data`，也可使用 Xiya 已有的 `XIYA_DATA_DIR` 覆盖。
+在桌面端「**API → 本地 API 与 MCP**」启用服务并生成 Bearer Token 后，Xiya 默认监听 `127.0.0.1:18910`（可自定义固定端口或 `0` 自动分配），并在 `%LOCALAPPDATA%\XiyaBrowser\data`（或环境变量 `XIYA_DATA_DIR`）写入只含端口和实例 UUID 的发现文件（绝不写入 Token）：
 
-- `api.port` 是实际端口，一行十进制数字。
-- `api.endpoint.json` 提供 `service: "xiya-browser-local"`、`port` 和每次监听新生成的 `instanceId`。文件不包含 Token。
-- 客户端先核对两个文件的端口，再访问 `GET /health` 比对 `data.service` 和 `data.instanceId`，通过后才发送鉴权头。重启、换端口或端口被别的进程占用时，检测失败后重新读取发现文件。
+- `api.port`：实际监听端口号。
+- `api.endpoint.json`：`{ "service": "xiya-browser-local", "port": ..., "instanceId": "..." }`。
+- 客户端（见 `tools/local-api/xiya-agent-sdk.mjs`）必须核对两文件端口一致，再访问免鉴权的 `GET /health` 核对 `service` 与 `instanceId` 匹配，然后才附带 `Authorization: Bearer <Token>` 发起业务调用。
+- 服务端严格校验 `Host`、`Origin`（拒绝非回环或跨源访问）与 `Sec-Fetch-Site: cross-site`，拦截 DNS 重绑定与网页端跨站探测。
 
-管理请求需要 `Authorization: Bearer <本地 Token>`，`GET /health` 可在无 Token 时读取。服务默认接受 `Host: 127.0.0.1:<实际端口>`，如有 `Origin` 则同时检查。可信本机转发可在面板分别填写允许的 Host 与 Origin，每行一个。例如在双方均仅监听回环的本机代理中配置 `localhost:18080` 和 `http://localhost:18080`，代理可按该配置保留来源头。地址只接受 `127.0.0.1`、`localhost` 或 `[::1]` 加明确端口。每个管理请求仍须通过 Bearer 校验，转发头和通配符不参与授权。客户端应禁用系统代理和 HTTP 重定向，使 Token 留在本机。
+---
 
-## REST v1
+## 2. REST API v1 完整路由
 
-成功响应封装为 `{ "ok": true, "data": ..., "error": null }`，失败为 `{ "ok": false, "data": null, "error": "说明" }`。
+成功响应固定为 `{ "ok": true, "data": ..., "error": null }`，失败响应为 `{ "ok": false, "data": null, "error": "说明" }`。
 
-| 方法与路由 | 参数和返回 |
-| --- | --- |
-| `GET /health` | `service`、`instanceId`、`version`、`kernelVersion`、`runningSessions`。 |
-| `GET /api/v1/profiles` | 环境摘要数组，含 ID、名称、分组、标签和时间。 |
-| `GET /api/v1/sessions` | `profileId`、`pid`、`mode`、`startedAt`、`status`、`cdpPort`、`wsEndpoint`、`bridgePort`。 |
-| `POST /api/v1/profiles/:id/launch` | JSON 可含 `mode`（`manual` 或 `agent`）和 `restartIfRunning`（布尔值）。省略模式时使用环境默认值。返回会话摘要。 |
-| `POST /api/v1/profiles/:id/close` | 空请求体，返回 `{ "closed": boolean }`。会话已关闭时返回 `false`。 |
-| `GET /api/v1/profiles/:id/inspection` | 可选 `successTitle` 为已登录页面的完整标题。读取现有自动化会话状态，无导航操作。返回 `profileId`、`status`、`reason`、`observedAt`。 |
-| `POST /api/v1/profiles/:id/cookies/inject` | 已有的本机 `agent` 接口，接受可选 `cookies` 字符串和 `url`。省略时取该环境已存内容和启动 URL。返回 `profileId`、`injected`。 |
-| `GET /api/v1/profiles/:id/cookies/export` | 已有的本机 `agent` 接口，返回 `profileId`、`count`、`cookies` 数组、`cookiesJson` 字符串和 `saved`。默认只读，显式 `save=true` 会经应用持久化。团队已有导出权限仍适用。 |
-| `GET /api/v1/proxies` / `POST /api/v1/proxies/:id/test` | 查看代理摘要、检测已有代理。 |
+| 分组 | 方法与路由 | 说明 |
+|---|---|---|
+| 健康检查 | `GET /health` | 返回 `service`、`instanceId`、`version`、`kernelVersion`、`runningSessions`（免 Token） |
+| 环境编排 | `GET /api/v1/profiles` | 列出全部环境摘要（含 `proxyId`、`tags`、`guardrails` 状态） |
+| | `POST /api/v1/profiles` | 创建新环境并运行 `consistency` 指纹对齐 |
+| | `PATCH /api/v1/profiles/:id` | 更新环境名称、备注、标签或代理绑定 |
+| | `DELETE /api/v1/profiles/:id` | 安全删除环境（运行中禁止删除） |
+| | `POST /api/v1/profiles/:id/proxy` | 绑定或解绑代理并同步地区/时区/语言 |
+| | `PUT` / `POST /api/v1/profiles/:id/tags` | 覆盖或更新环境标签 |
+| | `GET` / `POST /api/v1/profiles/:id/consistency` | 执行或自动修复 Kernel 148 高熵跨平台一致性 |
+| 代理测活 | `GET /api/v1/proxies` | 列出已配置的代理摘要与延迟状态 |
+| | `POST /api/v1/proxies/:id/test` | 经本地 Rust 桥测活并返回出口 IP/国家/时区 |
+| 会话控制 | `GET /api/v1/sessions` | 列出运行中的会话与 `cdpPort` / `wsEndpoint` |
+| | `POST /api/v1/profiles/:id/launch` | 启动环境（支持 `mode`: `manual` / `agent`，`restartIfRunning`） |
+| | `POST /api/v1/profiles/:id/close` | 关闭指定运行会话 |
+| | `GET /api/v1/profiles/:id/inspection` | 登录态巡检（只读同源标签，返回 `online` / `needs_login` / `checkpoint` / `restricted` / `unknown`） |
+| 存储迁移 | `POST /api/v1/profiles/:id/cookies/inject` | 注入 Cookie |
+| | `GET /api/v1/profiles/:id/cookies/export` | 导出 Cookie（`?save=true` 可落盘，受团队权限控制） |
+| | `GET /api/v1/profiles/:id/storage-state` | 导出完整 Playwright 兼容 `StorageState`（Cookie + `localStorage` + `sessionStorage` + `IndexedDB`） |
+| | `POST /api/v1/profiles/:id/storage-state` | 恢复完整 `StorageState`（请求体上限 `4 MiB`） |
+| 隐身控页 | `POST /api/v1/profiles/:id/page/navigate` | 导航到目标 URL，自动侦测风控挑战并触发 `NEEDS_HUMAN_TAKEOVER` |
+| | `GET` / `POST /api/v1/profiles/:id/page/snapshot` | 零 `Runtime.enable` AXTree 结构快照 + 坐标框 |
+| | `GET` / `POST /api/v1/profiles/:id/page/screenshot` | 页面截图（PNG/JPEG） |
+| | `POST /api/v1/profiles/:id/page/click` | WindMouse 轨迹 + 高斯中心带随机落点点击 |
+| | `POST /api/v1/profiles/:id/page/type` | 物理键码映射 + 对数正态节奏输入（CJK 走 `Input.insertText`） |
+| | `POST /api/v1/profiles/:id/page/scroll` | 物理分段惯性滚轮滚动 |
+| | `POST /api/v1/profiles/:id/page/upload` | 无主世界 JS 经 `DOM.setFileInputFiles` 上传本地文件（默认限制在沙箱目录内） |
+| 风控护栏 | `GET /api/v1/profiles/:id/guardrails` | 读取小时/日配额台账与冷却状态 |
+| | `PUT` / `POST /api/v1/profiles/:id/guardrails` | 执行 `configure` / `request_takeover` / `clear_takeover` / `reset_cooldown` |
+| 团队协同 | `GET` / `POST /api/v1/team-hub/posts` | 查询或创建 Team Hub 发帖派单任务 |
+| | `POST /api/v1/team-hub/messages` | 发送 `#全员大厅` 或分组频道消息 |
+| | `POST /api/v1/team-hub/posts/:post_id/download-media` | 流式下载并校验 SHA-256 团队视频/图文素材到本地沙箱 |
+| | `PATCH /api/v1/team-hub/posts/:post_id/status` | 回填 `pending` / `claimed` / `published` / `needs_review` 与作品链接 |
 
-常见错误为 `400` 参数错误或业务条件不满足、`401` Token 无效或缺失、`403` 来源不匹配、`404` 无此路由、`409` 运行中的不同模式需要确认或当前无法安全关闭、`413` 请求体超限、`503` 服务暂不可用。业务错误的提示见 `error`。
+---
 
-`manual` 会话没有调试端口。`agent` 的 `wsEndpoint` 只用于本次会话，内核尚未就绪或就绪检查失败时可能为空。对同一个环境重复请求当前模式，返回现有会话。跨模式使用 `{"mode":"agent","restartIfRunning":true}` 显式授权正常关闭并重开，正在人工接管或窗口未确认关闭时返回冲突。旧 CDP 地址随旧会话失效。
+## 3. MCP 25 工具闭环清单（`POST /mcp`）
 
-浏览器重开沿用同一 profile 目录，保留 Chromium 已持久化的数据。切换模式时跳过「关闭时清理」和已存 Cookie 的自动再次注入。平时主动关闭仍尊重清理设置。正常退出会尝试让 Chromium 先写回数据。被站点设为会话级或已过期的 Cookie 是否依然有效，由 Chromium 和站点决定。
+支持协议版本 `2025-11-25`、`2025-06-18`、`2025-03-26`。完整 **25 个内置 MCP 工具**：
 
-## MCP 连接与恢复
+1. **代理与环境编排 (7)**：`list_profiles`、`list_proxies`、`test_proxy`、`create_profile`、`bind_proxy`、`update_profile_tags`、`check_profile_consistency`
+2. **会话与状态迁移 (7)**：`launch_profile`、`list_sessions`、`close_profile`、`inject_cookies`、`export_cookies`、`export_storage_state`、`import_storage_state`
+3. **零 `Runtime.enable` 隐身控页与拟人交互 (7)**：`page_navigate`、`page_snapshot`、`page_screenshot`、`human_click`、`human_type`、`human_scroll`、`page_upload_files`
+4. **防风控护栏与团队协同派单 (4)**：`manage_guardrails`、`list_team_posts`、`download_team_media`、`update_team_post_status`
 
-向同一个回环地址的 `/mcp` POST JSON-RPC 2.0。先发送 `initialize`，使用返回的 `protocolVersion`，发送 `notifications/initialized`，随后调用 `tools/list` 或 `tools/call`。`Accept` 为 `application/json, text/event-stream`，协商后发送 `MCP-Protocol-Version`。
+---
 
-当前传输按请求返回单条 JSON，可用 `ping` 自检。`GET /mcp` 返回 `405`。`launch_profile` 的参数与 REST 等价，多一个必填的 `profileId`。其余常用工具为 `list_profiles`、`list_sessions`、`close_profile`、`inject_cookies`、`export_cookies` 和 `test_proxy`。
+## 4. 安全边界与拟人化细节（v0.3.0 加固）
 
-断线后重新发现端口、重新初始化，并重新拉取列表。只对明确的读取操作退避重试。启动、关闭或保存 Cookie 发出后遇到断线，结果可能已生效，应先查询当前状态，再决定是否重发。重连以新会话列表为准。
-
-## 独立客户端与巡检
-
-Node 26 示例使用 Node 内置模块，PowerShell 示例支持 Windows PowerShell 5.1 和 PowerShell 7。从 Xiya 的面板复制 Token，通过当前进程环境变量 `XIYA_API_TOKEN` 注入。
+- **文件沙箱隔离**：`page_upload_files` 默认仅允许上传 `%LOCALAPPDATA%\XiyaBrowser\data\hub_media_cache` 与 `agent_uploads` 目录内的文件（防止间接提示词注入窃取宿主配置）；`download_team_media` 的 `saveAsPath` 收敛于 `agent_downloads` / `hub_media_cache` 目录内，禁止 `..` 路径穿越。
+- **常驻 CDP 仿真守护**：`agent` 会话启动后后台维持长驻 CDP 连接保持 `Emulation.setFocusEmulationEnabled`、经纬度与时区持续生效，并结合 Kernel 148 原生 `--fingerprint-location` 与 `--webrtc-ip-handling-policy=disable_non_proxied_udp`。
+- **错误码与重试准则**：遇到 `409 NEEDS_HUMAN_TAKEOVER` 或 `429 RATE_LIMIT_COOLDOWN` 必须立即停手交由人工接管或等待冷却；`xiya-agent-sdk.mjs` 默认仅对只读接口自动退避重试，不对点击/输入/上传等非幂等动作在超时后重放。
 
 ```powershell
 node tools/local-api/xiya-client.mjs health
 node tools/local-api/xiya-client.mjs tools
-node tools/local-api/xiya-client.mjs inspect prof-demo 'Dashboard'
-.\tools\local-api\Get-XiyaLocalApi.ps1 -Command mcp-tools
-.\tools\local-api\Get-XiyaLocalApi.ps1 -Command inspect -ProfileId prof-demo -SuccessTitle Dashboard -ProtectedReportPath '.\inspection.dpapi'
-.\tools\local-api\Get-XiyaLocalApi.ps1 -Command read-report -ProtectedReportPath '.\inspection.dpapi'
+node --test tools/local-api/xiya-client.test.mjs
+node --test tools/local-api/xiya-agent-sdk.test.mjs
 ```
-
-检查现有 `agent` 会话时，只检查环境启动页同源的标签页。结果为 `online`、`needs_login`、`checkpoint`、`restricted` 或 `unknown`。只有匹配选填的成功标题才会报告 `online`，未运行、页面无法读取或证据不足时返回 `unknown`。桌面「登录状态巡检」可在用户发起的任务里打开巡检页，发现登录、检查点或限制提示时保留窗口供人工处理。状态报告只含环境 ID、时间与结论。可选报告文件通过 Windows 当前用户 DPAPI 加密。

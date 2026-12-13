@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path as FsPath, PathBuf};
 use std::time::Duration;
 
@@ -15,7 +15,7 @@ use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row, ToS
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use uuid::Uuid;
 
 use crate::api::ClientMeta;
@@ -578,6 +578,12 @@ pub fn sweep_media(state: &AppState, incoming_bytes: u64) -> Result<SweepOutcome
         outcome.freed_bytes = outcome.freed_bytes.saturating_add(freed);
     }
 
+    // 3) Reclaim expired/revoked auth sessions so SQLite stays compact on 1C1G hosts.
+    let _ = conn.execute(
+        "DELETE FROM sessions WHERE revoked = 1 OR expires_at <= ?1",
+        [&now_str],
+    )?;
+
     Ok(outcome)
 }
 
@@ -827,6 +833,15 @@ pub(crate) async fn create_post(
         clean_optional_text(request.target_profile_name, 128, "targetProfileName")?;
     let external_media_url =
         clean_optional_text(request.external_media_url, 2048, "externalMediaUrl")?;
+    if let Some(ref url) = external_media_url {
+        let lower = url.to_ascii_lowercase();
+        if !lower.starts_with("https://") && !lower.starts_with("http://") {
+            return Err(AppError::bad_request(
+                "invalid_url",
+                "externalMediaUrl 必须以 http:// 或 https:// 开头",
+            ));
+        }
+    }
     let scheduled_at = clean_optional_text(request.scheduled_at, 64, "scheduledAt")?;
 
     let mut unique_media_ids = Vec::new();
@@ -949,6 +964,15 @@ pub(crate) async fn update_post_status(
     let next_status = validate_post_status(request.status.trim())?;
     let profile_id = clean_optional_text(request.profile_id, 128, "profileId")?;
     let published_url = clean_optional_text(request.published_url, 2048, "publishedUrl")?;
+    if let Some(ref url) = published_url {
+        let lower = url.to_ascii_lowercase();
+        if !lower.starts_with("https://") && !lower.starts_with("http://") {
+            return Err(AppError::bad_request(
+                "invalid_url",
+                "publishedUrl 必须以 http:// 或 https:// 开头",
+            ));
+        }
+    }
     let note = clean_optional_text(request.note, 2000, "note")?;
 
     let mut conn = state.conn()?;
@@ -1182,7 +1206,7 @@ pub(crate) async fn upload_media(
         return Err(AppError::bad_request("invalid_request", "媒体文件不能为空"));
     }
 
-    if content_length.map_or(true, |declared| (size_bytes as u64) > declared) {
+    if content_length.is_none_or(|declared| (size_bytes as u64) > declared) {
         if let Err(err) = sweep_media(&state, size_bytes as u64) {
             let _ = remove_file_if_exists(&staged);
             return Err(err);
@@ -1260,8 +1284,8 @@ async fn stream_request_to_staged_media(
     staged: &FsPath,
     max_bytes: usize,
 ) -> Result<(String, i64), AppError> {
-    let file = fs::File::create(staged)?;
-    let mut writer = io::BufWriter::with_capacity(MEDIA_IO_BUFFER_BYTES, file);
+    let file = tokio::fs::File::create(staged).await?;
+    let mut writer = tokio::io::BufWriter::with_capacity(MEDIA_IO_BUFFER_BYTES, file);
     let mut hasher = Sha256::new();
     let mut total_bytes: usize = 0;
     let mut stream = request.into_body().into_data_stream();
@@ -1289,7 +1313,7 @@ async fn stream_request_to_staged_media(
             ));
         }
 
-        if let Err(error) = writer.write_all(&chunk) {
+        if let Err(error) = writer.write_all(&chunk).await {
             drop(writer);
             let _ = remove_file_if_exists(staged);
             return Err(error.into());
@@ -1298,20 +1322,13 @@ async fn stream_request_to_staged_media(
         total_bytes += chunk.len();
     }
 
-    if let Err(error) = writer.flush() {
+    if let Err(error) = writer.flush().await {
         drop(writer);
         let _ = remove_file_if_exists(staged);
         return Err(error.into());
     }
-    let file = match writer.into_inner() {
-        Ok(file) => file,
-        Err(error) => {
-            let io_error = error.into_error();
-            let _ = remove_file_if_exists(staged);
-            return Err(io_error.into());
-        }
-    };
-    if let Err(error) = file.sync_all() {
+    let file = writer.into_inner();
+    if let Err(error) = file.sync_all().await {
         drop(file);
         let _ = remove_file_if_exists(staged);
         return Err(error.into());

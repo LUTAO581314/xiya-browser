@@ -90,7 +90,10 @@ pub fn resolve_profile_extension_paths(
             || (!profile_platform.is_empty()
                 && !ext.scope.eq_ignore_ascii_case("MANUAL")
                 && ext.scope.eq_ignore_ascii_case(profile_platform));
-        if (matches_explicit || matches_scope) && Path::new(&ext.path).is_dir() {
+        if (matches_explicit || matches_scope)
+            && !ext.path.contains(',')
+            && Path::new(&ext.path).join("manifest.json").is_file()
+        {
             paths.push(ext.path.clone());
         }
     }

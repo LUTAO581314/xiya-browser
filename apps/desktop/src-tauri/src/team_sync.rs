@@ -20,6 +20,7 @@ use base64::Engine as _;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
+use rand_core::{OsRng, RngCore};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -817,10 +818,7 @@ async fn download_snapshot(
 
 pub(crate) fn generate_vault_key() -> String {
     let mut bytes = [0u8; 32];
-    let first = uuid::Uuid::new_v4();
-    let second = uuid::Uuid::new_v4();
-    bytes[..16].copy_from_slice(first.as_bytes());
-    bytes[16..].copy_from_slice(second.as_bytes());
+    OsRng.fill_bytes(&mut bytes);
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
@@ -850,9 +848,8 @@ fn metadata_aad(profile_id: &str, revision: u64) -> String {
 
 pub(crate) fn encrypt_payload(key: &[u8; 32], aad: &str, plaintext: &[u8]) -> Result<Envelope, String> {
     let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| "初始化 AES-256-GCM 失败".to_string())?;
-    let nonce_uuid = uuid::Uuid::new_v4();
     let mut nonce_bytes = [0u8; 12];
-    nonce_bytes.copy_from_slice(&nonce_uuid.as_bytes()[..12]);
+    OsRng.fill_bytes(&mut nonce_bytes);
     let ciphertext = cipher
         .encrypt(
             Nonce::from_slice(&nonce_bytes),
@@ -1017,9 +1014,28 @@ pub(crate) fn pack_session(user_data_dir: &Path) -> Result<(Vec<u8>, Vec<String>
     let encoder = GzEncoder::new(Vec::new(), Compression::default());
     let mut builder = tar::Builder::new(encoder);
     for (full, relative) in &files {
-        let mut file = fs::File::open(full).map_err(|error| format!("读取会话文件失败：{error}"))?;
+        let mut attempt = 0;
+        let (meta, data) = loop {
+            match fs::File::open(full).and_then(|mut file| {
+                let meta = file.metadata()?;
+                let mut buf = Vec::with_capacity(meta.len().min(4 * 1024 * 1024) as usize);
+                file.read_to_end(&mut buf)?;
+                Ok((meta, buf))
+            }) {
+                Ok(pair) => break pair,
+                Err(error) if error.raw_os_error() == Some(32) && attempt < 4 => {
+                    attempt += 1;
+                    std::thread::sleep(Duration::from_millis(120));
+                }
+                Err(error) => return Err(format!("读取会话文件失败：{error}")),
+            }
+        };
+        let mut header = tar::Header::new_gnu();
+        header.set_metadata(&meta);
+        header.set_size(data.len() as u64);
+        header.set_cksum();
         builder
-            .append_file(relative, &mut file)
+            .append_data(&mut header, relative, data.as_slice())
             .map_err(|error| format!("写入快照失败：{error}"))?;
     }
     let encoder = builder.into_inner().map_err(|error| format!("生成快照失败：{error}"))?;
@@ -1048,7 +1064,8 @@ pub(crate) fn unpack_session(user_data_dir: &Path, bytes: &[u8]) -> Result<Vec<S
     let decoder = GzDecoder::new(bytes);
     let mut archive = tar::Archive::new(decoder);
     archive.set_ignore_zeros(true);
-    let mut written = Vec::new();
+    let mut staged_dirs: Vec<String> = Vec::new();
+    let mut staged_files: Vec<(String, Vec<u8>)> = Vec::new();
     let mut total: u64 = 0;
     let entries = archive
         .entries()
@@ -1071,8 +1088,7 @@ pub(crate) fn unpack_session(user_data_dir: &Path, bytes: &[u8]) -> Result<Vec<S
         }
         let entry_type = entry.header().entry_type();
         if entry_type.is_dir() {
-            fs::create_dir_all(user_data_dir.join(&path))
-                .map_err(|error| format!("创建快照目录失败：{error}"))?;
+            staged_dirs.push(path);
             continue;
         }
         if !entry_type.is_file() {
@@ -1090,9 +1106,6 @@ pub(crate) fn unpack_session(user_data_dir: &Path, bytes: &[u8]) -> Result<Vec<S
         if !target.starts_with(user_data_dir) {
             return Err(format!("快照路径逃逸出目标目录：{path}"));
         }
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(|error| format!("创建快照目录失败：{error}"))?;
-        }
         let mut buffer = Vec::with_capacity(size.min(4 * 1024 * 1024) as usize);
         entry
             .by_ref()
@@ -1101,6 +1114,31 @@ pub(crate) fn unpack_session(user_data_dir: &Path, bytes: &[u8]) -> Result<Vec<S
             .map_err(|error| format!("读取快照条目失败：{error}"))?;
         if buffer.len() as u64 != size {
             return Err(format!("快照条目长度不一致：{path}"));
+        }
+        staged_files.push((path, buffer));
+    }
+
+    // 二阶段原子替换：全部条目校验通过后，先清理白名单内的旧文件与遗留 WAL/LevelDB，再落盘新快照。
+    for prefix in SESSION_WHITELIST {
+        let existing = user_data_dir.join(prefix);
+        if existing.is_dir() {
+            fs::remove_dir_all(&existing)
+                .map_err(|error| format!("清理旧会话目录失败：{error}"))?;
+        } else if existing.exists() {
+            fs::remove_file(&existing)
+                .map_err(|error| format!("清理旧会话文件失败：{error}"))?;
+        }
+    }
+
+    for dir in &staged_dirs {
+        fs::create_dir_all(user_data_dir.join(dir))
+            .map_err(|error| format!("创建快照目录失败：{error}"))?;
+    }
+    let mut written = Vec::with_capacity(staged_files.len());
+    for (path, buffer) in staged_files {
+        let target = user_data_dir.join(&path);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|error| format!("创建快照目录失败：{error}"))?;
         }
         fs::write(&target, &buffer).map_err(|error| format!("写入会话文件失败：{error}"))?;
         written.push(path);
@@ -1739,6 +1777,14 @@ async fn push_profile_snapshot_outcome(
         }
         return Err("本地会话目录不存在，请先启动一次该环境".to_string());
     }
+    if session_dir.is_dir()
+        && crate::launcher::list_running_sessions(&ctx.sessions)
+            .await
+            .iter()
+            .any(|s| s.profile_id == profile_id)
+    {
+        return Err("环境正在运行中，请先关闭浏览器后再上传完整会话快照".to_string());
+    }
     let upload_phase: Result<(Vec<u8>, Vec<String>, u64), String> = async {
         let (lease, acquired_here) = match ctx.team.lease_for(profile_id) {
             Some(lease_id) => (lease_id, false),
@@ -1774,7 +1820,7 @@ async fn push_profile_snapshot_outcome(
             Ok((payload, files, next_revision))
         }
         .await;
-        if acquired_here || inner_res.is_ok() {
+        if acquired_here {
             let _ = release_lock(&client, cfg, profile_id, &lease, false).await;
             ctx.team.forget_lease(profile_id);
         }
@@ -1878,9 +1924,14 @@ pub(crate) async fn prepare_launch(
             Ok(files) => ctx
                 .team
                 .push_event(format!("已下载并应用团队快照：{} 个会话文件", files)),
-            Err(error) => ctx
-                .team
-                .push_event(format!("下载团队快照失败，按本机会话启动：{error}")),
+            Err(error) => {
+                ctx.team.forget_lease(&profile.id);
+                let _ = release_lock(&client, &cfg, &profile.id, &lease.lease_id, false).await;
+                let msg = format!("下载团队快照失败，为避免本地过期数据污染已中止启动：{error}");
+                ctx.team.push_event(msg.clone());
+                spill_team_events(ctx, &profile.id);
+                return Err(msg);
+            }
         }
     }
     spill_team_events(ctx, &profile.id);
@@ -2111,6 +2162,7 @@ pub(crate) fn spawn_heartbeat(
                 return;
             }
         };
+        let mut transient_errors: u8 = 0;
         loop {
             tokio::time::sleep(Duration::from_secs(HEARTBEAT_INTERVAL_SECS)).await;
             if runtime.lease_for(&profile_id).as_deref() != Some(lease_id.as_str()) {
@@ -2126,11 +2178,20 @@ pub(crate) fn spawn_heartbeat(
                 .send()
                 .await;
             match result {
-                Ok(resp) if resp.status().is_success() => {}
+                Ok(resp) if resp.status().is_success() => {
+                    transient_errors = 0;
+                }
                 Ok(resp) => {
                     let status = resp.status().as_u16();
                     let text = resp.text().await.unwrap_or_default();
                     let message = extract_error(&text).unwrap_or_else(|| format!("HTTP {status}"));
+                    if (status >= 500 || status == 429) && transient_errors < 2 {
+                        transient_errors += 1;
+                        runtime.push_event(format!(
+                            "环境 {profile_id} 的独占锁心跳暂时受阻（{message}，第 {transient_errors}/3 次重试）"
+                        ));
+                        continue;
+                    }
                     runtime.push_event(format!(
                         "环境 {profile_id} 的独占锁心跳失败：{message}（锁可能已被管理员强制释放或已过期）"
                     ));
@@ -2138,6 +2199,13 @@ pub(crate) fn spawn_heartbeat(
                     break;
                 }
                 Err(error) => {
+                    if transient_errors < 2 {
+                        transient_errors += 1;
+                        runtime.push_event(format!(
+                            "环境 {profile_id} 的独占锁心跳网络抖动（{error}，第 {transient_errors}/3 次重试）"
+                        ));
+                        continue;
+                    }
                     runtime.push_event(format!("环境 {profile_id} 的独占锁心跳网络异常：{error}"));
                     runtime.forget_lease(&profile_id);
                     break;
@@ -2703,7 +2771,7 @@ pub(crate) async fn team_share_profiles_in(
                 }
             }
             if let Ok(server_profiles) = fetch_profiles(&client, &cfg).await {
-                let _ = with_current_team_session(&ctx, &cfg, || {
+                let _ = with_current_team_session(ctx, &cfg, || {
                     ctx.team.set_sync(server_profiles, ctx.team.snapshot().locks)
                 });
             }

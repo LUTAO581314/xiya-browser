@@ -145,9 +145,11 @@ fn check_custom_args_contradictions(os: &str, custom_args: &str, errors: &mut Ve
         _ => {}
     }
 
-    // Also inspect any `--user-agent=` override passed in custom_args.
-    for marker in ["--user-agent=", "-user-agent="] {
-        if let Some(pos) = lower.find(marker) {
+    // Also inspect any `--user-agent=` / `/user-agent=` overrides passed in custom_args.
+    for marker in ["--user-agent=", "-user-agent=", "/user-agent="] {
+        let mut offset = 0usize;
+        while let Some(rel) = lower[offset..].find(marker) {
+            let pos = offset + rel;
             let slice = &trimmed[pos + marker.len()..];
             let ua_val = if let Some(stripped) = slice.strip_prefix('"') {
                 stripped.split('"').next().unwrap_or_default()
@@ -157,6 +159,7 @@ fn check_custom_args_contradictions(os: &str, custom_args: &str, errors: &mut Ve
                 slice.split_whitespace().next().unwrap_or_default()
             };
             check_ua_contradictions(os, ua_val, errors);
+            offset = pos + marker.len();
         }
     }
 }
@@ -219,15 +222,26 @@ pub fn validate_and_align_profile_with_host(
     check_ua_contradictions(&os, &profile.user_agent, &mut report.errors);
     check_custom_args_contradictions(&os, &profile.custom_args, &mut report.errors);
 
-    // 4. On Windows host, prevent leaking Direct3D renderer when emulating macOS.
-    if is_windows_host && os == "macos" && profile.disable_webgl_spoof {
+    // 4. On Windows host, prevent leaking Direct3D renderer when emulating macOS or Linux.
+    if is_windows_host && matches!(os.as_str(), "macos" | "linux") && profile.disable_webgl_spoof {
         profile.disable_webgl_spoof = false;
-        report
-            .auto_fixed
-            .push("已强制开启 macOS 环境的 WebGL 伪装 (disableWebglSpoof=false)".to_string());
+        report.auto_fixed.push(format!(
+            "已强制开启 {os} 环境的 WebGL 伪装 (disableWebglSpoof=false)"
+        ));
         report
             .warnings
             .push("自动重新启用 WebGL 伪装以防止在 Windows 宿主暴露 Direct3D 渲染器".to_string());
+    }
+
+    // 5. Non-Windows OS profiles should not carry Windows Edge brand without Edg/ UA.
+    if matches!(os.as_str(), "macos" | "linux")
+        && profile.brand.trim().eq_ignore_ascii_case("Edge")
+        && !profile.user_agent.to_ascii_lowercase().contains("edg/")
+    {
+        profile.brand = "Chrome".to_string();
+        report
+            .auto_fixed
+            .push(format!("已将非 Windows 环境 ({os}) 的浏览器品牌对齐为 Chrome"));
     }
 
     report.ok = report.errors.is_empty();

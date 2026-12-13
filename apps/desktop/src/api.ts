@@ -809,7 +809,7 @@ export const api = {
         running: false,
         bindHost: '0.0.0.0',
         port: 18900,
-        version: '0.5.0',
+        version: '0.7.0',
         localUrl: 'http://127.0.0.1:18900',
         lanUrls: [],
         dataDir: '%LOCALAPPDATA%\\XiyaBrowser\\data\\team-server',

@@ -469,7 +469,10 @@ fn page_ws_from_list(body: &Value) -> Option<String> {
             return None;
         }
         let url = target.get("url").and_then(Value::as_str).unwrap_or_default();
-        if url.starts_with("chrome://") || url.starts_with("devtools://") {
+        if url.starts_with("chrome://")
+            || url.starts_with("devtools://")
+            || url.starts_with("chrome-extension://")
+        {
             return None;
         }
         target_ws(target)
@@ -784,8 +787,8 @@ pub async fn count_browser_cookies(cdp_port: u16) -> Option<usize> {
     res.get("cookies").and_then(Value::as_array).map(Vec::len)
 }
 
-/// 执行一段页面脚本并返回 JSON 字符串结果（字符串结果会二次解析）。
-pub async fn evaluate_json(client: &mut CdpClient, expression: &str) -> Result<Value, String> {
+/// 执行一段内部页面脚本并返回 JSON 结果（仅限 `chrome://` 等内部设置页，禁止在目标网页主世界调用）。
+pub(crate) async fn evaluate_json(client: &mut CdpClient, expression: &str) -> Result<Value, String> {
     let result = client
         .call(
             "Runtime.evaluate",
@@ -1159,6 +1162,66 @@ pub async fn apply_emulation_overrides(
     apply_emulation_overrides_full(page_ws, spoof_focus, geo, None).await
 }
 
+/// 为运行中的 agent 会话维持常驻 CDP 连接，确保 `Emulation.setFocusEmulationEnabled`、
+/// 地理位置与时区覆盖在整个会话与新开标签页期间持续生效，不随单次工具调用结束而失效。
+pub fn spawn_emulation_guardian(
+    cdp_port: u16,
+    spoof_focus: bool,
+    geo: Option<(f64, f64)>,
+    timezone: Option<String>,
+) -> tokio::sync::watch::Sender<bool> {
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+    if !spoof_focus
+        && geo.is_none()
+        && timezone.as_deref().map(str::trim).unwrap_or("").is_empty()
+    {
+        return shutdown_tx;
+    }
+    tokio::spawn(async move {
+        let mut active_ws: Option<String> = None;
+        let mut client: Option<CdpClient> = None;
+        let mut tick = tokio::time::interval(Duration::from_secs(2));
+        loop {
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = tick.tick() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                    let desired_ws = wait_page_ws(cdp_port, Duration::from_millis(800)).await.ok();
+                    if desired_ws.is_some() && desired_ws != active_ws {
+                        client = None;
+                        if let Some(ref ws) = desired_ws {
+                            if let Ok(mut c) = CdpClient::connect(ws).await {
+                                let _ = apply_emulation_overrides_on_client_full(
+                                    &mut c,
+                                    spoof_focus,
+                                    geo,
+                                    timezone.as_deref(),
+                                )
+                                .await;
+                                active_ws = Some(ws.clone());
+                                client = Some(c);
+                            }
+                        }
+                    } else if let Some(ref mut c) = client {
+                        // Lightweight keepalive ping inside isolated protocol; reconnect if target closed.
+                        if c.call("Target.getTargetInfo", json!({})).await.is_err() {
+                            client = None;
+                            active_ws = None;
+                        }
+                    }
+                }
+            }
+        }
+    });
+    shutdown_tx
+}
+
 /// 在隔离执行上下文（Isolated World）中执行 JS 表达式，全程不触发主世界 `Runtime.enable`。
 pub async fn eval_in_isolated_world_client(
     client: &mut CdpClient,
@@ -1312,7 +1375,7 @@ const JS_EXPORT_ORIGIN_STORAGE: &str = r#"(async (includeIdb) => {
                 const cursorReq = store.openCursor();
                 cursorReq.onsuccess = (ev) => {
                   const cursor = ev.target.result;
-                  if (!cursor || all.length >= 200) { resolve(all); return; }
+                  if (!cursor || all.length >= 2000) { resolve(all); return; }
                   try {
                     all.push({ key: cursor.key, value: JSON.parse(JSON.stringify(cursor.value)) });
                   } catch {}
@@ -1442,24 +1505,31 @@ const JS_IMPORT_ORIGIN_STORAGE: &str = r#"(async (payload) => {
           });
           const names = dbSpec.stores.map(s => s?.name).filter(n => n && db.objectStoreNames.contains(n));
           if (names.length > 0) {
-            const tx = db.transaction(names, 'readwrite');
-            for (const s of dbSpec.stores) {
-              if (!s?.name || !db.objectStoreNames.contains(s.name) || !Array.isArray(s.records)) continue;
-              const store = tx.objectStore(s.name);
-              for (const rec of s.records) {
-                if (!rec) continue;
-                try {
-                  if (store.keyPath !== null && store.keyPath !== undefined) {
-                    store.put(rec.value);
-                  } else {
-                    store.put(rec.value, rec.key);
-                  }
-                } catch {}
+            await new Promise((resolve, reject) => {
+              const tx = db.transaction(names, 'readwrite');
+              tx.oncomplete = () => resolve();
+              tx.onerror = () => reject(tx.error || new Error('IndexedDB transaction error'));
+              tx.onabort = () => reject(tx.error || new Error('IndexedDB transaction aborted'));
+              for (const s of dbSpec.stores) {
+                if (!s?.name || !db.objectStoreNames.contains(s.name) || !Array.isArray(s.records)) continue;
+                const store = tx.objectStore(s.name);
+                for (const rec of s.records) {
+                  if (!rec) continue;
+                  try {
+                    if (store.keyPath !== null && store.keyPath !== undefined) {
+                      store.put(rec.value);
+                    } else {
+                      store.put(rec.value, rec.key);
+                    }
+                  } catch {}
+                }
               }
-            }
+            });
           }
           db.close();
-        } catch {}
+        } catch (err) {
+          return { error: String(err) };
+        }
       }
     }
     return true;
@@ -1533,7 +1603,10 @@ pub async fn import_storage_state(
                 let payload_json = serde_json::to_string(origin_entry)
                     .map_err(|e| format!("序列化 origin 存储状态失败: {e}"))?;
                 let expr = format!("({JS_IMPORT_ORIGIN_STORAGE})({payload_json})");
-                eval_in_isolated_world(&ws, &expr, true).await?;
+                let res = eval_in_isolated_world(&ws, &expr, true).await?;
+                if let Some(err_msg) = res.get("error").and_then(Value::as_str) {
+                    return Err(format!("写入站点存储状态失败 ({origin})：{err_msg}"));
+                }
                 origins_restored += 1;
             }
         }
@@ -1897,7 +1970,9 @@ pub async fn human_click_in_session(
     };
     let clicks = click_count.clamp(1, 3);
 
-    tokio::time::sleep(Duration::from_millis(45)).await;
+    let mut rng = humanizer::SplitMix64::from_os();
+    let pre_delay_ms = 28 + (rng.next_u64() % 45);
+    tokio::time::sleep(Duration::from_millis(pre_delay_ms)).await;
     for click_idx in 1..=clicks {
         client
             .call(
@@ -1912,7 +1987,8 @@ pub async fn human_click_in_session(
                 }),
             )
             .await?;
-        tokio::time::sleep(Duration::from_millis(55)).await;
+        let hold_ms = 42 + (rng.next_u64() % 55);
+        tokio::time::sleep(Duration::from_millis(hold_ms)).await;
         client
             .call(
                 "Input.dispatchMouseEvent",
@@ -1927,7 +2003,8 @@ pub async fn human_click_in_session(
             )
             .await?;
         if click_idx < clicks {
-            tokio::time::sleep(Duration::from_millis(60)).await;
+            let between_ms = 48 + (rng.next_u64() % 47);
+            tokio::time::sleep(Duration::from_millis(between_ms)).await;
         }
     }
 
@@ -1939,6 +2016,71 @@ pub async fn human_click_in_session(
         "button": btn,
         "clickCount": clicks
     }))
+}
+
+fn us_key_descriptor(ch: char) -> Option<(&'static str, i64, bool)> {
+    Some(match ch {
+        'a'..='z' => {
+            let codes = [
+                "KeyA", "KeyB", "KeyC", "KeyD", "KeyE", "KeyF", "KeyG", "KeyH", "KeyI", "KeyJ",
+                "KeyK", "KeyL", "KeyM", "KeyN", "KeyO", "KeyP", "KeyQ", "KeyR", "KeyS", "KeyT",
+                "KeyU", "KeyV", "KeyW", "KeyX", "KeyY", "KeyZ",
+            ];
+            let idx = (ch as u8 - b'a') as usize;
+            (codes[idx], 65 + idx as i64, false)
+        }
+        'A'..='Z' => {
+            let codes = [
+                "KeyA", "KeyB", "KeyC", "KeyD", "KeyE", "KeyF", "KeyG", "KeyH", "KeyI", "KeyJ",
+                "KeyK", "KeyL", "KeyM", "KeyN", "KeyO", "KeyP", "KeyQ", "KeyR", "KeyS", "KeyT",
+                "KeyU", "KeyV", "KeyW", "KeyX", "KeyY", "KeyZ",
+            ];
+            let idx = (ch as u8 - b'A') as usize;
+            (codes[idx], 65 + idx as i64, true)
+        }
+        '0'..='9' => {
+            let codes = [
+                "Digit0", "Digit1", "Digit2", "Digit3", "Digit4", "Digit5", "Digit6", "Digit7",
+                "Digit8", "Digit9",
+            ];
+            let idx = (ch as u8 - b'0') as usize;
+            (codes[idx], 48 + idx as i64, false)
+        }
+        ' ' => ("Space", 32, false),
+        '-' => ("Minus", 189, false),
+        '_' => ("Minus", 189, true),
+        '=' => ("Equal", 187, false),
+        '+' => ("Equal", 187, true),
+        '[' => ("BracketLeft", 219, false),
+        '{' => ("BracketLeft", 219, true),
+        ']' => ("BracketRight", 221, false),
+        '}' => ("BracketRight", 221, true),
+        '\\' => ("Backslash", 220, false),
+        '|' => ("Backslash", 220, true),
+        ';' => ("Semicolon", 186, false),
+        ':' => ("Semicolon", 186, true),
+        '\'' => ("Quote", 222, false),
+        '"' => ("Quote", 222, true),
+        ',' => ("Comma", 188, false),
+        '<' => ("Comma", 188, true),
+        '.' => ("Period", 190, false),
+        '>' => ("Period", 190, true),
+        '/' => ("Slash", 191, false),
+        '?' => ("Slash", 191, true),
+        '`' => ("Backquote", 192, false),
+        '~' => ("Backquote", 192, true),
+        '!' => ("Digit1", 49, true),
+        '@' => ("Digit2", 50, true),
+        '#' => ("Digit3", 51, true),
+        '$' => ("Digit4", 52, true),
+        '%' => ("Digit5", 53, true),
+        '^' => ("Digit6", 54, true),
+        '&' => ("Digit7", 55, true),
+        '*' => ("Digit8", 56, true),
+        '(' => ("Digit9", 57, true),
+        ')' => ("Digit0", 48, true),
+        _ => return None,
+    })
 }
 
 pub async fn human_type_in_session(
@@ -1958,12 +2100,60 @@ pub async fn human_type_in_session(
     let _ = apply_emulation_overrides_on_client(&mut client, spoof_focus, resolved_geo).await;
 
     if clear_first {
-        let _ = eval_in_isolated_world_client(
-            &mut client,
-            "(() => { const el = document.activeElement; if (el && typeof el.select === 'function') { el.select(); } else { document.execCommand('selectAll'); } return true; })()",
-            false,
-        )
-        .await;
+        // Native Ctrl+A + Backspace avoids main-world / isolated JS `select()` fingerprints.
+        let _ = client
+            .call(
+                "Input.dispatchKeyEvent",
+                json!({
+                    "type": "keyDown",
+                    "key": "Control",
+                    "code": "ControlLeft",
+                    "windowsVirtualKeyCode": 17,
+                    "nativeVirtualKeyCode": 17,
+                    "modifiers": 2
+                }),
+            )
+            .await;
+        let _ = client
+            .call(
+                "Input.dispatchKeyEvent",
+                json!({
+                    "type": "keyDown",
+                    "key": "a",
+                    "code": "KeyA",
+                    "windowsVirtualKeyCode": 65,
+                    "nativeVirtualKeyCode": 65,
+                    "modifiers": 2
+                }),
+            )
+            .await;
+        let _ = client
+            .call(
+                "Input.dispatchKeyEvent",
+                json!({
+                    "type": "keyUp",
+                    "key": "a",
+                    "code": "KeyA",
+                    "windowsVirtualKeyCode": 65,
+                    "nativeVirtualKeyCode": 65,
+                    "modifiers": 2
+                }),
+            )
+            .await;
+        let _ = client
+            .call(
+                "Input.dispatchKeyEvent",
+                json!({
+                    "type": "keyUp",
+                    "key": "Control",
+                    "code": "ControlLeft",
+                    "windowsVirtualKeyCode": 17,
+                    "nativeVirtualKeyCode": 17,
+                    "modifiers": 0
+                }),
+            )
+            .await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
         client
             .call(
                 "Input.dispatchKeyEvent",
@@ -1971,7 +2161,8 @@ pub async fn human_type_in_session(
                     "type": "keyDown",
                     "key": "Backspace",
                     "code": "Backspace",
-                    "windowsVirtualKeyCode": 8
+                    "windowsVirtualKeyCode": 8,
+                    "nativeVirtualKeyCode": 8
                 }),
             )
             .await?;
@@ -1982,7 +2173,8 @@ pub async fn human_type_in_session(
                     "type": "keyUp",
                     "key": "Backspace",
                     "code": "Backspace",
-                    "windowsVirtualKeyCode": 8
+                    "windowsVirtualKeyCode": 8,
+                    "nativeVirtualKeyCode": 8
                 }),
             )
             .await?;
@@ -2000,7 +2192,9 @@ pub async fn human_type_in_session(
                         "key": "Enter",
                         "code": "Enter",
                         "windowsVirtualKeyCode": 13,
-                        "text": "\r"
+                        "nativeVirtualKeyCode": 13,
+                        "text": "\r",
+                        "unmodifiedText": "\r"
                     }),
                 )
                 .await?;
@@ -2012,17 +2206,38 @@ pub async fn human_type_in_session(
                         "type": "keyUp",
                         "key": "Enter",
                         "code": "Enter",
-                        "windowsVirtualKeyCode": 13
+                        "windowsVirtualKeyCode": 13,
+                        "nativeVirtualKeyCode": 13
                     }),
                 )
                 .await?;
-        } else {
+        } else if let Some((code, vk, shifted)) = us_key_descriptor(step.ch) {
+            let modifiers = if shifted { 8 } else { 0 };
+            if shifted {
+                let _ = client
+                    .call(
+                        "Input.dispatchKeyEvent",
+                        json!({
+                            "type": "keyDown",
+                            "key": "Shift",
+                            "code": "ShiftLeft",
+                            "windowsVirtualKeyCode": 16,
+                            "nativeVirtualKeyCode": 16,
+                            "modifiers": 8
+                        }),
+                    )
+                    .await;
+            }
             client
                 .call(
                     "Input.dispatchKeyEvent",
                     json!({
                         "type": "keyDown",
                         "key": ch_str,
+                        "code": code,
+                        "windowsVirtualKeyCode": vk,
+                        "nativeVirtualKeyCode": vk,
+                        "modifiers": modifiers,
                         "text": ch_str
                     }),
                 )
@@ -2033,9 +2248,33 @@ pub async fn human_type_in_session(
                     "Input.dispatchKeyEvent",
                     json!({
                         "type": "keyUp",
-                        "key": ch_str
+                        "key": ch_str,
+                        "code": code,
+                        "windowsVirtualKeyCode": vk,
+                        "nativeVirtualKeyCode": vk,
+                        "modifiers": modifiers
                     }),
                 )
+                .await?;
+            if shifted {
+                let _ = client
+                    .call(
+                        "Input.dispatchKeyEvent",
+                        json!({
+                            "type": "keyUp",
+                            "key": "Shift",
+                            "code": "ShiftLeft",
+                            "windowsVirtualKeyCode": 16,
+                            "nativeVirtualKeyCode": 16,
+                            "modifiers": 0
+                        }),
+                    )
+                    .await;
+            }
+        } else {
+            // Non-ASCII / CJK / Emoji characters match OS IME text commit semantics.
+            client
+                .call("Input.insertText", json!({ "text": ch_str }))
                 .await?;
         }
         tokio::time::sleep(Duration::from_millis(step.after_ms)).await;
@@ -2175,6 +2414,43 @@ pub async fn upload_files_to_input(
     }))
 }
 
+fn allowed_upload_roots(data_dir: &Path) -> Vec<std::path::PathBuf> {
+    let mut roots = Vec::new();
+    for folder in ["hub_media_cache", "agent_uploads"] {
+        let dir = data_dir.join(folder);
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(canon) = std::fs::canonicalize(&dir) {
+            roots.push(canon);
+        }
+    }
+    roots
+}
+
+pub(crate) fn validate_upload_files_sandboxed(
+    data_dir: &Path,
+    files: &[String],
+) -> Result<Vec<String>, String> {
+    if std::env::var("XIYA_ALLOW_UNRESTRICTED_AGENT_UPLOAD").as_deref() == Ok("1") {
+        return validate_upload_files(files);
+    }
+    let resolved = validate_upload_files(files)?;
+    let roots = allowed_upload_roots(data_dir);
+    let mut safe_paths = Vec::with_capacity(resolved.len());
+    for raw in resolved {
+        let canon = std::fs::canonicalize(&raw)
+            .map_err(|e| format!("无法规范化上传文件路径（{raw}）：{e}"))?;
+        if !roots.iter().any(|root| canon.starts_with(root)) {
+            return Err(format!(
+                "安全沙箱已拦截越界上传文件：{raw}。请仅上传位于 {} 或 {} 目录内的素材文件",
+                data_dir.join("hub_media_cache").display(),
+                data_dir.join("agent_uploads").display()
+            ));
+        }
+        safe_paths.push(canon.to_string_lossy().into_owned());
+    }
+    Ok(safe_paths)
+}
+
 pub async fn upload_files_in_session(
     manager: &SessionManager,
     profile_id: &str,
@@ -2187,6 +2463,19 @@ pub async fn upload_files_in_session(
         session_cdp_context(manager, profile_id).await?;
     let _ = (spoof_focus, resolved_geo);
     upload_files_to_input(cdp_port, files, backend_node_id, selector).await
+}
+
+pub async fn upload_files_in_session_sandboxed(
+    data_dir: &Path,
+    manager: &SessionManager,
+    profile_id: &str,
+    files: &[String],
+    backend_node_id: Option<i64>,
+    selector: Option<&str>,
+) -> Result<Value, String> {
+    let safe_files = validate_upload_files_sandboxed(data_dir, files)?;
+    let (cdp_port, _, _, _) = session_cdp_context(manager, profile_id).await?;
+    upload_files_to_input(cdp_port, &safe_files, backend_node_id, selector).await
 }
 
 async fn close_search_settings_tab(browser: &mut CdpClient, target_id: &str) -> Result<(), String> {

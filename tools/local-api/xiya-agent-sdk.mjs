@@ -228,12 +228,16 @@ export function createXiyaAgentClient({
     return { Authorization: 'Bearer ' + token };
   }
 
-  async function withRecovery(operation) {
+  async function withRecovery(operation, { retryable = false } = {}) {
     for (let attempt = 0; ; attempt++) {
       try {
         return await operation(await discover());
       } catch (err) {
         negotiated = undefined;
+        const transportPreConnect =
+          err?.code === 'ECONNREFUSED' ||
+          err?.code === 'DISCOVERY_INVALID' ||
+          err?.code === 'DISCOVERY_MISMATCH';
         const nonRetryable =
           NON_RETRYABLE_STATUSES.has(err?.status) ||
           err?.code === 'INVALID_ARGUMENT' ||
@@ -241,7 +245,8 @@ export function createXiyaAgentClient({
           err?.code === 'MCP_TOOL_ERROR' ||
           err?.code === 'MCP_RPC_ERROR' ||
           err?.code === 'NEEDS_HUMAN_TAKEOVER' ||
-          err?.code === 'RATE_LIMIT_COOLDOWN';
+          err?.code === 'RATE_LIMIT_COOLDOWN' ||
+          (!retryable && !transportPreConnect);
         if (attempt === 3 || nonRetryable) {
           throw err;
         }
@@ -282,7 +287,7 @@ export function createXiyaAgentClient({
     return result.result;
   }
 
-  async function mcpRequest(method, params, reqTimeoutMs = timeoutMs) {
+  async function mcpRequest(method, params, reqTimeoutMs = timeoutMs, { retryable = false } = {}) {
     return withRecovery(async (endpoint) => {
       if (negotiated?.instanceId !== endpoint.instanceId) {
         const initResult = await rpc(
@@ -291,7 +296,7 @@ export function createXiyaAgentClient({
           {
             protocolVersion: MCP_VERSION,
             capabilities: {},
-            clientInfo: { name: 'xiya-agent-sdk', version: '0.2.10' },
+            clientInfo: { name: 'xiya-agent-sdk', version: '0.3.0' },
           },
           undefined,
           false,
@@ -309,11 +314,11 @@ export function createXiyaAgentClient({
         negotiated = { instanceId: endpoint.instanceId, version: initResult.protocolVersion };
       }
       return rpc(endpoint, method, params, negotiated.version, false, reqTimeoutMs);
-    });
+    }, { retryable });
   }
 
-  async function callTool(name, args = {}, reqTimeoutMs = timeoutMs) {
-    const result = await mcpRequest('tools/call', { name, arguments: args }, reqTimeoutMs);
+  async function callTool(name, args = {}, reqTimeoutMs = timeoutMs, { retryable = false } = {}) {
+    const result = await mcpRequest('tools/call', { name, arguments: args }, reqTimeoutMs, { retryable });
     const text = result?.content?.[0]?.text ?? '';
     if (result?.isError) {
       const message = text || `MCP tool ${name} failed`;
@@ -330,7 +335,8 @@ export function createXiyaAgentClient({
     }
   }
 
-  async function rest(method, pathname, body, reqTimeoutMs = timeoutMs) {
+  async function rest(method, pathname, body, reqTimeoutMs = timeoutMs, { retryable } = {}) {
+    const isRead = retryable ?? (method === 'GET' || method === 'HEAD');
     return withRecovery(async (endpoint) => {
       const result = await request(endpoint.port, pathname, {
         method,
@@ -347,18 +353,18 @@ export function createXiyaAgentClient({
         });
       }
       return result.data;
-    });
+    }, { retryable: isRead });
   }
 
   return {
-    health: async () => withRecovery(({ health }) => health),
-    ping: async () => mcpRequest('ping'),
-    tools: async () => mcpRequest('tools/list'),
+    health: async () => withRecovery(({ health }) => health, { retryable: true }),
+    ping: async () => mcpRequest('ping', undefined, timeoutMs, { retryable: true }),
+    tools: async () => mcpRequest('tools/list', undefined, timeoutMs, { retryable: true }),
     callTool,
     rest,
 
-    listProfiles: async () => callTool('list_profiles', {}),
-    listProxies: async () => callTool('list_proxies', {}),
+    listProfiles: async () => callTool('list_profiles', {}, timeoutMs, { retryable: true }),
+    listProxies: async () => callTool('list_proxies', {}, timeoutMs, { retryable: true }),
     async testProxy(proxyId) {
       assertProxyId(proxyId);
       return callTool('test_proxy', { proxyId });
@@ -385,7 +391,7 @@ export function createXiyaAgentClient({
     },
     async checkConsistency(profileId) {
       assertProfileId(profileId);
-      return callTool('check_profile_consistency', { profileId });
+      return callTool('check_profile_consistency', { profileId }, timeoutMs, { retryable: true });
     },
     async launchProfile(profileId, { mode = 'agent', restartIfRunning = false } = {}) {
       assertProfileId(profileId);
@@ -395,7 +401,7 @@ export function createXiyaAgentClient({
       assertProfileId(profileId);
       return callTool('close_profile', { profileId });
     },
-    listSessions: async () => callTool('list_sessions', {}),
+    listSessions: async () => callTool('list_sessions', {}, timeoutMs, { retryable: true }),
     async inspect(profileId, successTitle = '') {
       assertProfileId(profileId);
       const qs = new URLSearchParams({ successTitle }).toString();
@@ -411,14 +417,14 @@ export function createXiyaAgentClient({
     },
     async exportCookies(profileId, save = false) {
       assertProfileId(profileId);
-      return callTool('export_cookies', { profileId, save: Boolean(save) });
+      return callTool('export_cookies', { profileId, save: Boolean(save) }, timeoutMs, { retryable: !save });
     },
     async exportStorageState(profileId, { includeIndexedDb = true } = {}) {
       assertProfileId(profileId);
       return callTool('export_storage_state', {
         profileId,
         includeIndexedDb: Boolean(includeIndexedDb),
-      });
+      }, timeoutMs, { retryable: true });
     },
     async importStorageState(profileId, storageState, { navigateOrigin = true } = {}) {
       assertProfileId(profileId);
@@ -447,11 +453,11 @@ export function createXiyaAgentClient({
     },
     async pageSnapshot(profileId, { maxNodes = 80 } = {}) {
       assertProfileId(profileId);
-      return callTool('page_snapshot', { profileId, maxNodes });
+      return callTool('page_snapshot', { profileId, maxNodes }, timeoutMs, { retryable: true });
     },
     async pageScreenshot(profileId, { format = 'png', quality = 85 } = {}) {
       assertProfileId(profileId);
-      return callTool('page_screenshot', { profileId, format, quality });
+      return callTool('page_screenshot', { profileId, format, quality }, timeoutMs, { retryable: true });
     },
     async humanClick(profileId, target) {
       assertProfileId(profileId);
@@ -488,7 +494,8 @@ export function createXiyaAgentClient({
         if (targetOrOpts.backendNodeId !== undefined) args.backendNodeId = targetOrOpts.backendNodeId;
         if (targetOrOpts.clearFirst !== undefined) args.clearFirst = Boolean(targetOrOpts.clearFirst);
       }
-      return callTool('human_type', args);
+      const reqTimeout = Math.max(timeoutMs, 15_000 + String(text).length * 220);
+      return callTool('human_type', args, reqTimeout);
     },
     async humanScroll(profileId, scrollOpts) {
       assertProfileId(profileId);
@@ -503,7 +510,7 @@ export function createXiyaAgentClient({
     },
     async getGuardrails(profileId) {
       assertProfileId(profileId);
-      return callTool('manage_guardrails', { profileId, action: 'get' });
+      return callTool('manage_guardrails', { profileId, action: 'get' }, timeoutMs, { retryable: true });
     },
     async configureGuardrails(profileId, guardrails) {
       assertProfileId(profileId);
@@ -557,7 +564,7 @@ export function createXiyaAgentClient({
         ...(profileId !== undefined && profileId !== null && profileId !== '' ? { profileId } : {}),
         ...(platform !== undefined && platform !== null ? { platform } : {}),
         ...(limit !== undefined && limit !== null ? { limit } : {}),
-      });
+      }, timeoutMs, { retryable: true });
     },
     async downloadTeamMedia(options = {}) {
       assertPlainObject(options, 'options');

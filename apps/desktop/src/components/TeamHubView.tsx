@@ -56,6 +56,10 @@ interface StagedMediaFile {
 
 const PLATFORMS = ['TikTok', 'Facebook', 'Instagram', '小红书', 'YouTube', '通用'] as const;
 
+function isSafeHttpUrl(url?: string | null): url is string {
+  return Boolean(url && /^https?:\/\//i.test(url.trim()));
+}
+
 const STATUS_TABS: { id: PostStatusFilter; label: string }[] = [
   { id: 'all', label: '全部' },
   { id: 'pending', label: '待发布' },
@@ -1004,7 +1008,7 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
                     >
                       <span>{t.label}</span>
                       <span
-                        className="font-mono tabular-nums text-[11px] px-1.5 py-0.2 rounded-full"
+                        className="font-mono tabular-nums text-[11px] px-1.5 py-0.5 rounded-full"
                         style={{
                           background: active ? 'var(--accent-soft)' : 'var(--bg-chip)',
                           color: active ? 'var(--accent)' : 'var(--muted)'
@@ -1266,28 +1270,36 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
                           <div className="flex items-center gap-1.5 text-[var(--muted)] break-all">
                             <ExternalLink className="w-3.5 h-3.5 shrink-0" />
                             <span>外链素材：</span>
-                            <a
-                              href={post.externalMediaUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="text-[var(--accent)] underline"
-                            >
-                              {post.externalMediaUrl}
-                            </a>
+                            {isSafeHttpUrl(post.externalMediaUrl) ? (
+                              <a
+                                href={post.externalMediaUrl.trim()}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="text-[var(--accent)] underline"
+                              >
+                                {post.externalMediaUrl}
+                              </a>
+                            ) : (
+                              <span>{post.externalMediaUrl}</span>
+                            )}
                           </div>
                         )}
                         {post.publishedUrl && (
                           <div className="flex items-center gap-1.5 text-[var(--success)] break-all">
                             <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
                             <span>已发布 URL：</span>
-                            <a
-                              href={post.publishedUrl}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="underline"
-                            >
-                              {post.publishedUrl}
-                            </a>
+                            {isSafeHttpUrl(post.publishedUrl) ? (
+                              <a
+                                href={post.publishedUrl.trim()}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="underline"
+                              >
+                                {post.publishedUrl}
+                              </a>
+                            ) : (
+                              <span>{post.publishedUrl}</span>
+                            )}
                           </div>
                         )}
                         {post.note && (
@@ -1557,7 +1569,7 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
                           <span>{msg.senderUsername}</span>
                           {isSelf && (
                             <span
-                              className="px-1.5 py-0.2 rounded text-[10px] font-medium"
+                              className="px-1.5 py-0.5 rounded text-[10px] font-medium"
                               style={{ background: 'var(--accent)', color: 'var(--accent-fg)' }}
                             >
                               我

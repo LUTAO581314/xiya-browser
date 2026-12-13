@@ -8,18 +8,21 @@ use base64::Engine;
 use serde::Deserialize;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch, Semaphore};
 use tokio::time::timeout;
 
 use crate::models::{IpCheckResult, ProxyConfig};
 
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(12);
+const CLIENT_HEADER_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_BRIDGE_CONNECTIONS: usize = 256;
 const MAX_HEADER_BYTES: u64 = 65536;
 
 pub struct ProxyBridgeHandle {
     pub local_port: u16,
     pub upstream_failures: Arc<AtomicU32>,
     shutdown_tx: Option<oneshot::Sender<()>>,
+    cancel_tx: Option<watch::Sender<bool>>,
 }
 
 impl ProxyBridgeHandle {
@@ -28,6 +31,9 @@ impl ProxyBridgeHandle {
     }
 
     pub fn stop(&mut self) {
+        if let Some(tx) = self.cancel_tx.take() {
+            let _ = tx.send(true);
+        }
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
@@ -40,7 +46,42 @@ impl Drop for ProxyBridgeHandle {
     }
 }
 
+pub(crate) fn is_forbidden_proxy_target(host: &str) -> bool {
+    let bare = host.trim().trim_matches(['[', ']']).trim_end_matches('.');
+    if bare.is_empty() {
+        return true;
+    }
+    let lower = bare.to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") || lower == "ip6-localhost" {
+        return true;
+    }
+    if let Ok(ip) = lower.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => {
+                v4.is_loopback() || v4.is_unspecified() || v4.is_link_local()
+            }
+            IpAddr::V6(v6) => {
+                if let Some(mapped) = v6.to_ipv4_mapped() {
+                    return mapped.is_loopback() || mapped.is_unspecified() || mapped.is_link_local();
+                }
+                let segs = v6.segments();
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || (segs[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
+            }
+        };
+    }
+    false
+}
+
 pub async fn start_proxy_bridge(proxy: ProxyConfig) -> Result<ProxyBridgeHandle, String> {
+    start_proxy_bridge_with_policy(proxy, false).await
+}
+
+async fn start_proxy_bridge_with_policy(
+    proxy: ProxyConfig,
+    allow_loopback_target: bool,
+) -> Result<ProxyBridgeHandle, String> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|e| format!("绑定本地代理桥端口失败: {e}"))?;
@@ -51,7 +92,9 @@ pub async fn start_proxy_bridge(proxy: ProxyConfig) -> Result<ProxyBridgeHandle,
 
     let upstream_failures = Arc::new(AtomicU32::new(0));
     let failures_loop = Arc::clone(&upstream_failures);
+    let conn_semaphore = Arc::new(Semaphore::new(MAX_BRIDGE_CONNECTIONS));
     let (tx, mut rx) = oneshot::channel::<()>();
+    let (cancel_tx, cancel_rx) = watch::channel(false);
     tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -61,10 +104,25 @@ pub async fn start_proxy_bridge(proxy: ProxyConfig) -> Result<ProxyBridgeHandle,
                 accepted = listener.accept() => {
                     match accepted {
                         Ok((stream, _peer)) => {
+                            let Ok(permit) = Arc::clone(&conn_semaphore).try_acquire_owned() else {
+                                drop(stream);
+                                continue;
+                            };
                             let cfg = proxy.clone();
                             let failures = Arc::clone(&failures_loop);
+                            let mut conn_cancel = cancel_rx.clone();
                             tokio::spawn(async move {
-                                let _ = handle_client_connection(stream, cfg, failures).await;
+                                let _permit = permit;
+                                tokio::select! {
+                                    _ = handle_client_connection(stream, cfg, failures, allow_loopback_target) => {}
+                                    _ = async {
+                                        loop {
+                                            if *conn_cancel.borrow() || conn_cancel.changed().await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                    } => {}
+                                }
                             });
                         }
                         Err(_) => break,
@@ -78,6 +136,7 @@ pub async fn start_proxy_bridge(proxy: ProxyConfig) -> Result<ProxyBridgeHandle,
         local_port,
         upstream_failures,
         shutdown_tx: Some(tx),
+        cancel_tx: Some(cancel_tx),
     })
 }
 
@@ -479,8 +538,11 @@ async fn handle_client_connection(
     mut client: TcpStream,
     proxy: ProxyConfig,
     upstream_failures: Arc<AtomicU32>,
+    allow_loopback_target: bool,
 ) -> Result<(), String> {
-    let (raw_buf, hdr_end) = read_until_header_end(&mut client).await?;
+    let (raw_buf, hdr_end) = timeout(CLIENT_HEADER_TIMEOUT, read_until_header_end(&mut client))
+        .await
+        .map_err(|_| "读取浏览器代理请求头超时".to_string())??;
     let header_str = String::from_utf8_lossy(&raw_buf[..hdr_end]);
     let mut lines = header_str.split("\r\n");
     let request_line = lines.next().unwrap_or_default().to_string();
@@ -494,6 +556,11 @@ async fn handle_client_connection(
 
     if method.eq_ignore_ascii_case("CONNECT") {
         let (host, port) = parse_host_port(target, 443)?;
+        if !allow_loopback_target && is_forbidden_proxy_target(&host) {
+            let err = format!("已拦截经代理访问本机/链路本地地址 ({host})");
+            write_kill_switch_502(&mut client, &upstream_failures, &err).await;
+            return Err(err);
+        }
         if is_socks5 {
             let mut upstream = match connect_socks5(&proxy, &host, port).await {
                 Ok(stream) => stream,
@@ -552,8 +619,8 @@ async fn handle_client_connection(
             let status_ok = up_hdr
                 .lines()
                 .next()
-                .map(|l| l.contains(" 200 "))
-                .unwrap_or(false);
+                .and_then(|l| l.split_whitespace().nth(1))
+                == Some("200");
             if !status_ok {
                 let first_line = up_hdr.lines().next().unwrap_or("HTTP Error");
                 write_kill_switch_502(&mut client, &upstream_failures, first_line).await;
@@ -581,12 +648,17 @@ async fn handle_client_connection(
     }
 
     // Plain HTTP proxy request (e.g. GET http://example.com/path HTTP/1.1)
+    let url = reqwest::Url::parse(target).map_err(|_| "明文 HTTP 请求地址无效")?;
+    if url.scheme() != "http" || !url.username().is_empty() || url.password().is_some() {
+        return Err("代理请求需要使用无用户凭据的 HTTP 地址".to_string());
+    }
+    let host = url.host_str().ok_or("明文 HTTP 请求缺少主机")?;
+    if !allow_loopback_target && is_forbidden_proxy_target(host) {
+        let err = format!("已拦截经代理访问本机/链路本地地址 ({host})");
+        write_kill_switch_502(&mut client, &upstream_failures, &err).await;
+        return Err(err);
+    }
     if is_socks5 {
-        let url = reqwest::Url::parse(target).map_err(|_| "明文 HTTP 请求地址无效")?;
-        if url.scheme() != "http" || !url.username().is_empty() || url.password().is_some() {
-            return Err("代理请求需要使用无用户凭据的 HTTP 地址".to_string());
-        }
-        let host = url.host_str().ok_or("明文 HTTP 请求缺少主机")?;
         let port = url.port_or_known_default().unwrap_or(80);
         let authority = url
             .port()
@@ -637,12 +709,22 @@ async fn handle_client_connection(
                 return Err(err);
             }
         };
-        let mut rebuilt = format!("{request_line}\r\n");
+        let body = request_body(lines.clone())?;
+        let mut rebuilt = format!("{request_line}\r\nConnection: close\r\n");
         for line in lines {
             if line.is_empty() {
                 continue;
             }
-            if line.to_ascii_lowercase().starts_with("proxy-authorization:") {
+            let name = line.split_once(':').map_or("", |(n, _)| n.trim());
+            if [
+                "Connection",
+                "Proxy-Connection",
+                "Proxy-Authorization",
+                "Keep-Alive",
+            ]
+            .iter()
+            .any(|excluded| name.eq_ignore_ascii_case(excluded))
+            {
                 continue;
             }
             rebuilt.push_str(line);
@@ -657,14 +739,9 @@ async fn handle_client_connection(
             write_kill_switch_502(&mut client, &upstream_failures, &err).await;
             return Err(err);
         }
-        if !remaining.is_empty() {
-            upstream
-                .write_all(remaining)
-                .await
-                .map_err(|e| format!("转发请求体失败: {e}"))?;
-        }
-        let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
-        Ok(())
+        relay_http_exchange(&mut client, &mut upstream, remaining, body)
+            .await
+            .map_err(|e| format!("转发请求体失败: {e}"))
     }
 }
 
@@ -995,7 +1072,7 @@ mod tests {
             expected_country: "".to_string(),
             last_check: None,
         };
-        let mut bridge = start_proxy_bridge(proxy_cfg).await.unwrap();
+        let mut bridge = start_proxy_bridge_with_policy(proxy_cfg, true).await.unwrap();
 
         // 4. Connect like Chromium (`--proxy-server=http://127.0.0.1:<bridge_port>`)
         let mut browser_sim = TcpStream::connect(local_socket_addr(bridge.local_port))
@@ -1040,7 +1117,7 @@ mod tests {
             expected_country: String::new(),
             last_check: None,
         };
-        let mut bridge = start_proxy_bridge(proxy_cfg).await.unwrap();
+        let mut bridge = start_proxy_bridge_with_policy(proxy_cfg, true).await.unwrap();
         assert_eq!(bridge.upstream_failure_count(), 0);
 
         let mut client = TcpStream::connect(local_socket_addr(bridge.local_port))
@@ -1057,6 +1134,40 @@ mod tests {
         assert!(hdr.contains("X-Xiya-Kill-Switch: engaged"), "{hdr}");
         assert_eq!(bridge.upstream_failure_count(), 1);
 
+        bridge.stop();
+    }
+
+    #[tokio::test]
+    async fn bridge_blocks_loopback_and_link_local_ssrf_targets() {
+        assert!(is_forbidden_proxy_target("127.0.0.1"));
+        assert!(is_forbidden_proxy_target("localhost"));
+        assert!(is_forbidden_proxy_target("sub.localhost"));
+        assert!(is_forbidden_proxy_target("[::1]"));
+        assert!(is_forbidden_proxy_target("169.254.169.254"));
+        assert!(!is_forbidden_proxy_target("example.com"));
+
+        let proxy_cfg = ProxyConfig {
+            id: "px-ssrf".to_string(),
+            label: "Local Upstream".to_string(),
+            proxy_type: "http".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 1,
+            username: String::new(),
+            password: String::new(),
+            expected_country: String::new(),
+            last_check: None,
+        };
+        let mut bridge = start_proxy_bridge(proxy_cfg).await.unwrap();
+        let mut client = TcpStream::connect(local_socket_addr(bridge.local_port))
+            .await
+            .unwrap();
+        client
+            .write_all(b"CONNECT 127.0.0.1:18910 HTTP/1.1\r\nHost: 127.0.0.1:18910\r\n\r\n")
+            .await
+            .unwrap();
+        let (hdr_buf, hdr_end) = read_until_header_end(&mut client).await.unwrap();
+        let hdr = String::from_utf8_lossy(&hdr_buf[..hdr_end]);
+        assert!(hdr.starts_with("HTTP/1.1 502 Bad Gateway"), "{hdr}");
         bridge.stop();
     }
 }

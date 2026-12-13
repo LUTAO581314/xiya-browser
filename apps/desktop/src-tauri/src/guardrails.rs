@@ -5,7 +5,7 @@ use tauri::Emitter;
 use crate::models::ProfileGuardrails;
 use crate::{local_timestamp, remote_console, team_sync, webhook, AppContext};
 
-/// 内置常见 IANA 时区标准 UTC 偏移（分钟），未知时区回退 UTC (0)。
+/// 内置 60+ 国家常见 IANA 时区标准 UTC 偏移（分钟），未知时区回退 UTC (0)。
 pub fn timezone_utc_offset_minutes(tz: &str) -> i32 {
     match tz.trim() {
         "Pacific/Honolulu" => -10 * 60,
@@ -18,17 +18,23 @@ pub fn timezone_utc_offset_minutes(tz: &str) -> i32 {
         "America/Sao_Paulo" | "America/Argentina/Buenos_Aires" => -3 * 60,
         "UTC" | "Etc/UTC" | "GMT" | "Europe/London" | "Europe/Dublin" | "Europe/Lisbon" => 0,
         "Europe/Paris" | "Europe/Berlin" | "Europe/Amsterdam" | "Europe/Madrid"
-        | "Europe/Rome" | "Europe/Warsaw" | "Europe/Zurich" | "Europe/Brussels" => 60,
+        | "Europe/Rome" | "Europe/Warsaw" | "Europe/Zurich" | "Europe/Brussels"
+        | "Europe/Vienna" | "Europe/Stockholm" | "Europe/Oslo" | "Europe/Copenhagen"
+        | "Europe/Prague" | "Europe/Budapest" | "Africa/Lagos" => 60,
         "Europe/Athens" | "Europe/Bucharest" | "Europe/Helsinki" | "Europe/Kiev"
-        | "Europe/Kyiv" | "Africa/Cairo" | "Africa/Johannesburg" => 2 * 60,
-        "Europe/Moscow" | "Europe/Istanbul" | "Asia/Riyadh" => 3 * 60,
+        | "Europe/Kyiv" | "Africa/Cairo" | "Africa/Johannesburg" | "Asia/Jerusalem" => 2 * 60,
+        "Europe/Moscow" | "Europe/Istanbul" | "Asia/Riyadh" | "Asia/Qatar" | "Asia/Kuwait"
+        | "Africa/Nairobi" => 3 * 60,
         "Asia/Dubai" | "Asia/Muscat" => 4 * 60,
         "Asia/Karachi" | "Asia/Tashkent" => 5 * 60,
-        "Asia/Kolkata" | "Asia/Calcutta" => 5 * 60 + 30,
+        "Asia/Kolkata" | "Asia/Calcutta" | "Asia/Colombo" => 5 * 60 + 30,
+        "Asia/Kathmandu" => 5 * 60 + 45,
         "Asia/Dhaka" | "Asia/Almaty" => 6 * 60,
-        "Asia/Ho_Chi_Minh" | "Asia/Saigon" | "Asia/Bangkok" | "Asia/Jakarta" => 7 * 60,
-        "Asia/Shanghai" | "Asia/Hong_Kong" | "Asia/Taipei" | "Asia/Singapore"
-        | "Asia/Kuala_Lumpur" | "Asia/Manila" | "Australia/Perth" => 8 * 60,
+        "Asia/Yangon" | "Asia/Rangoon" => 6 * 60 + 30,
+        "Asia/Ho_Chi_Minh" | "Asia/Saigon" | "Asia/Bangkok" | "Asia/Jakarta"
+        | "Asia/Phnom_Penh" | "Asia/Vientiane" => 7 * 60,
+        "Asia/Shanghai" | "Asia/Hong_Kong" | "Asia/Macau" | "Asia/Taipei"
+        | "Asia/Singapore" | "Asia/Kuala_Lumpur" | "Asia/Manila" | "Australia/Perth" => 8 * 60,
         "Asia/Tokyo" | "Asia/Seoul" => 9 * 60,
         "Australia/Sydney" | "Australia/Melbourne" | "Australia/Brisbane" => 10 * 60,
         "Pacific/Auckland" => 12 * 60,
@@ -347,6 +353,8 @@ pub fn reset_profile_cooldown_in(
         profile.guardrails.cooldown_until = None;
         profile.action_ledger.hourly_actions = 0;
         profile.action_ledger.hourly_by_kind.clear();
+        profile.action_ledger.daily_actions = 0;
+        profile.action_ledger.daily_launches = 0;
         Ok(profile.guardrails.clone())
     })
 }

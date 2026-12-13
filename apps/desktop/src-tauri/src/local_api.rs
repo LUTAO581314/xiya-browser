@@ -465,6 +465,13 @@ fn trusted_authority(headers: &HeaderMap, authority: &str, config: &Settings) ->
     if headers.get_all(HOST).iter().count() != 1 || headers.get_all(ORIGIN).iter().count() > 1 {
         return false;
     }
+    if headers
+        .get("sec-fetch-site")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("cross-site"))
+    {
+        return false;
+    }
     let host_allowed = headers.get(HOST).and_then(|value| value.to_str().ok())
         .and_then(loopback_authority)
         .is_some_and(|host| host == authority || config.allow_proxy_hosts.contains(&host));
@@ -870,8 +877,15 @@ async fn page_upload_files_action(
     selector: Option<&str>,
 ) -> Result<Value, String> {
     crate::guardrails::check_and_record(ctx, profile_id, "upload", 1).await?;
-    crate::cdp::upload_files_in_session(&ctx.sessions, profile_id, files, backend_node_id, selector)
-        .await
+    crate::cdp::upload_files_in_session_sandboxed(
+        &ctx.data_dir,
+        &ctx.sessions,
+        profile_id,
+        files,
+        backend_node_id,
+        selector,
+    )
+    .await
 }
 
 async fn manage_guardrails_action(
@@ -3404,6 +3418,7 @@ mod tests {
                     child,
                     bridge: None,
                     resolved_geo: None,
+                    emulation_guard: None,
                     cursor_pos: (240.0, 180.0),
                     spoof_focus: true,
                 },

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path as FsPath, PathBuf};
 
@@ -16,7 +16,7 @@ use rusqlite::params_from_iter;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 use crate::auth::{self, AuthedUser, User};
 use crate::config::{Config, MAX_METADATA_BYTES};
@@ -243,27 +243,43 @@ where
     }
 }
 
-fn extract_actor_ip(parts: &Parts) -> Option<String> {
-    for value in parts.headers.get_all("x-forwarded-for") {
-        if let Ok(raw) = value.to_str() {
-            for part in raw.split(',') {
-                if let Ok(ip) = part.trim().parse::<IpAddr>() {
+pub(crate) fn extract_actor_ip_from_headers(
+    headers: &HeaderMap,
+    peer: Option<IpAddr>,
+) -> Option<String> {
+    let trust_proxy = peer.is_none()
+        || peer.is_some_and(|ip| ip.is_loopback())
+        || std::env::var("XIYA_TRUST_PROXY_HEADERS")
+            .ok()
+            .as_deref()
+            == Some("1");
+    if trust_proxy {
+        for value in headers.get_all("x-forwarded-for") {
+            if let Ok(raw) = value.to_str() {
+                for part in raw.split(',') {
+                    if let Ok(ip) = part.trim().parse::<IpAddr>() {
+                        return Some(ip.to_string());
+                    }
+                }
+            }
+        }
+        for value in headers.get_all("x-real-ip") {
+            if let Ok(raw) = value.to_str() {
+                if let Ok(ip) = raw.trim().parse::<IpAddr>() {
                     return Some(ip.to_string());
                 }
             }
         }
     }
-    for value in parts.headers.get_all("x-real-ip") {
-        if let Ok(raw) = value.to_str() {
-            if let Ok(ip) = raw.trim().parse::<IpAddr>() {
-                return Some(ip.to_string());
-            }
-        }
-    }
-    parts
+    peer.map(|ip| ip.to_string())
+}
+
+fn extract_actor_ip(parts: &Parts) -> Option<String> {
+    let peer = parts
         .extensions
         .get::<ConnectInfo<SocketAddr>>()
-        .map(|ci| ci.0.ip().to_string())
+        .map(|ci| ci.0.ip());
+    extract_actor_ip_from_headers(&parts.headers, peer)
 }
 
 fn extract_device_name(headers: &HeaderMap) -> Option<String> {
@@ -451,32 +467,47 @@ async fn login(
     Json(request): Json<Credentials>,
 ) -> Result<Json<AuthResponse>, AppError> {
     let ctx = meta.context();
-    let (user, password_hash) = {
+    let actor_key = ctx.actor_ip.as_deref().unwrap_or("unknown");
+    if let Err(retry_secs) = state.login_limiter.check(actor_key, &request.username) {
+        return Err(AppError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too_many_requests",
+            format!("登录尝试过于频繁，请 {retry_secs} 秒后再试"),
+        ));
+    }
+    let found = {
         let conn = state.conn()?;
-        let found = auth::find_user_by_username(&conn, &request.username)?;
-        match found {
-            Some(pair) => pair,
-            None => {
-                audit::record_ctx(
-                    &conn,
-                    "auth_login_failed",
-                    None,
-                    None,
-                    Some(json!({ "username": &request.username, "reason": "invalid_credentials" })),
-                    &ctx,
-                )?;
-                return Err(AppError::unauthorized(
-                    "invalid_credentials",
-                    "用户名或密码错误",
-                ));
-            }
-        }
+        auth::find_user_by_username(&conn, &request.username)?
+    };
+    let Some((user, password_hash)) = found else {
+        // Constant-work verification on missing username to mitigate timing enumeration.
+        let _ = auth::verify_password_async(&state, &request.password, auth::dummy_password_hash())
+            .await?;
+        state
+            .login_limiter
+            .record_failure(actor_key, &request.username);
+        let conn = state.conn()?;
+        audit::record_ctx(
+            &conn,
+            "auth_login_failed",
+            None,
+            None,
+            Some(json!({ "username": &request.username, "reason": "invalid_credentials" })),
+            &ctx,
+        )?;
+        return Err(AppError::unauthorized(
+            "invalid_credentials",
+            "用户名或密码错误",
+        ));
     };
 
     let verified = auth::verify_password_async(&state, &request.password, &password_hash).await?;
 
     let conn = state.conn()?;
     if !verified {
+        state
+            .login_limiter
+            .record_failure(actor_key, &request.username);
         audit::record_ctx(
             &conn,
             "auth_login_failed",
@@ -502,6 +533,9 @@ async fn login(
         return Err(AppError::forbidden("account_disabled", "账号已被停用"));
     }
 
+    state
+        .login_limiter
+        .record_success(actor_key, &request.username);
     let token = auth::create_session(&conn, &user.id)?;
     audit::record_ctx(
         &conn,
@@ -1285,8 +1319,8 @@ async fn stream_request_to_staged_file(
     staged: &FsPath,
     max_bytes: usize,
 ) -> Result<(String, i64), AppError> {
-    let file = fs::File::create(staged)?;
-    let mut writer = io::BufWriter::with_capacity(SNAPSHOT_IO_BUFFER_BYTES, file);
+    let file = tokio::fs::File::create(staged).await?;
+    let mut writer = tokio::io::BufWriter::with_capacity(SNAPSHOT_IO_BUFFER_BYTES, file);
     let mut hasher = Sha256::new();
     let mut total_bytes: usize = 0;
     let mut stream = request.into_body().into_data_stream();
@@ -1314,7 +1348,7 @@ async fn stream_request_to_staged_file(
             ));
         }
 
-        if let Err(error) = writer.write_all(&chunk) {
+        if let Err(error) = writer.write_all(&chunk).await {
             drop(writer);
             let _ = remove_snapshot_file(staged);
             return Err(error.into());
@@ -1323,20 +1357,13 @@ async fn stream_request_to_staged_file(
         total_bytes += chunk.len();
     }
 
-    if let Err(error) = writer.flush() {
+    if let Err(error) = writer.flush().await {
         drop(writer);
         let _ = remove_snapshot_file(staged);
         return Err(error.into());
     }
-    let file = match writer.into_inner() {
-        Ok(file) => file,
-        Err(error) => {
-            let io_error = error.into_error();
-            let _ = remove_snapshot_file(staged);
-            return Err(io_error.into());
-        }
-    };
-    if let Err(error) = file.sync_all() {
+    let file = writer.into_inner();
+    if let Err(error) = file.sync_all().await {
         drop(file);
         let _ = remove_snapshot_file(staged);
         return Err(error.into());
@@ -1345,7 +1372,12 @@ async fn stream_request_to_staged_file(
 
     #[cfg(unix)]
     if let Some(directory) = staged.parent() {
-        if let Err(error) = fs::File::open(directory).and_then(|dir| dir.sync_all()) {
+        if let Err(error) = async {
+            let dir = tokio::fs::File::open(directory).await?;
+            dir.sync_all().await
+        }
+        .await
+        {
             let _ = remove_snapshot_file(staged);
             return Err(error.into());
         }

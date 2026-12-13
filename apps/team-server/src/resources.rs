@@ -112,6 +112,11 @@ pub(crate) async fn download(
     Path((kind, resource_id)): Path<(String, String)>,
 ) -> Result<Response, AppError> {
     validate_resource(&kind, &resource_id)?;
+    let _permit = state
+        .snapshot_semaphore
+        .acquire()
+        .await
+        .map_err(|_| AppError::internal("资源并发控制不可用"))?;
     let conn = state.conn()?;
     let meta = find_meta(&conn, &kind, &resource_id)?
         .filter(|entry| rbac::can_view_group(&authed.user, &entry.group))
@@ -173,6 +178,11 @@ pub(crate) async fn upload(
     }
 
     // Bound buffering using the requested kind, even for chunked uploads.
+    let _permit = state
+        .snapshot_semaphore
+        .acquire()
+        .await
+        .map_err(|_| AppError::internal("资源并发控制不可用"))?;
     let limit = if kind == "extension" {
         state.config.max_snapshot_bytes
     } else {

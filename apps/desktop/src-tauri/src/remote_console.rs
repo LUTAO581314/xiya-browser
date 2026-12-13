@@ -260,8 +260,37 @@ struct Attempts {
     locked_until: Option<Instant>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum LimiterKey {
+    Direct(IpAddr),
+    Relay(IpAddr),
+}
+
+impl From<IpAddr> for LimiterKey {
+    fn from(ip: IpAddr) -> Self {
+        Self::Direct(ip)
+    }
+}
+
+pub(crate) fn extract_client_limiter_key(peer: IpAddr, headers: &HeaderMap) -> LimiterKey {
+    if peer.is_loopback()
+        && headers
+            .get("x-xiya-relay-via")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim() == "1")
+    {
+        let client_ip = headers
+            .get("x-xiya-relay-client-ip")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|raw| raw.trim().parse::<IpAddr>().ok())
+            .unwrap_or(peer);
+        return LimiterKey::Relay(client_ip);
+    }
+    LimiterKey::Direct(peer)
+}
+
 pub(crate) struct LoginLimiter {
-    inner: Mutex<HashMap<IpAddr, Attempts>>,
+    inner: Mutex<HashMap<LimiterKey, Attempts>>,
 }
 
 impl LoginLimiter {
@@ -271,12 +300,26 @@ impl LoginLimiter {
         }
     }
 
+    fn prune_stale(attempts: &mut HashMap<LimiterKey, Attempts>, now: Instant) {
+        if attempts.len() <= 512 {
+            return;
+        }
+        attempts.retain(|_, entry| {
+            entry.locked_until.is_some_and(|until| until > now)
+                || entry
+                    .window_start
+                    .is_some_and(|started| now.duration_since(started) < LOGIN_FAIL_WINDOW)
+        });
+    }
+
     /// 返回剩余锁定秒数；`None` 表示当前可以尝试。
-    fn locked_seconds(&self, ip: IpAddr, now: Instant) -> Option<u64> {
+    fn locked_seconds(&self, key: impl Into<LimiterKey>, now: Instant) -> Option<u64> {
+        let key = key.into();
         let Ok(mut attempts) = self.inner.lock() else {
             return None;
         };
-        let entry = attempts.entry(ip).or_default();
+        Self::prune_stale(&mut attempts, now);
+        let entry = attempts.entry(key).or_default();
         match entry.locked_until {
             Some(until) if until > now => Some((until - now).as_secs().max(1)),
             Some(_) => {
@@ -290,11 +333,13 @@ impl LoginLimiter {
     }
 
     /// 记录一次失败；首次触发锁定时返回锁定秒数。
-    fn record_failure(&self, ip: IpAddr, now: Instant) -> Option<u64> {
+    fn record_failure(&self, key: impl Into<LimiterKey>, now: Instant) -> Option<u64> {
+        let key = key.into();
         let Ok(mut attempts) = self.inner.lock() else {
             return None;
         };
-        let entry = attempts.entry(ip).or_default();
+        Self::prune_stale(&mut attempts, now);
+        let entry = attempts.entry(key).or_default();
         if entry.locked_until.is_some_and(|until| until > now) {
             return entry
                 .locked_until
@@ -318,9 +363,10 @@ impl LoginLimiter {
         None
     }
 
-    fn record_success(&self, ip: IpAddr) {
+    fn record_success(&self, key: impl Into<LimiterKey>) {
+        let key = key.into();
         if let Ok(mut attempts) = self.inner.lock() {
-            attempts.remove(&ip);
+            attempts.remove(&key);
         }
     }
 }
@@ -353,6 +399,70 @@ fn tokens_match(provided: &str, expected: &str) -> bool {
 pub(crate) enum AuthError {
     Missing,
     Invalid,
+}
+
+pub(crate) fn verify_post_csrf(headers: &HeaderMap) -> Result<(), String> {
+    if bearer_token(headers).is_some() {
+        return Ok(());
+    }
+    let has_xhr = headers
+        .get("x-requested-with")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("XiyaRemote"));
+    if has_xhr {
+        Ok(())
+    } else {
+        Err("缺少安全请求头，已拦截跨站请求".to_string())
+    }
+}
+
+pub(crate) fn verify_ws_origin(peer: IpAddr, headers: &HeaderMap) -> Result<(), String> {
+    if bearer_token(headers).is_some() && headers.get(axum::http::header::ORIGIN).is_none() {
+        return Ok(());
+    }
+    let raw_origin = headers
+        .get(axum::http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "缺少 Origin 请求头，已拒绝 WebSocket 连接".to_string())?;
+    let origin_url =
+        reqwest::Url::parse(raw_origin).map_err(|_| "Origin 格式无效".to_string())?;
+    let origin_host = origin_url
+        .host_str()
+        .ok_or_else(|| "Origin 缺少主机名".to_string())?;
+    let via_relay = peer.is_loopback()
+        && headers
+            .get("x-xiya-relay-via")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim() == "1");
+    let raw_host = if via_relay {
+        headers
+            .get("x-xiya-forwarded-host")
+            .or_else(|| headers.get(axum::http::header::HOST))
+    } else {
+        headers.get(axum::http::header::HOST)
+    }
+    .and_then(|v| v.to_str().ok())
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .ok_or_else(|| "缺少 Host 请求头，已拒绝 WebSocket 连接".to_string())?;
+    let target_url = reqwest::Url::parse(&format!("http://{raw_host}"))
+        .map_err(|_| "Host 格式无效".to_string())?;
+    let target_host = target_url
+        .host_str()
+        .ok_or_else(|| "Host 缺少主机名".to_string())?;
+    if !origin_host.eq_ignore_ascii_case(target_host) {
+        return Err("WebSocket Origin 与访问域名不一致，已拦截跨站连接".to_string());
+    }
+    if let Some(target_port) = target_url.port() {
+        if origin_url.port_or_known_default() != Some(target_port) {
+            return Err("WebSocket Origin 端口与访问端口不一致，已拦截跨站连接".to_string());
+        }
+    } else if origin_url.port().is_some() {
+        return Err("WebSocket Origin 包含额外端口，已拦截跨站连接".to_string());
+    }
+    Ok(())
 }
 
 /// 校验 `Authorization: Bearer <accessToken>` 或 `xiya_remote` 会话 Cookie。
@@ -607,6 +717,7 @@ impl ScreencastPacer {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_min_frame_interval(&mut self, interval: Duration) {
         self.min_frame_interval = interval;
     }
@@ -902,7 +1013,7 @@ fn detect_windows_ipv4_adapters(found: &mut Vec<NetworkAddress>) {
     let mut status = ERROR_BUFFER_OVERFLOW;
 
     for _ in 0..4 {
-        let words = ((size as usize) + 7) / 8;
+        let words = (size as usize).div_ceil(8);
         buf.resize(words.max(1), 0);
         let mut actual_size = (buf.len() * 8) as u32;
         status = unsafe {
@@ -1444,29 +1555,42 @@ fn parse_body<T: for<'de> Deserialize<'de>>(body: &Bytes) -> Result<T, Response>
     serde_json::from_slice(body).map_err(|_| error_response(StatusCode::BAD_REQUEST, "请求体不是合法 JSON"))
 }
 
+async fn post_csrf_middleware(
+    request: axum::http::Request<Body>,
+    next: axum::middleware::Next,
+) -> Response {
+    if let Err(reason) = verify_post_csrf(request.headers()) {
+        return error_response(StatusCode::FORBIDDEN, reason);
+    }
+    next.run(request).await
+}
+
 async fn serve(state: Arc<ServerState>, listener: TcpListener) {
     use axum::serve::ListenerExt as _;
-    let router = Router::new()
-        .route("/remote", get(index_page))
-        .route("/remote/", get(index_page))
-        .route("/remote/api/login", post(api_login))
+    let csrf_posts = Router::new()
         .route("/remote/api/logout", post(api_logout))
-        .route("/remote/api/overview", get(api_overview))
-        .route("/remote/api/profiles", get(api_profiles))
         .route("/remote/api/profiles/{id}/launch", post(api_launch))
         .route("/remote/api/profiles/{id}/close", post(api_close))
         .route("/remote/api/profiles/{id}/takeover", post(api_takeover))
-        .route("/remote/api/profiles/{id}/targets", get(api_targets))
-        .route("/remote/api/profiles/{id}/thumbnail", get(api_thumbnail))
         .route("/remote/api/profiles/{id}/navigate", post(api_navigate))
         .route("/remote/api/profiles/{id}/reload", post(api_reload))
         .route("/remote/api/profiles/{id}/back", post(api_back))
         .route("/remote/api/profiles/{id}/forward", post(api_forward))
         .route("/remote/api/profiles/{id}/tabs/new", post(api_tab_new))
         .route("/remote/api/profiles/{id}/tabs/close", post(api_tab_close))
-        .route("/remote/api/profiles/{id}/credentials", get(api_credentials))
         .route("/remote/api/cookie-bot/stop", post(api_cookie_bot_stop))
+        .route_layer(axum::middleware::from_fn(post_csrf_middleware));
+    let router = Router::new()
+        .route("/remote", get(index_page))
+        .route("/remote/", get(index_page))
+        .route("/remote/api/login", post(api_login))
+        .route("/remote/api/overview", get(api_overview))
+        .route("/remote/api/profiles", get(api_profiles))
+        .route("/remote/api/profiles/{id}/targets", get(api_targets))
+        .route("/remote/api/profiles/{id}/thumbnail", get(api_thumbnail))
+        .route("/remote/api/profiles/{id}/credentials", get(api_credentials))
         .route("/remote/ws/screencast/{id}", get(ws_screencast))
+        .merge(csrf_posts)
         .fallback(|| async { error_response(StatusCode::NOT_FOUND, "接口不存在") })
         .with_state(state);
     let listener = listener.tap_io(|stream| {
@@ -1494,12 +1618,12 @@ async fn index_page() -> Response {
 async fn api_login(
     State(state): State<Arc<ServerState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    _headers: HeaderMap,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     let now = Instant::now();
-    let ip = addr.ip();
-    if let Some(retry) = state.limiter.locked_seconds(ip, now) {
+    let limiter_key = extract_client_limiter_key(addr.ip(), &headers);
+    if let Some(retry) = state.limiter.locked_seconds(limiter_key, now) {
         return json_response(
             StatusCode::TOO_MANY_REQUESTS,
             json!({ "error": "尝试过于频繁，请稍后再试", "retryAfterSeconds": retry }),
@@ -1514,7 +1638,7 @@ async fn api_login(
         Err(response) => return response,
     };
     if tokens_match(body.token.trim(), &state.config.access_token) {
-        state.limiter.record_success(ip);
+        state.limiter.record_success(limiter_key);
         let sid = state.sessions.create(now);
         let cookie = format!(
             "{SESSION_COOKIE}={sid}; HttpOnly; SameSite=Strict; Path=/remote; Max-Age={}",
@@ -1526,7 +1650,7 @@ async fn api_login(
         }
         return response;
     }
-    if let Some(retry) = state.limiter.record_failure(ip, now) {
+    if let Some(retry) = state.limiter.record_failure(limiter_key, now) {
         return json_response(
             StatusCode::TOO_MANY_REQUESTS,
             json!({ "error": "尝试过于频繁，请稍后再试", "retryAfterSeconds": retry }),
@@ -2415,6 +2539,7 @@ pub(crate) const JS_CLIPBOARD_READ: &str = r#"((cut) => {
 
 async fn ws_screencast(
     State(state): State<Arc<ServerState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Path(profile_id): Path<String>,
     Query(query): Query<ScreencastQuery>,
     headers: HeaderMap,
@@ -2422,6 +2547,9 @@ async fn ws_screencast(
 ) -> Response {
     if let Err(response) = check_auth(&state, &headers) {
         return response;
+    }
+    if let Err(reason) = verify_ws_origin(addr.ip(), &headers) {
+        return error_response(StatusCode::FORBIDDEN, reason);
     }
     let ws_url = match page_ws_for(&state.ctx, &profile_id, query.target_id.as_deref()).await {
         Ok(ws_url) => ws_url,
@@ -4234,5 +4362,56 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
         outcome.expect("Remote Console 3.0 手机视口覆盖、首帧截图与隔离世界输入聚焦检测应全部通过");
+    }
+
+    #[test]
+    fn relay_limiter_key_separates_relayed_clients_and_blocks_forged_headers() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-xiya-relay-via", HeaderValue::from_static("1"));
+        headers.insert("x-xiya-relay-client-ip", HeaderValue::from_static("203.0.113.9"));
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let lan: IpAddr = "192.168.1.50".parse().unwrap();
+        assert_eq!(
+            extract_client_limiter_key(loopback, &headers),
+            LimiterKey::Relay("203.0.113.9".parse().unwrap())
+        );
+        assert_eq!(
+            extract_client_limiter_key(lan, &headers),
+            LimiterKey::Direct(lan)
+        );
+    }
+
+    #[test]
+    fn post_csrf_requires_custom_header_for_cookie_requests() {
+        let mut headers = HeaderMap::new();
+        assert!(verify_post_csrf(&headers).is_err());
+        headers.insert("x-requested-with", HeaderValue::from_static("XiyaRemote"));
+        assert!(verify_post_csrf(&headers).is_ok());
+
+        let mut bearer_headers = HeaderMap::new();
+        bearer_headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer tok"));
+        assert!(verify_post_csrf(&bearer_headers).is_ok());
+    }
+
+    #[test]
+    fn ws_origin_checks_same_host_and_relayed_forwarded_host() {
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let lan: IpAddr = "192.168.1.25".parse().unwrap();
+        let mut h = HeaderMap::new();
+        h.insert(axum::http::header::ORIGIN, HeaderValue::from_static("http://192.168.1.10:18950"));
+        h.insert(axum::http::header::HOST, HeaderValue::from_static("192.168.1.10:18950"));
+        assert!(verify_ws_origin(lan, &h).is_ok());
+
+        h.insert(axum::http::header::ORIGIN, HeaderValue::from_static("http://evil.example"));
+        assert!(verify_ws_origin(lan, &h).is_err());
+
+        let mut relayed = HeaderMap::new();
+        relayed.insert("x-xiya-relay-via", HeaderValue::from_static("1"));
+        relayed.insert("x-xiya-forwarded-host", HeaderValue::from_static("team.example.com"));
+        relayed.insert(axum::http::header::HOST, HeaderValue::from_static("127.0.0.1:18950"));
+        relayed.insert(axum::http::header::ORIGIN, HeaderValue::from_static("https://team.example.com"));
+        assert!(verify_ws_origin(loopback, &relayed).is_ok());
+        // Untrusted non-loopback peer cannot spoof x-xiya-forwarded-host.
+        assert!(verify_ws_origin(lan, &relayed).is_err());
     }
 }

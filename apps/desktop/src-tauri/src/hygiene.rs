@@ -4,7 +4,7 @@
 //! - 清洗：在严格跳过运行中环境、完整保留账号 Cookie / Local Storage / IndexedDB / Preferences
 //!   的前提下，安全清理缓存与崩溃转储、异常退出残留锁、孤立目录与失效引用，并支持可选修复重复种子。
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -147,7 +147,15 @@ fn list_state_temp_files(data_dir: &Path) -> Vec<PathBuf> {
         if name == "state.json.tmp"
             || (name.starts_with("state.json.") && name.ends_with(".tmp"))
         {
-            found.push(path);
+            let is_recent = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|mtime| std::time::SystemTime::now().duration_since(mtime).ok())
+                .is_some_and(|age| age < std::time::Duration::from_secs(60));
+            if !is_recent {
+                found.push(path);
+            }
         }
     }
     found
@@ -209,7 +217,10 @@ pub fn inspect_state_health(
                 kernel_details.push("建议开启 WebRTC 禁非代理 UDP，防止泄露内网真实 IP".into());
                 "warn"
             } else {
-                kernel_details.push("WebRTC 防泄露已开启（--disable-non-proxied-udp）".into());
+                kernel_details.push(
+                    "WebRTC 防泄露已开启（--webrtc-ip-handling-policy=disable_non_proxied_udp）"
+                        .into(),
+                );
                 if state.settings.use_system_font_fallback {
                     kernel_details.push("多语言系统字体回退已开启".into());
                 }
@@ -755,8 +766,20 @@ pub async fn clean_environment_hygiene(
     let (result, dirty) =
         clean_state_hygiene(&ctx.data_dir, &mut state_snapshot, &running_ids, &options)?;
     if dirty {
+        let repaired_by_id: HashMap<String, Profile> = state_snapshot
+            .profiles
+            .into_iter()
+            .map(|p| (p.id.clone(), p))
+            .collect();
         ctx.change(|state| {
-            state.profiles = state_snapshot.profiles;
+            for profile in &mut state.profiles {
+                if let Some(updated) = repaired_by_id.get(&profile.id) {
+                    profile.proxy_id = updated.proxy_id.clone();
+                    profile.extension_ids = updated.extension_ids.clone();
+                    profile.seed = updated.seed;
+                    profile.recent_events = updated.recent_events.clone();
+                }
+            }
             Ok(())
         })?;
     }
@@ -856,11 +879,19 @@ mod tests {
         fs::create_dir_all(running_dir.join("Default/Cache")).unwrap();
         fs::write(running_dir.join("Default/Cache/live.bin"), vec![2u8; 2048]).unwrap();
 
-        // Orphan profile dir + state tmp file
+        // Orphan profile dir + state tmp files (stale >60s cleaned, fresh <60s preserved)
         let orphan_dir = profiles_root.join("prof-orphan-old");
         fs::create_dir_all(&orphan_dir).unwrap();
         fs::write(orphan_dir.join("leftover.dat"), vec![3u8; 1024]).unwrap();
-        fs::write(data_dir.join("state.json.stale.tmp"), b"tmp").unwrap();
+        let stale_tmp = data_dir.join("state.json.stale.tmp");
+        fs::write(&stale_tmp, b"tmp").unwrap();
+        let stale_file = fs::OpenOptions::new().write(true).open(&stale_tmp).unwrap();
+        stale_file
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(120))
+            .unwrap();
+        drop(stale_file);
+        let fresh_tmp = data_dir.join("state.json.fresh.tmp");
+        fs::write(&fresh_tmp, b"tmp").unwrap();
 
         let running_ids = HashSet::from(["prof-running".to_string()]);
         let report = inspect_state_health(&data_dir, &state, &running_ids);
@@ -903,6 +934,8 @@ mod tests {
         assert!(!orphan_dir.exists());
         assert!(state.profiles[0].proxy_id.is_none());
         assert!(state.profiles[0].extension_ids.is_empty());
+        assert!(!stale_tmp.exists());
+        assert!(fresh_tmp.is_file());
         assert_ne!(state.profiles[2].seed, 123456);
 
         let _ = fs::remove_dir_all(&data_dir);

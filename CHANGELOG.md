@@ -1,5 +1,14 @@
 # 更新记录
 
+## 0.3.0（2026-12-13）
+
+- **全栈 7 层架构深度自检与系统性安全 / 防风控加固（Xiya Browser v0.3.0 + Team Server v0.7.0）**：
+  - **内核 CLI 与 WebRTC / DNS 防泄漏对齐（Layer 1–2）**：经实机逆向比对 FingerprintChromium 148 内核识别参数，移除无效旧标志并统一启用 `--webrtc-ip-handling-policy=disable_non_proxied_udp` 与 `--disable-quic`，在启动本地代理桥时自动注入 `--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE localhost` 阻断本地 DNS 旁路查询；补齐 `--fingerprint-screen-width/height` 与 `--fingerprint-location` 地理参数对齐，按宿主 OS 智能匹配系统字体回退与跨平台一致性（禁选非 Windows 平台 Edge 品牌），扩大关闭清洗范围与 `customArgs` 危险标志黑名单，并用 4×60ms 原子重命名保护 `Preferences` 落盘。
+  - **Rust Proxy Bridge 硬化（Layer 3）**：禁止转发内网/回环 SSRF 目标（支持策略化单测开关），限制 256 并发隧道与 15s 握手读超时，修复纯 HTTP 请求转发复用与关停波及取消信号，严格校验 `CONNECT 200` 状态行。
+  - **CDP 隐身拟人、MCP 闭环与沙盒安全（Layer 4–5）**：过滤 `chrome-extension://` 目标并收窄 `evaluate_json` 作用域；后台独立守护任务持续维持非 `about:blank` 新建标签页的 Focus / Visibility / 视口仿真；StorageState 导出上限提升至 2000 条并修复 IndexedDB 事务提交竞态；补齐 US 键盘 Shift/Ctrl+A 退格与平滑随机驻留拟合；`upload_files` 与媒体保存路径严格限制在 `hub_media_cache` / `agent_uploads` / `agent_downloads` 沙盒内并拒绝 `..`；收窄人工接管误报词至标题/URL 并补全 17 个主流时区偏移。
+  - **E2EE 团队同步、远程监工防跨站与 Team Server v0.7.0（Layer 6）**：Vault Key 与 AES-GCM Nonce 全量切换 `rand_core::OsRng`；修复 `push_profile_snapshot_outcome` 提前误释运行锁漏洞，强制两阶段原子解包先清旧 `-wal`/LevelDB 再落盘，`pack_session` 增加 Windows 文件共享锁重试，`prepare_launch` 下载快照失败立即释锁并中止启动，心跳增加 3 次瞬态容错；远程监工 `/remote/api/*` 强制 `X-Requested-With: XiyaRemote` 防 CSRF、WebSocket `/remote/ws/screencast` 校验同域 `Origin`（兼容中继 `x-xiya-forwarded-host`）并分离直连/中继 IP 限流桶；Team Server v0.7.0 新增 `AuthLoginLimiter` 防爆破与固定耗时假哈希防用户名枚举、校验代理来源头、异步 `tokio::fs` 流式落盘与过期会话定期清理、`externalMediaUrl` / `publishedUrl` 协议白名单及资源与中继并发信号量限制。
+  - **Tauri 桌面外壳 CSP 与构建零警告（Layer 7）**：启用严格 `tauri.conf.json` 内容安全策略（CSP），启动时清理遗留两小时以上的更新临时目录，修复 Tailwind CSS 正则语法误解析警告（实现 0 Vite CSS 警告）与只读「零遥测」状态展示。
+
 ## 0.2.10（2026-12-12）
 
 - **远程监工台 3.0 完整多标签页管理与弹窗自动跟随（不覆盖现有页面）**：

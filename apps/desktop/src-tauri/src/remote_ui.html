@@ -1335,7 +1335,7 @@
       method: opts.method || 'GET',
       credentials: 'same-origin',
       cache: 'no-store',
-      headers: { 'Accept': 'application/json' }
+      headers: { 'Accept': 'application/json', 'X-Requested-With': 'XiyaRemote' }
     };
     if (opts.body !== undefined) {
       init.headers['Content-Type'] = 'application/json';

@@ -1160,8 +1160,14 @@ export function ProfileDrawer({
                   className="xiya-select w-full px-2 py-1 text-xs cursor-pointer"
                 >
                   {BRAND_OPTIONS.map((b) => (
-                    <option key={b} value={b} style={{ background: 'var(--bg-surface)', color: 'var(--text)' }}>
+                    <option
+                      key={b}
+                      value={b}
+                      disabled={b === 'Edge' && fp.os !== 'windows'}
+                      style={{ background: 'var(--bg-surface)', color: 'var(--text)' }}
+                    >
                       {b}
+                      {b === 'Edge' && fp.os !== 'windows' ? '（仅 Windows）' : ''}
                     </option>
                   ))}
                 </select>

@@ -428,7 +428,6 @@ pub fn apply_chromium_preferences(user_data_dir: &Path, profile: &Profile) -> Re
         .as_object_mut()
         .ok_or_else(|| "Chromium Preferences 根节点格式异常".to_string())?;
 
-    // Do Not Track
     match profile.do_not_track.trim().to_lowercase().as_str() {
         "on" => {
             root_obj.insert("enable_do_not_track".to_string(), serde_json::Value::Bool(true));
@@ -436,7 +435,9 @@ pub fn apply_chromium_preferences(user_data_dir: &Path, profile: &Profile) -> Re
         "off" => {
             root_obj.insert("enable_do_not_track".to_string(), serde_json::Value::Bool(false));
         }
-        _ => {}
+        _ => {
+            root_obj.remove("enable_do_not_track");
+        }
     }
 
     // Geolocation default content setting: 1 = Allow, 2 = Block, 3 = Ask
@@ -463,7 +464,9 @@ pub fn apply_chromium_preferences(user_data_dir: &Path, profile: &Profile) -> Re
         }
     }
 
-    // WebRTC policy in Preferences
+    // WebRTC policy in Preferences (Kernel 148: `webrtc.ip_handling_policy`).
+    // Proxy bridge is TCP-only, so both `disable_non_proxied_udp` and `proxy_only`
+    // enforce `disable_non_proxied_udp` to prevent host UDP STUN leaks.
     let webrtc_mode = profile.webrtc_policy.trim().to_lowercase();
     if webrtc_mode == "disable_non_proxied_udp" || webrtc_mode == "proxy_only" {
         let webrtc_val = root_obj
@@ -473,26 +476,17 @@ pub fn apply_chromium_preferences(user_data_dir: &Path, profile: &Profile) -> Re
             *webrtc_val = serde_json::json!({});
         }
         if let Some(webrtc_obj) = webrtc_val.as_object_mut() {
-            if webrtc_mode == "proxy_only" {
-                webrtc_obj.insert(
-                    "ip_handling_policy".to_string(),
-                    serde_json::json!("default_public_interface_only"),
-                );
-                webrtc_obj.insert(
-                    "multiple_routes_enabled".to_string(),
-                    serde_json::Value::Bool(false),
-                );
-            } else {
-                webrtc_obj.insert(
-                    "ip_handling_policy".to_string(),
-                    serde_json::json!("disable_non_proxied_udp"),
-                );
-            }
             webrtc_obj.insert(
-                "nonproxied_udp_enabled".to_string(),
-                serde_json::Value::Bool(false),
+                "ip_handling_policy".to_string(),
+                serde_json::json!("disable_non_proxied_udp"),
             );
+            webrtc_obj.remove("nonproxied_udp_enabled");
+            webrtc_obj.remove("multiple_routes_enabled");
         }
+    } else if let Some(webrtc_obj) = root_obj.get_mut("webrtc").and_then(|v| v.as_object_mut()) {
+        webrtc_obj.remove("ip_handling_policy");
+        webrtc_obj.remove("nonproxied_udp_enabled");
+        webrtc_obj.remove("multiple_routes_enabled");
     }
 
     let tmp_path = default_dir.join("Preferences.tmp");
@@ -500,11 +494,26 @@ pub fn apply_chromium_preferences(user_data_dir: &Path, profile: &Profile) -> Re
         .map_err(|e| format!("序列化 Chromium Preferences 失败: {e}"))?;
     fs::write(&tmp_path, serialized)
         .map_err(|e| format!("写入 Chromium Preferences.tmp 失败: {e}"))?;
-    if prefs_path.exists() {
-        let _ = fs::remove_file(&prefs_path);
+    // Rust std::fs::rename on Windows calls MoveFileExW(MOVEFILE_REPLACE_EXISTING) atomically.
+    let mut rename_err = None;
+    for attempt in 0..4 {
+        match fs::rename(&tmp_path, &prefs_path) {
+            Ok(()) => {
+                rename_err = None;
+                break;
+            }
+            Err(err) => {
+                rename_err = Some(err);
+                if attempt < 3 {
+                    std::thread::sleep(Duration::from_millis(60));
+                }
+            }
+        }
     }
-    fs::rename(&tmp_path, &prefs_path)
-        .map_err(|e| format!("提交 Chromium Preferences 失败: {e}"))?;
+    if let Some(err) = rename_err {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("提交 Chromium Preferences 失败: {err}"));
+    }
     Ok(())
 }
 
@@ -522,6 +531,7 @@ pub struct RunningSession {
     pub user_data_dir: PathBuf,
     pub child: Child,
     pub bridge: Option<ProxyBridgeHandle>,
+    pub emulation_guard: Option<tokio::sync::watch::Sender<bool>>,
     pub resolved_geo: Option<(f64, f64)>,
     pub cursor_pos: (f64, f64),
     pub spoof_focus: bool,
@@ -553,15 +563,11 @@ pub fn is_fresh_proxy_check(px: &ProxyConfig, now: chrono::DateTime<chrono::Utc>
         return false;
     }
     let expected = px.expected_country.trim();
-    if !expected.is_empty()
-        && !lc
+    expected.is_empty()
+        || lc
             .country
             .as_deref()
             .is_some_and(|c| c.eq_ignore_ascii_case(expected))
-    {
-        return false;
-    }
-    true
 }
 
 pub fn validate_launch_proxy_check(px: &ProxyConfig, check: &IpCheckResult) -> Result<(), String> {
@@ -676,9 +682,26 @@ fn custom_launch_args(input: &str) -> (Vec<String>, Option<String>) {
             return false;
         }
         let name = switch_name.split(':').next().unwrap_or(switch_name);
-        !["user-data-dir", "profile-directory", "fingerprint", "remote-debugging-port", "remote-debugging-pipe", "remote-debugging-address"]
-            .iter()
-            .any(|protected| name.eq_ignore_ascii_case(protected))
+        ![
+            "user-data-dir",
+            "profile-directory",
+            "fingerprint",
+            "remote-debugging-port",
+            "remote-debugging-pipe",
+            "remote-debugging-address",
+            "remote-allow-origins",
+            "no-proxy-server",
+            "proxy-server",
+            "proxy-bypass-list",
+            "proxy-pac-url",
+            "host-resolver-rules",
+            "webrtc-ip-handling-policy",
+            "force-webrtc-ip-handling-policy",
+            "load-extension",
+            "disable-extensions-except",
+        ]
+        .iter()
+        .any(|protected| name.eq_ignore_ascii_case(protected))
     });
     (args, disable_spoofing)
 }
@@ -690,6 +713,26 @@ pub fn build_launch_args(
     bridge_port: Option<u16>,
     cdp_port: Option<u16>,
     extension_paths: &[String],
+) -> Vec<String> {
+    build_launch_args_with_geo(
+        profile,
+        settings,
+        user_data_dir,
+        bridge_port,
+        cdp_port,
+        extension_paths,
+        None,
+    )
+}
+
+pub fn build_launch_args_with_geo(
+    profile: &Profile,
+    settings: &AppSettings,
+    user_data_dir: &Path,
+    bridge_port: Option<u16>,
+    cdp_port: Option<u16>,
+    extension_paths: &[String],
+    resolved_geo: Option<(f64, f64)>,
 ) -> Vec<String> {
     let mut args = vec![
         format!("--user-data-dir={}", user_data_dir.display()),
@@ -728,6 +771,19 @@ pub fn build_launch_args(
             "--window-size={},{}",
             profile.screen_width, profile.screen_height
         ));
+        args.push(format!(
+            "--fingerprint-screen-width={}",
+            profile.screen_width
+        ));
+        args.push(format!(
+            "--fingerprint-screen-height={}",
+            profile.screen_height
+        ));
+    }
+    if let Some((lat, lon)) = resolved_geo {
+        if lat.is_finite() && lon.is_finite() {
+            args.push(format!("--fingerprint-location={lat:.6},{lon:.6}"));
+        }
     }
     if !profile.hardware_acceleration {
         args.push("--disable-gpu".to_string());
@@ -742,20 +798,9 @@ pub fn build_launch_args(
         args.push(format!("--timezone={}", profile.timezone.trim()));
     }
 
-    match profile.webrtc_policy.trim().to_lowercase().as_str() {
-        "proxy_only" => {
-            args.push("--disable-non-proxied-udp".to_string());
-            args.push("--force-webrtc-ip-handling-policy=default_public_interface_only".to_string());
-        }
-        "default" => {
-            if settings.guard_webrtc {
-                args.push("--disable-non-proxied-udp".to_string());
-            }
-        }
-        _ => {
-            args.push("--disable-non-proxied-udp".to_string());
-            args.push("--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_string());
-        }
+    let webrtc_policy = profile.webrtc_policy.trim().to_lowercase();
+    if webrtc_policy != "default" || settings.guard_webrtc {
+        args.push("--webrtc-ip-handling-policy=disable_non_proxied_udp".to_string());
     }
 
     if profile.port_scan_protection {
@@ -768,6 +813,11 @@ pub fn build_launch_args(
     if let Some(port) = bridge_port {
         args.push(format!("--proxy-server=http://127.0.0.1:{port}"));
         args.push("--proxy-bypass-list=<-loopback>".to_string());
+        args.push("--disable-quic".to_string());
+        args.push(
+            "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE localhost"
+                .to_string(),
+        );
     }
 
     if profile.spoof_focus_visibility {
@@ -795,7 +845,9 @@ pub fn build_launch_args(
         disabled_spoofs.push("clientrects");
     }
     let (custom_args, custom_disable_spoofing) = custom_launch_args(&profile.custom_args);
-    let use_system_fonts = profile.disable_font_spoof || settings.use_system_font_fallback;
+    let same_host_os = profile.os.trim().eq_ignore_ascii_case(std::env::consts::OS);
+    let use_system_fonts =
+        profile.disable_font_spoof || (same_host_os && settings.use_system_font_fallback);
     if let Some(ref custom) = custom_disable_spoofing {
         // Keep the user's effective custom list and retain the requested font fallback.
         disabled_spoofs = custom.split(',').map(str::trim).filter(|token| !token.is_empty()).collect();
@@ -882,6 +934,9 @@ pub async fn launch_profile_session(
     }
     for id in dead_ids {
         if let Some(mut sess) = sessions.remove(&id) {
+            if let Some(guard) = sess.emulation_guard.take() {
+                let _ = guard.send(true);
+            }
             if let Some(ref mut br) = sess.bridge {
                 br.stop();
             }
@@ -949,13 +1004,14 @@ pub async fn launch_profile_session(
         &effective_profile.extension_ids,
         all_extensions,
     );
-    let args = build_launch_args(
+    let args = build_launch_args_with_geo(
         &effective_profile,
         settings,
         &user_data_dir,
         bridge_port,
         cdp_port,
         &ext_paths,
+        resolved_geo,
     );
 
     let mut cmd = Command::new(&kernel_exe);
@@ -997,6 +1053,7 @@ pub async fn launch_profile_session(
             user_data_dir,
             child,
             bridge,
+            emulation_guard: None,
             resolved_geo,
             cursor_pos: (240.0, 180.0),
             spoof_focus: effective_profile.spoof_focus_visibility,
@@ -1039,6 +1096,16 @@ pub async fn launch_profile_session(
                         {
                             notes.push(format!("仿真/焦点保活注入提示：{err}"));
                         }
+                    }
+                    let guard_tx = cdp::spawn_emulation_guardian(
+                        port,
+                        effective_profile.spoof_focus_visibility,
+                        resolved_geo,
+                        tz_override.map(str::to_string),
+                    );
+                    let mut sessions_guard = manager.sessions.lock().await;
+                    if let Some(session) = sessions_guard.get_mut(&profile.id) {
+                        session.emulation_guard = Some(guard_tx);
                     }
                 }
                 if !profile.cookies.trim().is_empty() {
@@ -1115,14 +1182,25 @@ fn request_normal_close(pid: u32) {
 }
 
 fn cleanup_profile_on_close(user_data_dir: &Path) {
-    // Clear cookies, history, cache while preserving Extensions and Bookmarks
+    // Clear all session state & caches while preserving Extensions and Bookmarks
     let default_dir = user_data_dir.join("Default");
     let targets = [
         default_dir.join("Network").join("Cookies"),
         default_dir.join("Network").join("Cookies-journal"),
+        default_dir.join("Network").join("Cookies-wal"),
+        default_dir.join("Network").join("TransportSecurity"),
+        default_dir.join("Network").join("Network Persistent State"),
         default_dir.join("Cookies"),
+        default_dir.join("Cookies-journal"),
+        default_dir.join("Cookies-wal"),
         default_dir.join("History"),
         default_dir.join("History-journal"),
+        default_dir.join("History-wal"),
+        default_dir.join("Local Storage"),
+        default_dir.join("Session Storage"),
+        default_dir.join("IndexedDB"),
+        default_dir.join("Service Worker"),
+        default_dir.join("SharedStorage"),
         default_dir.join("Cache"),
         default_dir.join("Code Cache"),
         default_dir.join("GPUCache"),
@@ -1196,6 +1274,9 @@ async fn close_session(
         }
     }
     if let Some(mut session) = sessions.remove(profile_id) {
+        if let Some(guard) = session.emulation_guard.take() {
+            let _ = guard.send(true);
+        }
         if let Some(ref mut bridge) = session.bridge {
             bridge.stop();
         }
@@ -1256,6 +1337,9 @@ pub async fn reap_exited_sessions(manager: &SessionManager) -> Vec<ReapedSession
     let mut reaped = Vec::with_capacity(dead_ids.len());
     for id in dead_ids {
         if let Some(mut sess) = sessions.remove(&id) {
+            if let Some(guard) = sess.emulation_guard.take() {
+                let _ = guard.send(true);
+            }
             if let Some(ref mut br) = sess.bridge {
                 br.stop();
             }
@@ -1300,6 +1384,9 @@ pub fn shutdown_all_sessions_blocking(manager: &SessionManager) {
         std::thread::sleep(CLOSE_POLL_INTERVAL);
     }
     for (_, mut sess) in sessions {
+        if let Some(guard) = sess.emulation_guard.take() {
+            let _ = guard.send(true);
+        }
         if matches!(sess.child.try_wait(), Ok(None)) {
             kill_pid_tree(sess.pid);
             let _ = sess.child.wait();
@@ -1387,13 +1474,24 @@ mod tests {
         let manual_args = build_launch_args(&prof, &settings, &dir, Some(18101), None, &exts);
         assert!(manual_args.contains(&"--fingerprint=100001".to_string()));
         assert!(manual_args.contains(&"--proxy-server=http://127.0.0.1:18101".to_string()));
+        assert!(manual_args.contains(&"--disable-quic".to_string()));
+        assert!(manual_args.iter().any(|a| a.starts_with("--host-resolver-rules=MAP * ~NOTFOUND")));
         assert!(manual_args.contains(&"--load-extension=C:\\Ext\\cws,C:\\Ext\\imm".to_string()));
-        assert!(manual_args.contains(&"--disable-non-proxied-udp".to_string()));
+        assert!(manual_args.contains(&"--webrtc-ip-handling-policy=disable_non_proxied_udp".to_string()));
         assert!(!manual_args.iter().any(|a| a.starts_with("--remote-debugging-port")));
         assert!(!manual_args.iter().any(|a| a == "--mute-audio"));
 
-        let agent_args = build_launch_args(&prof, &settings, &dir, Some(18101), Some(19201), &exts);
+        let agent_args = build_launch_args_with_geo(
+            &prof,
+            &settings,
+            &dir,
+            Some(18101),
+            Some(19201),
+            &exts,
+            Some((35.6762, 139.6503)),
+        );
         assert!(agent_args.contains(&"--remote-debugging-port=19201".to_string()));
+        assert!(agent_args.contains(&"--fingerprint-location=35.676200,139.650300".to_string()));
         assert!(agent_args.iter().any(|a| a == "--mute-audio"));
         settings.sound_mute_auto = false;
         let audible_args = build_launch_args(&prof, &settings, &dir, None, Some(19201), &[]);
@@ -1403,7 +1501,7 @@ mod tests {
     #[test]
     fn custom_args_support_quoted_values_and_keep_profile_identity() {
         let mut profile = sample_profile();
-        profile.custom_args = r#"--user-agent="Desktop Test" --fingerprint=123 /USER-DATA-DIR="C:\Other Profile" --profile-directory=Default --disable-gpu"#.to_string();
+        profile.custom_args = r#"--user-agent="Desktop Test" --fingerprint=123 /USER-DATA-DIR="C:\Other Profile" --profile-directory=Default --no-proxy-server --remote-allow-origins=* --disable-gpu"#.to_string();
         let args = build_launch_args(
             &profile,
             &AppSettings::default(),
@@ -1416,7 +1514,9 @@ mod tests {
         assert!(args.iter().any(|arg| arg == "--disable-gpu"));
         assert!(!args.iter().any(|arg| arg == "--fingerprint=123"
             || arg.starts_with("/USER-DATA-DIR")
-            || arg.starts_with("--profile-directory")));
+            || arg.starts_with("--profile-directory")
+            || arg == "--no-proxy-server"
+            || arg.starts_with("--remote-allow-origins")));
         assert!(args.iter().any(|arg| arg == r"--user-data-dir=C:\Local Profile"));
     }
 
@@ -1452,18 +1552,29 @@ mod tests {
         assert_eq!(eff.lang, "vi-VN");
         assert_eq!(eff.accept_lang, "vi-VN,vi,en-US,en");
 
-        let args = build_launch_args(&eff, &AppSettings::default(), Path::new("C:\\Data\\p"), None, None, &[]);
+        let args = build_launch_args_with_geo(
+            &eff,
+            &AppSettings::default(),
+            Path::new("C:\\Data\\p"),
+            None,
+            None,
+            &[],
+            Some((10.8231, 106.6297)),
+        );
         assert!(args.contains(&"--fingerprint-brand-version=148.0.7778.215".to_string()));
         assert!(args.contains(&"--user-agent=CustomUA/1.0".to_string()));
         assert!(args.contains(&"--window-size=1920,1080".to_string()));
+        assert!(args.contains(&"--fingerprint-screen-width=1920".to_string()));
+        assert!(args.contains(&"--fingerprint-screen-height=1080".to_string()));
+        assert!(args.contains(&"--fingerprint-location=10.823100,106.629700".to_string()));
         assert!(args.contains(&"--disable-gpu".to_string()));
         assert!(args.contains(&"--disable-spoofing=canvas,gpu,audio,clientrects,font".to_string()));
-        assert!(args.contains(&"--force-webrtc-ip-handling-policy=default_public_interface_only".to_string()));
+        assert!(args.contains(&"--webrtc-ip-handling-policy=disable_non_proxied_udp".to_string()));
         assert!(args.iter().any(|a| a.contains("BlockInsecurePrivateNetworkRequests")));
     }
 
     #[test]
-    fn global_font_fallback_disables_font_spoofing_for_all_profiles() {
+    fn global_font_fallback_applies_only_to_matching_host_os() {
         let mut legacy_settings = serde_json::to_value(AppSettings::default()).unwrap();
         legacy_settings.as_object_mut().unwrap().remove("useSystemFontFallback");
         let settings: AppSettings = serde_json::from_value(legacy_settings).unwrap();
@@ -1474,13 +1585,15 @@ mod tests {
         let profile: Profile = serde_json::from_value(legacy_profile).unwrap();
         assert!(profile.disable_font_spoof);
 
-        for (global, individual, expected) in [
-            (true, false, true),
-            (false, true, true),
-            (false, false, false),
-        ] {
+        let same_os_expect = [
+            (std::env::consts::OS, true, false, true),
+            ("macos", true, false, cfg!(target_os = "macos")),
+            ("macos", false, true, true),
+            ("macos", false, false, false),
+        ];
+        for (os, global, individual, expected) in same_os_expect {
             let mut profile = sample_profile();
-            profile.os = "macos".into();
+            profile.os = os.into();
             profile.disable_font_spoof = individual;
             let settings = AppSettings {
                 use_system_font_fallback: global,
@@ -1582,7 +1695,17 @@ mod tests {
         assert_eq!(saved["profile"]["default_content_setting_values"]["notifications"], 2);
         assert_eq!(saved["profile"]["default_content_setting_values"]["geolocation"], 2);
         assert_eq!(saved["enable_do_not_track"], true);
-        assert_eq!(saved["webrtc"]["ip_handling_policy"], "default_public_interface_only");
+        assert_eq!(saved["webrtc"]["ip_handling_policy"], "disable_non_proxied_udp");
+        assert!(saved["webrtc"].get("nonproxied_udp_enabled").is_none());
+
+        // Reverting to default clears prior DoNotTrack and WebRTC overrides cleanly.
+        prof.do_not_track = "default".to_string();
+        prof.webrtc_policy = "default".to_string();
+        apply_chromium_preferences(&temp_dir, &prof).expect("revert defaults");
+        let reverted: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(default_dir.join("Preferences")).unwrap()).unwrap();
+        assert!(reverted.get("enable_do_not_track").is_none());
+        assert!(reverted["webrtc"].get("ip_handling_policy").is_none());
 
         let _ = fs::remove_dir_all(&temp_dir);
     }
@@ -1629,6 +1752,7 @@ mod tests {
                     child,
                     bridge: None,
                     resolved_geo: None,
+                    emulation_guard: None,
                     cursor_pos: (240.0, 180.0),
                     spoof_focus: true,
                 },

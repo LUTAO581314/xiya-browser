@@ -1,3 +1,6 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
+
 use argon2::{
     password_hash::{rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
     Argon2,
@@ -5,6 +8,7 @@ use argon2::{
 use axum::extract::FromRequestParts;
 use axum::http::header::AUTHORIZATION;
 use axum::http::request::Parts;
+use axum::http::StatusCode;
 use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -98,7 +102,42 @@ pub fn verify_password(password: &str, password_hash: &str) -> bool {
         .is_ok()
 }
 
+const MAX_AUTH_WAITERS: usize = 16;
+
+struct AuthWaiterGuard {
+    counter: std::sync::Arc<AtomicUsize>,
+}
+
+impl AuthWaiterGuard {
+    fn try_enter(counter: std::sync::Arc<AtomicUsize>) -> Result<Self, AppError> {
+        let prev = counter.fetch_add(1, Ordering::AcqRel);
+        let guard = Self { counter };
+        if prev >= MAX_AUTH_WAITERS {
+            return Err(AppError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_requests",
+                "认证请求繁忙，请稍后重试",
+            ));
+        }
+        Ok(guard)
+    }
+}
+
+impl Drop for AuthWaiterGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub fn dummy_password_hash() -> &'static str {
+    static DUMMY: OnceLock<String> = OnceLock::new();
+    DUMMY.get_or_init(|| {
+        hash_password("xiya-dummy-timing-guard").expect("dummy argon2 password hash")
+    })
+}
+
 pub async fn hash_password_async(state: &AppState, password: &str) -> Result<String, AppError> {
+    let _waiter = AuthWaiterGuard::try_enter(state.auth_waiters.clone())?;
     let _permit = state
         .auth_semaphore
         .acquire()
@@ -118,6 +157,7 @@ pub async fn verify_password_async(
     password: &str,
     password_hash: &str,
 ) -> Result<bool, AppError> {
+    let _waiter = AuthWaiterGuard::try_enter(state.auth_waiters.clone())?;
     let _permit = state
         .auth_semaphore
         .acquire()
@@ -230,7 +270,7 @@ impl FromRequestParts<AppState> for AuthedUser {
              FROM sessions s JOIN users u ON u.id = s.user_id
              WHERE s.token_hash = ?1 AND s.revoked = 0 AND s.expires_at > ?2";
         let user = conn
-            .query_row(&sql, params![token_hash, now], map_user)
+            .query_row(sql, params![token_hash, now], map_user)
             .optional()?
             .ok_or_else(|| AppError::unauthorized("unauthorized", "会话不存在或已过期"))?;
 

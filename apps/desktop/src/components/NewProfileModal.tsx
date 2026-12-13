@@ -318,8 +318,9 @@ export function NewProfileModal({ groups, defaultGroup, proxies, useSystemFontFa
                   className="xiya-select px-2.5 py-2"
                 >
                   {BRAND_OPTIONS.map((b) => (
-                    <option key={b} value={b}>
+                    <option key={b} value={b} disabled={b === 'Edge' && os !== 'windows'}>
                       {b}
+                      {b === 'Edge' && os !== 'windows' ? '（仅 Windows）' : ''}
                     </option>
                   ))}
                 </select>

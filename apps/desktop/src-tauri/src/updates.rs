@@ -227,6 +227,37 @@ impl Drop for DownloadedInstaller {
     }
 }
 
+/// 清理上次更新中断或安装程序退出前遗留的临时目录（仅删除超过 2 小时的 `xiya-update-*`）。
+pub(crate) fn cleanup_stale_temp_installers() {
+    let temp_root = std::env::temp_dir();
+    let Ok(entries) = std::fs::read_dir(&temp_root) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    let max_age = Duration::from_secs(2 * 60 * 60);
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with("xiya-update-") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        let is_stale = meta
+            .modified()
+            .ok()
+            .and_then(|mtime| now.duration_since(mtime).ok())
+            .is_some_and(|age| age > max_age);
+        if is_stale {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+}
+
 fn verify_download(installer: &Installer, size: u64, sha256: &[u8]) -> Result<(), String> {
     if size != installer.size {
         return Err("更新安装包大小与 GitHub 发布信息不符".into());
