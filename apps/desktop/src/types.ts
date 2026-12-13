@@ -126,6 +126,8 @@ export interface Profile {
   disableFontSpoof: boolean;
   webrtcPolicy: 'disable_non_proxied_udp' | 'proxy_only' | 'default' | string;
   doNotTrack: 'default' | 'on' | 'off' | string;
+  webgpuPolicy: 'disabled' | 'passthrough' | string;
+  deviceScaleFactor: number;
   portScanProtection: boolean;
   diskEncrypted: boolean;
   totpSecret?: string | null;
@@ -259,6 +261,8 @@ export interface CreateProfileInput {
   disableFontSpoof?: boolean;
   webrtcPolicy?: string;
   doNotTrack?: string;
+  webgpuPolicy?: string;
+  deviceScaleFactor?: number;
   portScanProtection?: boolean;
   spoofFocusVisibility?: boolean;
 }

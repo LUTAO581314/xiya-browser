@@ -699,6 +699,14 @@ fn custom_launch_args(input: &str) -> (Vec<String>, Option<String>) {
             "force-webrtc-ip-handling-policy",
             "load-extension",
             "disable-extensions-except",
+            "force-device-scale-factor",
+            "enable-unsafe-webgpu",
+            "enable-webgpu-developer-features",
+            "use-webgpu-adapter",
+            "disable-features",
+            "enable-features",
+            "disable-blink-features",
+            "enable-blink-features",
         ]
         .iter()
         .any(|protected| name.eq_ignore_ascii_case(protected))
@@ -734,6 +742,7 @@ pub fn build_launch_args_with_geo(
     extension_paths: &[String],
     resolved_geo: Option<(f64, f64)>,
 ) -> Vec<String> {
+    let _ = resolved_geo;
     let mut args = vec![
         format!("--user-data-dir={}", user_data_dir.display()),
         "--no-first-run".to_string(),
@@ -747,6 +756,10 @@ pub fn build_launch_args_with_geo(
             "--fingerprint-platform-version={}",
             profile.os_version.trim()
         ));
+    } else if profile.os.trim().eq_ignore_ascii_case("windows") {
+        // Diversify default Windows Sec-CH-UA-Platform-Version across Win10/Win11 releases.
+        let win_ver = ["10.0.0", "15.0.0", "19.0.0"][(profile.seed as usize) % 3];
+        args.push(format!("--fingerprint-platform-version={win_ver}"));
     }
     if !profile.brand.trim().is_empty() {
         args.push(format!("--fingerprint-brand={}", profile.brand.trim()));
@@ -771,19 +784,17 @@ pub fn build_launch_args_with_geo(
             "--window-size={},{}",
             profile.screen_width, profile.screen_height
         ));
-        args.push(format!(
-            "--fingerprint-screen-width={}",
-            profile.screen_width
-        ));
-        args.push(format!(
-            "--fingerprint-screen-height={}",
-            profile.screen_height
-        ));
     }
-    if let Some((lat, lon)) = resolved_geo {
-        if lat.is_finite() && lon.is_finite() {
-            args.push(format!("--fingerprint-location={lat:.6},{lon:.6}"));
-        }
+    if profile.device_scale_factor.is_finite() && profile.device_scale_factor > 0.0 {
+        let dsf_str = if (profile.device_scale_factor.fract()).abs() < 0.001 {
+            format!("{}", profile.device_scale_factor.round() as u32)
+        } else {
+            format!("{:.2}", profile.device_scale_factor)
+                .trim_end_matches('0')
+                .trim_end_matches('.')
+                .to_string()
+        };
+        args.push(format!("--force-device-scale-factor={dsf_str}"));
     }
     if !profile.hardware_acceleration {
         args.push("--disable-gpu".to_string());
@@ -809,6 +820,20 @@ pub fn build_launch_args_with_geo(
                 .to_string(),
         );
     }
+
+    let mut disabled_features = vec!["MediaRouter", "DialMediaRouteProvider"];
+    let allow_webgpu_passthrough = profile.disable_webgl_spoof
+        && profile
+            .webgpu_policy
+            .trim()
+            .eq_ignore_ascii_case("passthrough");
+    if !allow_webgpu_passthrough {
+        disabled_features.insert(0, "WebGPUService");
+    }
+    args.push(format!(
+        "--disable-features={}",
+        disabled_features.join(",")
+    ));
 
     if let Some(port) = bridge_port {
         args.push(format!("--proxy-server=http://127.0.0.1:{port}"));
@@ -1444,6 +1469,8 @@ mod tests {
             disable_audio_spoof: false,
             disable_client_rects_spoof: false,
             disable_font_spoof: false,
+            webgpu_policy: "disabled".to_string(),
+            device_scale_factor: 1.0,
             webrtc_policy: "disable_non_proxied_udp".to_string(),
             do_not_track: "default".to_string(),
             port_scan_protection: true,
@@ -1491,7 +1518,9 @@ mod tests {
             Some((35.6762, 139.6503)),
         );
         assert!(agent_args.contains(&"--remote-debugging-port=19201".to_string()));
-        assert!(agent_args.contains(&"--fingerprint-location=35.676200,139.650300".to_string()));
+        assert!(agent_args.contains(&"--force-device-scale-factor=1".to_string()));
+        assert!(agent_args.iter().any(|a| a.starts_with("--fingerprint-platform-version=")));
+        assert!(agent_args.iter().any(|a| a.starts_with("--disable-features=") && a.contains("WebGPUService")));
         assert!(agent_args.iter().any(|a| a == "--mute-audio"));
         settings.sound_mute_auto = false;
         let audible_args = build_launch_args(&prof, &settings, &dir, None, Some(19201), &[]);
@@ -1547,7 +1576,7 @@ mod tests {
             checked_at: "2026-12-09T00:00:00Z".to_string(),
             error: None,
         };
-        let eff = resolve_effective_profile(&prof, Some(&check));
+        let mut eff = resolve_effective_profile(&prof, Some(&check));
         assert_eq!(eff.timezone, "Asia/Ho_Chi_Minh");
         assert_eq!(eff.lang, "vi-VN");
         assert_eq!(eff.accept_lang, "vi-VN,vi,en-US,en");
@@ -1564,13 +1593,17 @@ mod tests {
         assert!(args.contains(&"--fingerprint-brand-version=148.0.7778.215".to_string()));
         assert!(args.contains(&"--user-agent=CustomUA/1.0".to_string()));
         assert!(args.contains(&"--window-size=1920,1080".to_string()));
-        assert!(args.contains(&"--fingerprint-screen-width=1920".to_string()));
-        assert!(args.contains(&"--fingerprint-screen-height=1080".to_string()));
-        assert!(args.contains(&"--fingerprint-location=10.823100,106.629700".to_string()));
+        assert!(args.contains(&"--force-device-scale-factor=1".to_string()));
         assert!(args.contains(&"--disable-gpu".to_string()));
         assert!(args.contains(&"--disable-spoofing=canvas,gpu,audio,clientrects,font".to_string()));
         assert!(args.contains(&"--webrtc-ip-handling-policy=disable_non_proxied_udp".to_string()));
         assert!(args.iter().any(|a| a.contains("BlockInsecurePrivateNetworkRequests")));
+        // Still disables WebGPU when webgpu_policy is "disabled" even if disable_webgl_spoof is true.
+        assert!(args.iter().any(|a| a.starts_with("--disable-features=") && a.contains("WebGPUService")));
+        // Enables WebGPU passthrough only when both disable_webgl_spoof and webgpu_policy="passthrough" are set.
+        eff.webgpu_policy = "passthrough".to_string();
+        let passthrough_args = build_launch_args(&eff, &AppSettings::default(), Path::new("C:\\Data\\p"), None, None, &[]);
+        assert!(passthrough_args.iter().any(|a| a == "--disable-features=MediaRouter,DialMediaRouteProvider"));
     }
 
     #[test]
@@ -1578,12 +1611,14 @@ mod tests {
         let mut legacy_settings = serde_json::to_value(AppSettings::default()).unwrap();
         legacy_settings.as_object_mut().unwrap().remove("useSystemFontFallback");
         let settings: AppSettings = serde_json::from_value(legacy_settings).unwrap();
-        assert!(settings.use_system_font_fallback);
+        assert!(!settings.use_system_font_fallback);
 
         let mut legacy_profile = serde_json::to_value(sample_profile()).unwrap();
         legacy_profile.as_object_mut().unwrap().remove("disableFontSpoof");
         let profile: Profile = serde_json::from_value(legacy_profile).unwrap();
-        assert!(profile.disable_font_spoof);
+        assert!(!profile.disable_font_spoof);
+        assert_eq!(profile.webgpu_policy, "disabled");
+        assert_eq!(profile.device_scale_factor, 1.0);
 
         let same_os_expect = [
             (std::env::consts::OS, true, false, true),
@@ -1615,7 +1650,10 @@ mod tests {
             "-disable-spoofing=audio,font"
         };
         profile.custom_args = format!("--disable-spoofing=gpu --disable-gpu {last_arg}");
-        let settings = AppSettings::default();
+        let settings = AppSettings {
+            use_system_font_fallback: true,
+            ..AppSettings::default()
+        };
         let build = |profile: &Profile| {
             build_launch_args(profile, &settings, Path::new("data"), None, None, &[])
         };
@@ -1630,6 +1668,10 @@ mod tests {
 
         profile.custom_args = "--disable-spoofing=audio --disable-spoofing=".into();
         assert!(build(&profile).iter().any(|arg| arg == "--disable-spoofing=font"));
+
+        // Default v0.3.1 AppSettings keeps per-profile font spoofing active.
+        let default_args = build_launch_args(&sample_profile(), &AppSettings::default(), Path::new("data"), None, None, &[]);
+        assert!(!default_args.iter().any(|arg| arg.contains("--disable-spoofing=")));
     }
 
     #[test]
@@ -1973,5 +2015,293 @@ mod tests {
         let eff_th = resolve_effective_profile(&prof, Some(&th_check));
         assert_eq!(eff_th.timezone, "Asia/Bangkok");
         assert_eq!(eff_th.lang, "th-TH");
+    }
+
+    async fn probe_profile_static_fingerprint(
+        chrome_exe: &std::path::Path,
+        prof: &Profile,
+        test_url: &str,
+    ) -> serde_json::Value {
+        let user_data_dir =
+            std::env::temp_dir().join(format!("xiya-e2e-fp-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&user_data_dir).expect("create temp user data dir");
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind cdp port");
+        let cdp_port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let settings = AppSettings::default();
+        let mut args = build_launch_args(
+            prof,
+            &settings,
+            &user_data_dir,
+            None,
+            Some(cdp_port),
+            &[],
+        );
+        args.push("--headless=new".to_string());
+        args.push("--no-first-run".to_string());
+        args.push(test_url.to_string());
+
+        let mut cmd = Command::new(chrome_exe);
+        cmd.args(&args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let mut child = cmd.spawn().expect("spawn chromium for e2e fingerprint test");
+
+        let probe_res: Result<serde_json::Value, String> = async {
+            let _browser_ws = crate::cdp::wait_cdp_ready(cdp_port, Duration::from_secs(12)).await?;
+            let page_ws = crate::cdp::wait_page_ws(cdp_port, Duration::from_secs(12)).await?;
+            let mut client = crate::cdp::CdpClient::connect(&page_ws).await?;
+            let _ = client.call("Page.enable", serde_json::json!({})).await;
+            let _ = client
+                .call("Page.navigate", serde_json::json!({ "url": test_url }))
+                .await?;
+            // Wait for navigation + DOM ready in SecureContext
+            for _ in 0..50 {
+                let ready_eval = client
+                    .call(
+                        "Runtime.evaluate",
+                        serde_json::json!({
+                            "expression": "window.location.href.startsWith('http://127.0.0.1') && document.readyState === 'complete'",
+                            "returnByValue": true
+                        }),
+                    )
+                    .await?;
+                if ready_eval["result"]["value"].as_bool().unwrap_or(false) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+
+            let expr = r#"(async () => {
+                const canvas = document.createElement('canvas');
+                const ctx = canvas.getContext('2d');
+                ctx.font = '16px sans-serif';
+                const mt = ctx.measureText('Hello World 123');
+
+                const glCanvas = document.createElement('canvas');
+                const gl = glCanvas.getContext('webgl2') || glCanvas.getContext('webgl');
+                let glRenderer = null;
+                let glVendor = null;
+                if (gl) {
+                    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+                    if (ext) {
+                        glRenderer = gl.getParameter(ext.UNMASKED_RENDERER_WEBGL);
+                        glVendor = gl.getParameter(ext.UNMASKED_VENDOR_WEBGL);
+                    }
+                }
+
+                const hasGpu = 'gpu' in navigator;
+                let gpuAdapter = 'no-api';
+                if (hasGpu && navigator.gpu && typeof navigator.gpu.requestAdapter === 'function') {
+                    try {
+                        const ad = await navigator.gpu.requestAdapter();
+                        gpuAdapter = ad ? 'adapter-present' : null;
+                    } catch (e) {
+                        gpuAdapter = 'err:' + String(e);
+                    }
+                }
+
+                const uadHigh = navigator.userAgentData
+                    ? await navigator.userAgentData.getHighEntropyValues(['platform', 'platformVersion'])
+                    : null;
+
+                const workerSrc = `self.onmessage = async () => {
+                    let wGpuAdapter = 'no-api';
+                    if ('gpu' in navigator && navigator.gpu && typeof navigator.gpu.requestAdapter === 'function') {
+                        try {
+                            const ad = await navigator.gpu.requestAdapter();
+                            wGpuAdapter = ad ? 'adapter-present' : null;
+                        } catch (e) {
+                            wGpuAdapter = 'err:' + String(e);
+                        }
+                    }
+                    let wGlRenderer = null;
+                    if (typeof OffscreenCanvas !== 'undefined') {
+                        const oc = new OffscreenCanvas(64, 64);
+                        const wgl = oc.getContext('webgl2') || oc.getContext('webgl');
+                        if (wgl) {
+                            const ext = wgl.getExtension('WEBGL_debug_renderer_info');
+                            if (ext) wGlRenderer = wgl.getParameter(ext.UNMASKED_RENDERER_WEBGL);
+                        }
+                    }
+                    self.postMessage({
+                        ua: navigator.userAgent,
+                        hc: navigator.hardwareConcurrency,
+                        dm: navigator.deviceMemory,
+                        gpuAdapter: wGpuAdapter,
+                        glRenderer: wGlRenderer
+                    });
+                };`;
+                const blobUrl = URL.createObjectURL(new Blob([workerSrc], { type: 'application/javascript' }));
+                const workerData = await new Promise((resolve) => {
+                    const w = new Worker(blobUrl);
+                    w.onmessage = (ev) => { w.terminate(); URL.revokeObjectURL(blobUrl); resolve(ev.data); };
+                    w.onerror = (err) => { w.terminate(); URL.revokeObjectURL(blobUrl); resolve({ error: String(err.message || err) }); };
+                    w.postMessage('go');
+                });
+
+                return {
+                    isSecureContext: window.isSecureContext,
+                    measureTextWidth: mt.width,
+                    hasGpu,
+                    gpuAdapter,
+                    dpr: window.devicePixelRatio,
+                    outerWidth: window.outerWidth,
+                    screenWidth: screen.width,
+                    screenHeight: screen.height,
+                    availHeight: screen.availHeight,
+                    ua: navigator.userAgent,
+                    hc: navigator.hardwareConcurrency,
+                    dm: navigator.deviceMemory,
+                    glRenderer,
+                    glVendor,
+                    platformVersion: uadHigh ? uadHigh.platformVersion : null,
+                    worker: workerData
+                };
+            })()"#;
+
+            let eval_res = client
+                .call(
+                    "Runtime.evaluate",
+                    serde_json::json!({
+                        "expression": expr,
+                        "awaitPromise": true,
+                        "returnByValue": true
+                    }),
+                )
+                .await?;
+            Ok(eval_res["result"]["value"].clone())
+        }
+        .await;
+
+        let pid = child.id();
+        kill_pid_tree(pid);
+        let _ = child.wait();
+        let _ = fs::remove_dir_all(&user_data_dir);
+
+        probe_res.expect("CDP static fingerprint probe failed")
+    }
+
+    #[tokio::test]
+    async fn e2e_static_fingerprint_anti_detect_148() {
+        let Ok(chrome_exe) = crate::kernel::resolve_kernel_executable("148.0.7778.215") else {
+            return;
+        };
+
+        // Start minimal local HTTP server so Window/Worker run in SecureContext
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind test html server");
+        let port = listener.local_addr().unwrap().port();
+        let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                tokio::select! {
+                    _ = &mut stop_rx => break,
+                    accepted = listener.accept() => {
+                        let Ok((mut stream, _)) = accepted else { break };
+                        tokio::spawn(async move {
+                            let mut req_buf = [0u8; 4096];
+                            let mut read_len = 0usize;
+                            while read_len < req_buf.len() {
+                                match tokio::time::timeout(
+                                    Duration::from_millis(1000),
+                                    stream.read(&mut req_buf[read_len..]),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                                    Ok(Ok(n)) => {
+                                        read_len += n;
+                                        if req_buf[..read_len].windows(4).any(|w| w == b"\r\n\r\n") {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            let body = "<!doctype html><html><body>xiya-e2e</body></html>";
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(resp.as_bytes()).await;
+                            let _ = stream.flush().await;
+                            let _ = stream.shutdown().await;
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(250),
+                                stream.read(&mut req_buf),
+                            )
+                            .await;
+                        });
+                    }
+                }
+            }
+        });
+        let test_url = format!("http://127.0.0.1:{port}/");
+
+        let mut p1 = sample_profile();
+        p1.seed = 100001;
+        p1.brand = "Chrome".to_string();
+        p1.device_scale_factor = 1.0;
+        p1.webgpu_policy = "disabled".to_string();
+        p1.disable_font_spoof = false;
+
+        let mut p2 = sample_profile();
+        p2.id = "prof-2".to_string();
+        p2.seed = 400004;
+        p2.brand = "Edge".to_string();
+        p2.device_scale_factor = 1.0;
+        p2.webgpu_policy = "disabled".to_string();
+        p2.disable_font_spoof = false;
+
+        let r1 = probe_profile_static_fingerprint(&chrome_exe, &p1, &test_url).await;
+        let r2 = probe_profile_static_fingerprint(&chrome_exe, &p2, &test_url).await;
+        let _ = stop_tx.send(());
+
+        for (label, r) in [("seed-100001", &r1), ("seed-400004", &r2)] {
+            assert_eq!(r["isSecureContext"], true, "{label}: expected SecureContext");
+            let width = r["measureTextWidth"].as_f64().expect("measureTextWidth f64");
+            assert!(
+                (90.0..=140.0).contains(&width),
+                "{label}: measureText width {width} out of expected 90..=140 px range"
+            );
+            assert_eq!(r["hasGpu"], true, "{label}: 'gpu' in navigator should stay true");
+            assert!(r["gpuAdapter"].is_null(), "{label}: Window navigator.gpu.requestAdapter() should be null, got {}", r["gpuAdapter"]);
+            assert!(r["worker"]["gpuAdapter"].is_null(), "{label}: Worker navigator.gpu.requestAdapter() should be null, got {}", r["worker"]["gpuAdapter"]);
+            assert_eq!(r["dpr"].as_f64().unwrap_or(0.0), 1.0, "{label}: expected devicePixelRatio 1.0");
+            assert!(r["outerWidth"].as_i64().unwrap_or(0) > 0, "{label}: expected window.outerWidth > 0");
+            assert!(
+                r["availHeight"].as_i64().unwrap_or(0) <= r["screenHeight"].as_i64().unwrap_or(0),
+                "{label}: availHeight should not exceed screen.height"
+            );
+            let pv = r["platformVersion"].as_str().unwrap_or("");
+            assert!(
+                matches!(pv, "10.0.0" | "15.0.0" | "19.0.0"),
+                "{label}: unexpected platformVersion {pv}"
+            );
+            assert_eq!(r["worker"]["ua"], r["ua"], "{label}: Worker UA mismatch");
+            assert_eq!(r["worker"]["hc"], r["hc"], "{label}: Worker hardwareConcurrency mismatch");
+            assert_eq!(r["worker"]["dm"], r["dm"], "{label}: Worker deviceMemory mismatch");
+            assert_eq!(
+                r["worker"]["glRenderer"], r["glRenderer"],
+                "{label}: Worker UNMASKED_RENDERER_WEBGL mismatch"
+            );
+        }
+
+        let w1 = r1["measureTextWidth"].as_f64().unwrap();
+        let w2 = r2["measureTextWidth"].as_f64().unwrap();
+        assert!(
+            (w1 - w2).abs() > 1e-7,
+            "different seeds should produce distinct measureText widths: w1={w1}, w2={w2}"
+        );
     }
 }

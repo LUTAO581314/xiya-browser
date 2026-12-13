@@ -218,13 +218,17 @@ pub fn inspect_state_health(
                 "warn"
             } else {
                 kernel_details.push(
-                    "WebRTC 防泄露已开启（--webrtc-ip-handling-policy=disable_non_proxied_udp）"
+                    "WebRTC 防泄露（disable_non_proxied_udp）、TextMetrics 亚像素修正与 WebGPU 防直通已就绪"
                         .into(),
                 );
                 if state.settings.use_system_font_fallback {
-                    kernel_details.push("多语言系统字体回退已开启".into());
+                    kernel_details.push(
+                        "提示：全局「强制系统字体」开启会削弱跨环境字体防关联，建议关闭以恢复按种子差异化".into(),
+                    );
+                    "warn"
+                } else {
+                    "ok"
                 }
-                "ok"
             }
         }
         Err(err) => {
@@ -286,13 +290,28 @@ pub fn inspect_state_health(
     // 3. 多账号指纹防关联体检（重复种子 / 代理复用）
     let mut by_seed: BTreeMap<u32, Vec<&str>> = BTreeMap::new();
     let mut by_proxy: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut dup_details = Vec::new();
+    let mut cross_os_count = 0usize;
+    let is_win_host = cfg!(windows);
     for p in &state.profiles {
         by_seed.entry(p.seed).or_default().push(p.name.as_str());
         if let Some(pid) = p.proxy_id.as_deref().filter(|s| !s.is_empty()) {
             by_proxy.entry(pid).or_default().push(p.name.as_str());
         }
+        if is_win_host && !p.os.trim().eq_ignore_ascii_case("windows") {
+            cross_os_count += 1;
+            dup_details.push(format!(
+                "环境「{}」在 Windows 上模拟 {}：高价值外贸老号建议改用 Windows 平台以保证字体度量与协议栈原生一致",
+                p.name, p.os
+            ));
+        }
+        if p.disable_webgl_spoof && p.webgpu_policy.trim().eq_ignore_ascii_case("passthrough") {
+            dup_details.push(format!(
+                "环境「{}」开启了 WebGPU 物理直通，会暴露本机显卡适配器特征",
+                p.name
+            ));
+        }
     }
-    let mut dup_details = Vec::new();
     let mut duplicate_seed_count = 0usize;
     for (seed, names) in &by_seed {
         if names.len() > 1 {
@@ -323,7 +342,7 @@ pub fn inspect_state_health(
     }
     let fp_level = if duplicate_seed_count > 0 {
         "error"
-    } else if shared_proxy_groups > 0 {
+    } else if shared_proxy_groups > 0 || cross_os_count > 0 {
         "warn"
     } else {
         "ok"
@@ -670,6 +689,7 @@ pub fn clean_state_hygiene(
         let proxy_ids: HashSet<String> = state.proxies.iter().map(|p| p.id.clone()).collect();
         let ext_ids: HashSet<String> = state.extensions.iter().map(|e| e.id.clone()).collect();
         let now = local_timestamp();
+        let kernel_ver = state.settings.kernel_version.clone();
         for p in &mut state.profiles {
             if let Some(pid) = p.proxy_id.as_deref() {
                 if !pid.is_empty() && !proxy_ids.contains(pid) {
@@ -692,6 +712,19 @@ pub fn clean_state_hygiene(
                     format!("{now} 环境清洗：已移除 {removed} 条失效扩展引用"),
                 );
                 p.recent_events.truncate(20);
+            }
+            if !running_ids.contains(&p.id) {
+                if let Ok(report) = crate::consistency::validate_and_align_profile(p, &kernel_ver) {
+                    if !report.auto_fixed.is_empty() {
+                        repaired_refs += report.auto_fixed.len();
+                        state_dirty = true;
+                        p.recent_events.insert(
+                            0,
+                            format!("{now} 环境清洗：{}", report.auto_fixed.join("；")),
+                        );
+                        p.recent_events.truncate(20);
+                    }
+                }
             }
         }
     }
@@ -777,6 +810,13 @@ pub async fn clean_environment_hygiene(
                     profile.proxy_id = updated.proxy_id.clone();
                     profile.extension_ids = updated.extension_ids.clone();
                     profile.seed = updated.seed;
+                    profile.os_version = updated.os_version.clone();
+                    profile.brand = updated.brand.clone();
+                    profile.brand_version = updated.brand_version.clone();
+                    profile.user_agent = updated.user_agent.clone();
+                    profile.disable_webgl_spoof = updated.disable_webgl_spoof;
+                    profile.webgpu_policy = updated.webgpu_policy.clone();
+                    profile.device_scale_factor = updated.device_scale_factor;
                     profile.recent_events = updated.recent_events.clone();
                 }
             }
@@ -831,6 +871,8 @@ mod tests {
             disable_audio_spoof: false,
             disable_client_rects_spoof: false,
             disable_font_spoof: true,
+            webgpu_policy: "disabled".into(),
+            device_scale_factor: 1.0,
             webrtc_policy: "disable_non_proxied_udp".into(),
             do_not_track: "default".into(),
             port_scan_protection: true,

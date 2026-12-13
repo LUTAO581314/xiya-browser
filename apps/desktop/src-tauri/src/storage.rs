@@ -81,7 +81,7 @@ pub fn load_state(data_dir: &Path) -> Result<PersistedState, String> {
         format!("配置文件的 JSON 无效（第 {} 行，第 {} 列）", e.line(), e.column())
     })?;
     let encrypted = value.get("format").is_some() || value.get("ciphertext").is_some();
-    let state = if encrypted {
+    let mut state: PersistedState = if encrypted {
         #[cfg(windows)]
         {
             dpapi::decode_state(value)?
@@ -92,7 +92,14 @@ pub fn load_state(data_dir: &Path) -> Result<PersistedState, String> {
         serde_json::from_value(value).map_err(|_| "旧版配置文件的数据结构无效。".to_string())?
     };
 
-    if needs_recovery || (uses_dpapi() && !encrypted) {
+    let mut migrated_v031 = false;
+    if !state.settings.font_spoof_v031_migrated {
+        state.settings.use_system_font_fallback = false;
+        state.settings.font_spoof_v031_migrated = true;
+        migrated_v031 = true;
+    }
+
+    if needs_recovery || (uses_dpapi() && !encrypted) || migrated_v031 {
         save_state(data_dir, &state)?;
     }
     match fs::remove_file(legacy_tmp_path) {

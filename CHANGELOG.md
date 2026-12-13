@@ -1,5 +1,14 @@
 # 更新记录
 
+## 0.3.1（2026-12-13）
+
+- **底层静态指纹深度抗检测优化（Kernel 148 + WebGPU + DPI + 字体与 OS 细节对齐）**：
+  - **修复 Chromium 148 `measureText` 零/负宽度内核 Bug**：针对上游 `148.0.7778.215` 内核 `CanvasRenderingContext2D::measureText` 将 `[-5e-6, +5e-6]` 误当乘数传入 `TextMetrics::Shuffle` 导致宽度坍塌至 `~0.0001 px` 或负值的致命漏洞，在 `kernel.rs` 新增幂等 PE 原生热补丁（自动重写为 `1.0 + [-5e-6, +5e-6]`），恢复真实文本宽度测量并保留按种子 ±0.0005% 微扰差异。
+  - **默认禁用 WebGPU 物理显卡透传防穿帮**：默认注入 `--disable-features=WebGPUService`（保留 `'gpu' in navigator === true` 同时使 `requestAdapter()` 返回 `null`），并新增 `webgpuPolicy`（`"disabled" | "passthrough"`）配置项；当启用 WebGL 元数据/图像伪装时强制禁用透传，彻底杜绝 WebGPU 物理显卡与 WebGL 伪装型号矛盾。
+  - **高 DPI 小数缩放规整（`deviceScaleFactor`）**：新增 `deviceScaleFactor`（默认 Windows `1.0` / macOS `2.0`，支持 `1.0 / 1.25 / 1.5 / 2.0 / 0`），通过 `--force-device-scale-factor` 规整宿主机 1.75x 等非标准缩放导致的 `2195×1235` 奇异分辨率指纹，并保持真实 `window.outerWidth > 0` 与任务栏可用高度。
+  - **恢复按种子独立字体枚举扰动与 CJK/多语言兜底**：新建与一键迁移均默认关闭 `disableFontSpoof` 与全局 `useSystemFontFallback`，利用内核原生 2% 按种子字体子集隔离不同环境指纹（同时保留系统 LastResort 字体兜底以正常渲染中日韩泰文字）。
+  - **Client Hints 版本多样化与启动参数净化**：Windows 默认随机轮换 `10.0.0` / `15.0.0` / `19.0.0` 并自动规范化旧值 `"10"` / `"11"`，品牌收敛至与内置 UA/Client Hints 严格对齐的 `Chrome` / `Edge`，清理冲突自定义 UA；移除内核零引用无效参数 `--fingerprint-screen-width/height` 与 `--fingerprint-location`，扩大危险自定义启动参数拦截黑名单并在 Windows 宿主跨系统模拟时展示提示。
+
 ## 0.3.0（2026-12-13）
 
 - **全栈 7 层架构深度自检与系统性安全 / 防风控加固（Xiya Browser v0.3.0 + Team Server v0.7.0）**：

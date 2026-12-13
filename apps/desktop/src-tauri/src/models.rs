@@ -187,8 +187,12 @@ pub struct Profile {
     pub disable_audio_spoof: bool,
     #[serde(default)]
     pub disable_client_rects_spoof: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub disable_font_spoof: bool,
+    #[serde(default = "default_webgpu_policy")]
+    pub webgpu_policy: String,
+    #[serde(default = "default_device_scale_factor")]
+    pub device_scale_factor: f64,
     #[serde(default = "default_webrtc_policy")]
     pub webrtc_policy: String,
     #[serde(default = "default_dnt")]
@@ -242,8 +246,10 @@ pub struct AppSettings {
     pub ephemeral_default: bool,
     pub trash_days: u16,
     pub disable_canvas_spoof: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub use_system_font_fallback: bool,
+    #[serde(default)]
+    pub font_spoof_v031_migrated: bool,
     pub debug_log_level: String,
 }
 
@@ -270,7 +276,8 @@ impl Default for AppSettings {
             ephemeral_default: false,
             trash_days: 30,
             disable_canvas_spoof: false,
-            use_system_font_fallback: true,
+            use_system_font_fallback: false,
+            font_spoof_v031_migrated: true,
             debug_log_level: "info".to_string(),
         }
     }
@@ -367,4 +374,12 @@ fn default_webrtc_policy() -> String {
 
 fn default_dnt() -> String {
     "default".to_string()
+}
+
+fn default_webgpu_policy() -> String {
+    "disabled".to_string()
+}
+
+fn default_device_scale_factor() -> f64 {
+    1.0
 }

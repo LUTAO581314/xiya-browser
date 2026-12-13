@@ -1,5 +1,6 @@
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -195,11 +196,88 @@ fn list_kernels_in(roots: &[PathBuf]) -> Vec<KernelInfo> {
     }]
 }
 
+/// 修复上游 FingerprintChromium 148.0.7778.215（`015-canvas-measure-text.patch`）的静态偏移bug：
+/// 原生补丁误将 `factor = (u - 0.5) * 1e-5`（接近 0 甚至负数）直接传入 `TextMetrics::Shuffle`，
+/// 导致 `ctx.measureText(text).width` 返回 `~0.0001` 或负值并暴露指纹异常。
+///
+/// 这里以精确字节签名校验（前 16B、中间 16B、后 8B 完全匹配）原位替换为等价的
+/// `factor = u * 1e-5 + 0.999995 = 1.0 + (u - 0.5) * 1e-5 ∈ [0.999995, 1.000005]`；
+/// 若已是修复后字节、或非目标二进制（只读目录 / 测试空文件 / 其他内核版本），则安全跳过，绝不阻塞启动。
+pub fn ensure_kernel_148_text_metrics_hotfix(chrome_exe: &Path) -> Result<bool, String> {
+    static HOTFIX_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    const PATCH_OFFSET: u64 = 0x0d4d_7b06;
+    const PREFIX: [u8; 16] = [
+        0x44, 0x89, 0xf8, 0xf2, 0x48, 0x0f, 0x2a, 0xc8, 0xf2, 0x0f, 0x5e, 0x0d, 0xda, 0x30, 0x36,
+        0x03,
+    ];
+    const UNPATCHED: [u8; 16] = [
+        0xf2, 0x0f, 0x58, 0x0d, 0x02, 0x4f, 0x23, 0x03, 0xf2, 0x0f, 0x59, 0x0d, 0x2a, 0x94, 0x23,
+        0x03,
+    ];
+    const PATCHED: [u8; 16] = [
+        0xf2, 0x0f, 0x59, 0x0d, 0x32, 0x94, 0x23, 0x03, 0xf2, 0x0f, 0x58, 0x0d, 0x6a, 0x6f, 0xae,
+        0x03,
+    ];
+    const SUFFIX: [u8; 8] = [0x4c, 0x89, 0xf1, 0xe8, 0x62, 0xec, 0x0e, 0x01];
+
+    let _guard = HOTFIX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(dir) = chrome_exe.parent() else {
+        return Ok(false);
+    };
+    let dll_path = dir.join("chrome.dll");
+    let Ok(meta) = fs::metadata(&dll_path) else {
+        return Ok(false);
+    };
+    if !meta.is_file() || meta.len() < PATCH_OFFSET + 40 {
+        return Ok(false);
+    }
+
+    let mut buf = [0u8; 40];
+    {
+        let mut reader = fs::File::open(&dll_path)
+            .map_err(|e| format!("读取内核 chrome.dll 失败: {e}"))?;
+        reader
+            .seek(SeekFrom::Start(PATCH_OFFSET))
+            .map_err(|e| format!("定位 chrome.dll TextMetrics 指令失败: {e}"))?;
+        reader
+            .read_exact(&mut buf)
+            .map_err(|e| format!("读取 chrome.dll TextMetrics 指令失败: {e}"))?;
+    }
+
+    if buf[0..16] != PREFIX || buf[32..40] != SUFFIX {
+        return Ok(false);
+    }
+    if buf[16..32] == PATCHED {
+        return Ok(false);
+    }
+    if buf[16..32] != UNPATCHED {
+        return Ok(false);
+    }
+
+    let mut writer = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&dll_path)
+        .map_err(|e| format!("打开 chrome.dll 应用 TextMetrics 热修复失败: {e}"))?;
+    writer
+        .seek(SeekFrom::Start(PATCH_OFFSET + 16))
+        .map_err(|e| format!("定位 chrome.dll 写入偏移失败: {e}"))?;
+    writer
+        .write_all(&PATCHED)
+        .map_err(|e| format!("写入 chrome.dll TextMetrics 热修复失败: {e}"))?;
+    writer
+        .sync_all()
+        .map_err(|e| format!("刷盘 chrome.dll TextMetrics 热修复失败: {e}"))?;
+    Ok(true)
+}
+
 pub fn resolve_kernel_executable(requested_version: &str) -> Result<PathBuf, String> {
     let kernels = list_kernels();
     if let Some(found) = kernels.iter().find(|k| k.version == requested_version) {
         if let Some(path) = &found.executable_path {
-            return Ok(PathBuf::from(path));
+            let exe = PathBuf::from(path);
+            let _ = ensure_kernel_148_text_metrics_hotfix(&exe);
+            return Ok(exe);
         }
         let install_location = custom_kernel_root()
             .or_else(|| std::env::var_os("LOCALAPPDATA").map(|dir| user_kernel_root(Path::new(&dir))))
@@ -212,7 +290,9 @@ pub fn resolve_kernel_executable(requested_version: &str) -> Result<PathBuf, Str
     // Try default installed kernel if requested is unknown
     if let Some(def) = kernels.iter().find(|k| k.is_default && k.installed) {
         if let Some(path) = &def.executable_path {
-            return Ok(PathBuf::from(path));
+            let exe = PathBuf::from(path);
+            let _ = ensure_kernel_148_text_metrics_hotfix(&exe);
+            return Ok(exe);
         }
     }
     Err(format!("找不到可用内核版本: {requested_version}"))
@@ -276,5 +356,66 @@ mod tests {
             );
         }
         fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn hotfixes_synthetic_dll_idempotently_and_skips_unrelated_bytes() {
+        const PATCH_OFFSET: u64 = 0x0d4d_7b06;
+        const PREFIX: [u8; 16] = [
+            0x44, 0x89, 0xf8, 0xf2, 0x48, 0x0f, 0x2a, 0xc8, 0xf2, 0x0f, 0x5e, 0x0d, 0xda, 0x30,
+            0x36, 0x03,
+        ];
+        const UNPATCHED: [u8; 16] = [
+            0xf2, 0x0f, 0x58, 0x0d, 0x02, 0x4f, 0x23, 0x03, 0xf2, 0x0f, 0x59, 0x0d, 0x2a, 0x94,
+            0x23, 0x03,
+        ];
+        const PATCHED: [u8; 16] = [
+            0xf2, 0x0f, 0x59, 0x0d, 0x32, 0x94, 0x23, 0x03, 0xf2, 0x0f, 0x58, 0x0d, 0x6a, 0x6f,
+            0xae, 0x03,
+        ];
+        const SUFFIX: [u8; 8] = [0x4c, 0x89, 0xf1, 0xe8, 0x62, 0xec, 0x0e, 0x01];
+
+        let base = std::env::temp_dir().join(format!("xiya-hotfix-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&base).unwrap();
+        let exe_path = base.join("chrome.exe");
+        let dll_path = base.join("chrome.dll");
+        fs::write(&exe_path, b"").unwrap();
+
+        // 1. Unrelated bytes at PATCH_OFFSET should safely return Ok(false) untouched.
+        {
+            let mut file = OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .read(true)
+                .open(&dll_path)
+                .unwrap();
+            file.seek(SeekFrom::Start(PATCH_OFFSET)).unwrap();
+            file.write_all(&[0x90u8; 40]).unwrap();
+            file.sync_all().unwrap();
+        }
+        assert_eq!(ensure_kernel_148_text_metrics_hotfix(&exe_path).unwrap(), false);
+
+        // 2. Exact PREFIX + UNPATCHED + SUFFIX should patch once and be idempotent on retry.
+        {
+            let mut file = OpenOptions::new().write(true).open(&dll_path).unwrap();
+            file.seek(SeekFrom::Start(PATCH_OFFSET)).unwrap();
+            file.write_all(&PREFIX).unwrap();
+            file.write_all(&UNPATCHED).unwrap();
+            file.write_all(&SUFFIX).unwrap();
+            file.sync_all().unwrap();
+        }
+        assert_eq!(ensure_kernel_148_text_metrics_hotfix(&exe_path).unwrap(), true);
+        assert_eq!(ensure_kernel_148_text_metrics_hotfix(&exe_path).unwrap(), false);
+
+        let mut actual = [0u8; 40];
+        let mut reader = fs::File::open(&dll_path).unwrap();
+        reader.seek(SeekFrom::Start(PATCH_OFFSET)).unwrap();
+        reader.read_exact(&mut actual).unwrap();
+        assert_eq!(&actual[0..16], &PREFIX);
+        assert_eq!(&actual[16..32], &PATCHED);
+        assert_eq!(&actual[32..40], &SUFFIX);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

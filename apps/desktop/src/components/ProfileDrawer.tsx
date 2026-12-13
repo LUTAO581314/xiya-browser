@@ -38,11 +38,13 @@ import {
   BRAND_OPTIONS,
   CPU_CORE_OPTIONS,
   DEFAULT_PROFILE_GUARDRAILS,
+  DEVICE_SCALE_OPTIONS,
   DNT_OPTIONS,
   GEO_OPTIONS,
   OS_OPTIONS,
   RESOLUTION_PRESETS,
   SPOOF_MODULES,
+  WEBGPU_OPTIONS,
   WEBRTC_OPTIONS,
   alignCrossPlatformDraft,
   generateFingerprintForProxy,
@@ -88,6 +90,8 @@ interface FingerprintDraft {
   disableFontSpoof: boolean;
   webrtcPolicy: string;
   doNotTrack: string;
+  webgpuPolicy: string;
+  deviceScaleFactor: number;
   portScanProtection: boolean;
   spoofFocusVisibility: boolean;
 }
@@ -119,9 +123,11 @@ function buildFpDraft(p: Profile): FingerprintDraft {
     disableWebglSpoof: Boolean(p.disableWebglSpoof),
     disableAudioSpoof: Boolean(p.disableAudioSpoof),
     disableClientRectsSpoof: Boolean(p.disableClientRectsSpoof),
-    disableFontSpoof: p.disableFontSpoof ?? true,
+    disableFontSpoof: Boolean(p.disableFontSpoof),
     webrtcPolicy: p.webrtcPolicy || 'disable_non_proxied_udp',
     doNotTrack: p.doNotTrack || 'default',
+    webgpuPolicy: p.webgpuPolicy || 'disabled',
+    deviceScaleFactor: p.deviceScaleFactor ?? 1,
     portScanProtection: p.portScanProtection ?? true,
     spoofFocusVisibility: p.spoofFocusVisibility ?? true
   };
@@ -229,6 +235,8 @@ export function ProfileDrawer({
     profile.disableFontSpoof,
     profile.webrtcPolicy,
     profile.doNotTrack,
+    profile.webgpuPolicy,
+    profile.deviceScaleFactor,
     profile.portScanProtection,
     profile.spoofFocusVisibility
   ]);
@@ -354,6 +362,8 @@ export function ProfileDrawer({
     fp.disableFontSpoof !== baselineFp.disableFontSpoof ||
     fp.webrtcPolicy !== baselineFp.webrtcPolicy ||
     fp.doNotTrack !== baselineFp.doNotTrack ||
+    fp.webgpuPolicy !== baselineFp.webgpuPolicy ||
+    fp.deviceScaleFactor !== baselineFp.deviceScaleFactor ||
     fp.portScanProtection !== baselineFp.portScanProtection ||
     fp.spoofFocusVisibility !== baselineFp.spoofFocusVisibility;
 
@@ -560,6 +570,8 @@ export function ProfileDrawer({
         disableFontSpoof: useSystemFontFallback ? previous.disableFontSpoof : gen.disableFontSpoof,
         webrtcPolicy: gen.webrtcPolicy,
         doNotTrack: gen.doNotTrack,
+        webgpuPolicy: gen.webgpuPolicy,
+        deviceScaleFactor: gen.deviceScaleFactor,
         portScanProtection: gen.portScanProtection
       }));
     } finally {
@@ -592,6 +604,8 @@ export function ProfileDrawer({
       disableFontSpoof: fp.disableFontSpoof,
       webrtcPolicy: fp.webrtcPolicy,
       doNotTrack: fp.doNotTrack,
+      webgpuPolicy: fp.webgpuPolicy,
+      deviceScaleFactor: fp.deviceScaleFactor,
       portScanProtection: fp.portScanProtection,
       spoofFocusVisibility: fp.spoofFocusVisibility
     });
@@ -1119,6 +1133,7 @@ export function ProfileDrawer({
                         brand: prev.brand,
                         osVersion: prev.osVersion,
                         disableWebglSpoof: prev.disableWebglSpoof,
+                        webgpuPolicy: prev.webgpuPolicy,
                         userAgent: prev.userAgent
                       });
                       return {
@@ -1126,7 +1141,9 @@ export function ProfileDrawer({
                         os: aligned.os,
                         brand: aligned.brand,
                         osVersion: aligned.osVersion,
-                        disableWebglSpoof: aligned.disableWebglSpoof
+                        disableWebglSpoof: aligned.disableWebglSpoof,
+                        webgpuPolicy: aligned.webgpuPolicy ?? 'disabled',
+                        deviceScaleFactor: nextOs === 'macos' ? 2 : 1
                       };
                     });
                   }}
@@ -1139,7 +1156,7 @@ export function ProfileDrawer({
                   ))}
                 </select>
                 {isWindowsDesktop() && fp.os !== 'windows' && (
-                  <span className="block text-[var(--muted)]">在 Windows 上选择其他平台可能缺少对应字体。</span>
+                  <span className="block text-[var(--warning)]">在 Windows 上模拟其他系统时，将强制保持 WebGL 伪装并建议关闭系统字体兼容，或优先选择 Windows 平台。</span>
                 )}
               </label>
               <label className="space-y-0.5 block">
@@ -1330,6 +1347,20 @@ export function ProfileDrawer({
                 />
               </label>
             </div>
+            <label className="space-y-0.5 block">
+              <span className="text-[var(--muted)]">屏幕缩放系数 (DPR / --force-device-scale-factor)</span>
+              <select
+                value={fp.deviceScaleFactor}
+                onChange={(e) => setFp((prev) => ({ ...prev, deviceScaleFactor: Number(e.target.value) }))}
+                className="xiya-select w-full px-2 py-1 text-xs cursor-pointer"
+              >
+                {DEVICE_SCALE_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value} style={{ background: 'var(--bg-surface)', color: 'var(--text)' }}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </label>
             <label className="flex items-center justify-between gap-2 cursor-pointer">
               <span>启用硬件加速（关闭则传 --disable-gpu）</span>
               <input
@@ -1379,7 +1410,8 @@ export function ProfileDrawer({
                           // 字体项勾选表示“使用系统字体”，其它噪音模块勾选表示“开启噪音伪装”，两者取反。
                           setFp((prev) => ({
                             ...prev,
-                            [m.key]: isFont ? next : !next
+                            [m.key]: isFont ? next : !next,
+                            ...(m.key === 'disableWebglSpoof' && next ? { webgpuPolicy: 'disabled' } : {})
                           }));
                         }}
                         style={{ accentColor: 'var(--accent)' }}
@@ -1420,6 +1452,26 @@ export function ProfileDrawer({
                 </select>
               </label>
             </div>
+
+            <label className="space-y-0.5 block">
+              <span className="text-[var(--muted)]">WebGPU 显卡接口策略</span>
+              <select
+                value={fp.webgpuPolicy}
+                onChange={(e) => setFp((prev) => ({ ...prev, webgpuPolicy: e.target.value }))}
+                className="xiya-select w-full px-2 py-1 text-xs cursor-pointer"
+              >
+                {WEBGPU_OPTIONS.map((opt) => (
+                  <option
+                    key={opt.value}
+                    value={opt.value}
+                    disabled={opt.value === 'passthrough' && !fp.disableWebglSpoof}
+                    style={{ background: 'var(--bg-surface)', color: 'var(--text)' }}
+                  >
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </label>
 
             <label className="flex items-center justify-between gap-2 cursor-pointer">
               <span>端口扫描保护（拦截网页探测本地端口）</span>

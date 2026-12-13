@@ -407,6 +407,8 @@ mod tests {
             disable_audio_spoof: false,
             disable_client_rects_spoof: false,
             disable_font_spoof: true,
+            webgpu_policy: "disabled".into(),
+            device_scale_factor: 1.0,
             webrtc_policy: "disable_non_proxied_udp".into(),
             do_not_track: "default".into(),
             port_scan_protection: true,

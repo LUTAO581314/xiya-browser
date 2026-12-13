@@ -3249,6 +3249,8 @@ mod tests {
             disable_audio_spoof: false,
             disable_client_rects_spoof: false,
             disable_font_spoof: false,
+            webgpu_policy: "disabled".to_string(),
+            device_scale_factor: 1.0,
             webrtc_policy: "public".to_string(),
             do_not_track: "1".to_string(),
             port_scan_protection: true,

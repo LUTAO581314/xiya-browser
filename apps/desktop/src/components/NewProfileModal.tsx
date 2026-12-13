@@ -5,11 +5,13 @@ import { describeCookieText } from '../utils/cookieHelper';
 import {
   BRAND_OPTIONS,
   CPU_CORE_OPTIONS,
+  DEVICE_SCALE_OPTIONS,
   DNT_OPTIONS,
   GEO_OPTIONS,
   OS_OPTIONS,
   RESOLUTION_PRESETS,
   SPOOF_MODULES,
+  WEBGPU_OPTIONS,
   WEBRTC_OPTIONS,
   alignCrossPlatformDraft,
   generateFingerprintForProxy,
@@ -73,6 +75,8 @@ export function NewProfileModal({ groups, defaultGroup, proxies, useSystemFontFa
   const [webrtcPolicy, setWebrtcPolicy] = useState('disable_non_proxied_udp');
   const [geolocationMode, setGeolocationMode] = useState('prompt');
   const [doNotTrack, setDoNotTrack] = useState('default');
+  const [webgpuPolicy, setWebgpuPolicy] = useState('disabled');
+  const [deviceScaleFactor, setDeviceScaleFactor] = useState(1);
   const [hardwareAcceleration, setHardwareAcceleration] = useState(true);
   const [portScanProtection, setPortScanProtection] = useState(true);
   const [spoofDisabled, setSpoofDisabled] = useState<Record<SpoofDisableField, boolean>>({
@@ -80,7 +84,7 @@ export function NewProfileModal({ groups, defaultGroup, proxies, useSystemFontFa
     disableWebglSpoof: false,
     disableAudioSpoof: false,
     disableClientRectsSpoof: false,
-    disableFontSpoof: true
+    disableFontSpoof: false
   });
 
   const [startUrl, setStartUrl] = useState('');
@@ -127,6 +131,8 @@ export function NewProfileModal({ groups, defaultGroup, proxies, useSystemFontFa
       setHardwareAcceleration(fp.hardwareAcceleration);
       setWebrtcPolicy(fp.webrtcPolicy);
       setDoNotTrack(fp.doNotTrack);
+      setWebgpuPolicy(fp.webgpuPolicy);
+      setDeviceScaleFactor(fp.deviceScaleFactor);
       setPortScanProtection(fp.portScanProtection);
       setSpoofDisabled((previous) => ({
         disableCanvasSpoof: fp.disableCanvasSpoof,
@@ -172,6 +178,8 @@ export function NewProfileModal({ groups, defaultGroup, proxies, useSystemFontFa
         geolocationMode,
         webrtcPolicy,
         doNotTrack,
+        webgpuPolicy,
+        deviceScaleFactor,
         portScanProtection,
         spoofFocusVisibility,
         ...spoofDisabled,
@@ -333,11 +341,14 @@ export function NewProfileModal({ groups, defaultGroup, proxies, useSystemFontFa
                       brand,
                       osVersion,
                       disableWebglSpoof: spoofDisabled.disableWebglSpoof,
+                      webgpuPolicy,
                       userAgent
                     });
                     setOs(aligned.os);
                     setBrand(aligned.brand);
                     setOsVersion(aligned.osVersion);
+                    setWebgpuPolicy(aligned.webgpuPolicy ?? 'disabled');
+                    setDeviceScaleFactor(nextOs === 'macos' ? 2 : 1);
                     if (aligned.disableWebglSpoof !== spoofDisabled.disableWebglSpoof) {
                       setSpoofDisabled((prev) => ({ ...prev, disableWebglSpoof: aligned.disableWebglSpoof }));
                     }
@@ -352,7 +363,7 @@ export function NewProfileModal({ groups, defaultGroup, proxies, useSystemFontFa
                 </select>
               </div>
               {isWindowsDesktop() && os !== 'windows' && (
-                <span className="block text-[var(--muted)]">在 Windows 上选择其他平台可能缺少对应字体。</span>
+                <span className="block text-[var(--warning)]">在 Windows 上模拟其他系统时，将强制保持 WebGL 伪装并建议关闭系统字体兼容，或优先选择 Windows 平台。</span>
               )}
             </label>
 
@@ -628,6 +639,43 @@ export function NewProfileModal({ groups, defaultGroup, proxies, useSystemFontFa
                   </label>
                 </div>
 
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <label className="space-y-1 block">
+                    <span className="text-[var(--muted)]">屏幕缩放系数 (DPR)</span>
+                    <select
+                      value={deviceScaleFactor}
+                      onChange={(e) => setDeviceScaleFactor(Number(e.target.value))}
+                      className="xiya-select w-full px-2.5 py-1.5"
+                      style={{ background: 'var(--bg-surface)' }}
+                    >
+                      {DEVICE_SCALE_OPTIONS.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="space-y-1 block">
+                    <span className="text-[var(--muted)]">WebGPU 策略</span>
+                    <select
+                      value={webgpuPolicy}
+                      onChange={(e) => setWebgpuPolicy(e.target.value)}
+                      className="xiya-select w-full px-2.5 py-1.5"
+                      style={{ background: 'var(--bg-surface)' }}
+                    >
+                      {WEBGPU_OPTIONS.map((opt) => (
+                        <option
+                          key={opt.value}
+                          value={opt.value}
+                          disabled={opt.value === 'passthrough' && !spoofDisabled.disableWebglSpoof}
+                        >
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+
                 <div className="flex flex-wrap items-center gap-5">
                   <label className="inline-flex items-center gap-1.5 cursor-pointer">
                     <input
@@ -694,6 +742,9 @@ export function NewProfileModal({ groups, defaultGroup, proxies, useSystemFontFa
                                   ...prev,
                                   [m.key]: isFont ? next : !next
                                 }));
+                                if (m.key === 'disableWebglSpoof' && next) {
+                                  setWebgpuPolicy('disabled');
+                                }
                               }}
                               style={{ accentColor: 'var(--accent)' }}
                             />

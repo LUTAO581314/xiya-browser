@@ -2,7 +2,7 @@ import { api } from '../api';
 import type { IpCheckResult, ProfileGuardrails, ProxyView } from '../types';
 import { inferProxyCountry, normalizeCountryCode } from './proxyParser';
 
-export const BRAND_OPTIONS = ['Chrome', 'Edge', 'Opera', 'Vivaldi'] as const;
+export const BRAND_OPTIONS = ['Chrome', 'Edge'] as const;
 
 export const DEFAULT_PROFILE_GUARDRAILS: ProfileGuardrails = {
   enabled: true,
@@ -17,7 +17,7 @@ export const DEFAULT_PROFILE_GUARDRAILS: ProfileGuardrails = {
 };
 
 export const OS_OPTIONS: Array<{ value: string; label: string; versionPlaceholder: string }> = [
-  { value: 'windows', label: 'Windows', versionPlaceholder: '如 11 / 10.0.0（留空自动）' },
+  { value: 'windows', label: 'Windows', versionPlaceholder: '如 10.0.0 / 15.0.0 / 19.0.0（留空随种子自动）' },
   { value: 'macos', label: 'macOS', versionPlaceholder: '如 15.2.0（留空自动）' },
   { value: 'linux', label: 'Linux', versionPlaceholder: '留空自动' }
 ];
@@ -57,6 +57,19 @@ export const DNT_OPTIONS: Array<{ value: string; label: string }> = [
   { value: 'default', label: '默认' },
   { value: 'on', label: '开启' },
   { value: 'off', label: '关闭' }
+];
+
+export const WEBGPU_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: 'disabled', label: '拦截真实适配器（推荐，防显卡与 WebGL 矛盾）' },
+  { value: 'passthrough', label: '透传物理 GPU（仅当关闭 WebGL 伪装时可选）' }
+];
+
+export const DEVICE_SCALE_OPTIONS: Array<{ value: number; label: string }> = [
+  { value: 1, label: '1.0x（标准 100%，推荐）' },
+  { value: 1.25, label: '1.25x（常见笔记本缩放）' },
+  { value: 1.5, label: '1.5x（高清笔记本缩放）' },
+  { value: 2, label: '2.0x（Retina / 4K 高分屏）' },
+  { value: 0, label: '跟随系统当前缩放（谨慎）' }
 ];
 
 export type SpoofDisableField =
@@ -253,6 +266,8 @@ export interface GeneratedFingerprint {
   hardwareAcceleration: boolean;
   webrtcPolicy: string;
   doNotTrack: string;
+  webgpuPolicy: string;
+  deviceScaleFactor: number;
   portScanProtection: boolean;
   disableCanvasSpoof: boolean;
   disableWebglSpoof: boolean;
@@ -273,7 +288,14 @@ export function isWindowsDesktop(): boolean {
  * Validates and aligns Windows/macOS cross-platform options for UI hints & pre-save normalization.
  */
 export function alignCrossPlatformDraft<
-  T extends { os: string; brand: string; osVersion: string; disableWebglSpoof: boolean; userAgent: string }
+  T extends {
+    os: string;
+    brand: string;
+    osVersion: string;
+    disableWebglSpoof: boolean;
+    webgpuPolicy?: string;
+    userAgent: string;
+  }
 >(draft: T): { aligned: T; warnings: string[] } {
   const warnings: string[] = [];
   const next = { ...draft };
@@ -291,10 +313,22 @@ export function alignCrossPlatformDraft<
       next.osVersion = '15.2.0';
     }
   } else if (next.os === 'windows') {
-    if (/^1[345]\.\d+\.\d+$/.test(next.osVersion.trim())) {
+    const trimmedVer = next.osVersion.trim();
+    if (/^1[345]\.\d+\.\d+$/.test(trimmedVer)) {
       next.osVersion = '';
       warnings.push('已清理不匹配的 macOS 版本号，恢复 Windows 默认系统版本');
+    } else if (trimmedVer === '10') {
+      next.osVersion = '10.0.0';
+      warnings.push('已将 Windows 版本号规范化为 10.0.0（对齐 Sec-CH-UA-Platform-Version）');
+    } else if (trimmedVer === '11') {
+      next.osVersion = '15.0.0';
+      warnings.push('已将 Windows 11 版本号规范化为 15.0.0（对齐 Sec-CH-UA-Platform-Version）');
     }
+  }
+
+  if (!next.disableWebglSpoof && next.webgpuPolicy === 'passthrough') {
+    next.webgpuPolicy = 'disabled';
+    warnings.push('WebGL 噪音伪装开启时，WebGPU 自动保持拦截模式以防物理显卡型号穿帮');
   }
 
   const ua = next.userAgent.trim();
@@ -321,7 +355,7 @@ export function generateFingerprintFromIp(ipInfo?: {
   const os = isMac ? 'macos' : 'windows';
   const osVersion = isMac
     ? pickRandom(['14.6.1', '15.2.0', '15.3.1'])
-    : pickRandom(['', '10.0.0', '11']);
+    : pickRandom(['10.0.0', '15.0.0', '19.0.0']);
   const brand = isMac ? 'Chrome' : Math.random() < 0.8 ? 'Chrome' : 'Edge';
   const res = isMac
     ? pickRandom([
@@ -365,12 +399,14 @@ export function generateFingerprintFromIp(ipInfo?: {
     hardwareAcceleration: true,
     webrtcPolicy: 'disable_non_proxied_udp',
     doNotTrack: 'default',
+    webgpuPolicy: 'disabled',
+    deviceScaleFactor: isMac ? 2 : 1,
     portScanProtection: true,
     disableCanvasSpoof: false,
     disableWebglSpoof: false,
     disableAudioSpoof: false,
     disableClientRectsSpoof: false,
-    disableFontSpoof: true
+    disableFontSpoof: false
   };
 }
 

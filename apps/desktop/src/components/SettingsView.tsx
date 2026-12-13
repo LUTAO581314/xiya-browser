@@ -544,8 +544,8 @@ export function SettingsView({ settings, kernels, dataDir, dpapiProtected, onUpd
           <div className="font-semibold text-sm">内核高级兼容开关与日志</div>
           <label className="flex items-start justify-between gap-4 cursor-pointer">
             <div className="space-y-0.5">
-              <div className="font-medium text-[var(--text)]">多语言字体兼容</div>
-              <div className="text-[var(--muted)]">让所有环境使用系统字体回退。关闭并重新启动浏览器窗口后生效。</div>
+              <div className="font-medium text-[var(--text)]">多语言字体兼容（全局禁用按种子字体伪装）</div>
+              <div className="text-[var(--muted)]">开启后所有环境改用本机真实系统字体枚举；默认关闭并启用按种子独立扰动的字体集合以防跨号关联，内核已内置中日韩泰等兜底字形渲染。</div>
             </div>
             <ToggleSwitch
               checked={settings.useSystemFontFallback}

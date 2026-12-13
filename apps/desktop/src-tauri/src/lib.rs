@@ -209,6 +209,8 @@ pub struct CreateProfileInput {
     pub disable_audio_spoof: Option<bool>,
     pub disable_client_rects_spoof: Option<bool>,
     pub disable_font_spoof: Option<bool>,
+    pub webgpu_policy: Option<String>,
+    pub device_scale_factor: Option<f64>,
     pub webrtc_policy: Option<String>,
     pub do_not_track: Option<String>,
     pub port_scan_protection: Option<bool>,
@@ -381,6 +383,8 @@ fn create_profile_in(ctx: &AppContext, input: CreateProfileInput) -> Result<Prof
             Some(seed) => seed,
             None => fresh_profile_seed(&state.profiles)?,
         };
+        let os = input.os.unwrap_or_else(|| "windows".to_string());
+        let is_macos = os.trim().eq_ignore_ascii_case("macos");
         let mut profile = Profile {
             id,
             uuid,
@@ -398,7 +402,7 @@ fn create_profile_in(ctx: &AppContext, input: CreateProfileInput) -> Result<Prof
             account_password: input.account_password.unwrap_or_default(),
             cookies: input.cookies.unwrap_or_default().trim().to_string(),
             seed,
-            os: input.os.unwrap_or_else(|| "windows".to_string()),
+            os,
             os_version: input.os_version.unwrap_or_default().trim().to_string(),
             brand: input.brand.unwrap_or_else(|| "Chrome".to_string()),
             brand_version: input.brand_version.unwrap_or_default().trim().to_string(),
@@ -432,6 +436,13 @@ fn create_profile_in(ctx: &AppContext, input: CreateProfileInput) -> Result<Prof
             disable_audio_spoof: input.disable_audio_spoof.unwrap_or(false),
             disable_client_rects_spoof: input.disable_client_rects_spoof.unwrap_or(false),
             disable_font_spoof: input.disable_font_spoof.unwrap_or(false),
+            webgpu_policy: input
+                .webgpu_policy
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "disabled".to_string()),
+            device_scale_factor: input
+                .device_scale_factor
+                .unwrap_or(if is_macos { 2.0 } else { 1.0 }),
             webrtc_policy: input
                 .webrtc_policy
                 .filter(|s| !s.trim().is_empty())
@@ -479,12 +490,6 @@ fn create_profile_in(ctx: &AppContext, input: CreateProfileInput) -> Result<Prof
                 || (!raw_accept.is_empty()
                     && !(raw_accept == "en-US,en" && target_primary_lang != Some("en-US")));
             align_profile_with_proxy(&mut profile, &proxy, explicit_tz, explicit_lang);
-        }
-        if input.disable_font_spoof.is_none() {
-            profile.disable_font_spoof = profile
-                .os
-                .trim()
-                .eq_ignore_ascii_case(std::env::consts::OS);
         }
         let report = consistency::validate_and_align_profile(
             &mut profile,
@@ -1010,6 +1015,8 @@ async fn launch_profile_inner(
                 slot.user_agent = aligned.user_agent;
                 slot.disable_webgl_spoof = aligned.disable_webgl_spoof;
                 slot.disable_font_spoof = aligned.disable_font_spoof;
+                slot.webgpu_policy = aligned.webgpu_policy;
+                slot.device_scale_factor = aligned.device_scale_factor;
                 slot.custom_args = aligned.custom_args;
             }
             Ok(())
@@ -2442,6 +2449,8 @@ mod tests {
             disable_audio_spoof: None,
             disable_client_rects_spoof: None,
             disable_font_spoof: None,
+            webgpu_policy: None,
+            device_scale_factor: None,
             webrtc_policy: None,
             do_not_track: None,
             port_scan_protection: None,
