@@ -918,6 +918,7 @@ async fn launch_profile(
         .map_err(Into::into)
 }
 
+#[allow(dead_code)]
 pub(crate) async fn launch_profile_in(
     ctx: &AppContext,
     profile_id: String,
@@ -954,15 +955,32 @@ pub(crate) async fn launch_profile_with_options(
     launch_profile_inner(ctx, profile_id, mode, Some(restart_if_running), true).await
 }
 
-/// 与 `launch_profile_in` 相同，但允许自动化调用方跳过后台「默认搜索引擎初始化」标签页：
-/// Cookie Bot 依赖启动后的首个页面目标，额外的 chrome://settings 标签会与其争用页面。
+/// 与 `launch_profile_in` 相同，但允许显式控制是否自动重启切换已打开的冲突会话，以及是否跳过后台「默认搜索引擎初始化」标签页：
+/// Cookie Bot 依赖启动后的页面目标，额外的 `chrome://settings` 标签会与其争用首屏页。
 pub(crate) async fn launch_profile_in_with_search(
     ctx: &AppContext,
     profile_id: String,
     mode: Option<String>,
+    restart_if_running: bool,
     initialize_search: bool,
 ) -> Result<RunningSessionView, String> {
-    launch_profile_inner(ctx, profile_id, mode, None, initialize_search).await.map_err(Into::into)
+    launch_profile_inner(
+        ctx,
+        profile_id,
+        mode,
+        Some(restart_if_running),
+        initialize_search,
+    )
+    .await
+    .map_err(Into::into)
+}
+
+fn mode_label(mode: &str) -> &'static str {
+    if mode.eq_ignore_ascii_case("agent") {
+        "自动化 CDP 模式"
+    } else {
+        "人工纯净模式"
+    }
 }
 
 async fn launch_profile_inner(
@@ -1040,9 +1058,31 @@ async fn launch_profile_inner(
                 if settings.launch_require_proxy && proxy.is_none() {
                     return Err(LaunchError::Conflict("请先为环境绑定代理再切换启动模式".into()));
                 }
-                launcher::close_profile_for_switch(&ctx.sessions, &profile_id)
+                let reaped = launcher::close_profile_for_switch_with_info(&ctx.sessions, &profile_id)
                     .await
                     .map_err(LaunchError::Conflict)?;
+                if let Some(reaped) = reaped {
+                    // 切换模式不释放团队租约，但要把旧窗口的运行时长与切换记录落到环境上。
+                    let duration_secs = reaped.duration_secs;
+                    let added_min =
+                        ((duration_secs + 30) / 60).max(if duration_secs > 0 { 1 } else { 0 });
+                    let old_mode = mode_label(&reaped.mode);
+                    let new_mode = mode_label(requested_mode);
+                    let _ = ctx.change(|state| {
+                        if let Some(p) = state.profiles.iter_mut().find(|p| p.id == profile_id) {
+                            p.runtime_min = p.runtime_min.saturating_add(added_min);
+                            p.recent_events.insert(
+                                0,
+                                format!(
+                                    "{} 已从「{old_mode}」无缝切换至「{new_mode}」",
+                                    local_timestamp()
+                                ),
+                            );
+                            p.recent_events.truncate(20);
+                        }
+                        Ok(())
+                    });
+                }
                 // Keep the active browser's persisted cookies when reopening the same directory.
                 profile.cookies.clear();
                 switched = true;
@@ -1055,9 +1095,11 @@ async fn launch_profile_inner(
         }
     }
 
-    guardrails::check_and_record(ctx, &profile_id, "launch", 1)
-        .await
-        .map_err(LaunchError::Other)?;
+    if !switched {
+        guardrails::check_and_record(ctx, &profile_id, "launch", 1)
+            .await
+            .map_err(LaunchError::Other)?;
+    }
 
     let mut proxy_check = None;
     // Switching a running profile stays within its existing team lease and local data.
@@ -2499,6 +2541,257 @@ mod tests {
         assert_eq!(profiles[0].timezone, "Asia/Kolkata");
         assert_eq!(profiles[0].lang, "en-IN");
         assert!(!heal_unaligned_proxy_profiles(&mut profiles, &proxies));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn launch_profile_in_with_search_reuses_agent_and_switches_manual_without_double_launch() {
+        let dir = std::env::temp_dir().join(format!("xiya-mode-switch-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ctx = AppContext {
+            data_dir: dir.clone(),
+            persisted: Arc::new(Mutex::new(Ok(PersistedState::default()))),
+            sessions: SessionManager::default(),
+            profile_lifecycle: Arc::new(tokio::sync::Mutex::new(())),
+            local_api: Default::default(),
+            remote_console: Default::default(),
+            relay: Default::default(),
+            local_team_server: Default::default(),
+            team: Default::default(),
+        };
+
+        let p1 = create_profile_in(
+            &ctx,
+            CreateProfileInput {
+                name: "Agent-Reuse".into(),
+                group: None,
+                platform: None,
+                window_color: None,
+                tags: None,
+                note: None,
+                account_username: None,
+                account_password: None,
+                cookies: None,
+                totp_secret: None,
+                seed: Some(210001),
+                os: Some("windows".into()),
+                os_version: None,
+                brand: Some("Chrome".into()),
+                brand_version: None,
+                user_agent: None,
+                cpu_cores: Some(8),
+                device_memory: None,
+                lang: Some("en-US".into()),
+                accept_lang: Some("en-US,en".into()),
+                timezone: Some("America/New_York".into()),
+                auto_timezone_by_ip: Some(false),
+                auto_lang_by_ip: Some(false),
+                geolocation_mode: None,
+                screen_width: None,
+                screen_height: None,
+                hardware_acceleration: None,
+                proxy_id: None,
+                extension_ids: None,
+                start_url: None,
+                default_mode: Some("agent".into()),
+                clear_on_close: Some(false),
+                disable_canvas_spoof: None,
+                disable_webgl_spoof: None,
+                disable_audio_spoof: None,
+                disable_client_rects_spoof: None,
+                disable_font_spoof: None,
+                webgpu_policy: None,
+                device_scale_factor: None,
+                webrtc_policy: None,
+                do_not_track: None,
+                port_scan_protection: None,
+                spoof_focus_visibility: None,
+                custom_args: None,
+            },
+        )
+        .unwrap();
+
+        // Seed existing daily_launches = 1 and simulate an active "agent" session.
+        ctx.change(|s| {
+            let prof = s.profiles.iter_mut().find(|p| p.id == p1.id).unwrap();
+            prof.action_ledger.daily_launches = 1;
+            Ok(())
+        })
+        .unwrap();
+
+        #[cfg(windows)]
+        let child = {
+            use std::os::windows::process::CommandExt;
+            let mut cmd = std::process::Command::new("cmd");
+            cmd.args(["/C", "ping 127.0.0.1 -n 15 >nul"]);
+            cmd.creation_flags(0x0800_0000);
+            cmd.spawn().expect("spawn mock agent session")
+        };
+        #[cfg(not(windows))]
+        let child = std::process::Command::new("sleep")
+            .arg("15")
+            .spawn()
+            .expect("spawn mock agent session");
+
+        let mock_pid = child.id();
+        {
+            let mut guard = ctx.sessions.sessions.lock().await;
+            guard.insert(
+                p1.id.clone(),
+                launcher::RunningSession {
+                    profile_id: p1.id.clone(),
+                    mode: "agent".to_string(),
+                    pid: mock_pid,
+                    cdp_port: Some(19222),
+                    ws_endpoint: Some("ws://127.0.0.1:19222/devtools/browser/mock".to_string()),
+                    bridge_port: None,
+                    started_at: "2026-12-13T00:00:00Z".to_string(),
+                    started_instant: std::time::Instant::now(),
+                    needs_human: false,
+                    clear_on_close: false,
+                    user_data_dir: dir.join("mock-p1"),
+                    child,
+                    bridge: None,
+                    emulation_guard: None,
+                    resolved_geo: None,
+                    cursor_pos: (0.0, 0.0),
+                    spoof_focus: true,
+                },
+            );
+        }
+
+        let strict_err = launch_profile_in(&ctx, p1.id.clone(), Some("agent".into()))
+            .await
+            .expect_err("strict launch_profile_in without restart flag should reject active session");
+        assert!(strict_err.contains("已在运行"), "{strict_err}");
+
+        let reused = launch_profile_in_with_search(&ctx, p1.id.clone(), Some("agent".into()), true, false)
+            .await
+            .expect("already-running agent session should be reused when restart_if_running=true");
+        assert_eq!(reused.pid, mock_pid);
+        assert_eq!(reused.cdp_port, Some(19222));
+        let launches_after_reuse = ctx
+            .read(|s| Ok(s.profiles.iter().find(|p| p.id == p1.id).unwrap().action_ledger.daily_launches))
+            .unwrap();
+        assert_eq!(launches_after_reuse, 1, "reusing active session must not double-charge daily_launches");
+        let _ = close_profile_in(&ctx, p1.id.clone()).await;
+
+        // If bundled Chromium 148 exists, verify seamless switch from an active manual session -> agent
+        // keeps daily_launches = 1 without double-charging guardrails.
+        if crate::kernel::resolve_kernel_executable("148.0.7778.215").is_ok() {
+            let p2 = create_profile_in(
+                &ctx,
+                CreateProfileInput {
+                    name: "Manual-To-Agent".into(),
+                    group: None,
+                    platform: None,
+                    window_color: None,
+                    tags: None,
+                    note: None,
+                    account_username: None,
+                    account_password: None,
+                    cookies: None,
+                    totp_secret: None,
+                    seed: Some(210002),
+                    os: Some("windows".into()),
+                    os_version: None,
+                    brand: Some("Chrome".into()),
+                    brand_version: None,
+                    user_agent: None,
+                    cpu_cores: Some(8),
+                    device_memory: None,
+                    lang: Some("en-US".into()),
+                    accept_lang: Some("en-US,en".into()),
+                    timezone: Some("America/New_York".into()),
+                    auto_timezone_by_ip: Some(false),
+                    auto_lang_by_ip: Some(false),
+                    geolocation_mode: None,
+                    screen_width: None,
+                    screen_height: None,
+                    hardware_acceleration: None,
+                    proxy_id: None,
+                    extension_ids: None,
+                    start_url: Some("about:blank".into()),
+                    default_mode: Some("manual".into()),
+                    clear_on_close: Some(false),
+                    disable_canvas_spoof: None,
+                    disable_webgl_spoof: None,
+                    disable_audio_spoof: None,
+                    disable_client_rects_spoof: None,
+                    disable_font_spoof: None,
+                    webgpu_policy: None,
+                    device_scale_factor: None,
+                    webrtc_policy: None,
+                    do_not_track: None,
+                    port_scan_protection: None,
+                    spoof_focus_visibility: None,
+                    custom_args: Some("--headless=new".into()),
+                },
+            )
+            .unwrap();
+
+            ctx.change(|s| {
+                let prof = s.profiles.iter_mut().find(|p| p.id == p2.id).unwrap();
+                prof.action_ledger.daily_launches = 1;
+                Ok(())
+            })
+            .unwrap();
+
+            #[cfg(windows)]
+            let manual_child = {
+                use std::os::windows::process::CommandExt;
+                let mut cmd = std::process::Command::new("cmd");
+                cmd.args(["/C", "ping 127.0.0.1 -n 2 >nul"]);
+                cmd.creation_flags(0x0800_0000);
+                cmd.spawn().expect("spawn mock manual session")
+            };
+            #[cfg(not(windows))]
+            let manual_child = std::process::Command::new("sleep")
+                .arg("1")
+                .spawn()
+                .expect("spawn mock manual session");
+
+            let manual_pid = manual_child.id();
+            {
+                let mut guard = ctx.sessions.sessions.lock().await;
+                guard.insert(
+                    p2.id.clone(),
+                    launcher::RunningSession {
+                        profile_id: p2.id.clone(),
+                        mode: "manual".to_string(),
+                        pid: manual_pid,
+                        cdp_port: None,
+                        ws_endpoint: None,
+                        bridge_port: None,
+                        started_at: "2026-12-13T00:00:00Z".to_string(),
+                        started_instant: std::time::Instant::now(),
+                        needs_human: false,
+                        clear_on_close: false,
+                        user_data_dir: dir.join("mock-p2"),
+                        child: manual_child,
+                        bridge: None,
+                        emulation_guard: None,
+                        resolved_geo: None,
+                        cursor_pos: (0.0, 0.0),
+                        spoof_focus: true,
+                    },
+                );
+            }
+
+            let switched_view = launch_profile_in_with_search(&ctx, p2.id.clone(), Some("agent".into()), true, false)
+                .await
+                .expect("should switch running manual session to agent seamlessly");
+            assert_eq!(switched_view.mode, "agent");
+            assert_ne!(switched_view.pid, manual_pid);
+            assert!(switched_view.cdp_port.is_some());
+
+            let launches_after_switch = ctx
+                .read(|s| Ok(s.profiles.iter().find(|p| p.id == p2.id).unwrap().action_ledger.daily_launches))
+                .unwrap();
+            assert_eq!(launches_after_switch, 1, "mode switch must not double-charge daily_launches");
+            let _ = close_profile_in(&ctx, p2.id.clone()).await;
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

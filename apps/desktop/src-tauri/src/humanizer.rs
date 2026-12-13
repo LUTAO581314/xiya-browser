@@ -332,8 +332,8 @@ mod tests {
         let (rx, ry, rw, rh) = (100.0, 200.0, 200.0, 80.0);
         for seed in 1..=250u64 {
             let (px, py) = gaussian_point_in_rect_with_seed(rx, ry, rw, rh, seed);
-            assert!(px >= 130 && px <= 270, "px={px} out of [130,270]");
-            assert!(py >= 212 && py <= 268, "py={py} out of [212,268]");
+            assert!((130..=270).contains(&px), "px={px} out of [130,270]");
+            assert!((212..=268).contains(&py), "py={py} out of [212,268]");
         }
     }
 

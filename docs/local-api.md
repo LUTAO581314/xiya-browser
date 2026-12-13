@@ -60,6 +60,7 @@ Xiya 在桌面端进程内同时提供 **Local REST API (v1)** 与 **MCP (Model 
 支持协议版本 `2025-11-25`、`2025-06-18`、`2025-03-26`。完整 **25 个内置 MCP 工具**：
 
 1. **代理与环境编排 (7)**：`list_profiles`、`list_proxies`、`test_proxy`、`create_profile`、`bind_proxy`、`update_profile_tags`、`check_profile_consistency`
+   - `list_profiles` / `create_profile` 返回的脱敏环境摘要包含：`id`、`name`、`group`、`platform`、`tags`、`proxyId`、`os`、`osVersion`、`brand`、`brandVersion`、`timezone`、`lang`、`acceptLang`、`autoTimezoneByIp`、`autoLangByIp`、`startUrl`、`defaultMode`、`webgpuPolicy`、`deviceScaleFactor`、`spoofFocusVisibility`、`guardrails`、`actionLedger`、`createdAt`、`lastLaunch`（不含 Cookie、账号密码、TOTP 与备注）。
 2. **会话与状态迁移 (7)**：`launch_profile`、`list_sessions`、`close_profile`、`inject_cookies`、`export_cookies`、`export_storage_state`、`import_storage_state`
 3. **零 `Runtime.enable` 隐身控页与拟人交互 (7)**：`page_navigate`、`page_snapshot`、`page_screenshot`、`human_click`、`human_type`、`human_scroll`、`page_upload_files`
 4. **防风控护栏与团队协同派单 (4)**：`manage_guardrails`、`list_team_posts`、`download_team_media`、`update_team_post_status`
@@ -69,7 +70,7 @@ Xiya 在桌面端进程内同时提供 **Local REST API (v1)** 与 **MCP (Model 
 ## 4. 安全边界与拟人化细节（v0.3.0 加固）
 
 - **文件沙箱隔离**：`page_upload_files` 默认仅允许上传 `%LOCALAPPDATA%\XiyaBrowser\data\hub_media_cache` 与 `agent_uploads` 目录内的文件（防止间接提示词注入窃取宿主配置）；`download_team_media` 的 `saveAsPath` 收敛于 `agent_downloads` / `hub_media_cache` 目录内，禁止 `..` 路径穿越。
-- **常驻 CDP 仿真守护**：`agent` 会话启动后后台维持长驻 CDP 连接保持 `Emulation.setFocusEmulationEnabled`、经纬度与时区持续生效，并结合 Kernel 148 原生 `--fingerprint-location` 与 `--webrtc-ip-handling-policy=disable_non_proxied_udp`。
+- **常驻 CDP 仿真守护**：`agent` 会话启动后后台维持长驻 CDP 连接保持 `Emulation.setFocusEmulationEnabled`、经纬度与时区持续生效，并结合 Kernel 148 原生 `--timezone` 与 `--webrtc-ip-handling-policy=disable_non_proxied_udp`（v0.3.1 起已移除内核零引用的 `--fingerprint-location` 参数，地理坐标由 CDP 仿真守护维持）。
 - **错误码与重试准则**：遇到 `409 NEEDS_HUMAN_TAKEOVER` 或 `429 RATE_LIMIT_COOLDOWN` 必须立即停手交由人工接管或等待冷却；`xiya-agent-sdk.mjs` 默认仅对只读接口自动退避重试，不对点击/输入/上传等非幂等动作在超时后重放。
 
 ```powershell

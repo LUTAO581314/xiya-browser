@@ -1,5 +1,19 @@
 # 更新记录
 
+## 0.3.2（2026-12-13）
+
+- **Cookie Bot 与远程监工无缝模式切换及独立标签页隔离**：
+  - **修复已打开环境启动失败**：`launch_profile_in_with_search` 与远程监工 `api_launch` 自动传入 `restartIfRunning = true`；当目标环境已在「人工纯净模式（manual）」打开或已处于「自动化 CDP 模式（agent）」运行时，不再报错「已在运行。如需切换模式，请明确允许重启」，而是无缝切换/复用会话且不重复计入日启动配额（`daily_launches`）。
+  - **独立标签页隔离与原窗口保留**：Cookie Bot 检测到环境原本已打开时，通过 `cdp::create_isolated_page_ws` 新建独立 `about:blank` 标签页执行预热或巡检，完结后调用 `cdp::close_isolated_page_target` 仅关闭临时任务页（最后单页则退回空白页）并完整保留用户原有标签页与窗口；仅对本次任务新启动的窗口在结束后正常释放进程与代理桥，并同步更新 [CookieBotPanel](apps/desktop/src/components/CookieBotPanel.tsx) 交互提示。
+- **细节自检优化**：
+  - Cookie Bot「登录状态巡检」遇到代理/网络导致的页面访问失败时，改为标记「失败」并给出原因，不再误显示为「已完成」。
+  - 人工 ↔ 自动化模式无缝切换时，补记旧窗口的运行时长，并在环境活动记录中写入切换事件（不释放团队独占锁）。
+  - 桌面端检测到窗口关闭或模式切换后自动整体刷新环境数据，运行时长、最近启动与活动记录不再停留在旧值。
+  - Local API / MCP 环境摘要补齐可写字段的回读（`acceptLang`、`autoTimezoneByIp`、`autoLangByIp`）及 `osVersion`、`defaultMode`、`webgpuPolicy`、`deviceScaleFactor`，便于 AI 校验对齐；文档移除已废弃的 `--fingerprint-location` 描述。
+  - Linux 环境的一致性校验补齐 Apple M4 / macOS / Direct3D 冲突识别。
+  - Team Server 定期清理时执行 `PRAGMA wal_checkpoint(TRUNCATE)`，避免 1C1G 主机上 `-wal` 文件长期占用磁盘（需重新部署服务端后生效）。
+  - 清理全部 Clippy 告警（库代码与测试代码）。
+
 ## 0.3.1（2026-12-13）
 
 - **底层静态指纹深度抗检测优化（Kernel 148 + WebGPU + DPI + 字体与 OS 细节对齐）**：

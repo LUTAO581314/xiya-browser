@@ -200,7 +200,7 @@ export function CookieBotPanel({ profiles, soundAlert }: { profiles: Profile[]; 
           <div className="space-y-1">
             <div className="text-sm font-semibold">Cookie Bot · 本地有头窗口任务</div>
             <div className="text-[var(--muted)]">
-              以自动化 CDP 模式顺序复用环境窗口（禁用 headless），完成后自动释放进程与代理桥。
+              未启动环境自动以有头 CDP 模式拉起并在完成后释放进程与代理桥；已打开环境自动无缝切换至 CDP 并新建独立标签页执行，完成后保留原窗口。
             </div>
           </div>
           <div className="flex items-center gap-2">

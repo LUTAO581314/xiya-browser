@@ -587,11 +587,18 @@ fn profile_summary(profile: &Profile) -> Value {
         "tags": profile.tags,
         "proxyId": profile.proxy_id,
         "os": profile.os,
+        "osVersion": profile.os_version,
         "brand": profile.brand,
         "brandVersion": profile.brand_version,
         "timezone": profile.timezone,
         "lang": profile.lang,
+        "acceptLang": profile.accept_lang,
+        "autoTimezoneByIp": profile.auto_timezone_by_ip,
+        "autoLangByIp": profile.auto_lang_by_ip,
         "startUrl": profile.start_url,
+        "defaultMode": profile.default_mode,
+        "webgpuPolicy": profile.webgpu_policy,
+        "deviceScaleFactor": profile.device_scale_factor,
         "spoofFocusVisibility": profile.spoof_focus_visibility,
         "guardrails": profile.guardrails,
         "actionLedger": profile.action_ledger,
@@ -3265,6 +3272,13 @@ mod tests {
         assert!(pid.starts_with("prof-"));
         assert_eq!(created["spoofFocusVisibility"], true);
         assert_eq!(created["guardrails"]["maxActionsPerHour"], 120);
+        // Writable alignment fields must also be readable back for AI verification.
+        assert_eq!(created["autoTimezoneByIp"], true);
+        assert_eq!(created["autoLangByIp"], true);
+        assert!(created["acceptLang"].is_string());
+        assert_eq!(created["webgpuPolicy"], "disabled");
+        assert!(created["deviceScaleFactor"].is_number());
+        assert!(created.get("cookies").is_none() && created.get("accountPassword").is_none());
 
         // Verify create_profile_in defaults both auto_timezone_by_ip & auto_lang_by_ip to true.
         let stored_prof = ctx

@@ -394,7 +394,7 @@ mod tests {
             file.write_all(&[0x90u8; 40]).unwrap();
             file.sync_all().unwrap();
         }
-        assert_eq!(ensure_kernel_148_text_metrics_hotfix(&exe_path).unwrap(), false);
+        assert!(!ensure_kernel_148_text_metrics_hotfix(&exe_path).unwrap());
 
         // 2. Exact PREFIX + UNPATCHED + SUFFIX should patch once and be idempotent on retry.
         {
@@ -405,8 +405,8 @@ mod tests {
             file.write_all(&SUFFIX).unwrap();
             file.sync_all().unwrap();
         }
-        assert_eq!(ensure_kernel_148_text_metrics_hotfix(&exe_path).unwrap(), true);
-        assert_eq!(ensure_kernel_148_text_metrics_hotfix(&exe_path).unwrap(), false);
+        assert!(ensure_kernel_148_text_metrics_hotfix(&exe_path).unwrap());
+        assert!(!ensure_kernel_148_text_metrics_hotfix(&exe_path).unwrap());
 
         let mut actual = [0u8; 40];
         let mut reader = fs::File::open(&dll_path).unwrap();

@@ -138,8 +138,14 @@ impl CookieBotManager {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ProfileOutcome {
-    Done(String),
-    Inspected(InspectionStatus),
+    Done {
+        summary: String,
+        kept_window: bool,
+    },
+    Inspected {
+        status: InspectionStatus,
+        kept_window: bool,
+    },
     NeedsHuman,
     Cancelled,
 }
@@ -482,7 +488,7 @@ async fn run_cookie_bot(app: AppHandle, plan: Plan, cancel: Arc<AtomicBool>) {
 
     for (index, profile) in plan.profiles.clone().into_iter().enumerate() {
         if cancelled(&cancel) {
-            manager.mutate(|status| apply_cancel(status));
+            manager.mutate(apply_cancel);
             break;
         }
         manager.mutate(|status| {
@@ -505,16 +511,28 @@ async fn run_cookie_bot(app: AppHandle, plan: Plan, cancel: Arc<AtomicBool>) {
         });
 
         match process_profile(&app, &plan, &profile, &cancel).await {
-            Ok(ProfileOutcome::Done(summary)) => manager.mutate(|status| {
+            Ok(ProfileOutcome::Done {
+                summary,
+                kept_window,
+            }) => manager.mutate(|status| {
                 set_target(status, &profile.id, "done", summary.clone());
+                let tail = if kept_window {
+                    "已关闭预热标签页并保留原窗口"
+                } else {
+                    "窗口已关闭"
+                };
+                push_log(status, format!("环境「{}」：{summary}，{tail}", profile.name));
+            }),
+            Ok(ProfileOutcome::Inspected {
+                status: result,
+                kept_window,
+            }) => manager.mutate(|status| {
+                set_target(status, &profile.id, "done", result.reason());
+                let suffix = if kept_window { "（已保留原窗口）" } else { "" };
                 push_log(
                     status,
-                    format!("环境「{}」：{summary}，窗口已关闭", profile.name),
+                    format!("环境「{}」：{}{}", profile.name, result.reason(), suffix),
                 );
-            }),
-            Ok(ProfileOutcome::Inspected(result)) => manager.mutate(|status| {
-                set_target(status, &profile.id, "done", result.reason());
-                push_log(status, format!("环境「{}」：{}", profile.name, result.reason()));
             }),
             Ok(ProfileOutcome::NeedsHuman) => {
                 // 窗口被保留，状态已在巡检流程内标记为 needs_human。
@@ -547,6 +565,27 @@ async fn run_cookie_bot(app: AppHandle, plan: Plan, cancel: Arc<AtomicBool>) {
     }
 }
 
+async fn cleanup_cookie_bot_session(
+    app: &AppHandle,
+    ctx: &AppContext,
+    profile_id: &str,
+    pid: u32,
+    cdp_port: u16,
+    was_preexisting: bool,
+    isolated_target_id: Option<&str>,
+) -> Result<(), String> {
+    if was_preexisting {
+        if let Some(tid) = isolated_target_id {
+            cdp::close_isolated_page_target(cdp_port, tid).await;
+        }
+        Ok(())
+    } else {
+        let closed = crate::close_profile_if_current(ctx, profile_id.to_string(), Some(pid)).await;
+        let _ = app.emit("local-api-state-changed", ());
+        closed.map(|_| ())
+    }
+}
+
 async fn process_profile(
     app: &AppHandle,
     plan: &Plan,
@@ -556,32 +595,98 @@ async fn process_profile(
     let ctx = app.state::<AppContext>();
     let manager = app.state::<CookieBotManager>();
 
+    let preexisting_mode = crate::launcher::list_running_sessions(&ctx.sessions)
+        .await
+        .into_iter()
+        .find(|session| session.profile_id == profile.id)
+        .map(|session| session.mode);
+    let was_preexisting = preexisting_mode.is_some();
+
+    if preexisting_mode
+        .as_deref()
+        .is_some_and(|mode| mode.eq_ignore_ascii_case("manual"))
+    {
+        manager.mutate(|status| {
+            set_target(
+                status,
+                &profile.id,
+                "launching",
+                "检测到人工模式窗口，自动无缝切换至 CDP 模式",
+            );
+            push_log(
+                status,
+                format!(
+                    "环境「{}」当前以人工模式运行，自动无缝切换至 CDP 模式继续执行…",
+                    profile.name
+                ),
+            );
+        });
+    } else if preexisting_mode.is_some() {
+        manager.mutate(|status| {
+            set_target(
+                status,
+                &profile.id,
+                "launching",
+                "复用已打开的 CDP 窗口（新建独立标签页）",
+            );
+            push_log(
+                status,
+                format!(
+                    "环境「{}」已在 CDP 模式运行，新建独立标签页复用现有窗口…",
+                    profile.name
+                ),
+            );
+        });
+    }
+
     let view = crate::launch_profile_in_with_search(
         &ctx,
         profile.id.clone(),
         Some("agent".into()),
+        true,
         false,
     )
     .await
     .map_err(|error| format!("启动环境失败：{error}"))?;
+    let _ = app.emit("local-api-state-changed", ());
 
     // 对外暴露的 wsEndpoint 是浏览器级地址（供 Playwright connectOverCDP）；
     // Page.* / Runtime.* / Network.setCookies 必须连接页面级目标（/devtools/page/...）。
     let Some(cdp_port) = view.cdp_port else {
-        let _ = crate::close_profile_if_current(&ctx, profile.id.clone(), Some(view.pid)).await;
+        if !was_preexisting {
+            let _ = crate::close_profile_if_current(&ctx, profile.id.clone(), Some(view.pid)).await;
+            let _ = app.emit("local-api-state-changed", ());
+        }
         return Err("环境未以 CDP 模式启动，无法执行页面操作".to_string());
     };
-    let page_ws = match cdp::wait_page_ws(cdp_port, cdp::DEFAULT_CDP_TIMEOUT).await {
-        Ok(ws) => ws,
-        Err(error) => {
-            let _ = crate::close_profile_if_current(&ctx, profile.id.clone(), Some(view.pid)).await;
-            return Err(format!("等待页面级 CDP 目标失败：{error}"));
+    let (isolated_target_id, page_ws) = if was_preexisting {
+        match cdp::create_isolated_page_ws(cdp_port, cdp::DEFAULT_CDP_TIMEOUT).await {
+            Ok((tid, ws)) => (Some(tid), ws),
+            Err(error) => return Err(format!("创建独立任务标签页失败：{error}")),
+        }
+    } else {
+        match cdp::wait_page_ws(cdp_port, cdp::DEFAULT_CDP_TIMEOUT).await {
+            Ok(ws) => (None, ws),
+            Err(error) => {
+                let _ = crate::close_profile_if_current(&ctx, profile.id.clone(), Some(view.pid)).await;
+                let _ = app.emit("local-api-state-changed", ());
+                return Err(format!("等待页面级 CDP 目标失败：{error}"));
+            }
         }
     };
     let mut client = match CdpClient::connect(&page_ws).await {
         Ok(client) => client,
         Err(error) => {
-            let _ = crate::close_profile_if_current(&ctx, profile.id.clone(), Some(view.pid)).await;
+            let _ = cleanup_cookie_bot_session(
+                app,
+                &ctx,
+                &profile.id,
+                view.pid,
+                cdp_port,
+                was_preexisting,
+                isolated_target_id.as_deref(),
+            )
+            .await;
             return Err(format!("连接页面级 CDP 失败：{error}"));
         }
     };
@@ -590,21 +695,60 @@ async fn process_profile(
         .await;
 
     let outcome = if plan.mode == "keepalive" {
-        drive_keepalive(app, &ctx, &manager, &mut client, plan, profile, &view, cancel).await
+        drive_keepalive(
+            app,
+            &ctx,
+            &manager,
+            &mut client,
+            plan,
+            profile,
+            &view,
+            was_preexisting,
+            cancel,
+        )
+        .await
     } else {
-        drive_warmup(&manager, &mut client, cdp_port, plan, profile, cancel).await
+        drive_warmup(
+            &manager,
+            &mut client,
+            cdp_port,
+            isolated_target_id.as_deref(),
+            was_preexisting,
+            plan,
+            profile,
+            cancel,
+        )
+        .await
     };
 
     match outcome {
         Ok(ProfileOutcome::NeedsHuman) => Ok(ProfileOutcome::NeedsHuman),
         Ok(other) => {
             drop(client);
-            crate::close_profile_if_current(&ctx, profile.id.clone(), Some(view.pid)).await?;
+            cleanup_cookie_bot_session(
+                app,
+                &ctx,
+                &profile.id,
+                view.pid,
+                cdp_port,
+                was_preexisting,
+                isolated_target_id.as_deref(),
+            )
+            .await?;
             Ok(other)
         }
         Err(error) => {
             drop(client);
-            let _ = crate::close_profile_if_current(&ctx, profile.id.clone(), Some(view.pid)).await;
+            let _ = cleanup_cookie_bot_session(
+                app,
+                &ctx,
+                &profile.id,
+                view.pid,
+                cdp_port,
+                was_preexisting,
+                isolated_target_id.as_deref(),
+            )
+            .await;
             Err(error)
         }
     }
@@ -639,8 +783,19 @@ pub(crate) fn format_warmup_summary(
     format!("{prefix}（{succeeded}/{total} 站点{cookie_part}）")
 }
 
-async fn reconnect_warmup_page(cdp_port: u16, client: &mut CdpClient) -> Result<(), String> {
-    let page_ws = cdp::wait_page_ws(cdp_port, Duration::from_secs(5)).await?;
+async fn reconnect_warmup_page(
+    cdp_port: u16,
+    isolated_target_id: Option<&str>,
+    client: &mut CdpClient,
+) -> Result<(), String> {
+    let page_ws = if let Some(tid) = isolated_target_id {
+        match cdp::page_ws_for_target(cdp_port, tid, Duration::from_secs(3)).await {
+            Ok(ws) => ws,
+            Err(_) => cdp::wait_page_ws(cdp_port, Duration::from_secs(5)).await?,
+        }
+    } else {
+        cdp::wait_page_ws(cdp_port, Duration::from_secs(5)).await?
+    };
     let mut fresh = CdpClient::connect(&page_ws).await?;
     let _ = fresh.call("Page.enable", json!({})).await;
     let _ = fresh
@@ -650,10 +805,13 @@ async fn reconnect_warmup_page(cdp_port: u16, client: &mut CdpClient) -> Result<
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn drive_warmup(
     manager: &CookieBotManager,
     client: &mut CdpClient,
     cdp_port: u16,
+    isolated_target_id: Option<&str>,
+    was_preexisting: bool,
     plan: &Plan,
     profile: &PlanProfile,
     cancel: &AtomicBool,
@@ -694,7 +852,7 @@ async fn drive_warmup(
             });
             failed_sites.push(format!("{site}: {reason}"));
             if nav.is_err() {
-                let _ = reconnect_warmup_page(cdp_port, client).await;
+                let _ = reconnect_warmup_page(cdp_port, isolated_target_id, client).await;
             }
             continue;
         }
@@ -758,7 +916,7 @@ async fn drive_warmup(
             };
             if let Err(first_err) = cdp::human_warmup_browse_step(client, &mut cursor, delta_y).await
             {
-                let retry = match reconnect_warmup_page(cdp_port, client).await {
+                let retry = match reconnect_warmup_page(cdp_port, isolated_target_id, client).await {
                     Ok(()) => cdp::human_warmup_browse_step(client, &mut cursor, delta_y).await,
                     Err(_) => Err(first_err),
                 };
@@ -791,13 +949,13 @@ async fn drive_warmup(
     }
 
     let cookie_count = cdp::count_browser_cookies(cdp_port).await;
-    Ok(ProfileOutcome::Done(format_warmup_summary(
-        succeeded_sites,
-        total_sites,
-        cookie_count,
-    )))
+    Ok(ProfileOutcome::Done {
+        summary: format_warmup_summary(succeeded_sites, total_sites, cookie_count),
+        kept_window: was_preexisting,
+    })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn drive_keepalive(
     app: &AppHandle,
     ctx: &AppContext,
@@ -806,6 +964,7 @@ async fn drive_keepalive(
     plan: &Plan,
     profile: &PlanProfile,
     view: &crate::models::RunningSessionView,
+    was_preexisting: bool,
     cancel: &AtomicBool,
 ) -> Result<ProfileOutcome, String> {
     let target_url = if plan.inspect_url.is_empty() {
@@ -834,8 +993,8 @@ async fn drive_keepalive(
             Duration::from_secs(35),
         )
         .await;
-    if navigation_error_reason(&navigation).is_some() {
-        return Ok(ProfileOutcome::Inspected(InspectionStatus::Unknown));
+    if let Some(reason) = navigation_error_reason(&navigation) {
+        return Err(format!("巡检页面访问失败（{reason}），请检查代理或网络"));
     }
     let mut result = InspectionStatus::Unknown;
     for attempt in 0..16 {
@@ -856,7 +1015,7 @@ async fn drive_keepalive(
         let url_str = snapshot["url"].as_str().unwrap_or_default();
         let title = snapshot["title"].as_str().unwrap_or_default();
         let text_sample = snapshot["textSample"].as_str().unwrap_or_default();
-        if let Some(url) = reqwest::Url::parse(url_str).ok() {
+        if let Ok(url) = reqwest::Url::parse(url_str) {
             result = inspection::classify(
                 &url,
                 title,
@@ -879,7 +1038,10 @@ async fn drive_keepalive(
     if result.needs_human() {
         let marked = mark_session_needs_human(&ctx.sessions, &profile.id, view.pid, true).await;
         if !marked {
-            return Ok(ProfileOutcome::Inspected(InspectionStatus::Unknown));
+            return Ok(ProfileOutcome::Inspected {
+                status: InspectionStatus::Unknown,
+                kept_window: was_preexisting,
+            });
         }
         manager.mutate(|status| {
             set_target(
@@ -928,7 +1090,10 @@ async fn drive_keepalive(
     if !sleep_chunked(plan.hold_secs * 1_000, cancel).await {
         return Ok(ProfileOutcome::Cancelled);
     }
-    Ok(ProfileOutcome::Inspected(result))
+    Ok(ProfileOutcome::Inspected {
+        status: result,
+        kept_window: was_preexisting,
+    })
 }
 
 #[cfg(test)]

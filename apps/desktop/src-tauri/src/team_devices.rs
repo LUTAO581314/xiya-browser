@@ -405,7 +405,7 @@ pub(super) async fn sync_device_key(
     let Some(local) = local_identity(ctx, cfg)? else {
         return Ok(cfg.clone());
     };
-    let client = http_for_cfg(&cfg, 20)?;
+    let client = http_for_cfg(cfg, 20)?;
     let Some(remote) = own_device(&client, cfg, &local.id).await? else {
         return Ok(cfg.clone());
     };

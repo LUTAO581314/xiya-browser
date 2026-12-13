@@ -382,19 +382,31 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [activeTab, confirmation, showHelp, showHygiene, showNewProfile]);
 
-  // Periodically poll running sessions so window closes by user are reflected
+  // Periodically poll running sessions so window closes by user are reflected.
+  // 会话集合变化（窗口关闭/模式切换）时后端已更新运行时长与活动记录，需整体刷新环境数据。
+  const sessionSignatureRef = useRef<string | null>(null);
   useEffect(() => {
     if (!api.isTauri()) return;
     const timer = setInterval(async () => {
       try {
         const running = await api.listRunning();
+        const signature = running
+          .map((session) => `${session.profileId}:${session.pid}:${session.mode}`)
+          .sort()
+          .join('|');
+        const previous = sessionSignatureRef.current;
+        sessionSignatureRef.current = signature;
+        if (previous !== null && previous !== signature) {
+          void refresh();
+          return;
+        }
         setAppState((prev) => (prev ? { ...prev, runningSessions: running } : prev));
       } catch {
         // ignore
       }
     }, 3000);
     return () => clearInterval(timer);
-  }, []);
+  }, [refresh]);
 
   if (!appState) {
     return (

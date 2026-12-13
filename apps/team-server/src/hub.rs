@@ -584,6 +584,10 @@ pub fn sweep_media(state: &AppState, incoming_bytes: u64) -> Result<SweepOutcome
         [&now_str],
     )?;
 
+    // 4) Truncate the WAL file after each sweep: SQLite's auto-checkpoint reuses the
+    //    `-wal` file but never shrinks it, which wastes disk on small VPS hosts.
+    let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+
     Ok(outcome)
 }
 

@@ -86,16 +86,15 @@ fn check_ua_contradictions(os: &str, ua: &str, errors: &mut Vec<String>) {
                 );
             }
         }
-        "linux" => {
+        "linux"
             if lower.contains("windows nt")
                 || lower.contains("macintosh")
-                || lower.contains("mac os x")
-            {
-                errors.push(
-                    "跨平台指纹冲突：os=linux 时 User-Agent 不能包含 Windows / macOS 标识"
-                        .to_string(),
-                );
-            }
+                || lower.contains("mac os x") =>
+        {
+            errors.push(
+                "跨平台指纹冲突：os=linux 时 User-Agent 不能包含 Windows / macOS 标识"
+                    .to_string(),
+            );
         }
         _ => {}
     }
@@ -130,17 +129,20 @@ fn check_custom_args_contradictions(os: &str, custom_args: &str, errors: &mut Ve
                 );
             }
         }
-        "linux" => {
+        "linux"
             if lower.contains("windows nt")
+                || lower.contains("direct3d")
                 || lower.contains("apple m1")
                 || lower.contains("apple m2")
                 || lower.contains("apple m3")
-            {
-                errors.push(
-                    "跨平台参数冲突：Linux 环境的 customArgs 不能包含 Windows / Apple Silicon 参数"
-                        .to_string(),
-                );
-            }
+                || lower.contains("apple m4")
+                || lower.contains("macintosh")
+                || lower.contains("mac os x") =>
+        {
+            errors.push(
+                "跨平台参数冲突：Linux 环境的 customArgs 不能包含 Windows / Apple Silicon / macOS 参数"
+                    .to_string(),
+            );
         }
         _ => {}
     }

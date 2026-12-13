@@ -717,7 +717,7 @@ impl ScreencastPacer {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)]
     pub fn set_min_frame_interval(&mut self, interval: Duration) {
         self.min_frame_interval = interval;
     }
@@ -1808,7 +1808,10 @@ async fn api_launch(
     if let Err(response) = check_auth(&state, &headers) {
         return response;
     }
-    match crate::launch_profile_in(&state.ctx, profile_id.clone(), Some("agent".to_string())).await {
+    match crate::launch_profile_with_options(&state.ctx, profile_id.clone(), Some("agent".to_string()), true)
+        .await
+        .map_err(String::from)
+    {
         Ok(view) => {
             let _ = state.app.emit("local-api-state-changed", ());
             json_response(
@@ -3965,8 +3968,10 @@ mod tests {
             "虚拟网卡 10.20.0.1（Karing TUN Network Adapter）"
         );
 
-        let mut cfg = RemoteConsoleConfig::default();
-        cfg.bind_host = "0.0.0.0".to_string();
+        let cfg = RemoteConsoleConfig {
+            bind_host: "0.0.0.0".to_string(),
+            ..Default::default()
+        };
         let urls = build_access_urls(&cfg, 18950, &found);
         assert_eq!(urls.len(), 2);
         assert_eq!(urls[0].kind, "tailscale");

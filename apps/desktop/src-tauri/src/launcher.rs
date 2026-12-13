@@ -211,7 +211,7 @@ fn infer_country_from_delimited_text(text: &str) -> Option<String> {
         return None;
     }
     let tokens: Vec<&str> = trimmed
-        .split(|c: char| matches!(c, '-' | '_' | '.' | ':' | '=' | '@' | '/' | '|'))
+        .split(['-', '_', '.', ':', '=', '@', '/', '|'])
         .filter(|s| !s.is_empty())
         .collect();
     if tokens.is_empty() {
@@ -937,6 +937,7 @@ pub fn format_cli_preview(
     lines.join(" \\\n")
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn launch_profile_session(
     manager: &SessionManager,
     data_dir: &Path,
@@ -1250,6 +1251,14 @@ pub async fn close_profile_session_with_info(
     profile_id: &str,
 ) -> Result<Option<ReapedSession>, String> {
     close_session(manager, profile_id, false).await
+}
+
+/// 与 `close_profile_for_switch` 相同，但返回旧会话信息，便于切换模式时保留运行时长与事件记录。
+pub async fn close_profile_for_switch_with_info(
+    manager: &SessionManager,
+    profile_id: &str,
+) -> Result<Option<ReapedSession>, String> {
+    close_session(manager, profile_id, true).await
 }
 
 pub async fn close_profile_for_switch(manager: &SessionManager, profile_id: &str) -> Result<bool, String> {
@@ -1755,7 +1764,7 @@ mod tests {
     #[tokio::test]
     async fn close_profile_for_switch_returns_false_when_not_running() {
         let manager = SessionManager::default();
-        assert_eq!(close_profile_for_switch(&manager, "missing").await.unwrap(), false);
+        assert!(!close_profile_for_switch(&manager, "missing").await.unwrap());
     }
 
     #[tokio::test]

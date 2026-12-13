@@ -444,9 +444,11 @@ mod tests {
 
     #[tokio::test]
     async fn rate_limit_triggers_cooldown_and_reset_clears_it() {
-        let mut g = ProfileGuardrails::default();
-        g.max_actions_per_hour = 2;
-        g.cooldown_minutes_on_limit = 30;
+        let g = ProfileGuardrails {
+            max_actions_per_hour: 2,
+            cooldown_minutes_on_limit: 30,
+            ..Default::default()
+        };
         let (ctx, pid) = test_ctx_with_profile(g);
         let now = DateTime::parse_from_rfc3339("2026-12-12T10:00:00Z")
             .unwrap()
@@ -476,10 +478,12 @@ mod tests {
 
     #[tokio::test]
     async fn quiet_hours_respects_iana_timezone() {
-        let mut g = ProfileGuardrails::default();
-        g.quiet_hours_enabled = true;
-        g.active_hour_start = 8;
-        g.active_hour_end = 23;
+        let g = ProfileGuardrails {
+            quiet_hours_enabled: true,
+            active_hour_start: 8,
+            active_hour_end: 23,
+            ..Default::default()
+        };
         let (ctx, pid) = test_ctx_with_profile(g);
 
         // Asia/Tokyo is UTC+9: 18:00 UTC => 03:00 JST (quiet hours!)

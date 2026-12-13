@@ -105,7 +105,7 @@ pub fn is_http_url(url: &str) -> bool {
         .next()
         .unwrap_or_default()
         .split('@')
-        .last()
+        .next_back()
         .unwrap_or_default();
     !host.is_empty()
         && !host.contains(char::is_whitespace)
@@ -361,7 +361,7 @@ impl CdpClient {
         let id = self.next_id;
         let payload = json!({ "id": id, "method": method, "params": params });
         self.sink
-            .send(Message::Text(payload.to_string().into()))
+            .send(Message::Text(payload.to_string()))
             .await
             .map_err(|e| format!("发送 CDP 命令 {method} 失败: {e}"))?;
 
@@ -556,6 +556,131 @@ pub async fn wait_page_ws(cdp_port: u16, timeout: Duration) -> Result<String, St
             ));
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+}
+
+/// 轮询 `/json/list`，查找指定 `target_id` 对应的页面级 WebSocket 地址。
+pub async fn page_ws_for_target(
+    cdp_port: u16,
+    target_id: &str,
+    timeout: Duration,
+) -> Result<String, String> {
+    if cdp_port == 0 {
+        return Err("CDP 端口非法".to_string());
+    }
+    let client = no_proxy_client()?;
+    let list_url = format!("http://127.0.0.1:{cdp_port}/json/list");
+    let deadline = Instant::now() + timeout;
+    let mut last_error = format!("未找到目标标签页 {target_id}");
+    loop {
+        match client.get(&list_url).send().await {
+            Ok(response) if response.status().is_success() => {
+                match response.json::<Value>().await {
+                    Ok(body) => {
+                        if let Some(ws) = body.as_array().and_then(|arr| {
+                            arr.iter().find_map(|target| {
+                                (target.get("id").and_then(Value::as_str) == Some(target_id))
+                                    .then(|| target_ws(target))
+                                    .flatten()
+                            })
+                        }) {
+                            return Ok(ws);
+                        }
+                        last_error = format!("目标标签页 {target_id} 尚未暴露 webSocketDebuggerUrl");
+                    }
+                    Err(error) => last_error = format!("/json/list 响应解析失败: {error}"),
+                }
+            }
+            Ok(response) => last_error = format!("/json/list 返回 HTTP {}", response.status()),
+            Err(error) => last_error = format!("/json/list 请求失败: {error}"),
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "等待独立标签页 CDP 目标超时（{target_id}）：{last_error}"
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// 在已运行浏览器的隔离新标签页中开启 `about:blank`，返回 `(target_id, page_ws)`，避免覆盖用户原有标签页。
+pub async fn create_isolated_page_ws(
+    cdp_port: u16,
+    timeout: Duration,
+) -> Result<(String, String), String> {
+    let browser_ws = wait_cdp_ready(cdp_port, timeout).await?;
+    let mut browser = CdpClient::connect(&browser_ws).await?;
+    let created = browser
+        .call("Target.createTarget", json!({ "url": "about:blank" }))
+        .await?;
+    let target_id = created
+        .get("targetId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| "浏览器未返回新建标签页 targetId".to_string())?;
+    let _ = browser
+        .call("Target.activateTarget", json!({ "targetId": target_id }))
+        .await;
+    drop(browser);
+    let page_ws = page_ws_for_target(cdp_port, &target_id, timeout).await?;
+    Ok((target_id, page_ws))
+}
+
+/// 安全关闭临时隔离标签页：若仅剩最后一个网页标签则改为空白页导航，保持既有浏览器窗口不被意外关闭。
+pub async fn close_isolated_page_target(cdp_port: u16, target_id: &str) {
+    if cdp_port == 0 || target_id.trim().is_empty() {
+        return;
+    }
+    let page_count = match no_proxy_client() {
+        Ok(client) => {
+            let list_url = format!("http://127.0.0.1:{cdp_port}/json/list");
+            match client.get(&list_url).send().await {
+                Ok(resp) if resp.status().is_success() => resp
+                    .json::<Value>()
+                    .await
+                    .ok()
+                    .and_then(|val| {
+                        val.as_array().map(|arr| {
+                            arr.iter()
+                                .filter(|target| {
+                                    if target.get("type").and_then(Value::as_str) != Some("page") {
+                                        return false;
+                                    }
+                                    let url = target
+                                        .get("url")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or_default();
+                                    !url.starts_with("chrome://")
+                                        && !url.starts_with("devtools://")
+                                        && !url.starts_with("chrome-extension://")
+                                })
+                                .count()
+                        })
+                    })
+                    .unwrap_or(2),
+                _ => 2,
+            }
+        }
+        Err(_) => 2,
+    };
+
+    if page_count >= 2 {
+        if let Ok(browser_ws) = wait_cdp_ready(cdp_port, Duration::from_secs(3)).await {
+            if let Ok(mut browser) = CdpClient::connect(&browser_ws).await {
+                let _ = browser
+                    .call("Target.closeTarget", json!({ "targetId": target_id }))
+                    .await;
+            }
+        }
+    } else if let Ok(ws) = page_ws_for_target(cdp_port, target_id, Duration::from_secs(2)).await {
+        if let Ok(mut page) = CdpClient::connect(&ws).await {
+            let _ = page.call("Page.enable", json!({})).await;
+            let _ = page
+                .call("Page.navigate", json!({ "url": "about:blank" }))
+                .await;
+        }
     }
 }
 
@@ -3127,5 +3252,216 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
         outcome.expect("严格 CSP 页面下的物理滚动与隔离世界求值应全部成功");
+    }
+
+    #[tokio::test]
+    async fn e2e_isolated_tab_create_and_close_preserves_existing_tabs() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let Ok(kernel_path) = crate::kernel::resolve_kernel_executable("148.0.7778.215") else {
+            eprintln!("未找到本地 Chromium 内核，跳过隔离标签页生命周期验证");
+            return;
+        };
+
+        let http_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("绑定测试 HTTP 端口失败");
+        let http_port = http_listener.local_addr().unwrap().port();
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = http_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 4096];
+                    let mut read_len = 0usize;
+                    while read_len < req_buf.len() {
+                        match tokio::time::timeout(
+                            Duration::from_millis(1000),
+                            socket.read(&mut req_buf[read_len..]),
+                        )
+                        .await
+                        {
+                            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+                            Ok(Ok(n)) => {
+                                read_len += n;
+                                if req_buf[..read_len].windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let req_line = String::from_utf8_lossy(&req_buf[..read_len]);
+                    let tag = if req_line.contains("GET /warmup") {
+                        "warmup-tab"
+                    } else {
+                        "keep-tab"
+                    };
+                    let body = format!("<!doctype html><html><body>{tag}</body></html>");
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.flush().await;
+                    let _ = socket.shutdown().await;
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(250),
+                        socket.read(&mut req_buf),
+                    )
+                    .await;
+                });
+            }
+        });
+
+        let dir = unique_temp_dir("isolated-tab-e2e");
+        let cdp_listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let cdp_port = cdp_listener.local_addr().unwrap().port();
+        drop(cdp_listener);
+
+        let mut cmd = tokio::process::Command::new(&kernel_path);
+        cmd.args([
+            "--headless=new",
+            "--window-size=1280,800",
+            "--disable-gpu",
+            "--no-proxy-server",
+            "--no-first-run",
+            "--no-default-browser-check",
+            &format!("--remote-debugging-port={cdp_port}"),
+            &format!("--user-data-dir={}", dir.display()),
+            "about:blank",
+        ])
+        .kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = cmd.spawn().expect("启动测试 Chromium 失败");
+
+        let outcome: Result<(), String> = async {
+            let browser_ws = wait_cdp_ready(cdp_port, DEFAULT_CDP_TIMEOUT).await?;
+            let orig_ws = wait_page_ws(cdp_port, DEFAULT_CDP_TIMEOUT).await?;
+            let mut orig_page = CdpClient::connect(&orig_ws).await?;
+            let _ = orig_page.call("Page.enable", json!({})).await;
+            let keep_url = format!("http://127.0.0.1:{http_port}/keep");
+            orig_page
+                .call("Page.navigate", json!({ "url": keep_url }))
+                .await?;
+            for _ in 0..40 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if let Ok(val) = eval_in_isolated_world_client(
+                    &mut orig_page,
+                    "(() => ({ href: location.href, ready: document.readyState }))()",
+                    false,
+                )
+                .await
+                {
+                    if val["href"].as_str().unwrap_or_default().contains("/keep")
+                        && val["ready"] == "complete"
+                    {
+                        break;
+                    }
+                }
+            }
+
+            // Create isolated tab and navigate it without disturbing /keep tab.
+            let (isolated_id, isolated_ws) =
+                create_isolated_page_ws(cdp_port, DEFAULT_CDP_TIMEOUT).await?;
+            let mut isolated_page = CdpClient::connect(&isolated_ws).await?;
+            let _ = isolated_page.call("Page.enable", json!({})).await;
+            let warmup_url = format!("http://127.0.0.1:{http_port}/warmup");
+            isolated_page
+                .call("Page.navigate", json!({ "url": warmup_url }))
+                .await?;
+            for _ in 0..40 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if let Ok(val) = eval_in_isolated_world_client(
+                    &mut isolated_page,
+                    "(() => ({ href: location.href, text: document.body ? document.body.innerText : '' }))()",
+                    false,
+                )
+                .await
+                {
+                    if val["href"].as_str().unwrap_or_default().contains("/warmup")
+                        && val["text"].as_str().unwrap_or_default().contains("warmup-tab")
+                    {
+                        break;
+                    }
+                }
+            }
+            drop(isolated_page);
+
+            // Original /keep tab must still be intact.
+            let orig_text = eval_in_isolated_world_client(
+                &mut orig_page,
+                "document.body ? document.body.innerText : ''",
+                false,
+            )
+            .await?;
+            assert!(
+                orig_text.as_str().unwrap_or_default().contains("keep-tab"),
+                "原有 /keep 标签页内容应保持不变: {orig_text}"
+            );
+
+            // Close only the isolated tab and confirm /keep survives.
+            close_isolated_page_target(cdp_port, &isolated_id).await;
+            let http = no_proxy_client()?;
+            let list_url = format!("http://127.0.0.1:{cdp_port}/json/list");
+            let mut closed_isolated = false;
+            for _ in 0..20 {
+                if let Ok(resp) = http.get(&list_url).send().await {
+                    if let Ok(Value::Array(targets)) = resp.json::<Value>().await {
+                        let has_isolated = targets
+                            .iter()
+                            .any(|t| t.get("id").and_then(Value::as_str) == Some(isolated_id.as_str()));
+                        let has_keep = targets.iter().any(|t| {
+                            t.get("url")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .contains("/keep")
+                        });
+                        if !has_isolated && has_keep {
+                            closed_isolated = true;
+                            break;
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            assert!(closed_isolated, "应仅关闭临时隔离标签页并保留原有 /keep 标签页");
+
+            let orig_after = eval_in_isolated_world_client(
+                &mut orig_page,
+                "document.body ? document.body.innerText : ''",
+                false,
+            )
+            .await?;
+            assert!(
+                orig_after.as_str().unwrap_or_default().contains("keep-tab"),
+                "关闭隔离标签页后 /keep 标签页仍应可读: {orig_after}"
+            );
+
+            drop(orig_page);
+            let mut browser = CdpClient::connect(&browser_ws).await?;
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                browser.call("Browser.close", json!({})),
+            )
+            .await;
+            Ok(())
+        }
+        .await;
+
+        server_task.abort();
+        if tokio::time::timeout(Duration::from_secs(4), child.wait())
+            .await
+            .is_err()
+        {
+            let _ = child.kill().await;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        outcome.expect("隔离标签页创建与关闭不应影响原有标签页");
     }
 }
