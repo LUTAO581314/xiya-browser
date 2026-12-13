@@ -13,6 +13,9 @@
   - Linux 环境的一致性校验补齐 Apple M4 / macOS / Direct3D 冲突识别。
   - Team Server 定期清理时执行 `PRAGMA wal_checkpoint(TRUNCATE)`，避免 1C1G 主机上 `-wal` 文件长期占用磁盘（需重新部署服务端后生效）。
   - 清理全部 Clippy 告警（库代码与测试代码）。
+- **代理出口 IP 多源地理库交叉校验**：
+  - 测活改为并发请求 6 家地理库（`ipwho.is`、`ip-api.com`、`ipinfo.io`、`geojs.io`、`ipquery.io`、`country.is`），按多数投票确定国家、时区与语言，解决单一接口（或像 `pingip.co` 优先采信 `ipquery.io`）在非原生跨区广播 IP 上给出不同时区导致的对不上问题。
+  - 若各库对国家或出口 IP 存在分歧，保留 `geoConflict` 与各源投票详情 `sources`，在代理列表显示「地理库分歧」橙色徽标，并在测活通知、环境网络页及启动日志中给出明确提示，建议更换原生 IP。
 
 ## 0.3.1（2026-12-13）
 

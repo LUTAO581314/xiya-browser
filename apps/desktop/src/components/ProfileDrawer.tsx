@@ -1528,12 +1528,17 @@ export function ProfileDrawer({
             </select>
           </div>
           {boundProxy?.lastCheck && (
-            <div className="xiya-subtle p-3 space-y-1 font-mono">
+            <div className="xiya-subtle p-3 space-y-1.5 font-mono">
               <div style={{ color: boundProxy.lastCheck.ok ? 'var(--success)' : 'var(--danger)' }}>
                 {boundProxy.lastCheck.ok
                   ? `● 最近校验：${boundProxy.lastCheck.exitIp || ''} (${boundProxy.lastCheck.country || ''}${boundProxy.lastCheck.timezone ? ` · ${boundProxy.lastCheck.timezone}` : ''}) · ${boundProxy.lastCheck.latencyMs}ms`
                   : `● 最近校验失败：${boundProxy.lastCheck.error || ''}`}
               </div>
+              {boundProxy.lastCheck.ok && boundProxy.lastCheck.geoConflict && (
+                <div style={{ color: 'var(--warning)' }} className="font-sans leading-relaxed">
+                  ⚠ {boundProxy.lastCheck.geoNote}
+                </div>
+              )}
             </div>
           )}
         </div>

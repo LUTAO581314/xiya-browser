@@ -16,6 +16,13 @@ export interface UpdateDownloadProgress {
   total: number;
 }
 
+export interface GeoSourceVote {
+  name: string;
+  ip?: string | null;
+  country?: string | null;
+  timezone?: string | null;
+}
+
 export interface IpCheckResult {
   ok: boolean;
   exitIp?: string | null;
@@ -26,6 +33,9 @@ export interface IpCheckResult {
   latencyMs: number;
   checkedAt: string;
   error?: string | null;
+  sources?: GeoSourceVote[];
+  geoConflict?: boolean;
+  geoNote?: string | null;
 }
 
 export interface ProfileGuardrails {

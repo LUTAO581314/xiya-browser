@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
@@ -5,13 +6,14 @@ use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
-use serde::Deserialize;
+use futures_util::future::join_all;
+use serde_json::Value;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, watch, Semaphore};
 use tokio::time::timeout;
 
-use crate::models::{IpCheckResult, ProxyConfig};
+use crate::models::{GeoSourceVote, IpCheckResult, ProxyConfig};
 
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(12);
 const CLIENT_HEADER_TIMEOUT: Duration = Duration::from_secs(15);
@@ -745,75 +747,288 @@ async fn handle_client_connection(
     }
 }
 
-#[derive(Debug, Deserialize)]
-struct IpApiResponse {
-    status: Option<String>,
-    #[serde(rename = "countryCode")]
-    country_code: Option<String>,
-    timezone: Option<String>,
-    lat: Option<f64>,
-    lon: Option<f64>,
-    query: Option<String>,
+const GEO_PROVIDERS: [(&str, &str); 6] = [
+    ("ipwho.is", "https://ipwho.is/"),
+    (
+        "ip-api.com",
+        "http://ip-api.com/json/?fields=status,countryCode,timezone,lat,lon,query",
+    ),
+    ("ipinfo.io", "https://ipinfo.io/json"),
+    ("geojs.io", "https://get.geojs.io/v1/ip/geo.json"),
+    ("ipquery.io", "https://api.ipquery.io/?format=json"),
+    ("country.is", "https://api.country.is/"),
+];
+
+#[derive(Debug, Clone)]
+pub(crate) struct ProviderHit {
+    pub name: &'static str,
+    pub ip: Option<String>,
+    pub country: Option<String>,
+    pub timezone: Option<String>,
+    pub lat: Option<f64>,
+    pub lon: Option<f64>,
+    pub latency_ms: u64,
 }
 
-#[derive(Debug, Deserialize)]
-struct IpWhoIsResponse {
-    success: Option<bool>,
-    country_code: Option<String>,
-    ip: Option<String>,
-    latitude: Option<f64>,
-    longitude: Option<f64>,
-    timezone: Option<IpWhoTz>,
+fn non_empty_str(v: Option<&Value>) -> Option<String> {
+    v.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
-#[derive(Debug, Deserialize)]
-struct IpWhoTz {
-    id: Option<String>,
+fn norm_country(raw: Option<&str>) -> Option<String> {
+    raw.map(|c| c.trim().to_ascii_uppercase())
+        .filter(|c| c.len() == 2 && c.bytes().all(|b| b.is_ascii_alphabetic()))
 }
 
-#[derive(Debug, Deserialize)]
-struct IpApiCoResponse {
-    ip: Option<String>,
-    country_code: Option<String>,
-    timezone: Option<String>,
-    latitude: Option<f64>,
-    longitude: Option<f64>,
-    error: Option<bool>,
-    reason: Option<String>,
-}
-
-fn finalize_ip_check_success(
-    exit_ip: Option<String>,
-    country: Option<String>,
-    timezone: Option<String>,
-    latitude: Option<f64>,
-    longitude: Option<f64>,
-    latency_ms: u64,
-    checked_at: String,
-) -> IpCheckResult {
-    let normalized_country = country
-        .map(|c| c.trim().to_ascii_uppercase())
-        .filter(|c| c.len() == 2 && c.bytes().all(|b| b.is_ascii_alphabetic()));
-    let normalized_tz = timezone
-        .map(|t| crate::launcher::canonicalize_iana_timezone(&t))
+fn norm_tz(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(crate::launcher::canonicalize_iana_timezone)
         .filter(|t| !t.is_empty())
+}
+
+fn json_f64(v: &Value) -> Option<f64> {
+    v.as_f64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+        .filter(|n| n.is_finite())
+}
+
+pub(crate) fn parse_provider(name: &'static str, v: &Value) -> Option<ProviderHit> {
+    let (ip, country, timezone, lat, lon) = match name {
+        "ipwho.is" => {
+            if v.get("success").and_then(Value::as_bool) != Some(true) {
+                return None;
+            }
+            (
+                non_empty_str(v.get("ip")),
+                norm_country(v.get("country_code").and_then(Value::as_str)),
+                norm_tz(v.pointer("/timezone/id").and_then(Value::as_str)),
+                v.get("latitude").and_then(json_f64),
+                v.get("longitude").and_then(json_f64),
+            )
+        }
+        "ip-api.com" => {
+            if v.get("status").and_then(Value::as_str) != Some("success") {
+                return None;
+            }
+            (
+                non_empty_str(v.get("query")),
+                norm_country(v.get("countryCode").and_then(Value::as_str)),
+                norm_tz(v.get("timezone").and_then(Value::as_str)),
+                v.get("lat").and_then(json_f64),
+                v.get("lon").and_then(json_f64),
+            )
+        }
+        "ipinfo.io" => {
+            let (lat, lon) = non_empty_str(v.get("loc"))
+                .and_then(|loc| {
+                    let (a, b) = loc.split_once(',')?;
+                    let lat = a.trim().parse::<f64>().ok().filter(|n| n.is_finite())?;
+                    let lon = b.trim().parse::<f64>().ok().filter(|n| n.is_finite())?;
+                    Some((lat, lon))
+                })
+                .map_or((None, None), |(a, b)| (Some(a), Some(b)));
+            (
+                non_empty_str(v.get("ip")),
+                norm_country(v.get("country").and_then(Value::as_str)),
+                norm_tz(v.get("timezone").and_then(Value::as_str)),
+                lat,
+                lon,
+            )
+        }
+        "geojs.io" => (
+            non_empty_str(v.get("ip")),
+            norm_country(v.get("country_code").and_then(Value::as_str)),
+            norm_tz(v.get("timezone").and_then(Value::as_str)),
+            v.get("latitude").and_then(json_f64),
+            v.get("longitude").and_then(json_f64),
+        ),
+        "ipquery.io" => (
+            non_empty_str(v.get("ip")),
+            norm_country(v.pointer("/location/country_code").and_then(Value::as_str)),
+            norm_tz(v.pointer("/location/timezone").and_then(Value::as_str)),
+            v.pointer("/location/latitude").and_then(json_f64),
+            v.pointer("/location/longitude").and_then(json_f64),
+        ),
+        "country.is" => (
+            non_empty_str(v.get("ip")),
+            norm_country(v.get("country").and_then(Value::as_str)),
+            None,
+            None,
+            None,
+        ),
+        _ => return None,
+    };
+
+    if ip.is_none() && country.is_none() {
+        return None;
+    }
+
+    Some(ProviderHit {
+        name,
+        ip,
+        country,
+        timezone,
+        lat,
+        lon,
+        latency_ms: 0,
+    })
+}
+
+pub(crate) fn aggregate_geo_hits(
+    hits: &[ProviderHit],
+    expected_country: &str,
+    checked_at: &str,
+) -> Option<IpCheckResult> {
+    if hits.is_empty() {
+        return None;
+    }
+
+    // Group votes by country in provider order to preserve stable tie-breaking and breakdown formatting.
+    let mut country_groups: Vec<(String, Vec<&'static str>)> = Vec::new();
+    for h in hits {
+        if let Some(ref cc) = h.country {
+            if let Some((_, names)) = country_groups.iter_mut().find(|(k, _)| k == cc) {
+                names.push(h.name);
+            } else {
+                country_groups.push((cc.clone(), vec![h.name]));
+            }
+        }
+    }
+
+    let expected_norm = norm_country(Some(expected_country));
+    let winner_country = if country_groups.is_empty() {
+        None
+    } else {
+        let max_votes = country_groups.iter().map(|(_, n)| n.len()).max().unwrap_or(0);
+        let tied: Vec<&str> = country_groups
+            .iter()
+            .filter(|(_, n)| n.len() == max_votes)
+            .map(|(cc, _)| cc.as_str())
+            .collect();
+        if let Some(ref exp) = expected_norm {
+            if tied.iter().any(|&c| c == exp) {
+                Some(exp.clone())
+            } else {
+                Some(tied[0].to_string())
+            }
+        } else {
+            Some(tied[0].to_string())
+        }
+    };
+
+    // Tally canonical timezones among hits matching the winning country (or all hits if no country).
+    let mut tz_counts: HashMap<&str, (usize, usize)> = HashMap::new();
+    for (idx, h) in hits.iter().enumerate() {
+        let matches_winner = match (&winner_country, &h.country) {
+            (Some(w), Some(c)) => w == c,
+            (None, _) => true,
+            _ => false,
+        };
+        if matches_winner {
+            if let Some(ref tz) = h.timezone {
+                tz_counts
+                    .entry(tz.as_str())
+                    .and_modify(|(cnt, _)| *cnt += 1)
+                    .or_insert((1, idx));
+            }
+        }
+    }
+    let resolved_tz = tz_counts
+        .into_iter()
+        .max_by(|(tz_a, (ca, ia)), (tz_b, (cb, ib))| {
+            ca.cmp(cb).then_with(|| ib.cmp(ia)).then_with(|| tz_a.cmp(tz_b))
+        })
+        .map(|(tz, _)| tz.to_string())
         .or_else(|| {
-            normalized_country
+            winner_country
                 .as_deref()
                 .and_then(crate::launcher::country_to_timezone)
                 .map(str::to_string)
         });
-    IpCheckResult {
+
+    // Majority exit IP + distinct IPs detection.
+    let mut ip_counts: Vec<(String, usize)> = Vec::new();
+    for h in hits {
+        if let Some(ref ip) = h.ip {
+            if let Some((_, cnt)) = ip_counts.iter_mut().find(|(k, _)| k == ip) {
+                *cnt += 1;
+            } else {
+                ip_counts.push((ip.clone(), 1));
+            }
+        }
+    }
+    let exit_ip = ip_counts
+        .iter()
+        .enumerate()
+        .max_by(|(ia, (_, ca)), (ib, (_, cb))| ca.cmp(cb).then_with(|| ib.cmp(ia)))
+        .map(|(_, (ip, _))| ip.clone());
+
+    let coords = hits
+        .iter()
+        .filter(|h| winner_country.as_ref().is_none_or(|w| h.country.as_ref() == Some(w)))
+        .find_map(|h| h.lat.zip(h.lon))
+        .or_else(|| hits.iter().find_map(|h| h.lat.zip(h.lon)));
+    let (latitude, longitude) = coords.map_or((None, None), |(a, b)| (Some(a), Some(b)));
+
+    let latency_ms = hits.iter().map(|h| h.latency_ms).min().unwrap_or(0);
+
+    let sources: Vec<GeoSourceVote> = hits
+        .iter()
+        .map(|h| GeoSourceVote {
+            name: h.name.to_string(),
+            ip: h.ip.clone(),
+            country: h.country.clone(),
+            timezone: h.timezone.clone(),
+        })
+        .collect();
+
+    let geo_conflict = country_groups.len() > 1;
+    let ip_conflict = ip_counts.len() > 1;
+    let mut notes = Vec::new();
+    if geo_conflict {
+        let mut sorted_groups = country_groups;
+        sorted_groups.sort_by_key(|group| std::cmp::Reverse(group.1.len()));
+        let breakdown = sorted_groups
+            .iter()
+            .map(|(cc, names)| format!("{cc}×{}（{}）", names.len(), names.join("、")))
+            .collect::<Vec<_>>()
+            .join(" / ");
+        let aligned_desc = match (&winner_country, &resolved_tz) {
+            (Some(cc), Some(tz)) => format!("{cc} · {tz}"),
+            (Some(cc), None) => cc.clone(),
+            (None, Some(tz)) => tz.clone(),
+            (None, None) => "默认配置".to_string(),
+        };
+        notes.push(format!(
+            "出口 IP 在不同地理库中归属不一致：{breakdown}。已按多数结果对齐为 {aligned_desc}；若检测站（如 pingip.co）采用少数派库（例如 ipquery.io），仍会提示时区不符。此类 IP 多为非原生/跨区广播 IP，建议更换原生 IP。"
+        ));
+    }
+    if ip_conflict {
+        notes.push("各检测源看到的出口 IP 不一致（疑似轮换代理），时区与指纹可能随 IP 变化失配。".to_string());
+    }
+    let geo_note = if notes.is_empty() {
+        None
+    } else {
+        Some(notes.join(" "))
+    };
+
+    Some(IpCheckResult {
         ok: true,
-        exit_ip: exit_ip.map(|ip| ip.trim().to_string()).filter(|ip| !ip.is_empty()),
-        country: normalized_country,
-        timezone: normalized_tz,
+        exit_ip,
+        country: winner_country,
+        timezone: resolved_tz,
         latitude,
         longitude,
         latency_ms,
-        checked_at,
+        checked_at: checked_at.to_string(),
         error: None,
-    }
+        sources,
+        geo_conflict,
+        geo_note,
+    })
 }
 
 pub async fn check_proxy_ip(proxy: &ProxyConfig) -> IpCheckResult {
@@ -830,14 +1045,10 @@ pub async fn check_proxy_ip(proxy: &ProxyConfig) -> IpCheckResult {
         Err(e) => {
             return IpCheckResult {
                 ok: false,
-                exit_ip: None,
-                country: None,
-                timezone: None,
-                latitude: None,
-                longitude: None,
                 latency_ms: started.elapsed().as_millis() as u64,
                 checked_at,
                 error: Some(format!("代理地址格式错误: {e}")),
+                ..Default::default()
             }
         }
     };
@@ -854,106 +1065,52 @@ pub async fn check_proxy_ip(proxy: &ProxyConfig) -> IpCheckResult {
         Err(e) => {
             return IpCheckResult {
                 ok: false,
-                exit_ip: None,
-                country: None,
-                timezone: None,
-                latitude: None,
-                longitude: None,
                 latency_ms: started.elapsed().as_millis() as u64,
                 checked_at,
                 error: Some(format!("创建 HTTP 客户端失败: {e}")),
+                ..Default::default()
             }
         }
     };
 
     let per_req_timeout = std::time::Duration::from_secs(6);
+    let futures = GEO_PROVIDERS.iter().map(|&(name, url)| {
+        let client = &client;
+        async move {
+            let req_started = Instant::now();
+            let resp = client
+                .get(url)
+                .timeout(per_req_timeout)
+                .send()
+                .await
+                .map_err(|e| format!("请求 {name} 失败: {e}"))?;
+            let json: Value = resp
+                .json()
+                .await
+                .map_err(|e| format!("解析 {name} 响应失败: {e}"))?;
+            let mut hit = parse_provider(name, &json)
+                .ok_or_else(|| format!("{name} 返回无效或受限状态"))?;
+            hit.latency_ms = req_started.elapsed().as_millis() as u64;
+            Ok::<ProviderHit, String>(hit)
+        }
+    });
+
+    let results = join_all(futures).await;
+    let mut hits: Vec<ProviderHit> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
-
-    // Provider 1: ipwho.is
-    match client
-        .get("https://ipwho.is/")
-        .timeout(per_req_timeout)
-        .send()
-        .await
-    {
-        Ok(resp) => match resp.json::<IpWhoIsResponse>().await {
-            Ok(body) if body.success == Some(true) => {
-                return finalize_ip_check_success(
-                    body.ip,
-                    body.country_code,
-                    body.timezone.and_then(|t| t.id),
-                    body.latitude,
-                    body.longitude,
-                    started.elapsed().as_millis() as u64,
-                    checked_at,
-                );
-            }
-            Ok(_) => errors.push("ipwho.is 返回失败状态".to_string()),
-            Err(e) => errors.push(format!("解析 ipwho.is 响应失败: {e}")),
-        },
-        Err(e) => errors.push(format!("请求 ipwho.is 失败: {e}")),
+    for res in results {
+        match res {
+            Ok(hit) => hits.push(hit),
+            Err(err) => errors.push(err),
+        }
     }
 
-    // Provider 2: ipapi.co
-    match client
-        .get("https://ipapi.co/json/")
-        .timeout(per_req_timeout)
-        .send()
-        .await
-    {
-        Ok(resp) => match resp.json::<IpApiCoResponse>().await {
-            Ok(body) if body.error != Some(true) && (body.ip.is_some() || body.country_code.is_some()) => {
-                return finalize_ip_check_success(
-                    body.ip,
-                    body.country_code,
-                    body.timezone,
-                    body.latitude,
-                    body.longitude,
-                    started.elapsed().as_millis() as u64,
-                    checked_at,
-                );
-            }
-            Ok(body) => {
-                let reason = body.reason.unwrap_or_else(|| "返回失败状态".to_string());
-                errors.push(format!("ipapi.co {reason}"));
-            }
-            Err(e) => errors.push(format!("解析 ipapi.co 响应失败: {e}")),
-        },
-        Err(e) => errors.push(format!("请求 ipapi.co 失败: {e}")),
-    }
-
-    // Provider 3: ip-api.com
-    match client
-        .get("http://ip-api.com/json/?fields=status,countryCode,timezone,lat,lon,query")
-        .timeout(per_req_timeout)
-        .send()
-        .await
-    {
-        Ok(resp) => match resp.json::<IpApiResponse>().await {
-            Ok(body) if body.status.as_deref() == Some("success") => {
-                return finalize_ip_check_success(
-                    body.query,
-                    body.country_code,
-                    body.timezone,
-                    body.lat,
-                    body.lon,
-                    started.elapsed().as_millis() as u64,
-                    checked_at,
-                );
-            }
-            Ok(_) => errors.push("ip-api.com 返回失败状态".to_string()),
-            Err(e) => errors.push(format!("解析 ip-api.com 响应失败: {e}")),
-        },
-        Err(e) => errors.push(format!("请求 ip-api.com 失败: {e}")),
+    if let Some(consensus) = aggregate_geo_hits(&hits, &proxy.expected_country, &checked_at) {
+        return consensus;
     }
 
     IpCheckResult {
         ok: false,
-        exit_ip: None,
-        country: None,
-        timezone: None,
-        latitude: None,
-        longitude: None,
         latency_ms: started.elapsed().as_millis() as u64,
         checked_at,
         error: Some(if errors.is_empty() {
@@ -961,6 +1118,7 @@ pub async fn check_proxy_ip(proxy: &ProxyConfig) -> IpCheckResult {
         } else {
             errors.join("；")
         }),
+        ..Default::default()
     }
 }
 
@@ -1169,5 +1327,145 @@ mod tests {
         let hdr = String::from_utf8_lossy(&hdr_buf[..hdr_end]);
         assert!(hdr.starts_with("HTTP/1.1 502 Bad Gateway"), "{hdr}");
         bridge.stop();
+    }
+
+    #[test]
+    fn parse_provider_handles_all_six_shapes() {
+        let h1 = parse_provider(
+            "ipwho.is",
+            &serde_json::json!({
+                "ip": "23.159.100.123",
+                "success": true,
+                "country_code": "TH",
+                "latitude": 13.75,
+                "longitude": 100.50,
+                "timezone": { "id": "Asia/Bangkok" }
+            }),
+        )
+        .expect("ipwho.is hit");
+        assert_eq!(h1.country.as_deref(), Some("TH"));
+        assert_eq!(h1.timezone.as_deref(), Some("Asia/Bangkok"));
+        assert_eq!(h1.lat, Some(13.75));
+        assert!(parse_provider("ipwho.is", &serde_json::json!({ "success": false })).is_none());
+
+        let h2 = parse_provider(
+            "ip-api.com",
+            &serde_json::json!({
+                "status": "success",
+                "countryCode": "TH",
+                "timezone": "Asia/Bangkok",
+                "lat": 13.7,
+                "lon": 100.6,
+                "query": "23.159.100.123"
+            }),
+        )
+        .expect("ip-api.com hit");
+        assert_eq!(h2.ip.as_deref(), Some("23.159.100.123"));
+        assert_eq!(h2.country.as_deref(), Some("TH"));
+
+        let h3 = parse_provider(
+            "ipinfo.io",
+            &serde_json::json!({
+                "ip": "23.159.100.123",
+                "country": "TH",
+                "loc": "13.7540,100.5014",
+                "timezone": "Asia/Bangkok"
+            }),
+        )
+        .expect("ipinfo.io hit");
+        assert!((h3.lat.unwrap() - 13.754).abs() < 1e-6);
+        assert!((h3.lon.unwrap() - 100.5014).abs() < 1e-6);
+
+        let h4 = parse_provider(
+            "geojs.io",
+            &serde_json::json!({
+                "ip": "23.159.100.123",
+                "country_code": "TH",
+                "latitude": "13.7442",
+                "longitude": "100.4608",
+                "timezone": "Asia/Bangkok"
+            }),
+        )
+        .expect("geojs.io hit");
+        assert!((h4.lat.unwrap() - 13.7442).abs() < 1e-6);
+
+        let h5 = parse_provider(
+            "ipquery.io",
+            &serde_json::json!({
+                "ip": "23.159.100.123",
+                "location": {
+                    "country_code": "US",
+                    "latitude": 40.7285,
+                    "longitude": -74.0148,
+                    "timezone": "America/New_York"
+                }
+            }),
+        )
+        .expect("ipquery.io hit");
+        assert_eq!(h5.country.as_deref(), Some("US"));
+        assert_eq!(h5.timezone.as_deref(), Some("America/New_York"));
+
+        let h6 = parse_provider(
+            "country.is",
+            &serde_json::json!({
+                "ip": "23.159.100.123",
+                "country": "TH"
+            }),
+        )
+        .expect("country.is hit");
+        assert_eq!(h6.country.as_deref(), Some("TH"));
+        assert!(h6.timezone.is_none());
+    }
+
+    #[test]
+    fn aggregate_geo_hits_real_case_majority_th_flags_conflict() {
+        let hits = vec![
+            ProviderHit { name: "ipwho.is", ip: Some("23.159.100.123".into()), country: Some("TH".into()), timezone: Some("Asia/Bangkok".into()), lat: Some(13.75), lon: Some(100.5), latency_ms: 420 },
+            ProviderHit { name: "ip-api.com", ip: Some("23.159.100.123".into()), country: Some("TH".into()), timezone: Some("Asia/Bangkok".into()), lat: Some(13.7), lon: Some(100.6), latency_ms: 510 },
+            ProviderHit { name: "ipinfo.io", ip: Some("23.159.100.123".into()), country: Some("TH".into()), timezone: Some("Asia/Bangkok".into()), lat: Some(13.75), lon: Some(100.5), latency_ms: 600 },
+            ProviderHit { name: "geojs.io", ip: Some("23.159.100.123".into()), country: Some("TH".into()), timezone: Some("Asia/Bangkok".into()), lat: Some(13.74), lon: Some(100.46), latency_ms: 480 },
+            ProviderHit { name: "ipquery.io", ip: Some("23.159.100.123".into()), country: Some("US".into()), timezone: Some("America/New_York".into()), lat: Some(40.72), lon: Some(-74.01), latency_ms: 390 },
+            ProviderHit { name: "country.is", ip: Some("23.159.100.123".into()), country: Some("TH".into()), timezone: None, lat: None, lon: None, latency_ms: 450 },
+        ];
+        let res = aggregate_geo_hits(&hits, "", "2026-12-13T15:00:00Z").expect("consensus");
+        assert_eq!(res.country.as_deref(), Some("TH"));
+        assert_eq!(res.timezone.as_deref(), Some("Asia/Bangkok"));
+        assert_eq!(res.latency_ms, 390);
+        assert!(res.geo_conflict);
+        assert_eq!(res.sources.len(), 6);
+        let note = res.geo_note.as_deref().unwrap_or("");
+        assert!(note.contains("US×1"), "{note}");
+        assert!(note.contains("ipquery.io"), "{note}");
+    }
+
+    #[test]
+    fn aggregate_geo_hits_tie_prefers_expected_country() {
+        let hits = vec![
+            ProviderHit { name: "ipwho.is", ip: Some("1.2.3.4".into()), country: Some("TH".into()), timezone: Some("Asia/Bangkok".into()), lat: Some(13.75), lon: Some(100.5), latency_ms: 300 },
+            ProviderHit { name: "ipquery.io", ip: Some("1.2.3.4".into()), country: Some("US".into()), timezone: Some("America/New_York".into()), lat: Some(40.7), lon: Some(-74.0), latency_ms: 280 },
+        ];
+        let res = aggregate_geo_hits(&hits, "US", "2026-12-13T15:00:00Z").expect("tie consensus");
+        assert_eq!(res.country.as_deref(), Some("US"));
+        assert_eq!(res.timezone.as_deref(), Some("America/New_York"));
+        assert!(res.geo_conflict);
+    }
+
+    #[test]
+    fn aggregate_geo_hits_unanimous_has_no_note_and_flags_rotating_ip() {
+        let clean_hits = vec![
+            ProviderHit { name: "ipwho.is", ip: Some("49.1.2.3".into()), country: Some("TH".into()), timezone: Some("Asia/Bangkok".into()), lat: Some(13.75), lon: Some(100.5), latency_ms: 200 },
+            ProviderHit { name: "country.is", ip: Some("49.1.2.3".into()), country: Some("TH".into()), timezone: None, lat: None, lon: None, latency_ms: 210 },
+        ];
+        let clean = aggregate_geo_hits(&clean_hits, "TH", "2026-12-13T15:00:00Z").unwrap();
+        assert!(!clean.geo_conflict);
+        assert!(clean.geo_note.is_none());
+
+        let rotating_hits = vec![
+            ProviderHit { name: "ipwho.is", ip: Some("49.1.2.3".into()), country: Some("TH".into()), timezone: Some("Asia/Bangkok".into()), lat: None, lon: None, latency_ms: 200 },
+            ProviderHit { name: "ip-api.com", ip: Some("49.1.2.99".into()), country: Some("TH".into()), timezone: Some("Asia/Bangkok".into()), lat: None, lon: None, latency_ms: 210 },
+        ];
+        let rotating = aggregate_geo_hits(&rotating_hits, "TH", "2026-12-13T15:00:00Z").unwrap();
+        assert!(!rotating.geo_conflict);
+        assert!(rotating.geo_note.as_deref().unwrap_or("").contains("轮换"));
     }
 }

@@ -743,7 +743,13 @@ export default function App() {
       const res = await api.testProxy(id);
       await refresh();
       if (res.ok) {
-        notify(`代理正常：${res.exitIp || ''} (${res.country || ''}) · ${res.latencyMs}ms`);
+        if (res.geoConflict) {
+          notify(`代理可用但地理库存在分歧：${res.geoNote || ''}`, 'err');
+        } else {
+          notify(
+            `代理正常：${res.exitIp || ''} (${res.country || ''}${res.timezone ? ` · ${res.timezone}` : ''}) · ${res.latencyMs}ms`
+          );
+        }
       } else {
         notify(res.error || '代理检测失败', 'err');
       }

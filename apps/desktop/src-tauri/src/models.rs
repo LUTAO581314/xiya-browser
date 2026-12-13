@@ -2,6 +2,18 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct GeoSourceVote {
+    pub name: String,
+    #[serde(default)]
+    pub ip: Option<String>,
+    #[serde(default)]
+    pub country: Option<String>,
+    #[serde(default)]
+    pub timezone: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IpCheckResult {
@@ -16,6 +28,12 @@ pub struct IpCheckResult {
     pub latency_ms: u64,
     pub checked_at: String,
     pub error: Option<String>,
+    #[serde(default)]
+    pub sources: Vec<GeoSourceVote>,
+    #[serde(default)]
+    pub geo_conflict: bool,
+    #[serde(default)]
+    pub geo_note: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

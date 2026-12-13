@@ -1090,6 +1090,15 @@ export function ProxiesView({
                           ) : (
                             <span className="text-[11px] text-[var(--muted)]">—</span>
                           )}
+                          {px.lastCheck?.ok && px.lastCheck.geoConflict && (
+                            <span
+                              className="xiya-badge font-medium cursor-help"
+                              style={{ background: 'var(--warning-soft)', color: 'var(--warning)' }}
+                              title={px.lastCheck.geoNote || '不同地理库对该出口 IP 归属判定不一致'}
+                            >
+                              地理库分歧
+                            </span>
+                          )}
                         </div>
                       </td>
                       <td className="py-2.5 px-3 whitespace-nowrap">

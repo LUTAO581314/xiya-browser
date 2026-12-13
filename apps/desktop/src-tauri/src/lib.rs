@@ -2215,6 +2215,7 @@ mod tests {
             latency_ms: 10,
             checked_at: checked_at.into(),
             error: None,
+            ..Default::default()
         }
     }
 
@@ -2283,6 +2284,7 @@ mod tests {
             latency_ms: 12,
             checked_at: checked_at.into(),
             error: None,
+            ..Default::default()
         }
     }
 

@@ -1089,6 +1089,13 @@ pub async fn launch_profile_session(
     drop(sessions);
 
     let mut notes: Vec<String> = Vec::new();
+    if let Some(note) = resolved_check
+        .as_ref()
+        .filter(|chk| chk.geo_conflict)
+        .and_then(|chk| chk.geo_note.as_ref())
+    {
+        notes.push(note.clone());
+    }
     if let Some(port) = cdp_port {
         match cdp::wait_cdp_ready(port, cdp::DEFAULT_CDP_TIMEOUT).await {
             Ok(ws_endpoint) => {
@@ -1584,6 +1591,7 @@ mod tests {
             latency_ms: 120,
             checked_at: "2026-12-09T00:00:00Z".to_string(),
             error: None,
+            ..Default::default()
         };
         let mut eff = resolve_effective_profile(&prof, Some(&check));
         assert_eq!(eff.timezone, "Asia/Ho_Chi_Minh");
@@ -1865,6 +1873,7 @@ mod tests {
             latency_ms: 40,
             checked_at: (now - chrono::Duration::seconds(30)).to_rfc3339(),
             error: None,
+            ..Default::default()
         });
         assert!(is_fresh_proxy_check(&px, now));
         assert!(validate_launch_proxy_check(&px, px.last_check.as_ref().unwrap()).is_ok());
@@ -2004,6 +2013,7 @@ mod tests {
             latency_ms: 50,
             checked_at: "2026-12-12T00:00:00Z".into(),
             error: None,
+            ..Default::default()
         };
         let eff_vn = resolve_effective_profile(&prof, Some(&vn_check));
         assert_eq!(eff_vn.timezone, "Asia/Ho_Chi_Minh");
@@ -2020,6 +2030,7 @@ mod tests {
             latency_ms: 50,
             checked_at: "2026-12-12T00:00:00Z".into(),
             error: None,
+            ..Default::default()
         };
         let eff_th = resolve_effective_profile(&prof, Some(&th_check));
         assert_eq!(eff_th.timezone, "Asia/Bangkok");
