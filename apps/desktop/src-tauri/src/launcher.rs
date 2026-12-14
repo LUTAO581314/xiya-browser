@@ -991,11 +991,12 @@ pub async fn launch_profile_session(
     proxy_check: &mut Option<IpCheckResult>,
 ) -> Result<(RunningSessionView, Vec<String>), String> {
     let mode = mode_override.unwrap_or_else(|| profile.default_mode.clone());
-    let mut sessions = manager.sessions.lock().await;
-    forget_already_exited_sessions(&mut sessions);
-
-    if sessions.contains_key(&profile.id) {
-        return Err(format!("环境「{}」已在运行中，单实例锁禁止重复打开", profile.name));
+    {
+        let mut sessions = manager.sessions.lock().await;
+        forget_already_exited_sessions(&mut sessions);
+        if sessions.contains_key(&profile.id) {
+            return Err(format!("环境「{}」已在运行中，单实例锁禁止重复打开", profile.name));
+        }
     }
 
     if settings.launch_require_proxy && proxy.is_none() {
@@ -1006,6 +1007,7 @@ pub async fn launch_profile_session(
     }
 
     // Hard Proxy Kill-Switch: NEVER allow unverified launch when a proxy is bound.
+    // The sessions lock is not held across this await.
     let resolved_check = resolve_launch_proxy(proxy, proxy_check).await?;
 
     let resolved_geo = resolved_check
@@ -1026,7 +1028,7 @@ pub async fn launch_profile_session(
         .map_err(|e| format!("创建环境数据目录失败: {e}"))?;
     apply_chromium_preferences(&user_data_dir, &effective_profile)?;
 
-    let bridge = match proxy {
+    let mut bridge = match proxy {
         Some(px) => Some(start_proxy_bridge(px.clone()).await?),
         None => None,
     };
@@ -1060,7 +1062,7 @@ pub async fn launch_profile_session(
     if !tz_env.is_empty() {
         cmd.env("TZ", tz_env);
     }
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("启动浏览器内核失败 ({}): {e}", kernel_exe.display()))?;
     let pid = child.id();
@@ -1077,6 +1079,16 @@ pub async fn launch_profile_session(
         needs_human: false,
     };
 
+    let mut sessions = manager.sessions.lock().await;
+    forget_already_exited_sessions(&mut sessions);
+    if sessions.contains_key(&profile.id) {
+        if let Some(ref mut bridge) = bridge {
+            bridge.stop();
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("环境「{}」已在运行中，单实例锁禁止重复打开", profile.name));
+    }
     sessions.insert(
         profile.id.clone(),
         RunningSession {
@@ -1259,6 +1271,7 @@ pub(crate) fn cleanup_profile_on_close(user_data_dir: &Path) {
             let _ = fs::remove_file(&t);
         }
     }
+    crate::team_sync::clear_applied_snapshot(user_data_dir);
 }
 
 pub async fn close_profile_session(manager: &SessionManager, profile_id: &str) -> Result<bool, String> {

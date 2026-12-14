@@ -1441,6 +1441,7 @@ pub fn run() {
     let team = Arc::new(team_sync::TeamRuntime::default());
     if let Ok(state) = persisted.as_ref() {
         team.hydrate_dirty_profiles(&state.team.dirty_profile_ids);
+        team.hydrate_applied_metadata(&state.team.applied_profile_metadata);
     }
     let context = AppContext {
         data_dir,

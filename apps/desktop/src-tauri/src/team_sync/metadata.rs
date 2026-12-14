@@ -3,8 +3,10 @@
 use std::collections::HashSet;
 
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
 use super::crypto::{decode_key, decrypt_payload, encrypt_payload, metadata_aad};
+use super::AppliedProfileMetadata;
 use super::http::{auth_header, base_url, ensure_ok};
 use super::resources;
 use super::{
@@ -65,8 +67,16 @@ pub(super) fn merge_remote_metadata(
     let mut merged = 0usize;
     let mut failed = 0usize;
     let mut diags = Vec::new();
+    let mut pending = Vec::new();
     for meta in profiles {
         if meta.encrypted_metadata.trim().is_empty() || running_ids.contains(&meta.profile_id) {
+            continue;
+        }
+        let content_sha = hex::encode(Sha256::digest(meta.encrypted_metadata.as_bytes()));
+        if ctx
+            .team
+            .applied_metadata_matches(&meta.profile_id, meta.revision, &content_sha)
+        {
             continue;
         }
         let envelope: Envelope = match serde_json::from_str(&meta.encrypted_metadata) {
@@ -123,26 +133,45 @@ pub(super) fn merge_remote_metadata(
             diags.push(msg);
             continue;
         }
-        let merged_id = profile.id.clone();
-        match ctx.change(move |state| {
+        pending.push((profile, name, meta.profile_id.clone(), meta.revision, content_sha));
+    }
+    if !pending.is_empty() {
+        let pending_count = pending.len();
+        match ctx.change(|state| {
             if !same_team_session(&state.team, cfg) {
                 return Err("团队登录状态已变化，请重试".to_string());
             }
-            if resources::is_shared_configuration(state, &profile.id) {
-                return Ok(false);
+            let mut applied_now = Vec::new();
+            for (profile, name, id, revision, sha) in pending {
+                let shared = resources::is_shared_configuration(state, &profile.id);
+                if !shared {
+                    merge_profile_into(&mut state.profiles, &mut state.groups, profile);
+                }
+                state
+                    .team
+                    .applied_profile_metadata
+                    .retain(|row| row.profile_id != id);
+                state.team.applied_profile_metadata.push(AppliedProfileMetadata {
+                    profile_id: id.clone(),
+                    revision,
+                    content_sha256: sha.clone(),
+                });
+                applied_now.push((id, revision, sha, name, !shared));
             }
-            merge_profile_into(&mut state.profiles, &mut state.groups, profile);
-            Ok(true)
+            Ok(applied_now)
         }) {
-            Ok(true) => {
-                merged += 1;
-                super::persist_metadata_clean(ctx, &merged_id);
-                ctx.team.push_event(format!("已从云端解密并合并环境「{name}」"));
+            Ok(rows) => {
+                for (id, revision, sha, name, did_merge) in rows {
+                    ctx.team.note_applied_metadata(&id, revision, sha);
+                    if did_merge {
+                        merged += 1;
+                        ctx.team.push_event(format!("已从云端解密并合并环境「{name}」"));
+                    }
+                }
             }
-            Ok(false) => {}
             Err(error) => {
-                failed += 1;
-                let msg = format!("合并环境 {} 失败：{error}", meta.profile_id);
+                failed += pending_count;
+                let msg = format!("合并团队环境配置失败：{error}");
                 ctx.team.push_event(&msg);
                 diags.push(msg);
             }

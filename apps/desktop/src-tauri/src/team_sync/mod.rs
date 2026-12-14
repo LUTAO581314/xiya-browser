@@ -76,7 +76,10 @@ pub(crate) use lease::{
 };
 use lease::release_lock;
 use metadata::{merge_profile_into, merge_remote_metadata, profile_metadata_envelope};
-pub(crate) use snapshot::{finalize_close_with_report, has_pending_snapshot, prepare_launch};
+pub(crate) use snapshot::{
+    clear_applied_snapshot, finalize_close_with_report, has_pending_snapshot, prepare_launch,
+    record_applied_snapshot,
+};
 use snapshot::{push_profile_snapshot, push_profile_snapshot_with_lease_retry};
 pub(crate) use share::team_share_profiles_in;
 
@@ -114,6 +117,17 @@ pub struct TeamConfig {
     /// Stored in state.json so a restart still skips remote overwrite.
     #[serde(default)]
     pub dirty_profile_ids: Vec<String>,
+    /// Remote metadata already merged locally, so the 30s sync can skip it.
+    #[serde(default)]
+    pub applied_profile_metadata: Vec<AppliedProfileMetadata>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AppliedProfileMetadata {
+    pub profile_id: String,
+    pub revision: u64,
+    pub content_sha256: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -609,7 +623,7 @@ pub(crate) async fn team_sync_all_in(ctx: &AppContext) -> Result<TeamSyncAllResu
     let _ = refresh_self_from_server(ctx).await;
     let cfg = config(ctx)?;
     require_login(&cfg)?;
-    let _cfg = devices::sync_device_key(ctx, &cfg).await?;
+    // sync_resources_in applies the device key. Calling it here as well repeated that request.
 
     let mut synced_resources = Vec::new();
     let mut resources_imported = 0usize;

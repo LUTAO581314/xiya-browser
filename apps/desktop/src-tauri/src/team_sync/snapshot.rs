@@ -78,6 +78,39 @@ pub(crate) fn clear_snapshot_pending(session_dir: &Path) {
     let _ = fs::remove_file(snapshot_pending_path(session_dir));
 }
 
+pub(crate) const SNAPSHOT_APPLIED_FILE: &str = ".xiya-snapshot-applied";
+
+pub(crate) fn snapshot_applied_path(session_dir: &Path) -> PathBuf {
+    session_dir.join(SNAPSHOT_APPLIED_FILE)
+}
+
+/// Revision of the snapshot whose files are still in this profile directory.
+pub(crate) fn applied_snapshot_revision(session_dir: &Path) -> Option<u64> {
+    let text = fs::read_to_string(snapshot_applied_path(session_dir)).ok()?;
+    let revision = text.trim().parse::<u64>().ok()?;
+    if revision == 0 || !session_dir.is_dir() {
+        None
+    } else {
+        Some(revision)
+    }
+}
+
+pub(crate) fn record_applied_snapshot(session_dir: &Path, revision: u64) {
+    if revision == 0 {
+        return;
+    }
+    let _ = fs::create_dir_all(session_dir);
+    let _ = fs::write(snapshot_applied_path(session_dir), revision.to_string());
+}
+
+pub(crate) fn clear_applied_snapshot(session_dir: &Path) {
+    let _ = fs::remove_file(snapshot_applied_path(session_dir));
+}
+
+pub(crate) fn local_snapshot_matches(session_dir: &Path, remote_revision: u64) -> bool {
+    remote_revision > 0 && applied_snapshot_revision(session_dir) == Some(remote_revision)
+}
+
 pub(super) enum PushSnapshotOutcome {
     Full(String),
     MetadataOnlyWithWarning { warning: String },
@@ -153,9 +186,20 @@ pub(super) async fn push_profile_snapshot_outcome(
         };
         let inner_res: Result<(Vec<u8>, Vec<String>, u64), TeamRequestError> = async {
             let next_revision = meta.snapshot_revision + 1;
-            let (payload, files) = pack_session(&session_dir)?;
-            let envelope =
-                encrypt_payload(&key, &snapshot_aad(profile_id, next_revision), &payload)?;
+            let packed_dir = session_dir.clone();
+            let key_for_pack = key;
+            let profile_for_aad = profile_id.to_string();
+            let (payload, files, envelope) = tokio::task::spawn_blocking(move || {
+                let (payload, files) = pack_session(&packed_dir)?;
+                let envelope = encrypt_payload(
+                    &key_for_pack,
+                    &snapshot_aad(&profile_for_aad, next_revision),
+                    &payload,
+                )?;
+                Ok::<_, String>((payload, files, envelope))
+            })
+            .await
+            .map_err(|error| TeamRequestError::plain(format!("打包团队快照任务失败：{error}")))??;
             let envelope_bytes = serde_json::to_vec(&envelope)
                 .map_err(|error| format!("序列化加密快照失败：{error}"))?;
             let resp = client
@@ -186,7 +230,8 @@ pub(super) async fn push_profile_snapshot_outcome(
     .await;
 
     match upload_phase {
-        Ok((payload, files, next_revision)) => {
+            Ok((payload, files, next_revision)) => {
+            record_applied_snapshot(&session_dir, next_revision);
             meta.snapshot_revision = next_revision;
             meta.snapshot_size = payload.len() as u64;
             let _ = with_current_team_session(ctx, cfg, || ctx.team.upsert_profile(meta));
@@ -283,6 +328,12 @@ pub(crate) async fn prepare_launch(
             profile.name
         ));
     } else if meta.snapshot_revision > 0 && !cfg.vault_key_base64.trim().is_empty() {
+        if local_snapshot_matches(&session_dir, meta.snapshot_revision) {
+            ctx.team.push_event(format!(
+                "环境「{}」本地会话已是团队快照 revision {}，已跳过下载",
+                profile.name, meta.snapshot_revision
+            ));
+        } else {
         match download_and_apply_snapshot(ctx, &client, &cfg, &meta).await {
             Ok(files) => ctx
                 .team
@@ -295,6 +346,7 @@ pub(crate) async fn prepare_launch(
                 spill_team_events(ctx, &profile.id);
                 return Err(msg);
             }
+        }
         }
     }
     spill_team_events(ctx, &profile.id);
@@ -319,10 +371,16 @@ pub(super) async fn download_and_apply_snapshot(
     let envelope: Envelope =
         serde_json::from_slice(&body).map_err(|error| format!("快照信封格式错误：{error}"))?;
     let aad = snapshot_aad(&meta.profile_id, revision);
-    let plaintext = decrypt_payload(&key, &aad, &envelope)?;
+    let plaintext = tokio::task::spawn_blocking(move || decrypt_payload(&key, &aad, &envelope))
+        .await
+        .map_err(|error| format!("解密团队快照任务失败：{error}"))??;
     let session_dir = ctx.data_dir.join("profiles").join(&meta.profile_id);
     fs::create_dir_all(&session_dir).map_err(|error| format!("创建会话目录失败：{error}"))?;
-    let files = unpack_session(&session_dir, &plaintext)?;
+    let session_for_unpack = session_dir.clone();
+    let files = tokio::task::spawn_blocking(move || unpack_session(&session_for_unpack, &plaintext))
+        .await
+        .map_err(|error| format!("解包团队快照任务失败：{error}"))??;
+    record_applied_snapshot(&session_dir, revision);
     Ok(files.len())
 }
 
@@ -583,14 +641,25 @@ pub(super) async fn push_profile_snapshot_with_lease(
         .map(|meta| meta.snapshot_revision)
         .unwrap_or(0)
         + 1;
-    let (payload, files) = pack_session(&session_dir)?;
+    let packed_dir = session_dir.clone();
+    let profile_for_aad = profile.id.clone();
+    let (payload, files, envelope) = tokio::task::spawn_blocking(move || {
+        let (payload, files) = pack_session(&packed_dir)?;
+        if files.is_empty() {
+            return Ok::<_, String>((payload, files, None));
+        }
+        let envelope = encrypt_payload(&key, &snapshot_aad(&profile_for_aad, next_revision), &payload)?;
+        Ok((payload, files, Some(envelope)))
+    })
+    .await
+    .map_err(|error| TeamRequestError::plain(format!("打包团队快照任务失败：{error}")))??;
     if files.is_empty() {
         return Ok((
             false,
             "本机没有可同步的会话文件，跳过团队快照上传".to_string(),
         ));
     }
-    let envelope = encrypt_payload(&key, &snapshot_aad(&profile.id, next_revision), &payload)?;
+    let envelope = envelope.ok_or_else(|| TeamRequestError::plain("打包团队快照失败"))?;
     let envelope_bytes = serde_json::to_vec(&envelope)
         .map_err(|error| TeamRequestError::plain(format!("序列化加密快照失败：{error}")))?;
     let resp = client
@@ -625,6 +694,7 @@ pub(super) async fn push_profile_snapshot_with_lease(
         active_lock: None,
     };
     let _ = with_current_team_session(ctx, cfg, || ctx.team.upsert_profile(meta));
+    record_applied_snapshot(&session_dir, next_revision);
     Ok((
         true,
         format!(

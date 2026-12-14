@@ -1,5 +1,7 @@
 //! HTTP client, URL checks, and Team Server error decoding.
 
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
@@ -45,6 +47,19 @@ pub(super) fn percent_encode_header(raw: &str) -> String {
 
 /// 按目标地址决定是否走系统代理：本机 / 内网 / Tailscale（100.64/10）直连，
 /// 公网域名默认允许系统代理；`XIYA_TEAM_PROXY=1/0` 可强制覆盖。
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ClientCacheKey {
+    server_url: String,
+    timeout: u64,
+    device: String,
+    direct: bool,
+}
+
+fn client_cache() -> &'static Mutex<HashMap<ClientCacheKey, reqwest::Client>> {
+    static CLIENTS: OnceLock<Mutex<HashMap<ClientCacheKey, reqwest::Client>>> = OnceLock::new();
+    CLIENTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 pub(super) fn http_with_device(
     server_url: &str,
     timeout: u64,
@@ -52,6 +67,18 @@ pub(super) fn http_with_device(
 ) -> Result<reqwest::Client, String> {
     let override_value = std::env::var("XIYA_TEAM_PROXY").ok();
     let direct = bypasses_proxy_with(server_url, override_value.as_deref());
+    let device = device_name.trim().to_string();
+    let key = ClientCacheKey {
+        server_url: server_url.to_string(),
+        timeout,
+        device: device.clone(),
+        direct,
+    };
+    if let Ok(guard) = client_cache().lock() {
+        if let Some(client) = guard.get(&key) {
+            return Ok(client.clone());
+        }
+    }
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout))
         .redirect(reqwest::redirect::Policy::custom(move |attempt| {
@@ -63,9 +90,8 @@ pub(super) fn http_with_device(
                 attempt.follow()
             }
         }));
-    let device = device_name.trim();
     if !device.is_empty() {
-        let encoded = percent_encode_header(device);
+        let encoded = percent_encode_header(&device);
         if let Ok(value) = reqwest::header::HeaderValue::from_str(&encoded) {
             let mut headers = reqwest::header::HeaderMap::new();
             headers.insert(reqwest::header::HeaderName::from_static("x-xiya-device"), value);
@@ -75,7 +101,13 @@ pub(super) fn http_with_device(
     if direct {
         builder = builder.no_proxy();
     }
-    builder.build().map_err(|error| format!("创建 Team Server HTTP 客户端失败：{error}"))
+    let client = builder
+        .build()
+        .map_err(|error| format!("创建 Team Server HTTP 客户端失败：{error}"))?;
+    if let Ok(mut guard) = client_cache().lock() {
+        guard.insert(key, client.clone());
+    }
+    Ok(client)
 }
 
 pub(super) fn http(server_url: &str, timeout: u64) -> Result<reqwest::Client, String> {

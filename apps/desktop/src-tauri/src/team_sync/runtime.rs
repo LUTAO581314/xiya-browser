@@ -30,7 +30,9 @@ pub(super) struct RuntimeInner {
     /// 本机改过、尚未成功共享的环境。30 秒元数据同步不得覆盖这些修改。
     pub(super) dirty_metadata: HashSet<String>,
     /// 正在心跳的 leaseId。同一租约只保留一个心跳任务。
-    pub(super) heartbeats: HashSet<String>,
+    pub(super)     heartbeats: HashSet<String>,
+    /// profileId -> (revision, sha256 of encrypted metadata) already merged.
+    applied_metadata: HashMap<String, (u64, String)>,
 }
 
 #[derive(Debug, Default)]
@@ -111,6 +113,39 @@ impl TeamRuntime {
         }
     }
 
+    pub(crate) fn note_applied_metadata(&self, profile_id: &str, revision: u64, content_sha256: String) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner
+                .applied_metadata
+                .insert(profile_id.to_string(), (revision, content_sha256));
+        }
+    }
+
+    pub(crate) fn applied_metadata_matches(&self, profile_id: &str, revision: u64, content_sha256: &str) -> bool {
+        self.inner.lock().ok().is_some_and(|inner| {
+            inner
+                .applied_metadata
+                .get(profile_id)
+                .is_some_and(|(applied_revision, sha)| {
+                    *applied_revision == revision && sha == content_sha256
+                })
+        })
+    }
+
+    pub(crate) fn hydrate_applied_metadata(&self, rows: &[super::AppliedProfileMetadata]) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.applied_metadata = rows
+                .iter()
+                .map(|row| {
+                    (
+                        row.profile_id.clone(),
+                        (row.revision, row.content_sha256.clone()),
+                    )
+                })
+                .collect();
+        }
+    }
+
     pub(crate) fn mark_metadata_dirty(&self, profile_id: &str) {
         if let Ok(mut inner) = self.inner.lock() {
             inner.dirty_metadata.insert(profile_id.to_string());
@@ -174,7 +209,6 @@ impl TeamRuntime {
             inner.profiles.clear();
             inner.last_error = None;
             inner.leases.clear();
-            inner.dirty_metadata.clear();
             inner.heartbeats.clear();
         }
     }

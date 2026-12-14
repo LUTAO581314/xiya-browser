@@ -635,6 +635,7 @@ async fn refresh_self_updates_promoted_role_and_clears_disabled_or_401() {
             vault_key_server_url: origin.clone(),
             device_name: "pc-1".to_string(),
             dirty_profile_ids: Vec::new(),
+            applied_profile_metadata: Vec::new(),
         },
         ..Default::default()
     };
@@ -771,6 +772,7 @@ async fn team_share_profiles_continues_on_extension_and_snapshot_413_and_release
             vault_key_server_url: origin.clone(),
             device_name: "pc-1".to_string(),
             dirty_profile_ids: Vec::new(),
+            applied_profile_metadata: Vec::new(),
         },
         ..Default::default()
     };
@@ -1094,5 +1096,144 @@ async fn revision_conflict_retry_uses_typed_status_not_message_contains() {
     assert!(uploaded);
     assert_eq!(*calls.lock().unwrap(), 2);
     server.abort();
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn applied_snapshot_revision_skips_same_revision_and_follows_newer_or_clear() {
+    let dir = temp_dir("snapshot-revision");
+    let session = dir.join("profiles").join("p1");
+    fs::create_dir_all(session.join("Default")).unwrap();
+    fs::write(session.join("Default").join("Cookies"), b"cookies").unwrap();
+    record_applied_snapshot(&session, 4);
+    assert!(snapshot::local_snapshot_matches(&session, 4));
+    assert!(!snapshot::local_snapshot_matches(&session, 5));
+    snapshot::mark_snapshot_pending(&session);
+    assert!(snapshot::has_pending_snapshot(&session));
+    snapshot::clear_snapshot_pending(&session);
+    crate::launcher::cleanup_profile_on_close(&session);
+    assert!(!snapshot::local_snapshot_matches(&session, 4));
+    assert!(!session.join("Default").join("Cookies").exists());
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn prepare_launch_skips_download_for_current_revision_and_pending_marker() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let downloads = Arc::new(AtomicUsize::new(0));
+    let seen = downloads.clone();
+    let (origin, server) = spawn_mock_http(move |_method, path| {
+        if path.contains("/snapshot") {
+            seen.fetch_add(1, Ordering::SeqCst);
+            return (500, "snapshot should not be downloaded".into());
+        }
+        if path.contains("/lock") {
+            return (
+                200,
+                r#"{"leaseId":"lease-1","profileId":"p-skip","holderUserId":"u1","holderUsername":"owner","deviceName":"pc","acquiredAt":"t","expiresAt":"t"}"#.into(),
+            );
+        }
+        if path.contains("/sync/profiles") {
+            return (
+                200,
+                r#"{"profiles":[{"profileId":"p-skip","group":"default","revision":2,"encryptedMetadata":"","snapshotRevision":4,"snapshotSize":8,"updatedAt":"t","updatedBy":"owner"}]}"#.into(),
+            );
+        }
+        (404, "{}".into())
+    })
+    .await;
+    let profile = test_profile("p-skip");
+    let state = crate::models::PersistedState {
+        profiles: vec![profile.clone()],
+        team: TeamConfig {
+            enabled: true,
+            server_url: origin.clone(),
+            username: "owner".into(),
+            user_id: "u1".into(),
+            role: "owner".into(),
+            session_token: "tok".into(),
+            vault_key_base64: "present".into(),
+            device_name: "pc".into(),
+            ..TeamConfig::default()
+        },
+        ..Default::default()
+    };
+    let (dir, ctx) = make_test_ctx("skip-snapshot", state);
+    let session = dir.join("profiles").join(&profile.id);
+    fs::create_dir_all(&session).unwrap();
+    record_applied_snapshot(&session, 4);
+    let lease = prepare_launch(&ctx, &profile).await.expect("same revision skips download");
+    assert!(lease.is_some());
+    assert_eq!(downloads.load(Ordering::SeqCst), 0);
+
+    snapshot::mark_snapshot_pending(&session);
+    record_applied_snapshot(&session, 1);
+    let pending = prepare_launch(&ctx, &profile).await.expect("pending marker skips overwrite");
+    assert!(pending.is_some());
+    assert_eq!(downloads.load(Ordering::SeqCst), 0);
+    server.abort();
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn prepare_launch_downloads_a_newer_snapshot_revision() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let downloads = Arc::new(AtomicUsize::new(0));
+    let seen = downloads.clone();
+    let (origin, server) = spawn_mock_http(move |_method, path| {
+        if path.contains("/snapshot") {
+            seen.fetch_add(1, Ordering::SeqCst);
+            return (500, "newer snapshot".into());
+        }
+        if path.contains("/lock") {
+            return (
+                200,
+                r#"{"leaseId":"lease-2","profileId":"p-new","holderUserId":"u1","holderUsername":"owner","deviceName":"pc","acquiredAt":"t","expiresAt":"t"}"#.into(),
+            );
+        }
+        if path.contains("/sync/profiles") {
+            return (
+                200,
+                r#"{"profiles":[{"profileId":"p-new","group":"default","revision":2,"encryptedMetadata":"","snapshotRevision":5,"snapshotSize":8,"updatedAt":"t","updatedBy":"owner"}]}"#.into(),
+            );
+        }
+        (404, "{}".into())
+    })
+    .await;
+    let profile = test_profile("p-new");
+    let state = crate::models::PersistedState {
+        profiles: vec![profile.clone()],
+        team: TeamConfig {
+            enabled: true,
+            server_url: origin,
+            username: "owner".into(),
+            user_id: "u1".into(),
+            role: "owner".into(),
+            session_token: "tok".into(),
+            vault_key_base64: generate_vault_key(),
+            device_name: "pc".into(),
+            ..TeamConfig::default()
+        },
+        ..Default::default()
+    };
+    let (dir, ctx) = make_test_ctx("newer-snapshot", state);
+    let session = dir.join("profiles").join(&profile.id);
+    fs::create_dir_all(&session).unwrap();
+    record_applied_snapshot(&session, 4);
+    let error = prepare_launch(&ctx, &profile).await.expect_err("newer revision downloads");
+    assert!(error.contains("下载团队快照失败"));
+    assert_eq!(downloads.load(Ordering::SeqCst), 1);
+    server.abort();
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn reset_keeps_persisted_dirty_profile_ids() {
+    let (dir, ctx) = make_test_ctx("dirty-reset", Default::default());
+    persist_metadata_dirty(&ctx, "prof-keep");
+    ctx.team.reset();
+    assert!(ctx.team.is_metadata_dirty("prof-keep"));
+    let loaded = crate::storage::load_state(&dir).expect("reload");
+    assert!(loaded.team.dirty_profile_ids.iter().any(|id| id == "prof-keep"));
     let _ = fs::remove_dir_all(dir);
 }

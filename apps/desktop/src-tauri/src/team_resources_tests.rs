@@ -154,6 +154,7 @@ impl Fixture {
             vault_key_server_url: self.origin.clone(),
             device_name: device.into(),
             dirty_profile_ids: Vec::new(),
+            applied_profile_metadata: Vec::new(),
         }
     }
 
