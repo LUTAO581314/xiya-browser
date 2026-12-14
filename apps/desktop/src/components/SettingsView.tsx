@@ -125,6 +125,9 @@ function DefaultStartPage({ value, onSave }: { value: string; onSave: (url: stri
 export function SettingsView({ settings, kernels, dataDir, dpapiProtected, onUpdateSettings, onOpenDataDir }: Props) {
   const unixStateProtected = api.isTauri() && !isWindowsDesktop() && !dpapiProtected;
   const stateProtected = dpapiProtected || unixStateProtected;
+  const nativeCanvasRequired = api.isTauri()
+    && /\b(?:Linux|Macintosh|Mac OS X)\b/i.test(navigator.userAgent)
+    && /^148(?:\.|$)/.test(settings.kernelVersion);
   const [subTab, setSubTab] = useState<SettingsSubTab>('appearance');
 
   const patch = (partial: Partial<AppSettings>) => {
@@ -556,15 +559,15 @@ export function SettingsView({ settings, kernels, dataDir, dpapiProtected, onUpd
               onChange={(checked) => patch({ useSystemFontFallback: checked })}
             />
           </label>
-          <label className="flex items-start justify-between gap-4 pt-3 border-t border-[var(--border)] cursor-pointer">
+          <label className={`flex items-start justify-between gap-4 pt-3 border-t border-[var(--border)] ${nativeCanvasRequired ? '' : 'cursor-pointer'}`}>
             <div className="space-y-0.5">
               <div className="font-medium text-[var(--text)]">全局开启 Canvas 兼容兜底（--disable-spoofing=canvas）</div>
-              <div className="text-[var(--muted)]">仅切换 150 实验内核遇 WebGL readPixels 阻塞时需要；默认 148 稳定版保持关闭</div>
+              <div className="text-[var(--muted)]">{nativeCanvasRequired ? 'Linux 和 macOS 桌面端的 148 内核始终使用原生 Canvas 渲染，以兼容文本宽度。' : '仅切换 150 实验内核遇 WebGL readPixels 阻塞时需要；默认 148 稳定版保持关闭'}</div>
             </div>
-            <ToggleSwitch
+            {nativeCanvasRequired ? <span className="xiya-badge shrink-0">已启用（固定）</span> : <ToggleSwitch
               checked={settings.disableCanvasSpoof}
               onChange={(checked) => patch({ disableCanvasSpoof: checked })}
-            />
+            />}
           </label>
           <div className="flex items-center justify-between gap-2 pt-3 border-t border-[var(--border)]">
             <span className="text-[var(--muted)] font-medium">日志级别</span>

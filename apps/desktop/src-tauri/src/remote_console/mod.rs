@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-#[cfg(test)]
+#[cfg(all(test, windows))]
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -52,7 +52,9 @@ pub(crate) use network::classify_ip;
 pub(crate) use network::is_virtual_adapter;
 use network::kind_priority;
 #[cfg(test)]
-use network::{detect_addresses_uncached, push_detected_address};
+use network::push_detected_address;
+#[cfg(all(test, windows))]
+use network::detect_addresses_uncached;
 mod auth;
 pub(crate) use auth::{
     authorize_headers, extract_client_limiter_key, verify_post_csrf, verify_ws_origin, AuthError, LoginLimiter, SessionStore,

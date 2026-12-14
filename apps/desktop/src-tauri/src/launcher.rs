@@ -880,6 +880,13 @@ pub fn build_launch_args_with_geo(
         // Keep the user's effective custom list and retain the requested font fallback.
         disabled_spoofs = custom.split(',').map(str::trim).filter(|token| !token.is_empty()).collect();
     }
+    // Chromium 148's Canvas text metrics are broken on Unix; use native Canvas rendering.
+    // Apply this after custom arguments so the workaround cannot be inadvertently removed.
+    let needs_native_canvas = cfg!(any(target_os = "linux", target_os = "macos"))
+        && settings.kernel_version.split('.').next() == Some("148");
+    if needs_native_canvas && !disabled_spoofs.contains(&"canvas") {
+        disabled_spoofs.push("canvas");
+    }
     if use_system_fonts && !disabled_spoofs.contains(&"font") {
         disabled_spoofs.push("font");
     }
@@ -1699,7 +1706,8 @@ mod tests {
             };
             for cdp_port in [None, Some(9222)] {
                 let args = build_launch_args(&profile, &settings, Path::new("data"), None, cdp_port, &[]);
-                assert_eq!(args.iter().any(|arg| arg == "--disable-spoofing=font"), expected);
+                let modules = args.iter().find_map(|arg| arg.strip_prefix("--disable-spoofing="));
+                assert_eq!(modules.map_or(false, |value| value.split(',').any(|item| item == "font")), expected);
             }
         }
     }
@@ -1724,18 +1732,30 @@ mod tests {
 
         let args = build(&profile);
         let modules: Vec<&str> = args.iter().filter_map(|arg| arg.strip_prefix("--disable-spoofing=")).collect();
-        assert_eq!(modules, ["audio,font"]);
+        let native_canvas = cfg!(any(target_os = "linux", target_os = "macos"));
+        assert_eq!(modules, [if native_canvas { "audio,font,canvas" } else { "audio,font" }]);
         assert!(args.iter().any(|arg| arg == "--disable-gpu"));
 
         profile.custom_args = "--disable-spoofing=audio".into();
-        assert!(build(&profile).iter().any(|arg| arg == "--disable-spoofing=audio,font"));
+        let expected = if native_canvas { "--disable-spoofing=audio,canvas,font" } else { "--disable-spoofing=audio,font" };
+        assert!(build(&profile).iter().any(|arg| arg == expected));
 
         profile.custom_args = "--disable-spoofing=audio --disable-spoofing=".into();
-        assert!(build(&profile).iter().any(|arg| arg == "--disable-spoofing=font"));
+        let expected = if native_canvas { "--disable-spoofing=canvas,font" } else { "--disable-spoofing=font" };
+        assert!(build(&profile).iter().any(|arg| arg == expected));
 
         // Default v0.3.1 AppSettings keeps per-profile font spoofing active.
         let default_args = build_launch_args(&sample_profile(), &AppSettings::default(), Path::new("data"), None, None, &[]);
-        assert!(!default_args.iter().any(|arg| arg.contains("--disable-spoofing=")));
+        assert_eq!(default_args.iter().any(|arg| arg == "--disable-spoofing=canvas"), native_canvas);
+        assert!(!default_args.iter().any(|arg| arg.split('=').next() == Some("--disable-spoofing") && arg.contains("font")));
+    }
+
+    #[test]
+    fn native_canvas_fallback_is_limited_to_148() {
+        let profile = sample_profile();
+        let settings = AppSettings { kernel_version: "150.0.7871.186".into(), ..Default::default() };
+        let args = build_launch_args(&profile, &settings, Path::new("data"), None, None, &[]);
+        assert!(!args.iter().any(|arg| arg.starts_with("--disable-spoofing=")));
     }
 
     #[test]
@@ -2366,9 +2386,12 @@ mod tests {
 
         let w1 = r1["measureTextWidth"].as_f64().unwrap();
         let w2 = r2["measureTextWidth"].as_f64().unwrap();
+        #[cfg(windows)]
         assert!(
             (w1 - w2).abs() > 1e-7,
             "different seeds should produce distinct measureText widths: w1={w1}, w2={w2}"
         );
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        assert!((w1 - w2).abs() < 1e-7, "native text widths should match: w1={w1}, w2={w2}");
     }
 }
