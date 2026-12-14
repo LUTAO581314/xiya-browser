@@ -1,14 +1,6 @@
-use std::path::Path;
-use std::time::{Duration, Instant};
-use futures_util::stream::{SplitSink, SplitStream};
-use futures_util::SinkExt;
+use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::net::TcpStream;
-use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
-use crate::humanizer;
-use crate::launcher::SessionManager;
 
 use super::client::{CdpClient, DEFAULT_CDP_TIMEOUT, wait_cdp_ready, wait_page_ws};
 
@@ -377,18 +369,6 @@ pub async fn inject_cookies_text(
 ) -> Result<usize, String> {
     let cookies = parse_cookies_input(raw, default_url)?;
     inject_cookies(cdp_port, &cookies).await
-}
-
-/// 启动时自动注入：返回 `(wsEndpoint, 注入条数)`。
-pub async fn prepare_and_inject(
-    cdp_port: u16,
-    raw: &str,
-    default_url: &str,
-) -> Result<(String, usize), String> {
-    let ws = wait_cdp_ready(cdp_port, DEFAULT_CDP_TIMEOUT).await?;
-    let cookies = parse_cookies_input(raw, default_url)?;
-    let count = inject_browser_then_page(&ws, cdp_port, &cookies).await?;
-    Ok((ws, count))
 }
 
 pub(super) fn export_cookie(cookie: &Value) -> Option<Value> {

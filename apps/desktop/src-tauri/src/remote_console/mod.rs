@@ -7,57 +7,67 @@
 //! - 口令使用常量时间比较；同一客户端 IP 1 分钟内连续失败 8 次锁定 60 秒。
 //! - 远程标记人工接管会刷新桌面端状态，并可经 Webhook 推送到手机。
 
-use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+#[cfg(test)]
+use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use axum::body::{Body, Bytes};
-use axum::extract::ws::{Message as RemoteMessage, WebSocket, WebSocketUpgrade};
-use axum::extract::{ConnectInfo, Path, Query, State};
-use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, COOKIE, SET_COOKIE};
+use axum::body::Bytes;
+use axum::extract::ws::Message as RemoteMessage;
+#[cfg(test)]
+use axum::http::header::{AUTHORIZATION, COOKIE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::Json;
+#[cfg(test)]
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use subtle::ConstantTimeEq;
-use tauri::{AppHandle, Emitter, Manager, State as TauriState};
+use tauri::{AppHandle, Manager, State as TauriState};
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, watch};
-use tokio::task::JoinHandle;
+use tokio::sync::watch;
 
 use crate::cdp;
-use crate::launcher::{active_agent_port, list_running_sessions};
 use crate::models::PersistedState;
 use crate::webhook::{self, WebhookConfig};
 use crate::AppContext;
 
 mod http_api;
-use http_api::{post_csrf_middleware, serve, index_page, api_login, api_logout, fetch_active_tab_info, build_profiles_payload, api_overview, api_profiles, profile_not_found, api_launch, api_close, api_takeover, fetch_targets_json, page_ws_for, jpeg_response, api_thumbnail, api_targets, PageCommandBody, read_page_command, run_page_command, api_navigate, api_reload, api_back, api_forward, api_tab_new, api_tab_close, api_credentials, api_cookie_bot_stop, ScreencastQuery};
+use http_api::serve;
+#[cfg(test)]
+use http_api::fetch_targets_json;
 mod screencast;
+#[cfg(test)]
 pub(crate) use screencast::{ScreencastState, encode_xyf1_frame, ScreencastConfig, ScreencastPacer, pong_for_ping, clamp_point, clamp_viewport_spec, start_screencast_params};
-use screencast::{XYF1_MAGIC, XYF1_FLAG_STILL_HQ, current_unix_ms, DEFAULT_SCREENCAST_QUALITY, DEFAULT_SCREENCAST_MAX_WIDTH, DEFAULT_SCREENCAST_MAX_FPS, SCREENCAST_MAX_HEIGHT_MIN, SCREENCAST_MAX_HEIGHT_MAX, SCREENCAST_MAX_IN_FLIGHT, SCREENCAST_STALL_TIMEOUT, SCREENCAST_FLUSH_TICK, WS_KEEPALIVE_INTERVAL, STILL_IDLE_DEBOUNCE_MS, STILL_REFILL_MAX_QUALITY, STILL_CAPTURE_QUALITY, MAX_PASTE_BYTES, THUMBNAIL_TTL, OVERVIEW_CDP_TIMEOUT, ws_screencast, OnlineGuard, target_id_from_ws_url, ProbeTask, PendingCdpCmd, probe_expression, schedule_still_capture, run_screencast};
+#[cfg(test)]
+use screencast::XYF1_FLAG_STILL_HQ;
 mod input;
 mod network;
 pub use network::{detect_network_addresses, NetworkAddress};
-pub(crate) use network::{classify_ip, is_virtual_adapter};
-use network::{detect_addresses_uncached, kind_priority, push_detected_address};
+pub(crate) use network::classify_ip;
+#[cfg(test)]
+pub(crate) use network::is_virtual_adapter;
+use network::kind_priority;
+#[cfg(test)]
+use network::{detect_addresses_uncached, push_detected_address};
 mod auth;
 pub(crate) use auth::{
-    authorize_headers, extract_client_limiter_key, verify_post_csrf, verify_ws_origin, AuthError,
-    LimiterKey, LoginLimiter, SessionStore,
+    authorize_headers, extract_client_limiter_key, verify_post_csrf, verify_ws_origin, AuthError, LoginLimiter, SessionStore,
 };
-use auth::{bearer_token, session_cookie, tokens_match};
+#[cfg(test)]
+pub(crate) use auth::LimiterKey;
+use auth::{session_cookie, tokens_match};
 mod controller;
 pub use controller::Controller;
-use controller::{target_from_addr, CachedThumbnail, Runtime};
+use controller::CachedThumbnail;
+#[cfg(test)]
+use controller::target_from_addr;
 
-pub(crate) use input::{mouse_button_mask, apply_mouse_mask, validate_navigate_url, JS_PROBE_INPUTS, JS_CLIPBOARD_READ, parse_modifiers, truncate_utf8_bytes, build_cdp_key_event};
-use input::{key_descriptor};
+#[cfg(test)]
+pub(crate) use input::{mouse_button_mask, apply_mouse_mask, validate_navigate_url, JS_PROBE_INPUTS, truncate_utf8_bytes, build_cdp_key_event};
 
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");

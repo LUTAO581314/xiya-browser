@@ -1,42 +1,27 @@
-use std::path::Path;
 use std::time::{Duration, Instant};
-use futures_util::stream::{SplitSink, SplitStream};
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::net::TcpStream;
-use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
-use crate::humanizer;
 use crate::launcher::SessionManager;
 
 use super::client::{
-    evaluate_json, extract_cdp_exception_message, no_proxy_client, session_cdp_context, target_ws,
-    wait_cdp_ready, wait_page_ws, CdpClient, DEFAULT_CDP_TIMEOUT,
+    extract_cdp_exception_message, no_proxy_client, session_cdp_context, target_ws, wait_page_ws, CdpClient, DEFAULT_CDP_TIMEOUT,
 };
-use super::cookies::{inject_browser_then_page, is_http_url, normalize_same_site, parse_cookies_input};
+use super::cookies::is_http_url;
 
 mod search;
 pub(crate) use search::{
     configure_default_search_engine, default_search_engine_is_configured, SearchInitialization,
 };
-pub(crate) use search::{
-    close_search_settings_tab, seed_search_engine_in_settings, JS_INITIALIZE_SEARCH_ENGINE,
-    SEARCH_SETTINGS_CLOSE_TIMEOUT, SEARCH_SETTINGS_TIMEOUT, SEARCH_SETTINGS_URL,
-};
+#[cfg(test)]
+pub(crate) use search::SEARCH_SETTINGS_CLOSE_TIMEOUT;
 mod storage;
 pub(crate) use storage::{export_storage_state, import_storage_state};
-pub(crate) use storage::{
-    playwright_cookie_from_cdp, JS_EXPORT_ORIGIN_STORAGE, JS_IMPORT_ORIGIN_STORAGE,
-};
 mod capture;
 pub(crate) use capture::{capture_ax_snapshot, capture_screenshot};
-pub(crate) use capture::{box_from_content_quad, is_interactive_ax_node};
+pub(crate) use capture::box_from_content_quad;
 mod uploads;
-pub(crate) use uploads::{
-    upload_files_in_session, upload_files_in_session_sandboxed, upload_files_to_input,
-    validate_upload_files_sandboxed,
-};
-pub(crate) use uploads::{allowed_upload_roots, validate_upload_files};
+pub(crate) use uploads::upload_files_in_session_sandboxed;
+#[cfg(test)]
+pub(crate) use uploads::validate_upload_files;
 
 
 pub async fn apply_emulation_overrides_on_client_full(
@@ -96,14 +81,6 @@ pub async fn apply_emulation_overrides_full(
     }
     let mut client = CdpClient::connect(page_ws).await?;
     apply_emulation_overrides_on_client_full(&mut client, spoof_focus, geo, tz).await
-}
-
-pub async fn apply_emulation_overrides(
-    page_ws: &str,
-    spoof_focus: bool,
-    geo: Option<(f64, f64)>,
-) -> Result<(), String> {
-    apply_emulation_overrides_full(page_ws, spoof_focus, geo, None).await
 }
 
 /// 为运行中的 agent 会话维持常驻 CDP 连接，确保 `Emulation.setFocusEmulationEnabled`、

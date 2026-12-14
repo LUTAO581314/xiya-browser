@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use axum::http::header::{AUTHORIZATION, COOKIE};
 use axum::http::HeaderMap;
@@ -101,7 +101,7 @@ impl LoginLimiter {
         }
     }
 
-    pub(super) fn prune_stale(attempts: &mut HashMap<LimiterKey, Attempts>, now: Instant) {
+    fn prune_stale(attempts: &mut HashMap<LimiterKey, Attempts>, now: Instant) {
         if attempts.len() <= 512 {
             return;
         }

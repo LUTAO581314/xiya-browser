@@ -6,14 +6,15 @@ use std::time::{Duration, Instant};
 
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Bytes;
-use hyper::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HOST, ORIGIN, WWW_AUTHENTICATE};
+use hyper::header::{CACHE_CONTROL, CONTENT_TYPE, WWW_AUTHENTICATE};
+#[cfg(test)]
+use hyper::header::{AUTHORIZATION, HOST, ORIGIN};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper::{HeaderMap, Method, Request, Response, StatusCode};
+use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
-use subtle::ConstantTimeEq;
+use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
@@ -21,17 +22,21 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 use crate::launcher::list_running_sessions;
-use crate::models::{Profile, RunningSessionView};
+#[cfg(test)]
+use crate::models::RunningSessionView;
 use crate::AppContext;
 
 mod auth;
 use auth::{new_token, authorized, loopback_authority, loopback_origin, checked_allowlist, trusted_authority};
 mod tools;
-use tools::{TOOL_NAMES, profile_id_schema, proxy_id_schema, tool, tools, validate_profile_id_str, parse_arguments, args_allow, args_profile_id, args_optional_profile_id, args_optional_string};
+#[cfg(test)]
+use tools::{parse_arguments, args_optional_string};
 mod mcp;
-use mcp::{rpc_error, mcp};
+use mcp::mcp;
 mod rest;
-use rest::{profile_summary, proxies_list, profiles, session_summary, sessions, inspect_profile, metadata, optional_string, launch_options, only_fields, check_live_anomaly_and_block, export_storage_state_action, import_storage_state_action, page_navigate_action, page_snapshot_action, page_screenshot_action, human_click_action, human_type_action, human_scroll_action, page_upload_files_action, manage_guardrails_action, rest, query_param, decoded_query_param};
+use rest::rest;
+#[cfg(test)]
+use rest::session_summary;
 
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -1,20 +1,15 @@
-use std::time::Duration;
-use http_body_util::{Full, Limited};
+use http_body_util::Full;
 use hyper::body::Bytes;
-use hyper::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HOST, ORIGIN, WWW_AUTHENTICATE};
-use hyper::{HeaderMap, Method, Request, Response, StatusCode};
+use hyper::{HeaderMap, Response, StatusCode};
 use serde_json::{json, Map, Value};
-use subtle::ConstantTimeEq;
-use tauri::{AppHandle, Emitter, Manager, State};
-use crate::launcher::list_running_sessions;
-use crate::models::{Profile, RunningSessionView};
+use tauri::AppHandle;
 use crate::AppContext;
 
 use super::{
     respond, error, ApiStateChanged, HttpResponse, MCP_VERSIONS, SERVICE_NAME, VERSION,
     COOKIE_REQUEST_LIMIT,
 };
-use super::tools::{TOOL_NAMES, args_allow, args_optional_profile_id, args_optional_string, args_profile_id, parse_arguments, tool, tools};
+use super::tools::{TOOL_NAMES, args_allow, args_optional_profile_id, args_optional_string, args_profile_id, parse_arguments, tools};
 use super::rest::{export_storage_state_action, human_click_action, human_scroll_action, human_type_action, import_storage_state_action, launch_options, manage_guardrails_action, page_navigate_action, page_screenshot_action, page_snapshot_action, page_upload_files_action, profile_summary, profiles, proxies_list, session_summary, sessions};
 
 pub(super) fn rpc_error(id: Value, code: i32, message: &str) -> HttpResponse {

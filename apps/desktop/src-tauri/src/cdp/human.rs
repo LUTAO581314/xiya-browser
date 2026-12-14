@@ -1,12 +1,5 @@
-use std::path::Path;
-use std::time::{Duration, Instant};
-use futures_util::stream::{SplitSink, SplitStream};
-use futures_util::SinkExt;
-use serde::{Deserialize, Serialize};
+use std::time::Duration;
 use serde_json::{json, Value};
-use tokio::net::TcpStream;
-use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 use crate::humanizer;
 use crate::launcher::SessionManager;
 
@@ -66,6 +59,7 @@ pub async fn human_warmup_browse_step(
 }
 
 /// 有头窗口内按分段平滑滚动，模拟人工浏览（使用原生 CDP `mouseWheel` + `mouseMoved`）。
+#[cfg(test)]
 pub async fn smooth_scroll(client: &mut CdpClient, steps: usize) -> Result<(), String> {
     let mut cursor = (480.0_f64, 340.0_f64);
     let delta_y = (steps.clamp(1, 12) as f64) * 220.0;

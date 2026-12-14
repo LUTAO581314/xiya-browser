@@ -1,19 +1,10 @@
 use std::path::Path;
-use std::time::{Duration, Instant};
-use futures_util::stream::{SplitSink, SplitStream};
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::net::TcpStream;
-use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
-use crate::humanizer;
 use crate::launcher::SessionManager;
 
 use super::super::client::{
-    evaluate_json, extract_cdp_exception_message, no_proxy_client, session_cdp_context, target_ws,
-    wait_cdp_ready, wait_page_ws, CdpClient, DEFAULT_CDP_TIMEOUT,
+    session_cdp_context, wait_page_ws, CdpClient, DEFAULT_CDP_TIMEOUT,
 };
-use super::super::cookies::{inject_browser_then_page, is_http_url, normalize_same_site, parse_cookies_input};
 
 pub(crate) fn validate_upload_files(files: &[String]) -> Result<Vec<String>, String> {
     if files.is_empty() {
@@ -143,20 +134,6 @@ pub(crate) fn validate_upload_files_sandboxed(
         safe_paths.push(canon.to_string_lossy().into_owned());
     }
     Ok(safe_paths)
-}
-
-pub async fn upload_files_in_session(
-    manager: &SessionManager,
-    profile_id: &str,
-    files: &[String],
-    backend_node_id: Option<i64>,
-    selector: Option<&str>,
-) -> Result<Value, String> {
-    let _ = validate_upload_files(files)?;
-    let (cdp_port, spoof_focus, resolved_geo, _) =
-        session_cdp_context(manager, profile_id).await?;
-    let _ = (spoof_focus, resolved_geo);
-    upload_files_to_input(cdp_port, files, backend_node_id, selector).await
 }
 
 pub async fn upload_files_in_session_sandboxed(

@@ -1,14 +1,6 @@
-use std::time::Duration;
-use http_body_util::{BodyExt, Full, Limited};
-use hyper::body::Bytes;
-use hyper::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HOST, ORIGIN, WWW_AUTHENTICATE};
-use hyper::{HeaderMap, Method, Request, Response, StatusCode};
-use serde_json::{json, Map, Value};
+use hyper::header::{AUTHORIZATION, HOST, ORIGIN};
+use hyper::HeaderMap;
 use subtle::ConstantTimeEq;
-use tauri::{AppHandle, Emitter, Manager, State};
-use crate::launcher::list_running_sessions;
-use crate::models::{Profile, RunningSessionView};
-use crate::AppContext;
 
 use super::{
     Settings,

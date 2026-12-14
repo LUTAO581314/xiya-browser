@@ -6,18 +6,24 @@
 //! - Vault Key 仅保存在本机 DPAPI 加密的 state.json 中，永远不上传；
 //! - 快照、元数据均以密文信封传输，服务端零明文。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+#[cfg(test)]
 use std::fs;
+#[cfg(test)]
 use std::path::PathBuf;
+#[cfg(test)]
 use std::sync::{Arc, Mutex};
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+#[cfg(test)]
 use base64::Engine as _;
+#[cfg(test)]
 use flate2::write::GzEncoder;
+#[cfg(test)]
 use flate2::Compression;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+#[cfg(test)]
 use crate::models::Profile;
 use crate::AppContext;
 
@@ -27,6 +33,7 @@ pub(crate) mod resources;
 pub(crate) mod devices;
 
 mod session_pack;
+#[cfg(test)]
 pub(crate) use session_pack::{allowed_session_path, pack_session, unpack_session};
 
 mod crypto;
@@ -35,54 +42,62 @@ mod lease;
 mod metadata;
 mod share;
 pub(crate) mod commands;
-pub(crate) use commands::{
-    get_team_status, team_accept_invite_code, team_bootstrap, team_create_invite_code,
-    team_create_member, team_force_unlock, team_generate_vault_key, team_list_audit_logs,
-    team_list_locks, team_list_members, team_login, team_logout, team_probe_server,
-    team_push_profile, team_set_vault_key, team_share_profiles, team_sync_all, team_sync_pull,
-    team_unshare_resource, team_update_member,
-};
 mod runtime;
-pub(crate) use runtime::{RuntimeSnapshot, TeamRuntime};
+pub(crate) use runtime::TeamRuntime;
 mod permissions;
 pub(crate) use permissions::{
     ensure_cookie_export_allowed, ensure_cookie_export_allowed_async,
     ensure_proxy_manage_allowed_async,
 };
 pub(crate) use permissions::{
-    can_register_profile, cookie_export_denied, ensure_admin_role_async,
-    ensure_can_register_profile_async, proxy_manage_denied,
+    can_register_profile, ensure_admin_role_async,
+    ensure_can_register_profile_async,
 };
+#[cfg(test)]
+pub(crate) use permissions::{cookie_export_denied, proxy_manage_denied};
 mod invites;
 pub(crate) use invites::{encode_invite_code, parse_invite_code, InvitePayload};
 
 mod snapshot;
 
 pub(crate) use crypto::{
-    decode_key, decrypt_payload, encrypt_payload, generate_vault_key, snapshot_aad,
+    decode_key, decrypt_payload, encrypt_payload, generate_vault_key,
 };
+#[cfg(test)]
+pub(crate) use crypto::snapshot_aad;
+#[cfg(test)]
 use crypto::metadata_aad;
 pub(crate) use http::{
     auth_header, base_url, decode, ensure_ok, extract_error, http_for_cfg, refresh_self_from_server,
-    TeamRequestError,
 };
+#[cfg(test)]
+pub(crate) use http::TeamRequestError;
 use http::{
-    bypasses_proxy_with, fetch_locks, fetch_members, fetch_profiles, http_with_device,
-    normalize_server_url, percent_encode_header, probe_health, should_bypass_proxy,
+    fetch_locks, fetch_profiles,
+    normalize_server_url,
     DEFAULT_TIMEOUT_SECS,
 };
+#[cfg(test)]
+use http::{bypasses_proxy_with, percent_encode_header, should_bypass_proxy};
 pub(crate) use lease::{
-    abort_launch, classify_heartbeat_http, spawn_heartbeat_for, HeartbeatFailure,
+    abort_launch, spawn_heartbeat_for,
 };
-use lease::release_lock;
-use metadata::{merge_profile_into, merge_remote_metadata, profile_metadata_envelope};
+#[cfg(test)]
+pub(crate) use lease::{classify_heartbeat_http, HeartbeatFailure};
+use metadata::{merge_profile_into, merge_remote_metadata};
+#[cfg(test)]
+use metadata::profile_metadata_envelope;
 pub(crate) use snapshot::{
     clear_applied_snapshot, finalize_close_with_report, has_pending_snapshot, prepare_launch,
-    record_applied_snapshot,
 };
-use snapshot::{push_profile_snapshot, push_profile_snapshot_with_lease_retry};
+#[cfg(test)]
+pub(crate) use snapshot::record_applied_snapshot;
+#[cfg(test)]
+use snapshot::push_profile_snapshot_with_lease_retry;
+#[cfg(test)]
 pub(crate) use share::team_share_profiles_in;
 
+#[cfg(test)]
 use share::{collect_applicable_extension_ids};
 
 
