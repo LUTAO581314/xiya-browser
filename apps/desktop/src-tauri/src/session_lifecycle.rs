@@ -307,6 +307,7 @@ mod tests {
             vault_key_base64: key.to_string(),
             vault_key_server_url: origin.to_string(),
             device_name: "pc-1".to_string(),
+            dirty_profile_ids: Vec::new(),
         }
     }
 

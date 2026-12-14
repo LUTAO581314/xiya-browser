@@ -110,6 +110,10 @@ pub struct TeamConfig {
     pub vault_key_server_url: String,
     #[serde(default)]
     pub device_name: String,
+    /// Local profile ids whose metadata changed and has not been shared yet.
+    /// Stored in state.json so a restart still skips remote overwrite.
+    #[serde(default)]
+    pub dirty_profile_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -398,6 +402,26 @@ fn build_status(ctx: &AppContext, cfg: &TeamConfig) -> TeamStatus {
         events: snapshot.events,
         last_error: snapshot.last_error,
     }
+}
+
+pub(crate) fn persist_metadata_dirty(ctx: &AppContext, profile_id: &str) {
+    ctx.team.mark_metadata_dirty(profile_id);
+    let id = profile_id.to_string();
+    let _ = ctx.change(|state| {
+        if !state.team.dirty_profile_ids.iter().any(|item| item == &id) {
+            state.team.dirty_profile_ids.push(id.clone());
+        }
+        Ok(())
+    });
+}
+
+pub(crate) fn persist_metadata_clean(ctx: &AppContext, profile_id: &str) {
+    ctx.team.clear_metadata_dirty(profile_id);
+    let id = profile_id.to_string();
+    let _ = ctx.change(|state| {
+        state.team.dirty_profile_ids.retain(|item| item != &id);
+        Ok(())
+    });
 }
 
 fn apply_auth(ctx: &AppContext, server_url: String, username: String, auth: AuthResponse) -> Result<(), String> {

@@ -105,6 +105,12 @@ impl TeamRuntime {
         }
     }
 
+    pub(crate) fn hydrate_dirty_profiles(&self, ids: &[String]) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.dirty_metadata = ids.iter().cloned().collect();
+        }
+    }
+
     pub(crate) fn mark_metadata_dirty(&self, profile_id: &str) {
         if let Ok(mut inner) = self.inner.lock() {
             inner.dirty_metadata.insert(profile_id.to_string());

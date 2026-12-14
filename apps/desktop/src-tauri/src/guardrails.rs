@@ -338,7 +338,7 @@ pub fn save_profile_guardrails_in(
         profile.guardrails = guardrails.clone();
         Ok(guardrails)
     })?;
-    ctx.team.mark_metadata_dirty(profile_id);
+    crate::team_sync::persist_metadata_dirty(ctx, profile_id);
     ctx.read(|state| {
         state
             .profiles

@@ -153,6 +153,7 @@ impl Fixture {
             vault_key_base64: base64::engine::general_purpose::STANDARD.encode([7_u8; 32]),
             vault_key_server_url: self.origin.clone(),
             device_name: device.into(),
+            dirty_profile_ids: Vec::new(),
         }
     }
 

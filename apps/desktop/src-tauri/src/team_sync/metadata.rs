@@ -136,7 +136,7 @@ pub(super) fn merge_remote_metadata(
         }) {
             Ok(true) => {
                 merged += 1;
-                ctx.team.clear_metadata_dirty(&merged_id);
+                super::persist_metadata_clean(ctx, &merged_id);
                 ctx.team.push_event(format!("已从云端解密并合并环境「{name}」"));
             }
             Ok(false) => {}
@@ -216,7 +216,7 @@ pub(super) async fn register_profile_metadata(
         active_lock: None,
     };
     with_current_team_session(ctx, cfg, || ctx.team.upsert_profile(meta.clone()))?;
-    ctx.team.clear_metadata_dirty(&profile.id);
+    super::persist_metadata_clean(ctx, &profile.id);
     ctx.team.push_event(format!(
         "已加密登记环境「{}」完整配置（revision {}）",
         profile.name, revision

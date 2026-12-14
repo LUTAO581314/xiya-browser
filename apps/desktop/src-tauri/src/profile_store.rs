@@ -378,7 +378,7 @@ pub(super) fn update_profile_in(
         *slot = updated.clone();
         Ok((updated, changed_fields))
     })?;
-    ctx.team.mark_metadata_dirty(&updated.id);
+    team_sync::persist_metadata_dirty(ctx, &updated.id);
     if !changed_fields.is_empty() {
         team_sync::report_audit_event(
             ctx,
@@ -425,7 +425,7 @@ pub(crate) fn bind_proxy_in(
         }
         Ok(slot.clone())
     })?;
-    ctx.team.mark_metadata_dirty(profile_id);
+    team_sync::persist_metadata_dirty(ctx, profile_id);
     ctx.read(|state| {
         state
             .profiles
@@ -457,7 +457,7 @@ pub(crate) fn update_profile_tags_in(
         slot.tags = normalized;
         Ok(slot.clone())
     })?;
-    ctx.team.mark_metadata_dirty(profile_id);
+    team_sync::persist_metadata_dirty(ctx, profile_id);
     ctx.read(|state| {
         state
             .profiles

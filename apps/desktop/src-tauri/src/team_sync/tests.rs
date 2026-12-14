@@ -483,6 +483,21 @@ fn header_percent_encoding_preserves_utf8_device_names() {
     assert_eq!(percent_encode_header("Office-PC_01"), "Office-PC_01");
 }
 
+#[test]
+fn dirty_metadata_flag_survives_state_reload() {
+    let (_dir, ctx) = make_test_ctx("dirty-reload", Default::default());
+    persist_metadata_dirty(&ctx, "prof-keep");
+    let loaded = crate::storage::load_state(&ctx.data_dir).expect("reload state");
+    assert!(loaded.team.dirty_profile_ids.iter().any(|id| id == "prof-keep"));
+    let runtime = TeamRuntime::default();
+    runtime.hydrate_dirty_profiles(&loaded.team.dirty_profile_ids);
+    assert!(runtime.is_metadata_dirty("prof-keep"));
+    persist_metadata_clean(&ctx, "prof-keep");
+    let cleared = crate::storage::load_state(&ctx.data_dir).expect("reload after share");
+    assert!(!cleared.team.dirty_profile_ids.iter().any(|id| id == "prof-keep"));
+    let _ = fs::remove_dir_all(&ctx.data_dir);
+}
+
 fn make_test_ctx(tag: &str, mut state: crate::models::PersistedState) -> (PathBuf, AppContext) {
     let dir = temp_dir(tag);
     if state.groups.is_empty() {
@@ -619,6 +634,7 @@ async fn refresh_self_updates_promoted_role_and_clears_disabled_or_401() {
             vault_key_base64: generate_vault_key(),
             vault_key_server_url: origin.clone(),
             device_name: "pc-1".to_string(),
+            dirty_profile_ids: Vec::new(),
         },
         ..Default::default()
     };
@@ -754,6 +770,7 @@ async fn team_share_profiles_continues_on_extension_and_snapshot_413_and_release
             vault_key_base64: generate_vault_key(),
             vault_key_server_url: origin.clone(),
             device_name: "pc-1".to_string(),
+            dirty_profile_ids: Vec::new(),
         },
         ..Default::default()
     };

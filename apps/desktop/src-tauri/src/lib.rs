@@ -1438,6 +1438,10 @@ pub fn run() {
             Ok(state)
         })
         .map_err(|error| format!("读取本地数据失败：{error}"));
+    let team = Arc::new(team_sync::TeamRuntime::default());
+    if let Ok(state) = persisted.as_ref() {
+        team.hydrate_dirty_profiles(&state.team.dirty_profile_ids);
+    }
     let context = AppContext {
         data_dir,
         persisted: Arc::new(Mutex::new(persisted)),
@@ -1447,7 +1451,7 @@ pub fn run() {
         remote_console: remote_console::Controller::default(),
         relay: relay::Controller::default(),
         local_team_server: local_team_server::Controller::default(),
-        team: Arc::new(team_sync::TeamRuntime::default()),
+        team,
     };
 
     let app = tauri::Builder::default()
