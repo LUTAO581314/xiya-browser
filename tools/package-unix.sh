@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 root="$PWD"
+if [[ "${RUNNER_OS:-}" = macOS ]]; then
+  caffeinate -dimsu &
+  caffeinate_pid=$!
+  trap 'kill "$caffeinate_pid" 2>/dev/null || true' EXIT
+fi
 version=$(jq -r .version apps/desktop/package.json)
 kv=$(jq -r .defaultVersion kernel/manifest.json)
 out="$root/release-out"

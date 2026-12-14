@@ -50,6 +50,10 @@ jobs:
           if [[ "$RUNNER_OS" = Linux ]]; then
             xvfb-run -a dbus-run-session -- cargo test --locked
           else
+            # Keep the Aqua session awake so headed Chromium can become the key window.
+            caffeinate -dimsu &
+            caffeinate_pid=$!
+            trap 'kill "$caffeinate_pid" 2>/dev/null || true' EXIT
             cargo test --locked
           fi
       - name: Build and smoke test distribution

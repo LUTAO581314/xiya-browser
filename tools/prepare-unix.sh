@@ -14,6 +14,7 @@ if [[ "$key" = macos ]]; then
   trap 'hdiutil detach "$tmp/mount"' EXIT
   ls -l "$tmp/mount"
   ditto "$tmp/mount/Chromium.app" "$dest/Chromium.app"
+  xattr -dr com.apple.quarantine "$dest/Chromium.app" || true
   bin="$dest/Chromium.app/Contents/MacOS/Chromium"
   file "$bin"
   lipo -archs "$bin"

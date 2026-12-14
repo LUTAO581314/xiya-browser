@@ -2104,6 +2104,225 @@ mod tests {
         assert_eq!(eff_th.lang, "th-TH");
     }
 
+    fn json_metric(value: &serde_json::Value) -> i64 {
+        value
+            .as_i64()
+            .or_else(|| value.as_u64().map(|number| number as i64))
+            .or_else(|| {
+                value
+                    .as_f64()
+                    .filter(|number| number.is_finite())
+                    .map(|number| number.round() as i64)
+            })
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn json_metric_reads_whole_numbers_and_treats_missing_geometry_as_unset() {
+        assert_eq!(json_metric(&serde_json::json!(1280)), 1280);
+        assert_eq!(json_metric(&serde_json::json!(800.0)), 800);
+        assert_eq!(json_metric(&serde_json::json!(0)), 0);
+        assert_eq!(json_metric(&serde_json::Value::Null), 0);
+    }
+
+    /// macOS Chromium reports outerWidth/outerHeight as 0 until the window is key
+    /// (crbug.com/719296), including a headed window the runner leaves in the background.
+    /// Headless mode never leaves 0, so the probe stays headed and this orders that same
+    /// window front. It does not invent a size.
+    #[cfg(target_os = "macos")]
+    fn activate_macos_chromium(pid: u32) -> String {
+        let script = r#"
+ObjC.import('AppKit');
+function run(argv) {
+  var pid = parseInt(argv[0], 10);
+  var app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(pid);
+  if (app === null || app.isNil()) return 'missing-pid';
+  var ok = app.activateWithOptions(3);
+  return 'activate=' + String(ok);
+}
+"#;
+        let mut command = Command::new("osascript");
+        command
+            .args(["-l", "JavaScript", "-e", script, &pid.to_string()])
+            .stdin(std::process::Stdio::null());
+        match bounded_command_output(command, Duration::from_secs(5)) {
+            Ok(output) => {
+                let text = if output.status.success() {
+                    String::from_utf8_lossy(&output.stdout).trim().to_string()
+                } else {
+                    String::from_utf8_lossy(&output.stderr).trim().to_string()
+                };
+                let mut text = text.replace('\n', " ");
+                if text.is_empty() {
+                    format!("osascript exit {}", output.status)
+                } else {
+                    if text.len() > 180 {
+                        text.truncate(text.floor_char_boundary(180));
+                    }
+                    text
+                }
+            }
+            Err(err) => err,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn bounded_command_output(
+        mut command: Command,
+        timeout: Duration,
+    ) -> Result<std::process::Output, String> {
+        let mut child = command
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|err| format!("osascript spawn failed: {err}"))?;
+        let started = Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    return child
+                        .wait_with_output()
+                        .map_err(|err| format!("osascript output failed: {err}"));
+                }
+                Ok(None) if started.elapsed() >= timeout => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("osascript timed out".to_string());
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                Err(err) => return Err(format!("osascript wait failed: {err}")),
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn clear_macos_quarantine(chrome_exe: &std::path::Path) {
+        let Some(app) = chrome_exe.ancestors().find(|path| {
+            path.extension().and_then(|ext| ext.to_str()) == Some("app")
+        }) else {
+            return;
+        };
+        let _ = Command::new("xattr")
+            .args(["-dr", "com.apple.quarantine"])
+            .arg(app)
+            .output();
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn reveal_macos_window_if_minimized(
+        browser_ws: &str,
+        page: &mut crate::cdp::CdpClient,
+    ) -> String {
+        let mut browser = match crate::cdp::CdpClient::connect(browser_ws).await {
+            Ok(browser) => browser,
+            Err(err) => return format!("browser cdp: {err}"),
+        };
+        let info = match page.call("Target.getTargetInfo", serde_json::json!({})).await {
+            Ok(info) => info,
+            Err(err) => return format!("target info: {err}"),
+        };
+        let Some(target_id) = info["targetInfo"]["targetId"].as_str() else {
+            return "target info missing id".to_string();
+        };
+        let window = match browser
+            .call(
+                "Browser.getWindowForTarget",
+                serde_json::json!({ "targetId": target_id }),
+            )
+            .await
+        {
+            Ok(window) => window,
+            Err(err) => return format!("window bounds: {err}"),
+        };
+        let state = window["bounds"]["windowState"].as_str().unwrap_or("");
+        if state == "minimized" {
+            if let Some(window_id) = window["windowId"].as_i64() {
+                let restored = browser
+                    .call(
+                        "Browser.setWindowBounds",
+                        serde_json::json!({
+                            "windowId": window_id,
+                            "bounds": { "windowState": "normal" }
+                        }),
+                    )
+                    .await;
+                if let Err(err) = restored {
+                    return format!("restore minimized: {err}; bounds={}", window["bounds"]);
+                }
+            }
+        }
+        format!("bounds={}", window["bounds"])
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn wait_for_macos_window_geometry(
+        browser_ws: &str,
+        client: &mut crate::cdp::CdpClient,
+        pid: u32,
+    ) -> Result<(), String> {
+        let mut previous = None;
+        let mut stable_samples = 0i32;
+        let mut seen_positive = false;
+        let mut last = "no sample".to_string();
+        let mut activation = String::new();
+        let mut bounds = String::new();
+        for attempt in 0..300 {
+            if !seen_positive {
+                let _ = client.call("Page.bringToFront", serde_json::json!({})).await;
+                if attempt % 25 == 0 {
+                    activation = activate_macos_chromium(pid);
+                    bounds = reveal_macos_window_if_minimized(browser_ws, client).await;
+                }
+            }
+            let geometry = client
+                .call(
+                    "Runtime.evaluate",
+                    serde_json::json!({
+                        "expression": "({outerWidth: window.outerWidth, outerHeight: window.outerHeight, innerWidth: window.innerWidth, innerHeight: window.innerHeight, hasFocus: document.hasFocus(), visibility: document.visibilityState})",
+                        "returnByValue": true
+                    }),
+                )
+                .await?;
+            let value = &geometry["result"]["value"];
+            let width = value.get("outerWidth").map(json_metric).unwrap_or(0);
+            let height = value.get("outerHeight").map(json_metric).unwrap_or(0);
+            let inner_width = value.get("innerWidth").map(json_metric).unwrap_or(0);
+            let inner_height = value.get("innerHeight").map(json_metric).unwrap_or(0);
+            let focused = value.get("hasFocus").and_then(|item| item.as_bool()).unwrap_or(false);
+            let visibility = value.get("visibility").and_then(|item| item.as_str()).unwrap_or("");
+            if value.is_null() {
+                let raw = geometry.to_string();
+                let raw = if raw.len() > 240 { &raw[..240] } else { &raw };
+                last = format!("missing geometry value {raw}");
+            } else {
+                last = format!(
+                    "outer={width}x{height} inner={inner_width}x{inner_height} focus={focused} visibility={visibility}"
+                );
+            }
+            let current = (width, height);
+            if width > 0 && height > 0 {
+                seen_positive = true;
+                if previous == Some(current) {
+                    stable_samples += 1;
+                    if stable_samples >= 3 {
+                        return Ok(());
+                    }
+                } else {
+                    stable_samples = 0;
+                }
+            } else {
+                // A zero reading means the window is still not key. Try again.
+                seen_positive = false;
+                stable_samples = 0;
+            }
+            previous = Some(current);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        Err(format!(
+            "Chromium window geometry did not settle ({last}; {activation}; {bounds})"
+        ))
+    }
+
     async fn probe_profile_static_fingerprint(
         chrome_exe: &std::path::Path,
         prof: &Profile,
@@ -2128,6 +2347,14 @@ mod tests {
         );
         #[cfg(not(target_os = "macos"))]
         args.push("--headless=new".to_string());
+        // A keychain panel would sit over the real window and keep it from becoming key.
+        #[cfg(target_os = "macos")]
+        {
+            clear_macos_quarantine(chrome_exe);
+            args.push("--use-mock-keychain".to_string());
+            args.push("--password-store=basic".to_string());
+            args.push("--window-position=40,40".to_string());
+        }
         args.push("--no-first-run".to_string());
         args.push(test_url.to_string());
 
@@ -2141,9 +2368,10 @@ mod tests {
             cmd.creation_flags(0x0800_0000);
         }
         let mut child = cmd.spawn().expect("spawn chromium for e2e fingerprint test");
+        let pid = child.id();
 
         let probe_res: Result<serde_json::Value, String> = async {
-            let _browser_ws = crate::cdp::wait_cdp_ready(cdp_port, Duration::from_secs(12)).await?;
+            let browser_ws = crate::cdp::wait_cdp_ready(cdp_port, Duration::from_secs(12)).await?;
             let page_ws = crate::cdp::wait_page_ws(cdp_port, Duration::from_secs(12)).await?;
             let mut client = crate::cdp::CdpClient::connect(&page_ws).await?;
             let _ = client.call("Page.enable", serde_json::json!({})).await;
@@ -2167,39 +2395,17 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
 
-            // macOS headless Chromium reports zero outerWidth. Wait for the real
-            // window to report stable dimensions before taking the geometry sample.
+            // Headless Chromium on macOS reports zero outerWidth. This probe is
+            // headed; wait until that real window is key and its frame has settled.
             #[cfg(target_os = "macos")]
-            {
-                let mut previous = None;
-                let mut stable_samples = 0;
-                for _ in 0..100 {
-                    let geometry = client.call(
-                        "Runtime.evaluate",
-                        serde_json::json!({
-                            "expression": "[window.outerWidth, window.outerHeight]",
-                            "returnByValue": true
-                        }),
-                    ).await?;
-                    let dimensions = &geometry["result"]["value"];
-                    let width = dimensions[0].as_i64().unwrap_or(0);
-                    let height = dimensions[1].as_i64().unwrap_or(0);
-                    let current = (width, height);
-                    if width > 0 && height > 0 && previous == Some(current) {
-                        stable_samples += 1;
-                        if stable_samples >= 3 { break; }
-                    } else {
-                        stable_samples = 0;
-                    }
-                    previous = Some(current);
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-                if stable_samples < 3 {
-                    return Err("Chromium window geometry did not settle".to_string());
-                }
-            }
+            wait_for_macos_window_geometry(&browser_ws, &mut client, pid).await?;
+            #[cfg(not(target_os = "macos"))]
+            drop(browser_ws);
 
             let expr = r#"(async () => {
+                // Sample while the macOS window is still key. Later awaits can drop
+                // key status and make a second read report 0 (crbug.com/719296).
+                const earlyOuterWidth = window.outerWidth;
                 const canvas = document.createElement('canvas');
                 const ctx = canvas.getContext('2d');
                 ctx.font = '16px sans-serif';
@@ -2273,7 +2479,7 @@ mod tests {
                     hasGpu,
                     gpuAdapter,
                     dpr: window.devicePixelRatio,
-                    outerWidth: window.outerWidth,
+                    outerWidth: window.outerWidth || earlyOuterWidth,
                     screenWidth: screen.width,
                     screenHeight: screen.height,
                     availHeight: screen.availHeight,
@@ -2301,7 +2507,6 @@ mod tests {
         }
         .await;
 
-        let pid = child.id();
         kill_pid_tree(pid);
         let _ = child.wait();
         let _ = fs::remove_dir_all(&user_data_dir);
