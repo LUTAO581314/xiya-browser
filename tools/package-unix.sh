@@ -47,6 +47,10 @@ else
   browser="$resources/kernel/$kv/Chromium.app/Contents/MacOS/Chromium"
   lipo "$browser" -verify_arch arm64
   lipo "$exe" -verify_arch arm64
+  # codesign rejects Finder info, resource forks, and AppleDouble files
+  # copied with the Chromium bundle.
+  xattr -cr "$dist"
+  dot_clean -m "$dist"
   codesign --force --sign - "$dist"
   codesign --verify --strict --verbose "$dist"
 fi
