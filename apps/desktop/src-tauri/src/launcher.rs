@@ -940,20 +940,7 @@ pub fn format_cli_preview(
     lines.join(" \\\n")
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn launch_profile_session(
-    manager: &SessionManager,
-    data_dir: &Path,
-    profile: &Profile,
-    proxy: Option<&ProxyConfig>,
-    all_extensions: &[ExtensionItem],
-    settings: &AppSettings,
-    mode_override: Option<String>,
-    proxy_check: &mut Option<IpCheckResult>,
-) -> Result<(RunningSessionView, Vec<String>), String> {
-    let mode = mode_override.unwrap_or_else(|| profile.default_mode.clone());
-    let mut sessions = manager.sessions.lock().await;
-
+fn forget_already_exited_sessions(sessions: &mut HashMap<String, RunningSession>) {
     // Clean out any process that already exited on its own
     let mut dead_ids = Vec::new();
     for (id, sess) in sessions.iter_mut() {
@@ -971,6 +958,41 @@ pub async fn launch_profile_session(
             }
         }
     }
+}
+
+async fn resolve_launch_proxy(
+    proxy: Option<&ProxyConfig>,
+    proxy_check: &mut Option<IpCheckResult>,
+) -> Result<Option<IpCheckResult>, String> {
+    let mut resolved_check: Option<IpCheckResult> = None;
+    if let Some(px) = proxy {
+        let check = if is_fresh_proxy_check(px, chrono::Utc::now()) {
+            px.last_check.clone().expect("is_fresh_proxy_check ensured Some")
+        } else {
+            let fresh = check_proxy_ip(px).await;
+            *proxy_check = Some(fresh.clone());
+            fresh
+        };
+        validate_launch_proxy_check(px, &check)?;
+        resolved_check = Some(check);
+    }
+    Ok(resolved_check)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn launch_profile_session(
+    manager: &SessionManager,
+    data_dir: &Path,
+    profile: &Profile,
+    proxy: Option<&ProxyConfig>,
+    all_extensions: &[ExtensionItem],
+    settings: &AppSettings,
+    mode_override: Option<String>,
+    proxy_check: &mut Option<IpCheckResult>,
+) -> Result<(RunningSessionView, Vec<String>), String> {
+    let mode = mode_override.unwrap_or_else(|| profile.default_mode.clone());
+    let mut sessions = manager.sessions.lock().await;
+    forget_already_exited_sessions(&mut sessions);
 
     if sessions.contains_key(&profile.id) {
         return Err(format!("环境「{}」已在运行中，单实例锁禁止重复打开", profile.name));
@@ -984,18 +1006,7 @@ pub async fn launch_profile_session(
     }
 
     // Hard Proxy Kill-Switch: NEVER allow unverified launch when a proxy is bound.
-    let mut resolved_check: Option<IpCheckResult> = None;
-    if let Some(px) = proxy {
-        let check = if is_fresh_proxy_check(px, chrono::Utc::now()) {
-            px.last_check.clone().expect("is_fresh_proxy_check ensured Some")
-        } else {
-            let fresh = check_proxy_ip(px).await;
-            *proxy_check = Some(fresh.clone());
-            fresh
-        };
-        validate_launch_proxy_check(px, &check)?;
-        resolved_check = Some(check);
-    }
+    let resolved_check = resolve_launch_proxy(proxy, proxy_check).await?;
 
     let resolved_geo = resolved_check
         .as_ref()

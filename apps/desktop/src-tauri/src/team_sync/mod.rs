@@ -42,6 +42,20 @@ pub(crate) use commands::{
     team_push_profile, team_set_vault_key, team_share_profiles, team_sync_all, team_sync_pull,
     team_unshare_resource, team_update_member,
 };
+mod runtime;
+pub(crate) use runtime::{RuntimeSnapshot, TeamRuntime};
+mod permissions;
+pub(crate) use permissions::{
+    ensure_cookie_export_allowed, ensure_cookie_export_allowed_async,
+    ensure_proxy_manage_allowed_async,
+};
+pub(crate) use permissions::{
+    can_register_profile, cookie_export_denied, ensure_admin_role_async,
+    ensure_can_register_profile_async, proxy_manage_denied,
+};
+mod invites;
+pub(crate) use invites::{encode_invite_code, parse_invite_code, InvitePayload};
+
 mod snapshot;
 
 pub(crate) use crypto::{
@@ -279,174 +293,6 @@ pub struct UpdateMemberInput {
     pub password: Option<String>,
 }
 
-// ---------------------------------------------------------------------------
-// 运行时缓存（不落盘）
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone, Default)]
-pub(crate) struct RuntimeSnapshot {
-    pub health: Option<Health>,
-    pub locks: Vec<Lease>,
-    pub profiles: Vec<ProfileMeta>,
-    pub events: Vec<String>,
-    pub last_error: Option<String>,
-}
-
-#[derive(Debug, Default)]
-struct RuntimeInner {
-    health: Option<Health>,
-    locks: Vec<Lease>,
-    profiles: Vec<ProfileMeta>,
-    events: Vec<String>,
-    last_error: Option<String>,
-    /// profileId -> 本机持有的 leaseId（用于心跳与关闭后释放）。
-    leases: HashMap<String, String>,
-    /// 本机改过、尚未成功共享的环境。30 秒元数据同步不得覆盖这些修改。
-    dirty_metadata: HashSet<String>,
-    /// 正在心跳的 leaseId。同一租约只保留一个心跳任务。
-    heartbeats: HashSet<String>,
-}
-
-#[derive(Debug, Default)]
-pub(crate) struct TeamRuntime {
-    inner: Mutex<RuntimeInner>,
-}
-
-impl TeamRuntime {
-    pub(crate) fn push_event(&self, message: impl Into<String>) {
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.events.insert(
-                0,
-                format!("{} {}", chrono::Local::now().format("%m-%d %H:%M"), message.into()),
-            );
-            inner.events.truncate(40);
-        }
-    }
-
-    fn set_health(&self, health: Option<Health>) {
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.health = health;
-            inner.last_error = None;
-        }
-    }
-
-    fn set_error(&self, message: impl Into<String>) {
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.health = None;
-            inner.last_error = Some(message.into());
-        }
-    }
-
-    /// 记录同步或关闭上传失败，保留已有健康状态，供团队页「最近错误」展示。
-    pub(crate) fn note_error(&self, message: impl Into<String>) {
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.last_error = Some(message.into());
-        }
-    }
-
-    pub(crate) fn clear_note(&self) {
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.last_error = None;
-        }
-    }
-
-    fn set_sync(&self, profiles: Vec<ProfileMeta>, locks: Vec<Lease>) {
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.profiles = profiles;
-            inner.locks = locks;
-        }
-    }
-
-    pub(crate) fn upsert_profile(&self, meta: ProfileMeta) {
-        if let Ok(mut inner) = self.inner.lock() {
-            if let Some(existing) = inner.profiles.iter_mut().find(|m| m.profile_id == meta.profile_id) {
-                *existing = meta;
-            } else {
-                inner.profiles.push(meta);
-            }
-        }
-    }
-
-    fn set_locks(&self, locks: Vec<Lease>) {
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.locks = locks;
-        }
-    }
-
-    pub(crate) fn remember_lease(&self, profile_id: &str, lease_id: &str) {
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.leases.insert(profile_id.to_string(), lease_id.to_string());
-        }
-    }
-
-    pub(crate) fn mark_metadata_dirty(&self, profile_id: &str) {
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.dirty_metadata.insert(profile_id.to_string());
-        }
-    }
-
-    pub(crate) fn clear_metadata_dirty(&self, profile_id: &str) {
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.dirty_metadata.remove(profile_id);
-        }
-    }
-
-    pub(crate) fn is_metadata_dirty(&self, profile_id: &str) -> bool {
-        self.inner
-            .lock()
-            .ok()
-            .is_some_and(|inner| inner.dirty_metadata.contains(profile_id))
-    }
-
-    fn try_begin_heartbeat(&self, lease_id: &str) -> bool {
-        self.inner
-            .lock()
-            .ok()
-            .is_some_and(|mut inner| inner.heartbeats.insert(lease_id.to_string()))
-    }
-
-    fn end_heartbeat(&self, lease_id: &str) {
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.heartbeats.remove(lease_id);
-        }
-    }
-
-    pub(crate) fn forget_lease(&self, profile_id: &str) {
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.leases.remove(profile_id);
-        }
-    }
-
-    pub(crate) fn lease_for(&self, profile_id: &str) -> Option<String> {
-        self.inner.lock().ok().and_then(|inner| inner.leases.get(profile_id).cloned())
-    }
-
-    pub(crate) fn snapshot(&self) -> RuntimeSnapshot {
-        match self.inner.lock() {
-            Ok(inner) => RuntimeSnapshot {
-                health: inner.health.clone(),
-                locks: inner.locks.clone(),
-                profiles: inner.profiles.clone(),
-                events: inner.events.clone(),
-                last_error: inner.last_error.clone(),
-            },
-            Err(_) => RuntimeSnapshot::default(),
-        }
-    }
-
-    /// 退出登录时清空运行时缓存，避免切换服务器后残留旧健康状态 / 锁 / 目录。
-    pub(crate) fn reset(&self) {
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.health = None;
-            inner.locks.clear();
-            inner.profiles.clear();
-            inner.last_error = None;
-            inner.leases.clear();
-            inner.dirty_metadata.clear();
-            inner.heartbeats.clear();
-        }
-    }
-}
 
 
 
@@ -651,92 +497,12 @@ pub(crate) fn report_audit_event(
 
 
 /// 是否允许登记/更新团队环境元数据：仅 owner / admin。
-fn can_register_profile(role: &str) -> bool {
-    matches!(role, "owner" | "admin")
-}
-
-/// 是否禁止导出 Cookie：operator 与 viewer 同样受限。
-fn cookie_export_denied(role: &str) -> bool {
-    matches!(role, "operator" | "viewer")
-}
-
-/// 是否禁止管理/修改代理配置：operator 与 viewer 同样受限。
-fn proxy_manage_denied(role: &str) -> bool {
-    matches!(role, "operator" | "viewer")
-}
-
-/// 团队模式下限制 operator 与 viewer 导出 Cookie（代理管理同样受限）。
-pub(crate) fn ensure_cookie_export_allowed(ctx: &AppContext) -> Result<(), String> {
-    let cfg = config(ctx)?;
-    if cfg.enabled && cookie_export_denied(&cfg.role) {
-        return Err(format!("当前团队角色为 {}，禁止导出 Cookie", cfg.role));
-    }
-    Ok(())
-}
-
-
-pub(crate) async fn ensure_cookie_export_allowed_async(ctx: &AppContext) -> Result<(), String> {
-    let mut cfg = config(ctx)?;
-    if cfg.enabled && cookie_export_denied(&cfg.role) {
-        cfg = refresh_self_from_server(ctx).await?;
-    }
-    if cfg.enabled && cookie_export_denied(&cfg.role) {
-        return Err(format!("当前团队角色为 {}，禁止导出 Cookie", cfg.role));
-    }
-    Ok(())
-}
-
-pub(crate) async fn ensure_proxy_manage_allowed_async(ctx: &AppContext) -> Result<(), String> {
-    let mut cfg = config(ctx)?;
-    if cfg.enabled && proxy_manage_denied(&cfg.role) {
-        cfg = refresh_self_from_server(ctx).await?;
-    }
-    if cfg.enabled && proxy_manage_denied(&cfg.role) {
-        return Err(format!("当前团队角色为 {}，禁止管理或修改代理配置", cfg.role));
-    }
-    Ok(())
-}
-
-pub(super) async fn ensure_admin_role_async(
-    ctx: &AppContext,
-    err_msg: &str,
-) -> Result<TeamConfig, String> {
-    let mut cfg = config(ctx)?;
-    require_login(&cfg)?;
-    if !can_register_profile(&cfg.role) {
-        cfg = refresh_self_from_server(ctx).await?;
-        require_login(&cfg)?;
-    }
-    if !can_register_profile(&cfg.role) {
-        return Err(err_msg.to_string());
-    }
-    Ok(cfg)
-}
-
-async fn ensure_can_register_profile_async(
-    ctx: &AppContext,
-    err_msg: &str,
-) -> Result<TeamConfig, String> {
-    ensure_admin_role_async(ctx, err_msg).await
-}
 
 
 // ---------------------------------------------------------------------------
 // 一键接入码、跨分组全量共享、取消共享与统一同步
 // ---------------------------------------------------------------------------
 
-const INVITE_PREFIX: &str = "xiya-team://v1/";
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct InvitePayload {
-    pub(crate) server_url: String,
-    #[serde(default)]
-    pub(crate) username: String,
-    #[serde(default)]
-    pub(crate) password: String,
-    pub(crate) vault_key: String,
-}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -795,33 +561,6 @@ fn ensure_vault_key_for_admin(ctx: &AppContext, cfg: &mut TeamConfig) -> Result<
     Ok(())
 }
 
-pub(crate) fn encode_invite_code(payload: &InvitePayload) -> Result<String, String> {
-    let bytes =
-        serde_json::to_vec(payload).map_err(|e| format!("序列化团队接入码失败：{e}"))?;
-    Ok(format!("{INVITE_PREFIX}{}", URL_SAFE_NO_PAD.encode(bytes)))
-}
-
-pub(crate) fn parse_invite_code(raw: &str) -> Result<InvitePayload, String> {
-    let Some(start) = raw.find(INVITE_PREFIX) else {
-        return Err("未在粘贴内容中找到有效的团队接入码（xiya-team://v1/...）".to_string());
-    };
-    let rest = &raw[start + INVITE_PREFIX.len()..];
-    let token: String = rest
-        .chars()
-        .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_')
-        .collect();
-    if token.is_empty() {
-        return Err("团队接入码内容为空".to_string());
-    }
-    let decoded = URL_SAFE_NO_PAD
-        .decode(token.as_bytes())
-        .map_err(|_| "团队接入码格式无效（Base64 解码失败）".to_string())?;
-    let mut payload: InvitePayload = serde_json::from_slice(&decoded)
-        .map_err(|_| "团队接入码格式无效（JSON 解析失败）".to_string())?;
-    payload.server_url = normalize_server_url(&payload.server_url)?;
-    decode_key(&payload.vault_key)?;
-    Ok(payload)
-}
 
 
 
