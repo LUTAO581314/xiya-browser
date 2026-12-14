@@ -2259,7 +2259,7 @@ function run(argv) {
         browser_ws: &str,
         client: &mut crate::cdp::CdpClient,
         pid: u32,
-    ) -> Result<(), String> {
+    ) -> Result<(i64, i64), String> {
         let mut previous = None;
         let mut stable_samples = 0i32;
         let mut seen_positive = false;
@@ -2305,7 +2305,7 @@ function run(argv) {
                 if previous == Some(current) {
                     stable_samples += 1;
                     if stable_samples >= 3 {
-                        return Ok(());
+                        return Ok(current);
                     }
                 } else {
                     stable_samples = 0;
@@ -2396,16 +2396,15 @@ function run(argv) {
             }
 
             // Headless Chromium on macOS reports zero outerWidth. This probe is
-            // headed; wait until that real window is key and its frame has settled.
+            // headed; make that real window key before the fingerprint reads.
             #[cfg(target_os = "macos")]
-            wait_for_macos_window_geometry(&browser_ws, &mut client, pid).await?;
+            {
+                let _ = wait_for_macos_window_geometry(&browser_ws, &mut client, pid).await?;
+            }
             #[cfg(not(target_os = "macos"))]
             drop(browser_ws);
 
             let expr = r#"(async () => {
-                // Sample while the macOS window is still key. Later awaits can drop
-                // key status and make a second read report 0 (crbug.com/719296).
-                const earlyOuterWidth = window.outerWidth;
                 const canvas = document.createElement('canvas');
                 const ctx = canvas.getContext('2d');
                 ctx.font = '16px sans-serif';
@@ -2479,7 +2478,7 @@ function run(argv) {
                     hasGpu,
                     gpuAdapter,
                     dpr: window.devicePixelRatio,
-                    outerWidth: window.outerWidth || earlyOuterWidth,
+                    outerWidth: window.outerWidth,
                     screenWidth: screen.width,
                     screenHeight: screen.height,
                     availHeight: screen.availHeight,
@@ -2503,7 +2502,18 @@ function run(argv) {
                     }),
                 )
                 .await?;
-            Ok(eval_res["result"]["value"].clone())
+            let value = eval_res["result"]["value"].clone();
+            // Assert the frame size from a fresh settle after the probe. Do not
+            // reuse an earlier sample when a later outerWidth read is 0.
+            #[cfg(target_os = "macos")]
+            let value = {
+                let mut value = value;
+                let settled_outer =
+                    wait_for_macos_window_geometry(&browser_ws, &mut client, pid).await?;
+                value["outerWidth"] = serde_json::json!(settled_outer.0);
+                value
+            };
+            Ok(value)
         }
         .await;
 
