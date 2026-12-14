@@ -1073,7 +1073,13 @@ async fn get_profile_cli_preview(
         let exe = resolve_kernel_executable(&guard.settings.kernel_version).unwrap_or_else(|_| {
             resolve_kernel_root()
                 .join(&guard.settings.kernel_version)
-                .join("chrome.exe")
+                .join(if cfg!(target_os = "windows") {
+                    "chrome.exe"
+                } else if cfg!(target_os = "macos") {
+                    "Chromium.app/Contents/MacOS/Chromium"
+                } else {
+                    "chrome"
+                })
         });
         let proxy_opt = prof
             .proxy_id
@@ -1429,6 +1435,21 @@ async fn open_data_dir(ctx: State<'_, AppContext>) -> Result<(), String> {
             .spawn()
             .map_err(|e| format!("打开目录失败: {e}"))?;
     }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let opener = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        std::process::Command::new(opener)
+            .arg(&ctx.data_dir)
+            .spawn()
+            .map_err(|e| format!("打开目录失败: {e}"))?;
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    return Err("当前平台不支持打开数据目录".to_string());
+    #[allow(unreachable_code)]
     Ok(())
 }
 

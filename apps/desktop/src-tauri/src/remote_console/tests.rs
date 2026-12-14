@@ -576,13 +576,10 @@
     async fn e2e_remote_viewport_override_and_isolated_input_probe() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let local_kernel = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(
-            "../../../kernel/148.0.7778.215/ungoogled-chromium_148.0.7778.215-1.1_windows_x64/chrome.exe",
-        );
         let kernel = std::env::var_os("XIYA_E2E_KERNEL")
             .map(std::path::PathBuf::from)
             .filter(|p| p.is_file())
-            .or_else(|| local_kernel.is_file().then_some(local_kernel));
+            .or_else(|| crate::kernel::resolve_kernel_executable("148.0.7778.215").ok());
         let Some(kernel_path) = kernel else {
             eprintln!("未找到本地 Chromium 内核，跳过 Remote Console 3.0 真实视口与输入探测验证");
             return;

@@ -238,7 +238,7 @@ export function CookieBotPanel({ profiles, soundAlert }: { profiles: Profile[]; 
             {error || feedback}
           </p>
         )}
-        {!isTauri && <p className="text-[var(--muted)]">请在 Windows 桌面端执行 Cookie Bot 任务。</p>}
+        {!isTauri && <p className="text-[var(--muted)]">请在桌面端执行 Cookie Bot 任务。</p>}
 
         <div className="xiya-segmented w-fit" role="tablist" aria-label="Cookie Bot 模式">
           {(['warmup', 'keepalive'] as const).map((item) => (

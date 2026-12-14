@@ -1,5 +1,5 @@
 //! 环境清洗与自检（Environment Hygiene & Self-Check）：
-//! - 自检：检查指纹内核、DPAPI 加密、多账号防关联（重复指纹种子 / 代理复用）、
+//! - 自检：检查指纹内核、本地配置加密、多账号防关联（重复指纹种子 / 代理复用）、
 //!   失效代理与扩展引用、残留浏览器锁文件、孤立环境目录及可释放缓存体积。
 //! - 清洗：在严格跳过运行中环境、完整保留账号 Cookie / Local Storage / IndexedDB / Preferences
 //!   的前提下，安全清理缓存与崩溃转储、异常退出残留锁、孤立目录与失效引用，并支持可选修复重复种子。
@@ -250,14 +250,31 @@ pub fn inspect_state_health(
 
     // 2. 本地加密与配置健康
     let dpapi = crate::storage::uses_dpapi();
+    #[cfg(unix)]
+    let unix_encrypted = {
+        use std::os::unix::fs::PermissionsExt;
+        let format_ok = fs::read(data_dir.join("state.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+            .and_then(|value| value.get("format").and_then(|v| v.as_str()).map(str::to_owned))
+            .as_deref() == Some("unix-aes256-gcm-v1");
+        let key_ok = fs::symlink_metadata(data_dir.join("state.key"))
+            .map(|m| m.is_file() && m.len() == 32 && m.permissions().mode() & 0o077 == 0)
+            .unwrap_or(false);
+        format_ok && key_ok
+    };
+    #[cfg(not(unix))]
+    let unix_encrypted = false;
     let state_tmps = list_state_temp_files(data_dir);
     let mut sec_details = vec![format!(
         "数据目录：{}（{}）",
         data_dir.display(),
         if dpapi {
             "Windows DPAPI 加密保护中"
+        } else if unix_encrypted {
+            "配置使用 AES-256-GCM 加密；请安全备份 state.json 和 state.key"
         } else {
-            "非 Windows 平台未启用 DPAPI"
+            "未检测到受保护的本地配置和密钥"
         }
     )];
     if !state_tmps.is_empty() {
@@ -266,7 +283,7 @@ pub fn inspect_state_health(
             state_tmps.len()
         ));
     }
-    let sec_level = if !dpapi || !state_tmps.is_empty() {
+    let sec_level = if !(dpapi || unix_encrypted) || !state_tmps.is_empty() {
         "warn"
     } else {
         "ok"
@@ -278,8 +295,10 @@ pub fn inspect_state_health(
         summary: if state_tmps.is_empty() {
             if dpapi {
                 "DPAPI 加密正常，无临时残留".into()
+            } else if unix_encrypted {
+                "检测到加密配置和私有密钥，无临时残留".into()
             } else {
-                "配置文件完整".into()
+                "未检测到受保护的本地配置".into()
             }
         } else {
             format!("发现 {} 个残留临时配置文件", state_tmps.len())

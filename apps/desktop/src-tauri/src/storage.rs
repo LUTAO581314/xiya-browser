@@ -7,6 +7,9 @@ use crate::models::{AppSettings, PersistedState};
 #[cfg(windows)]
 #[path = "storage_dpapi.rs"]
 mod dpapi;
+#[cfg(unix)]
+#[path = "storage_unix.rs"]
+mod unix;
 
 pub fn uses_dpapi() -> bool {
     cfg!(windows)
@@ -19,10 +22,28 @@ pub fn resolve_data_dir() -> PathBuf {
             return PathBuf::from(trimmed);
         }
     }
+    // Existing installations used this location on Unix; keep their data in place.
+    #[cfg(unix)]
+    if let Some(home) = std::env::var_os("HOME") {
+        let legacy = PathBuf::from(home).join(".xiya-browser").join("data");
+        if legacy.join("state.json").exists() || legacy.join("state.json.tmp").exists() {
+            return legacy;
+        }
+    }
+    #[cfg(windows)]
     if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
         return PathBuf::from(local_app).join("XiyaBrowser").join("data");
     }
+    #[cfg(target_os = "linux")]
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|p| Path::new(p).is_absolute()) {
+        return PathBuf::from(xdg).join("xiya-browser").join("data");
+    }
     if let Ok(home) = std::env::var("HOME") {
+        #[cfg(target_os = "macos")]
+        return PathBuf::from(home).join("Library/Application Support/XiyaBrowser/data");
+        #[cfg(target_os = "linux")]
+        return PathBuf::from(home).join(".local/share/xiya-browser/data");
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         return PathBuf::from(home).join(".xiya-browser").join("data");
     }
     std::env::current_dir()
@@ -38,6 +59,8 @@ pub fn ensure_data_layout(data_dir: &Path) -> Result<(), String> {
         .map_err(|e| format!("Failed to create extensions dir: {e}"))?;
     fs::create_dir_all(data_dir.join("logs"))
         .map_err(|e| format!("Failed to create logs dir: {e}"))?;
+    #[cfg(unix)]
+    unix::protect_directories(data_dir)?;
     Ok(())
 }
 
@@ -78,7 +101,11 @@ pub fn load_state(data_dir: &Path) -> Result<PersistedState, String> {
     };
 
     let value: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| {
-        format!("配置文件的 JSON 无效（第 {} 行，第 {} 列）", e.line(), e.column())
+        format!(
+            "配置文件的 JSON 无效（第 {} 行，第 {} 列）",
+            e.line(),
+            e.column()
+        )
     })?;
     let encrypted = value.get("format").is_some() || value.get("ciphertext").is_some();
     let mut state: PersistedState = if encrypted {
@@ -86,8 +113,12 @@ pub fn load_state(data_dir: &Path) -> Result<PersistedState, String> {
         {
             dpapi::decode_state(value)?
         }
-        #[cfg(not(windows))]
-        return Err("此配置由 Windows DPAPI 保护，请使用原 Windows 账户打开。".to_string());
+        #[cfg(unix)]
+        {
+            unix::decode_state(data_dir, value)?
+        }
+        #[cfg(not(any(windows, unix)))]
+        return Err("当前平台不支持加密配置。".to_string());
     } else {
         serde_json::from_value(value).map_err(|_| "旧版配置文件的数据结构无效。".to_string())?
     };
@@ -99,7 +130,7 @@ pub fn load_state(data_dir: &Path) -> Result<PersistedState, String> {
         migrated_v031 = true;
     }
 
-    if needs_recovery || (uses_dpapi() && !encrypted) || migrated_v031 {
+    if needs_recovery || ((cfg!(windows) || cfg!(unix)) && !encrypted) || migrated_v031 {
         save_state(data_dir, &state)?;
     }
     match fs::remove_file(legacy_tmp_path) {
@@ -116,12 +147,19 @@ pub fn save_state(data_dir: &Path, state: &PersistedState) -> Result<(), String>
     let tmp_path = data_dir.join(format!("state.json.{}.tmp", uuid::Uuid::new_v4()));
     #[cfg(windows)]
     let serialized = dpapi::encode_state(state)?;
-    #[cfg(not(windows))]
-    let serialized = serde_json::to_vec_pretty(state).map_err(|e| format!("无法序列化应用配置：{e}"))?;
+    #[cfg(unix)]
+    let serialized = unix::encode_state(data_dir, state)?;
+    #[cfg(not(any(windows, unix)))]
+    return Err("当前平台不支持加密配置。".to_string());
 
-    let mut tmp_file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut tmp_file = options
         .open(&tmp_path)
         .map_err(|e| format!("无法创建临时配置文件：{e}"))?;
     let written = tmp_file
@@ -144,7 +182,8 @@ mod tests {
 
     #[test]
     fn roundtrip_state_persistence() {
-        let temp_dir = std::env::temp_dir().join(format!("xiya-storage-test-{}", uuid::Uuid::new_v4()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("xiya-storage-test-{}", uuid::Uuid::new_v4()));
         let loaded = load_state(&temp_dir).expect("should create default state");
         assert!(loaded.groups.is_empty());
         assert_eq!(loaded.settings.kernel_version, "148.0.7778.215");
@@ -156,6 +195,48 @@ mod tests {
         let reloaded = load_state(&temp_dir).expect("should reload state");
         assert!(reloaded.groups.contains(&"IG-测试组".to_string()));
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn migrates_plaintext_and_rejects_missing_key_and_tampering() {
+        use std::os::unix::fs::PermissionsExt;
+        for source in ["state.json", "state.json.tmp"] {
+            let dir =
+                std::env::temp_dir().join(format!("xiya-unix-migration-{}", uuid::Uuid::new_v4()));
+            ensure_data_layout(&dir).unwrap();
+            let mut legacy = default_state();
+            legacy.groups.push("private-test-value".to_string());
+            fs::write(dir.join(source), serde_json::to_vec(&legacy).unwrap()).unwrap();
+            assert_eq!(load_state(&dir).unwrap().groups, legacy.groups);
+            let state_path = dir.join("state.json");
+            let encrypted = fs::read(&state_path).unwrap();
+            assert!(!String::from_utf8_lossy(&encrypted).contains("private-test-value"));
+            assert_eq!(
+                fs::metadata(dir.join("state.key"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+            assert_eq!(
+                fs::metadata(&state_path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert!(!dir.join("state.json.tmp").exists());
+            let mut damaged: serde_json::Value = serde_json::from_slice(&encrypted).unwrap();
+            damaged["ciphertext"] = serde_json::json!("AAAA");
+            let damaged = serde_json::to_vec(&damaged).unwrap();
+            fs::write(&state_path, &damaged).unwrap();
+            assert!(load_state(&dir).is_err());
+            assert_eq!(fs::read(&state_path).unwrap(), damaged);
+            fs::write(&state_path, &encrypted).unwrap();
+            fs::remove_file(dir.join("state.key")).unwrap();
+            assert!(load_state(&dir).is_err());
+            assert_eq!(fs::read(&state_path).unwrap(), encrypted);
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 
     #[cfg(windows)]
@@ -177,8 +258,8 @@ mod tests {
             last_check: None,
         });
         for source in ["state.json", "state.json.tmp"] {
-            let temp_dir = std::env::temp_dir()
-                .join(format!("xiya-migration-test-{}", uuid::Uuid::new_v4()));
+            let temp_dir =
+                std::env::temp_dir().join(format!("xiya-migration-test-{}", uuid::Uuid::new_v4()));
             ensure_data_layout(&temp_dir).unwrap();
             fs::write(temp_dir.join(source), serde_json::to_vec(&legacy).unwrap()).unwrap();
 
@@ -199,7 +280,8 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn rejects_corrupted_encrypted_state_without_replacing_it() {
-        let temp_dir = std::env::temp_dir().join(format!("xiya-dpapi-test-{}", uuid::Uuid::new_v4()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("xiya-dpapi-test-{}", uuid::Uuid::new_v4()));
         let state_path = temp_dir.join("state.json");
         save_state(&temp_dir, &default_state()).unwrap();
         let mut corrupted: serde_json::Value =
