@@ -2126,6 +2126,7 @@ mod tests {
             Some(cdp_port),
             &[],
         );
+        #[cfg(not(target_os = "macos"))]
         args.push("--headless=new".to_string());
         args.push("--no-first-run".to_string());
         args.push(test_url.to_string());
@@ -2164,6 +2165,38 @@ mod tests {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+
+            // macOS headless Chromium reports zero outerWidth. Wait for the real
+            // window to report stable dimensions before taking the geometry sample.
+            #[cfg(target_os = "macos")]
+            {
+                let mut previous = None;
+                let mut stable_samples = 0;
+                for _ in 0..100 {
+                    let geometry = client.call(
+                        "Runtime.evaluate",
+                        serde_json::json!({
+                            "expression": "[window.outerWidth, window.outerHeight]",
+                            "returnByValue": true
+                        }),
+                    ).await?;
+                    let dimensions = &geometry["result"]["value"];
+                    let width = dimensions[0].as_i64().unwrap_or(0);
+                    let height = dimensions[1].as_i64().unwrap_or(0);
+                    let current = (width, height);
+                    if width > 0 && height > 0 && previous == Some(current) {
+                        stable_samples += 1;
+                        if stable_samples >= 3 { break; }
+                    } else {
+                        stable_samples = 0;
+                    }
+                    previous = Some(current);
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                if stable_samples < 3 {
+                    return Err("Chromium window geometry did not settle".to_string());
+                }
             }
 
             let expr = r#"(async () => {

@@ -40,8 +40,8 @@ if [[ "$RUNNER_OS" = Linux ]]; then
 else
   ditto "kernel/$kv" "$resources/kernel/$kv"
   browser="$resources/kernel/$kv/Chromium.app/Contents/MacOS/Chromium"
-  lipo -verify_arch arm64 "$browser"
-  lipo -verify_arch arm64 "$exe"
+  lipo "$browser" -verify_arch arm64
+  lipo "$exe" -verify_arch arm64
   codesign --force --sign - "$dist"
   codesign --verify --strict --verbose "$dist"
 fi

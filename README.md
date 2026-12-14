@@ -3,7 +3,7 @@
 <p>
   <img src="https://img.shields.io/badge/version-v0.3.3-4f8cff?style=flat-square" alt="Version v0.3.3" />
   <img src="https://img.shields.io/badge/license-AGPL--3.0-22c55e?style=flat-square" alt="License AGPL-3.0" />
-  <img src="https://img.shields.io/badge/platform-Windows%20x64%20%2B%20Linux%20Server-0078d4?style=flat-square" alt="Platform Windows x64 + Linux Server" />
+  <img src="https://img.shields.io/badge/platform-Windows%20x64%20%2B%20Linux%20x64%20%2B%20macOS%20ARM64-0078d4?style=flat-square" alt="Windows x64, Linux x64, macOS ARM64" />
   <img src="https://img.shields.io/badge/stack-Tauri%202%20%2B%20Rust%20%2B%20React-f59e0b?style=flat-square" alt="Tech Stack" />
   <img src="https://img.shields.io/badge/kernel-FingerprintChromium%20148-38bdf8?style=flat-square" alt="Kernel FingerprintChromium 148" />
 </p>
@@ -33,6 +33,8 @@ flowchart LR
 ```
 
 ## 快速下载与安装
+
+**Linux 和 macOS 桌面端**　[下载 Ubuntu 24.04 x64 的 DEB 和 Apple Silicon 的 DMG](https://github.com/LUTAO581314/xiya-browser/releases/tag/v0.3.3-unix.1) · [安装、兼容性和备份说明](docs/unix-desktop.md)。macOS 包采用临时签名，尚未通过 Apple 公证。这两个平台的 Chromium 148 使用原生 Canvas 渲染以保证文字排版正常。
 
 前往 [GitHub Releases 最新版本](https://github.com/LUTAO581314/xiya-browser/releases/latest) 下载开箱即用安装包。当前版本为桌面端 **v0.3.3**（Team Server 为 **v0.7.1**）。
 
