@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { Component, Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
+import type { ReactNode } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { useTeamSync } from './hooks/useTeamSync';
 import {
@@ -21,16 +22,16 @@ import {
   X
 } from 'lucide-react';
 import { api } from './api';
-import { ApiView } from './components/ApiView';
+const ApiView = lazy(() => import('./components/ApiView').then((module) => ({ default: module.ApiView })));
 import { EnvironmentHygieneModal } from './components/EnvironmentHygieneModal';
-import { ExtensionsView } from './components/ExtensionsView';
+const ExtensionsView = lazy(() => import('./components/ExtensionsView').then((module) => ({ default: module.ExtensionsView })));
 import { HelpGuideModal } from './components/HelpGuideModal';
 import { NewProfileModal } from './components/NewProfileModal';
 import { ProfilesView } from './components/ProfilesView';
-import { ProxiesView } from './components/ProxiesView';
-import { SettingsView } from './components/SettingsView';
-import { TeamView } from './components/TeamView';
-import { TeamHubView } from './components/TeamHubView';
+const ProxiesView = lazy(() => import('./components/ProxiesView').then((module) => ({ default: module.ProxiesView })));
+const SettingsView = lazy(() => import('./components/SettingsView').then((module) => ({ default: module.SettingsView })));
+const TeamView = lazy(() => import('./components/TeamView').then((module) => ({ default: module.TeamView })));
+const TeamHubView = lazy(() => import('./components/TeamHubView').then((module) => ({ default: module.TeamHubView })));
 import { applyThemeTokens } from './theme';
 import type {
   AppSettings,
@@ -45,6 +46,21 @@ import type {
   TeamResourceKind,
   TeamShareResult
 } from './types';
+
+class ViewErrorBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  render() {
+    if (this.state.failed) {
+      return <div role="alert" className="text-sm text-[var(--danger)]">页面加载失败，请切换页面或重新启动应用后重试。</div>;
+    }
+    return this.props.children;
+  }
+}
 
 function canonicalResourceId(resourceId: string): string {
   return resourceId.split('__g_')[0] || resourceId;
@@ -913,6 +929,8 @@ export default function App() {
             )}
           </div>
 
+          <ViewErrorBoundary key={activeTab}>
+            <Suspense fallback={<div role="status" className="text-sm text-[var(--muted)]">正在加载页面…</div>}>
           {activeTab === 'profiles' && (
             <ProfilesView
               groups={groups}
@@ -1040,6 +1058,8 @@ export default function App() {
               onOpenDataDir={() => api.openDataDir()}
             />
           )}
+            </Suspense>
+          </ViewErrorBoundary>
         </main>
       </div>
 
