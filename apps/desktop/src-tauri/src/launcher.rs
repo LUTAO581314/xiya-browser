@@ -1707,6 +1707,7 @@ mod tests {
     #[test]
     fn custom_spoofing_modules_keep_the_effective_value_and_font_fallback() {
         let mut profile = sample_profile();
+        profile.os = std::env::consts::OS.into();
         let last_arg = if cfg!(windows) {
             "/Disable-Spoofing=audio,font"
         } else {

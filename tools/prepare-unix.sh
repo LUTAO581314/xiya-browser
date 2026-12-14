@@ -24,5 +24,12 @@ else
   if [[ ! -e "$bin" && -x "$dest/chromium" ]]; then ln -s chromium "$bin"; fi
   file "$bin"
   "$bin" --version
+  # Run native tests with the same root-owned Chromium path and policy as the deb.
+  sudo install -d -m 755 /opt/xiya-browser/kernel
+  sudo cp -R kernel/manifest.json "$dest" /opt/xiya-browser/kernel/
+  sudo chown -R root:root /opt/xiya-browser
+  sudo chmod -R go-w /opt/xiya-browser
+  sudo apparmor_parser -r packaging/xiya-browser.apparmor
+  echo "XIYA_KERNEL_DIR=/opt/xiya-browser/kernel" >> "$GITHUB_ENV"
 fi
 test -x "$bin"

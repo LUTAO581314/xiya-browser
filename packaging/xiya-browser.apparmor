@@ -1,0 +1,8 @@
+# Ubuntu 24.04: grant the bundled Chromium the user namespaces it needs
+# for its sandbox. The executable and its ancestors are owned by root.
+abi <abi/4.0>,
+include <tunables/global>
+
+profile xiya-browser /opt/xiya-browser/kernel/148.0.7778.215/chrome flags=(unconfined) {
+  userns,
+}

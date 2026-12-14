@@ -4,13 +4,10 @@
 
 ## Linux x64
 
-首个测试目标为 Ubuntu 24.04 桌面版。使用普通用户运行，保留整个解压目录，包括程序旁的 `kernel` 文件夹。文件选择器使用 Zenity，打开目录使用 xdg-open。
+面向 Ubuntu 24.04 桌面版。在下载目录中运行以下命令。安装后从应用菜单启动 Xiya Browser，使用普通用户运行。安装包将应用及内核安装到 `/opt/xiya-browser`，并通过 AppArmor 为固定路径下的 Chromium 启用其沙箱需要的用户命名空间。文件选择器使用 Zenity。
 
 ```sh
-sudo apt install libwebkit2gtk-4.1-0 libayatana-appindicator3-1 libxdo3 libnss3 libgbm1 libasound2t64 zenity xdg-utils
-tar -xzf Xiya-Browser-0.3.3-linux-x64.tar.gz
-cd Xiya-Browser-0.3.3-linux-x64
-./xiya-browser
+sudo apt install ./Xiya-Browser-0.3.3-linux-x64.deb
 ```
 
 ## macOS Apple Silicon

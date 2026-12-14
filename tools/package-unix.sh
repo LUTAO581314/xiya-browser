@@ -28,7 +28,15 @@ cp LICENSE THIRD_PARTY_NOTICES.md "$resources/"
 cp kernel/manifest.json "$resources/kernel/"
 if [[ "$RUNNER_OS" = Linux ]]; then
   cp -a "kernel/$kv" "$resources/kernel/"
-  browser="$resources/kernel/$kv/chrome"
+  deb="$out/$folder.deb"
+  bash tools/build-linux-deb.sh "$dist" "$deb" "$version"
+  sudo apt-get install -y "$deb"
+  dpkg-query -W xiya-browser
+  unset XIYA_KERNEL_DIR
+  exe=/opt/xiya-browser/xiya-browser
+  browser="/opt/xiya-browser/kernel/$kv/chrome"
+  cmp "$exe" "$dist/xiya-browser"
+  cmp "$browser" "$dist/kernel/$kv/chrome"
 else
   ditto "kernel/$kv" "$resources/kernel/$kv"
   browser="$resources/kernel/$kv/Chromium.app/Contents/MacOS/Chromium"
@@ -63,8 +71,8 @@ if [[ "$RUNNER_OS" = Linux ]]; then runner=(xvfb-run -a dbus-run-session --); fi
 ' smoke "$exe"
 echo 'Native startup and private state OK'
 if [[ "$RUNNER_OS" = Linux ]]; then
-  tar -C "$stage" -czf "$out/$folder.tar.gz" "$folder"
-  gzip -t "$out/$folder.tar.gz"
+  dpkg-deb --info "$deb"
+  sudo apt-get remove -y xiya-browser
 else
   ln -s /Applications "$stage/Applications"
   dmg="$out/Xiya-Browser-$version-macos-$(uname -m).dmg"
