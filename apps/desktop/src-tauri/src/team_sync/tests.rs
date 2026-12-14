@@ -1,0 +1,1081 @@
+use super::*;
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "xiya-team-sync-{tag}-{}",
+        uuid::Uuid::new_v4()
+    ));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn test_key() -> [u8; 32] {
+    let mut key = [0u8; 32];
+    for (index, byte) in key.iter_mut().enumerate() {
+        *byte = index as u8;
+    }
+    key
+}
+
+fn raw_tar_gz(name: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut header = tar::Header::new_gnu();
+    {
+        let old = header.as_old_mut();
+        let len = name.len().min(old.name.len());
+        old.name[..len].copy_from_slice(&name[..len]);
+    }
+    header.set_size(data.len() as u64);
+    header.set_mode(0o644);
+    header.set_mtime(0);
+    header.set_entry_type(tar::EntryType::Regular);
+    header.set_cksum();
+    let encoder = GzEncoder::new(Vec::new(), Compression::default());
+    let mut builder = tar::Builder::new(encoder);
+    builder.append(&header, data).expect("append raw entry");
+    builder.into_inner().expect("builder inner").finish().expect("finish gzip")
+}
+
+#[test]
+fn vault_key_is_32_bytes_base64() {
+    let key = generate_vault_key();
+    let decoded = base64::engine::general_purpose::STANDARD.decode(key).expect("base64");
+    assert_eq!(decoded.len(), 32);
+    assert!(decode_key(&generate_vault_key()).is_ok());
+    assert!(decode_key("not-base64!!").is_err());
+    assert!(decode_key("AAAA").is_err());
+}
+
+#[test]
+fn crypto_roundtrip_and_envelope_serialization() {
+    let key = test_key();
+    let aad = snapshot_aad("profile-1", 1);
+    let envelope = encrypt_payload(&key, &aad, "会话快照".as_bytes()).expect("encrypt");
+    let json = serde_json::to_string(&envelope).expect("serialize envelope");
+    let parsed: Envelope = serde_json::from_str(&json).expect("parse envelope");
+    let plain = decrypt_payload(&key, &aad, &parsed).expect("decrypt");
+    assert_eq!(String::from_utf8(plain).unwrap(), "会话快照");
+    assert_eq!(parsed.aad, aad);
+}
+
+#[test]
+fn crypto_rejects_tampered_ciphertext() {
+    let key = test_key();
+    let aad = snapshot_aad("profile-1", 1);
+    let mut envelope = encrypt_payload(&key, &aad, b"payload").expect("encrypt");
+    let mut bytes = base64::engine::general_purpose::STANDARD
+        .decode(&envelope.ciphertext)
+        .expect("decode");
+    bytes[0] ^= 0xFF;
+    envelope.ciphertext = base64::engine::general_purpose::STANDARD.encode(bytes);
+    assert!(decrypt_payload(&key, &aad, &envelope).is_err());
+}
+
+#[test]
+fn crypto_rejects_wrong_aad_and_wrong_key() {
+    let key = test_key();
+    let envelope = encrypt_payload(&key, &snapshot_aad("profile-1", 1), b"payload").expect("encrypt");
+    assert!(decrypt_payload(&key, &snapshot_aad("profile-1", 2), &envelope).is_err());
+    assert!(decrypt_payload(&key, &snapshot_aad("profile-2", 1), &envelope).is_err());
+    let mut other = test_key();
+    other[0] ^= 0xFF;
+    assert!(decrypt_payload(&other, &snapshot_aad("profile-1", 1), &envelope).is_err());
+}
+
+#[test]
+fn whitelist_accepts_only_session_paths() {
+    assert!(allowed_session_path("Default/Cookies"));
+    assert!(allowed_session_path("Default/Network/Cookies"));
+    assert!(allowed_session_path("Default/Local Storage/leveldb/000001.ldb"));
+    assert!(!allowed_session_path("Default/Cache/data_0"));
+    assert!(!allowed_session_path("Default/Code Cache/js/abc"));
+    assert!(!allowed_session_path("Default/Network/Cookies/../../evil"));
+}
+
+#[test]
+fn pack_session_excludes_cache_and_lock_files() {
+    let source = temp_dir("pack-src");
+    fs::create_dir_all(source.join("Default/Local Storage/leveldb")).unwrap();
+    fs::create_dir_all(source.join("Default/Cache")).unwrap();
+    fs::create_dir_all(source.join("Default/Code Cache")).unwrap();
+    fs::create_dir_all(source.join("Default/Network")).unwrap();
+    fs::write(source.join("Default/Cookies"), b"cookie-db").unwrap();
+    fs::write(source.join("Default/Network/Cookies"), b"network-cookie-db").unwrap();
+    fs::write(source.join("Default/Local Storage/leveldb/000001.ldb"), b"ldb").unwrap();
+    fs::write(source.join("Default/Local Storage/leveldb/LOCK"), b"lock").unwrap();
+    fs::write(source.join("Default/Cache/data_0"), b"cache").unwrap();
+    fs::write(source.join("Default/Code Cache/js.bin"), b"code-cache").unwrap();
+
+    let (bytes, files) = pack_session(&source).expect("pack");
+    assert!(files.iter().any(|file| file == "Default/Cookies"));
+    assert!(files.iter().any(|file| file == "Default/Local Storage/leveldb/000001.ldb"));
+    assert!(!files.iter().any(|file| file.contains("Cache")));
+    assert!(!files.iter().any(|file| file.contains("LOCK")));
+
+    let target = temp_dir("pack-dst");
+    let written = unpack_session(&target, &bytes).expect("unpack");
+    assert!(target.join("Default/Cookies").is_file());
+    assert!(target.join("Default/Local Storage/leveldb/000001.ldb").is_file());
+    assert!(!target.join("Default/Cache/data_0").exists());
+    assert_eq!(written.len(), files.len());
+    let _ = fs::remove_dir_all(source);
+    let _ = fs::remove_dir_all(target);
+}
+
+#[test]
+fn unpack_rejects_parent_traversal() {
+    let target = temp_dir("traversal");
+    let archive = raw_tar_gz(b"../evil.txt", b"evil");
+    let error = unpack_session(&target, &archive).expect_err("must reject traversal");
+    assert!(error.contains("非法路径") || error.contains("白名单"), "unexpected error: {error}");
+    assert!(!target.parent().unwrap().join("evil.txt").exists());
+    let _ = fs::remove_dir_all(target);
+}
+
+#[test]
+fn unpack_rejects_absolute_path() {
+    let target = temp_dir("absolute");
+    for name in [b"/etc/evil.txt".as_slice(), b"C:/evil.txt".as_slice()] {
+        let archive = raw_tar_gz(name, b"evil");
+        assert!(unpack_session(&target, &archive).is_err(), "must reject {name:?}");
+    }
+    let _ = fs::remove_dir_all(target);
+}
+
+#[test]
+fn unpack_rejects_entries_outside_whitelist() {
+    let target = temp_dir("outside");
+    let archive = raw_tar_gz(b"Default/Cache/data_0", b"cache");
+    let error = unpack_session(&target, &archive).expect_err("must reject cache path");
+    assert!(error.contains("白名单"), "unexpected error: {error}");
+    assert!(!target.join("Default/Cache/data_0").exists());
+    let _ = fs::remove_dir_all(target);
+}
+
+#[test]
+fn server_url_normalization() {
+    assert_eq!(normalize_server_url("127.0.0.1:18900").unwrap(), "http://127.0.0.1:18900");
+    assert_eq!(normalize_server_url("http://team.local:18900/").unwrap(), "http://team.local:18900");
+    assert_eq!(normalize_server_url(" HTTPS://Team.Example.com/team/ ").unwrap(), "https://team.example.com/team");
+    assert_eq!(normalize_server_url("[::1]:18900").unwrap(), "http://[::1]:18900");
+    for invalid in ["  ", "https://", "ftp://team.example.com", "http://team server:18900", "http://user:pass@team.example.com", "https://team.example.com/team?q=1", "https://team.example.com/#fragment"] {
+        assert!(normalize_server_url(invalid).is_err(), "accepted {invalid}");
+    }
+}
+
+#[test]
+fn server_list_wrappers_deserialize() {
+    let profiles: ProfilesResponse = serde_json::from_str(
+        r#"{"profiles":[{"profileId":"p1","group":"g","revision":1,"snapshotRevision":0,"snapshotSize":0,"updatedAt":"2026-01-01T00:00:00Z","updatedBy":"u1"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(profiles.profiles.len(), 1);
+    assert_eq!(profiles.profiles[0].profile_id, "p1");
+
+    let locks: LocksResponse = serde_json::from_str(r#"{"locks":[]}"#).unwrap();
+    assert!(locks.locks.is_empty());
+
+    let members: MembersResponse = serde_json::from_str(
+        r#"{"members":[{"id":"u1","username":"alice","role":"owner","allowedGroups":["*"],"disabled":false,"createdAt":"2026-01-01T00:00:00Z"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(members.members[0].username, "alice");
+    assert_eq!(members.members[0].allowed_groups, vec!["*".to_string()]);
+
+    let logs: AuditLogsResponse = serde_json::from_str(
+        r#"{"logs":[{"id":1,"action":"login","actorId":"u1","actorUsername":"alice","targetId":null,"detail":"","createdAt":"2026-01-01T00:00:00Z"},{"id":2,"action":"lock_force_released","actorId":null,"actorUsername":null,"targetId":null,"detail":null,"createdAt":"2026-01-01T00:00:01Z"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(logs.logs.len(), 2);
+    let first = AuditLog::from(logs.logs[0].clone());
+    assert_eq!(first.action, "login");
+    assert_eq!(first.actor_username, "alice");
+    assert_eq!(first.target_id, "");
+    let second = AuditLog::from(logs.logs[1].clone());
+    assert_eq!(second.actor_id, "");
+    assert_eq!(second.detail, "");
+}
+
+fn test_profile(id: &str) -> Profile {
+    Profile {
+        id: id.to_string(),
+        uuid: format!("uuid-{id}"),
+        name: format!("环境 {id}"),
+        group: "team-a".to_string(),
+        platform: "Windows".to_string(),
+        window_color: "#6366f1".to_string(),
+        tags: vec!["tk".to_string(), "us".to_string()],
+        note: "海外账号备注".to_string(),
+        account_username: "user@example.com".to_string(),
+        account_password: "secret".to_string(),
+        cookies: "c1=v1".to_string(),
+        seed: 123456,
+        os: "windows".to_string(),
+        os_version: "11".to_string(),
+        brand: "Chrome".to_string(),
+        brand_version: "148.0.7778.215".to_string(),
+        user_agent: "Mozilla/5.0".to_string(),
+        cpu_cores: 8,
+        device_memory: 16,
+        lang: "en-US".to_string(),
+        accept_lang: "en-US,en".to_string(),
+        timezone: "America/New_York".to_string(),
+        auto_timezone_by_ip: false,
+        auto_lang_by_ip: false,
+        geolocation_mode: "prompt".to_string(),
+        screen_width: 1920,
+        screen_height: 1080,
+        hardware_acceleration: true,
+        proxy_id: Some("proxy-1".to_string()),
+        extension_ids: vec![],
+        start_url: "https://www.wikipedia.org".to_string(),
+        default_mode: "agent".to_string(),
+        clear_on_close: false,
+        disable_canvas_spoof: false,
+        disable_webgl_spoof: false,
+        disable_audio_spoof: false,
+        disable_client_rects_spoof: false,
+        disable_font_spoof: false,
+        webgpu_policy: "disabled".to_string(),
+        device_scale_factor: 1.0,
+        webrtc_policy: "public".to_string(),
+        do_not_track: "1".to_string(),
+        port_scan_protection: true,
+        disk_encrypted: false,
+        totp_secret: Some("JBSWY3DPEHPK3PXP".to_string()),
+        custom_args: "--lang=en-US".to_string(),
+        spoof_focus_visibility: true,
+        guardrails: crate::models::ProfileGuardrails::default(),
+        action_ledger: crate::models::ProfileActionLedger::default(),
+        created_at: "2026-01-01T00:00:00Z".to_string(),
+        last_launch: None,
+        sessions: 0,
+        runtime_min: 0,
+        recent_events: vec![],
+    }
+}
+
+#[test]
+fn full_profile_metadata_roundtrip() {
+    let key = test_key();
+    let profile = test_profile("p-full");
+    let body = profile_metadata_envelope(&key, &profile, 3).expect("encrypt metadata");
+    let envelope: Envelope = serde_json::from_str(&body).expect("parse envelope");
+    let plain = decrypt_payload(&key, &metadata_aad("p-full", 3), &envelope).expect("decrypt");
+    let decoded: Profile = serde_json::from_slice(&plain).expect("parse profile");
+    assert_eq!(decoded.id, "p-full");
+    assert_eq!(decoded.start_url, "https://www.wikipedia.org");
+    assert_eq!(decoded.timezone, "America/New_York");
+    assert_eq!(decoded.default_mode, "agent");
+    assert_eq!(decoded.seed, 123456);
+    assert_eq!(decoded.tags, vec!["tk".to_string(), "us".to_string()]);
+    assert_eq!(decoded.cookies, "c1=v1");
+    assert_eq!(decoded.totp_secret.as_deref(), Some("JBSWY3DPEHPK3PXP"));
+    assert!(
+        decrypt_payload(&key, &metadata_aad("p-full", 4), &envelope).is_err(),
+        "revision 不一致时必须解密失败"
+    );
+}
+
+#[test]
+fn merge_remote_profile_updates_local_state_and_groups() {
+    let mut profiles: Vec<Profile> = Vec::new();
+    let mut groups: Vec<String> = vec!["default".to_string()];
+    merge_profile_into(&mut profiles, &mut groups, test_profile("p1"));
+    assert_eq!(profiles.len(), 1);
+    assert_eq!(profiles[0].id, "p1");
+    assert!(groups.iter().any(|group| group == "team-a"));
+    assert!(groups.iter().any(|group| group == "default"));
+
+    let mut updated = test_profile("p1");
+    updated.name = "改名后的环境".to_string();
+    merge_profile_into(&mut profiles, &mut groups, updated);
+    assert_eq!(profiles.len(), 1, "同 id 应覆盖而不是重复新增");
+    assert_eq!(profiles[0].name, "改名后的环境");
+
+    let mut second = test_profile("p2");
+    second.group = "team-b".to_string();
+    merge_profile_into(&mut profiles, &mut groups, second);
+    assert_eq!(profiles.len(), 2);
+    assert_eq!(groups.iter().filter(|group| *group == "team-a").count(), 1);
+    assert!(groups.iter().any(|group| group == "team-b"));
+}
+
+#[test]
+fn pull_payload_meets_local_merge_path() {
+    // 模拟 `GET /api/v1/sync/profiles` 的真实响应：元数据字段是桌面端上传的密文信封。
+    let key = test_key();
+    let mut remote = test_profile("remote-1");
+    remote.name = "云端环境".to_string();
+    remote.group = "team-cloud".to_string();
+    let body = profile_metadata_envelope(&key, &remote, 5).expect("encrypt metadata");
+    let payload = format!(
+        r#"{{"profiles":[{{"profileId":"remote-1","group":"team-cloud","revision":5,"encryptedMetadata":{},"snapshotRevision":2,"snapshotSize":1024,"updatedAt":"2026-01-01T00:00:00Z","updatedBy":"owner1"}}]}}"#,
+        serde_json::to_string(&body).unwrap()
+    );
+    let response: ProfilesResponse = serde_json::from_str(&payload).expect("parse pull payload");
+    assert_eq!(response.profiles.len(), 1);
+    let meta = &response.profiles[0];
+    let envelope: Envelope =
+        serde_json::from_str(&meta.encrypted_metadata).expect("parse envelope");
+    let plain = decrypt_payload(&key, &metadata_aad(&meta.profile_id, meta.revision), &envelope)
+        .expect("decrypt");
+    let mut profile: Profile = serde_json::from_slice(&plain).expect("parse profile");
+    profile.id = meta.profile_id.clone();
+
+    let mut state = crate::models::PersistedState {
+        groups: vec!["default".to_string()],
+        profiles: Vec::new(),
+        proxies: Vec::new(),
+        extensions: Vec::new(),
+        settings: crate::models::AppSettings::default(),
+        local_api: Default::default(),
+        team: TeamConfig::default(),
+        team_resource_revisions: vec![],
+        team_devices: vec![],
+        remote_console: Default::default(),
+        webhook: Default::default(),
+        relay: Default::default(),
+        local_team_server: Default::default(),
+    };
+    merge_profile_into(&mut state.profiles, &mut state.groups, profile);
+    assert_eq!(state.profiles.len(), 1);
+    assert_eq!(state.profiles[0].id, "remote-1");
+    assert_eq!(state.profiles[0].name, "云端环境");
+    assert!(state.groups.iter().any(|group| group == "team-cloud"));
+}
+
+#[test]
+fn role_permissions_match_team_rules() {
+    assert!(can_register_profile("owner"));
+    assert!(can_register_profile("admin"));
+    assert!(!can_register_profile("operator"));
+    assert!(!can_register_profile("viewer"));
+
+    assert!(cookie_export_denied("operator"));
+    assert!(cookie_export_denied("viewer"));
+    assert!(!cookie_export_denied("admin"));
+    assert!(!cookie_export_denied("owner"));
+
+    assert!(proxy_manage_denied("operator"));
+    assert!(proxy_manage_denied("viewer"));
+    assert!(!proxy_manage_denied("admin"));
+    assert!(!proxy_manage_denied("owner"));
+}
+
+#[test]
+fn local_and_tailscale_targets_bypass_system_proxy() {
+    for url in [
+        "http://localhost:18900",
+        "http://LOCALHOST.:18900",
+        "http://127.0.0.1:18900/health",
+        "http://192.168.1.104:18900",
+        "http://10.0.0.5:18900",
+        "http://172.16.3.4:18900",
+        "http://169.254.10.20:18900",
+        "http://100.64.0.7:18900",
+        "http://100.127.255.254:18900",
+        "http://[::1]:18900",
+        "http://[::ffff:192.168.1.10]:18900",
+        "http://[fd7a:115c:a1e0::1]:18900",
+        "http://[fe80::1]:18900",
+    ] {
+        assert!(should_bypass_proxy(url), "expected direct connection for {url}");
+    }
+}
+
+#[test]
+fn public_domains_keep_system_proxy_and_env_can_override() {
+    for url in [
+        "https://team.example.com",
+        "http://203.0.113.9:18900",
+        "http://100.63.255.255:18900",
+        "http://100.128.0.1:18900",
+        "http://172.32.0.1:18900",
+        "http://localhost.example.com:18900",
+        "http://127.0.0.1:not-a-port",
+    ] {
+        assert!(!should_bypass_proxy(url), "expected proxied connection for {url}");
+    }
+
+    assert!(!bypasses_proxy_with("http://127.0.0.1:18900", Some("1")));
+    assert!(!bypasses_proxy_with("http://127.0.0.1:18900", Some(" TRUE ")));
+    assert!(bypasses_proxy_with("https://team.example.com", Some("0")));
+    assert!(bypasses_proxy_with("https://team.example.com", Some("no")));
+    // 无法识别的取值不强行覆盖，回退到按目标地址自动判断（公网域名走系统代理）。
+    assert!(!bypasses_proxy_with("https://team.example.com", Some("unknown")));
+    assert!(bypasses_proxy_with("http://192.168.1.10:18900", Some("unknown")));
+    assert!(!bypasses_proxy_with("https://team.example.com", None));
+}
+
+#[test]
+fn logout_reset_clears_runtime_caches() {
+    let runtime = TeamRuntime::default();
+    {
+        let mut inner = runtime.inner.lock().unwrap();
+        inner.health = Some(Health { version: "0.1.0".to_string(), bootstrapped: true });
+        inner.locks.push(Lease::default());
+        inner.profiles.push(ProfileMeta::default());
+        inner.last_error = Some("旧错误".to_string());
+        inner.leases.insert("p1".to_string(), "old-lease".to_string());
+    }
+    runtime.reset();
+    let snapshot = runtime.snapshot();
+    assert!(snapshot.health.is_none());
+    assert!(snapshot.locks.is_empty());
+    assert!(snapshot.profiles.is_empty());
+    assert!(snapshot.last_error.is_none());
+    assert!(runtime.lease_for("p1").is_none());
+}
+
+#[test]
+fn whitelist_includes_history_bookmarks_and_extension_settings() {
+    for allowed in [
+        "Default/History",
+        "Default/History-journal",
+        "Default/History-wal",
+        "Default/Bookmarks",
+        "Default/Bookmarks.bak",
+        "Default/Visited Links",
+        "Default/Web Data",
+        "Default/Web Data-journal",
+        "Default/Network/Cookies",
+        "Default/Network/Cookies-wal",
+        "Default/Extension State/000003.log",
+        "Default/Local Extension Settings/ext1/000001.ldb",
+        "Default/Sync Extension Settings/ext1/000001.ldb",
+    ] {
+        assert!(allowed_session_path(allowed), "expected allowed: {allowed}");
+    }
+    assert!(!allowed_session_path("Default/Cache/data_0"));
+    assert!(!allowed_session_path("Default/Code Cache/js/1"));
+}
+
+#[test]
+fn invite_code_parses_from_wechat_message_text() {
+    let key = generate_vault_key();
+    let code = encode_invite_code(&InvitePayload {
+        server_url: "http://100.64.0.12:18900".to_string(),
+        username: "op1".to_string(),
+        password: "pw-secret-123".to_string(),
+        vault_key: key.clone(),
+    })
+    .expect("encode invite");
+
+    let wechat_msg = format!(
+        "【Xiya Browser 团队接入邀请】\n服务器：http://100.64.0.12:18900\n账号：op1\n接入码：{code}  \n请粘贴到客户端！"
+    );
+    let parsed = parse_invite_code(&wechat_msg).expect("parse invite from wechat text");
+    assert_eq!(parsed.server_url, "http://100.64.0.12:18900");
+    assert_eq!(parsed.username, "op1");
+    assert_eq!(parsed.password, "pw-secret-123");
+    assert_eq!(parsed.vault_key, key);
+
+    assert!(parse_invite_code("没有接入码的普通消息").is_err());
+    assert!(parse_invite_code("xiya-team://v1/!!!").is_err());
+}
+
+#[test]
+fn header_percent_encoding_preserves_utf8_device_names() {
+    assert_eq!(
+        percent_encode_header("张三的电脑"),
+        "%E5%BC%A0%E4%B8%89%E7%9A%84%E7%94%B5%E8%84%91"
+    );
+    assert_eq!(percent_encode_header("Office-PC_01"), "Office-PC_01");
+}
+
+fn make_test_ctx(tag: &str, mut state: crate::models::PersistedState) -> (PathBuf, AppContext) {
+    let dir = temp_dir(tag);
+    if state.groups.is_empty() {
+        state.groups = vec!["default".to_string()];
+    }
+    let ctx = AppContext {
+        data_dir: dir.clone(),
+        persisted: Arc::new(Mutex::new(Ok(state))),
+        sessions: Default::default(),
+        profile_lifecycle: Default::default(),
+        local_api: Default::default(),
+        remote_console: Default::default(),
+        relay: Default::default(),
+        local_team_server: Default::default(),
+        team: Default::default(),
+    };
+    (dir, ctx)
+}
+
+async fn spawn_mock_http(
+    handler: impl Fn(String, String) -> (u16, String) + Send + Sync + 'static,
+) -> (String, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock server");
+    let addr = listener.local_addr().expect("mock addr");
+    let handler = Arc::new(handler);
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let handler = handler.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                while let Ok(n) = stream.read(&mut tmp).await {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        break;
+                    }
+                }
+                let Some(hend) = header_end else {
+                    return;
+                };
+                let head = String::from_utf8_lossy(&buf[..hend]);
+                let mut lines = head.lines();
+                let first = lines.next().unwrap_or("");
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or("GET").to_string();
+                let path = parts.next().unwrap_or("/").to_string();
+                let content_length: usize = lines
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            v.trim().parse::<usize>().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                while buf.len() < hend + content_length {
+                    let Ok(n) = stream.read(&mut tmp).await else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                let (status, body) = handler(method, path);
+                let reason = match status {
+                    200 => "OK",
+                    401 => "Unauthorized",
+                    403 => "Forbidden",
+                    413 => "Payload Too Large",
+                    _ => "Error",
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    (format!("http://{addr}"), handle)
+}
+
+#[tokio::test]
+async fn refresh_self_updates_promoted_role_and_clears_disabled_or_401() {
+    let mode = Arc::new(Mutex::new("promote"));
+    let mode_srv = mode.clone();
+    let (origin, srv) = spawn_mock_http(move |_method, path| {
+        if path.starts_with("/api/v1/auth/me") {
+            let current = *mode_srv.lock().unwrap();
+            match current {
+                "promote" => (
+                    200,
+                    r#"{"id":"u1","username":"op1","role":"admin","allowedGroups":["*"],"disabled":false,"createdAt":"2026-01-01T00:00:00Z"}"#.to_string(),
+                ),
+                "disabled" => (
+                    200,
+                    r#"{"id":"u1","username":"op1","role":"admin","allowedGroups":["*"],"disabled":true,"createdAt":"2026-01-01T00:00:00Z"}"#.to_string(),
+                ),
+                _ => (
+                    401,
+                    r#"{"error":{"code":"unauthorized","message":"token expired"}}"#.to_string(),
+                ),
+            }
+        } else {
+            (404, "{}".to_string())
+        }
+    })
+    .await;
+
+    let state = crate::models::PersistedState {
+        team: TeamConfig {
+            enabled: true,
+            server_url: origin.clone(),
+            username: "op1".to_string(),
+            user_id: "u1".to_string(),
+            role: "operator".to_string(),
+            allowed_groups: vec!["g1".to_string()],
+            session_token: "tok-1".to_string(),
+            vault_key_base64: generate_vault_key(),
+            vault_key_server_url: origin.clone(),
+            device_name: "pc-1".to_string(),
+        },
+        ..Default::default()
+    };
+    let (dir, ctx) = make_test_ctx("refresh-role", state);
+
+    // Operator was promoted to admin on server: async guards revalidate immediately.
+    ensure_proxy_manage_allowed_async(&ctx)
+        .await
+        .expect("promoted operator should manage proxy immediately");
+    ensure_cookie_export_allowed_async(&ctx)
+        .await
+        .expect("promoted operator should export cookies immediately");
+    let cfg = config(&ctx).unwrap();
+    assert_eq!(cfg.role, "admin");
+    assert_eq!(cfg.allowed_groups, vec!["*".to_string()]);
+    assert!(ctx
+        .team
+        .snapshot()
+        .events
+        .iter()
+        .any(|e| e.contains("团队权限已同步更新：admin")));
+
+    // Disabled user clears session cleanly.
+    *mode.lock().unwrap() = "disabled";
+    let cfg = refresh_self_from_server(&ctx).await.unwrap();
+    assert!(!cfg.enabled);
+    assert!(cfg.session_token.is_empty());
+    assert!(ctx
+        .team
+        .snapshot()
+        .events
+        .iter()
+        .any(|e| e.contains("当前成员账号已被停用")));
+
+    // Re-enable locally and simulate 401 unauthorized.
+    ctx.change(|s| {
+        s.team.enabled = true;
+        s.team.session_token = "tok-2".to_string();
+        s.team.role = "admin".to_string();
+        Ok(())
+    })
+    .unwrap();
+    *mode.lock().unwrap() = "401";
+    let cfg = refresh_self_from_server(&ctx).await.unwrap();
+    assert!(!cfg.enabled);
+    assert!(cfg.session_token.is_empty());
+
+    srv.abort();
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn collect_applicable_extension_ids_skips_missing_manifest() {
+    let dir = temp_dir("ext-manifest");
+    let valid_dir = dir.join("valid-ext");
+    fs::create_dir_all(&valid_dir).unwrap();
+    fs::write(valid_dir.join("manifest.json"), b"{}").unwrap();
+    let missing_dir = dir.join("missing-ext");
+
+    let profile = test_profile("p-ext");
+    let extensions = vec![
+        crate::models::ExtensionItem {
+            id: "ext-ok".to_string(),
+            name: "ValidExt".to_string(),
+            version: "1.0".to_string(),
+            description: String::new(),
+            path: valid_dir.to_string_lossy().into_owned(),
+            scope: "ALL".to_string(),
+            enabled: true,
+        },
+        crate::models::ExtensionItem {
+            id: "ext-missing".to_string(),
+            name: "MissingExt".to_string(),
+            version: "1.0".to_string(),
+            description: String::new(),
+            path: missing_dir.to_string_lossy().into_owned(),
+            scope: "ALL".to_string(),
+            enabled: true,
+        },
+    ];
+
+    let (ids, warnings) = collect_applicable_extension_ids(&profile, "default", &extensions);
+    assert_eq!(ids, vec!["ext-ok".to_string()]);
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains("MissingExt"));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn team_share_profiles_continues_on_extension_and_snapshot_413_and_releases_lock() {
+    let lock_released = Arc::new(Mutex::new(false));
+    let lock_released_srv = lock_released.clone();
+    let (origin, srv) = spawn_mock_http(move |method, path| {
+        if method == "GET" && path == "/api/v1/sync/resources" {
+            (200, r#"{"resources":[]}"#.to_string())
+        } else if method == "PUT" && path.starts_with("/api/v1/sync/resources/extension/") {
+            (413, "413 Request Entity Too Large".to_string())
+        } else if method == "GET" && path == "/api/v1/sync/profiles" {
+            (200, r#"{"profiles":[]}"#.to_string())
+        } else if method == "PUT" && path == "/api/v1/sync/profiles/p-413" {
+            (200, r#"{"ok":true}"#.to_string())
+        } else if method == "POST" && path == "/api/v1/profiles/p-413/lock" {
+            (
+                200,
+                r#"{"leaseId":"lease-413","profileId":"p-413","holderUserId":"u1","holderUsername":"owner","deviceName":"pc-1","acquiredAt":"2026-01-01T00:00:00Z","expiresAt":"2026-01-01T00:05:00Z"}"#.to_string(),
+            )
+        } else if method == "PUT" && path.starts_with("/api/v1/sync/profiles/p-413/snapshot") {
+            (413, "413 Request Entity Too Large".to_string())
+        } else if method == "DELETE" && path == "/api/v1/profiles/p-413/lock" {
+            *lock_released_srv.lock().unwrap() = true;
+            (200, r#"{"ok":true}"#.to_string())
+        } else if method == "GET" && path == "/api/v1/locks" {
+            (200, r#"{"locks":[]}"#.to_string())
+        } else {
+            (200, "{}".to_string())
+        }
+    })
+    .await;
+
+    let mut profile = test_profile("p-413");
+    profile.proxy_id = None;
+    profile.group = String::new();
+    let state = crate::models::PersistedState {
+        profiles: vec![profile],
+        team: TeamConfig {
+            enabled: true,
+            server_url: origin.clone(),
+            username: "owner".to_string(),
+            user_id: "u1".to_string(),
+            role: "owner".to_string(),
+            allowed_groups: vec!["*".to_string()],
+            session_token: "tok-owner".to_string(),
+            vault_key_base64: generate_vault_key(),
+            vault_key_server_url: origin.clone(),
+            device_name: "pc-1".to_string(),
+        },
+        ..Default::default()
+    };
+    let (dir, ctx) = make_test_ctx("share-413", state);
+    let ext_dir = dir.join("ext-big");
+    fs::create_dir_all(&ext_dir).unwrap();
+    fs::write(
+        ext_dir.join("manifest.json"),
+        br#"{"manifest_version":3,"name":"BigExt","version":"1.0"}"#,
+    )
+    .unwrap();
+    let session_default = dir.join("profiles/p-413/Default");
+    fs::create_dir_all(&session_default).unwrap();
+    fs::write(session_default.join("Cookies"), b"cookie-bytes").unwrap();
+
+    ctx.change(|s| {
+        s.extensions.push(crate::models::ExtensionItem {
+            id: "ext-big".to_string(),
+            name: "BigExt".to_string(),
+            version: "1.0".to_string(),
+            description: String::new(),
+            path: ext_dir.to_string_lossy().into_owned(),
+            scope: "ALL".to_string(),
+            enabled: true,
+        });
+        Ok(())
+    })
+    .unwrap();
+
+    let res = team_share_profiles_in(&ctx, vec!["p-413".to_string()], None)
+        .await
+        .expect("share should still complete with warnings");
+    assert_eq!(res.profiles_shared, 1);
+    assert!(res
+        .errors
+        .iter()
+        .any(|e| e.contains("依赖扩展发布失败") && e.contains("client_max_body_size 128m;")));
+    assert!(res
+        .errors
+        .iter()
+        .any(|e| e.contains("会话快照上传失败") && e.contains("client_max_body_size 128m;")));
+    assert!(*lock_released.lock().unwrap(), "lease must be released on snapshot failure");
+    assert!(ctx.team.lease_for("p-413").is_none());
+
+    srv.abort();
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn merge_remote_metadata_reports_vault_key_diagnostics() {
+    let key = test_key();
+    let remote = test_profile("remote-diag");
+    let meta = ProfileMeta {
+        profile_id: "remote-diag".to_string(),
+        group: "default".to_string(),
+        revision: 1,
+        encrypted_metadata: profile_metadata_envelope(&key, &remote, 1).unwrap(),
+        snapshot_revision: 0,
+        snapshot_size: 0,
+        updated_at: String::new(),
+        updated_by: "owner".to_string(),
+        active_lock: None,
+    };
+    let (dir, ctx) = make_test_ctx("merge-diag", Default::default());
+    let running = HashSet::new();
+
+    let missing_key_cfg = TeamConfig {
+        enabled: true,
+        server_url: "http://127.0.0.1:18900".to_string(),
+        session_token: "tok".to_string(),
+        vault_key_base64: String::new(),
+        ..Default::default()
+    };
+    let (count, diags) =
+        merge_remote_metadata(&ctx, &missing_key_cfg, std::slice::from_ref(&meta), &running);
+    assert_eq!(count, 0);
+    assert_eq!(diags.len(), 1);
+    assert!(diags[0].contains("Team Vault Key"));
+
+    let wrong_key_cfg = TeamConfig {
+        vault_key_base64: generate_vault_key(),
+        ..missing_key_cfg
+    };
+    let (count, diags) = merge_remote_metadata(&ctx, &wrong_key_cfg, &[meta], &running);
+    assert_eq!(count, 0);
+    assert_eq!(diags.len(), 1);
+    assert!(diags[0].contains("Vault Key 不一致"));
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn unpack_restores_backup_when_the_archive_is_invalid() {
+    let target = temp_dir("unpack-crash");
+    let cookies = target.join("Default/Cookies");
+    fs::create_dir_all(cookies.parent().unwrap()).unwrap();
+    fs::write(&cookies, b"original-cookies").unwrap();
+    let backup = target.join(format!(
+        "{}/Default/Cookies",
+        session_pack::UNPACK_BACKUP_DIR
+    ));
+    fs::create_dir_all(backup.parent().unwrap()).unwrap();
+    fs::rename(&cookies, &backup).unwrap();
+    assert!(!cookies.exists());
+    let error = unpack_session(&target, b"not-a-gzip").expect_err("invalid archive");
+    assert!(
+        cookies.is_file(),
+        "interrupted unpack should restore cookies, err={error}"
+    );
+    assert_eq!(fs::read(&cookies).unwrap(), b"original-cookies");
+    assert!(!target.join(session_pack::UNPACK_BACKUP_DIR).exists());
+    assert!(!target.join(session_pack::UNPACK_STAGE_DIR).exists());
+    let _ = fs::remove_dir_all(target);
+}
+
+#[test]
+fn unpack_commit_leaves_no_stage_or_backup() {
+    let source = temp_dir("unpack-clean-src");
+    fs::create_dir_all(source.join("Default")).unwrap();
+    fs::write(source.join("Default/Cookies"), b"fresh-cookies").unwrap();
+    let (bytes, _) = pack_session(&source).unwrap();
+    let target = temp_dir("unpack-clean-dst");
+    fs::create_dir_all(target.join("Default")).unwrap();
+    fs::write(target.join("Default/Cookies"), b"stale-cookies").unwrap();
+    unpack_session(&target, &bytes).unwrap();
+    assert_eq!(fs::read(target.join("Default/Cookies")).unwrap(), b"fresh-cookies");
+    assert!(!target.join(session_pack::UNPACK_BACKUP_DIR).exists());
+    assert!(!target.join(session_pack::UNPACK_STAGE_DIR).exists());
+    assert!(!target.join(session_pack::UNPACK_COMMITTED).exists());
+    let _ = fs::remove_dir_all(source);
+    let _ = fs::remove_dir_all(target);
+}
+
+#[test]
+fn merge_preserves_runtime_fields_and_skips_dirty_local_edits() {
+    let key = test_key();
+    let mut remote = test_profile("prof-merge");
+    remote.name = "云端名称".to_string();
+    remote.runtime_min = 1;
+    remote.sessions = 1;
+    remote.recent_events = vec!["cloud".to_string()];
+    let meta = ProfileMeta {
+        profile_id: "prof-merge".to_string(),
+        group: "team-a".to_string(),
+        revision: 2,
+        encrypted_metadata: profile_metadata_envelope(&key, &remote, 2).unwrap(),
+        snapshot_revision: 3,
+        snapshot_size: 0,
+        updated_at: String::new(),
+        updated_by: "owner".to_string(),
+        active_lock: None,
+    };
+    let mut local = test_profile("prof-merge");
+    local.name = "本地未共享".to_string();
+    local.runtime_min = 40;
+    local.sessions = 9;
+    local.recent_events = vec!["local-event".to_string()];
+    let (dir, ctx) = make_test_ctx(
+        "merge-dirty",
+        crate::models::PersistedState {
+            profiles: vec![local],
+            team: TeamConfig {
+                enabled: true,
+                server_url: "http://127.0.0.1:18900".to_string(),
+                session_token: "tok".to_string(),
+                vault_key_base64: base64::engine::general_purpose::STANDARD.encode(key),
+                ..TeamConfig::default()
+            },
+            ..Default::default()
+        },
+    );
+    ctx.team.mark_metadata_dirty("prof-merge");
+    let running = HashSet::new();
+    let cfg = config(&ctx).unwrap();
+    let (count, diags) = merge_remote_metadata(&ctx, &cfg, &[meta.clone()], &running);
+    assert_eq!(count, 0);
+    assert!(diags.iter().any(|item| item.contains("尚未共享")));
+    let kept = ctx
+        .read(|state| {
+            Ok(state
+                .profiles
+                .iter()
+                .find(|profile| profile.id == "prof-merge")
+                .cloned()
+                .unwrap())
+        })
+        .unwrap();
+    assert_eq!(kept.name, "本地未共享");
+    assert_eq!(kept.runtime_min, 40);
+
+    ctx.team.clear_metadata_dirty("prof-merge");
+    let (count, _) = merge_remote_metadata(&ctx, &cfg, &[meta], &running);
+    assert_eq!(count, 1);
+    let merged = ctx
+        .read(|state| {
+            Ok(state
+                .profiles
+                .iter()
+                .find(|profile| profile.id == "prof-merge")
+                .cloned()
+                .unwrap())
+        })
+        .unwrap();
+    assert_eq!(merged.name, "云端名称");
+    assert_eq!(merged.runtime_min, 40);
+    assert_eq!(merged.sessions, 9);
+    assert_eq!(merged.recent_events, vec!["local-event".to_string()]);
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn heartbeat_failure_keeps_the_lease_classification() {
+    assert_eq!(
+        classify_heartbeat_http(204, ""),
+        Ok(())
+    );
+    assert_eq!(
+        classify_heartbeat_http(503, "unavailable"),
+        Err(HeartbeatFailure::Transient)
+    );
+    assert_eq!(
+        classify_heartbeat_http(
+            409,
+            r#"{"error":{"code":"lock_lost","message":"独占锁已失效，请重新获取"}}"#
+        ),
+        Err(HeartbeatFailure::LeaseLost)
+    );
+    assert_eq!(
+        classify_heartbeat_http(
+            409,
+            r#"{"error":{"code":"revision_conflict","message":"版本冲突"}}"#
+        ),
+        Err(HeartbeatFailure::LeaseLost)
+    );
+    let conflict = TeamRequestError::from_http(
+        409,
+        r#"{"error":{"code":"revision_conflict","message":"版本冲突"}}"#,
+    );
+    assert!(conflict.is_revision_conflict());
+    assert!(!conflict.is_lease_lost());
+    let lost = TeamRequestError::from_http(
+        409,
+        r#"{"error":{"code":"lock_lost","message":"独占锁已失效"}}"#,
+    );
+    assert!(lost.is_lease_lost());
+    assert!(!lost.is_revision_conflict());
+}
+
+#[tokio::test]
+async fn revision_conflict_retry_uses_typed_status_not_message_contains() {
+    let calls = Arc::new(Mutex::new(0u32));
+    let calls_srv = calls.clone();
+    let (origin, server) = spawn_mock_http(move |method, path| {
+        if method == "PUT" && path.contains("/snapshot") {
+            let mut count = calls_srv.lock().unwrap();
+            *count += 1;
+            if *count == 1 {
+                (
+                    409,
+                    r#"{"error":{"code":"revision_conflict","message":"版本冲突"}}"#.to_string(),
+                )
+            } else {
+                (200, r#"{"ok":true}"#.to_string())
+            }
+        } else if method == "GET" && path.starts_with("/api/v1/sync/profiles") {
+            (
+                200,
+                r#"{"profiles":[{"profileId":"prof-retry","group":"default","revision":1,"snapshotRevision":4,"snapshotSize":1,"updatedAt":"2026-01-01T00:00:00Z","updatedBy":"owner"}]}"#.to_string(),
+            )
+        } else {
+            (200, "{}".to_string())
+        }
+    })
+    .await;
+    let key = generate_vault_key();
+    let mut profile = test_profile("prof-retry");
+    profile.id = "prof-retry".to_string();
+    let (dir, ctx) = make_test_ctx(
+        "retry-409",
+        crate::models::PersistedState {
+            profiles: vec![profile.clone()],
+            team: TeamConfig {
+                enabled: true,
+                server_url: origin.clone(),
+                username: "owner".to_string(),
+                user_id: "u1".to_string(),
+                role: "owner".to_string(),
+                session_token: "tok".to_string(),
+                vault_key_base64: key,
+                device_name: "pc-1".to_string(),
+                ..TeamConfig::default()
+            },
+            ..Default::default()
+        },
+    );
+    let session = dir.join("profiles/prof-retry/Default");
+    fs::create_dir_all(&session).unwrap();
+    fs::write(session.join("Cookies"), b"retry-cookie").unwrap();
+    ctx.team.upsert_profile(ProfileMeta {
+        profile_id: "prof-retry".to_string(),
+        group: "default".to_string(),
+        revision: 1,
+        encrypted_metadata: String::new(),
+        snapshot_revision: 1,
+        snapshot_size: 1,
+        updated_at: String::new(),
+        updated_by: "owner".to_string(),
+        active_lock: None,
+    });
+    let cfg = config(&ctx).unwrap();
+    let client = http_for_cfg(&cfg, 5).unwrap();
+    let (uploaded, _) = push_profile_snapshot_with_lease_retry(
+        &ctx,
+        &client,
+        &cfg,
+        &profile,
+        "lease-retry",
+    )
+    .await
+    .expect("retry after typed revision conflict");
+    assert!(uploaded);
+    assert_eq!(*calls.lock().unwrap(), 2);
+    server.abort();
+    let _ = fs::remove_dir_all(dir);
+}

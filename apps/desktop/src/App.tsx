@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
+import { METADATA_SYNC_INTERVAL_MS } from './syncContract';
 import {
   AlertCircle,
   AlertTriangle,
@@ -315,7 +316,7 @@ export default function App() {
     void runTeamSyncAll(true);
     const timer = setInterval(() => {
       void runTeamSyncAll(true);
-    }, 30_000);
+    }, METADATA_SYNC_INTERVAL_MS);
     return () => {
       activeTeamSyncScope.current = '';
       clearInterval(timer);

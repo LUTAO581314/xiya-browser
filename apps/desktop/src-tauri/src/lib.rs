@@ -15,6 +15,7 @@ pub mod proxy_bridge;
 pub mod relay;
 pub mod remote_console;
 mod session_lifecycle;
+mod sync_contract;
 mod session_tabs;
 mod inspection;
 pub mod storage;
@@ -1008,6 +1009,33 @@ pub(crate) async fn launch_profile_in_with_search(
     .map_err(Into::into)
 }
 
+fn record_mode_switch(
+    ctx: &AppContext,
+    profile_id: &str,
+    reaped: &launcher::ReapedSession,
+    requested_mode: &str,
+) {
+    let duration_secs = reaped.duration_secs;
+    let added_min = ((duration_secs + 30) / 60).max(if duration_secs > 0 { 1 } else { 0 });
+    let old_mode = mode_label(&reaped.mode);
+    let new_mode = mode_label(requested_mode);
+    let profile_id = profile_id.to_string();
+    let _ = ctx.change(move |state| {
+        if let Some(profile) = state.profiles.iter_mut().find(|profile| profile.id == profile_id) {
+            profile.runtime_min = profile.runtime_min.saturating_add(added_min);
+            profile.recent_events.insert(
+                0,
+                format!(
+                    "{} 已从「{old_mode}」无缝切换至「{new_mode}」",
+                    local_timestamp()
+                ),
+            );
+            profile.recent_events.truncate(20);
+        }
+        Ok(())
+    });
+}
+
 fn mode_label(mode: &str) -> &'static str {
     if mode.eq_ignore_ascii_case("agent") {
         "自动化 CDP 模式"
@@ -1096,25 +1124,7 @@ async fn launch_profile_inner(
                     .map_err(LaunchError::Conflict)?;
                 if let Some(reaped) = reaped {
                     // 切换模式不释放团队租约，但要把旧窗口的运行时长与切换记录落到环境上。
-                    let duration_secs = reaped.duration_secs;
-                    let added_min =
-                        ((duration_secs + 30) / 60).max(if duration_secs > 0 { 1 } else { 0 });
-                    let old_mode = mode_label(&reaped.mode);
-                    let new_mode = mode_label(requested_mode);
-                    let _ = ctx.change(|state| {
-                        if let Some(p) = state.profiles.iter_mut().find(|p| p.id == profile_id) {
-                            p.runtime_min = p.runtime_min.saturating_add(added_min);
-                            p.recent_events.insert(
-                                0,
-                                format!(
-                                    "{} 已从「{old_mode}」无缝切换至「{new_mode}」",
-                                    local_timestamp()
-                                ),
-                            );
-                            p.recent_events.truncate(20);
-                        }
-                        Ok(())
-                    });
+                    record_mode_switch(ctx, &profile_id, &reaped, requested_mode);
                 }
                 // Keep the active browser's persisted cookies when reopening the same directory.
                 profile.cookies.clear();
@@ -2096,20 +2106,20 @@ pub fn run() {
             cookie_bot::start_cookie_bot,
             cookie_bot::get_cookie_bot_status,
             cookie_bot::stop_cookie_bot,
-            team_sync::get_team_status,
-            team_sync::team_probe_server,
-            team_sync::team_bootstrap,
-            team_sync::team_login,
-            team_sync::team_logout,
-            team_sync::team_generate_vault_key,
-            team_sync::team_set_vault_key,
-            team_sync::team_sync_pull,
-            team_sync::team_sync_all,
-            team_sync::team_create_invite_code,
-            team_sync::team_accept_invite_code,
-            team_sync::team_share_profiles,
-            team_sync::team_unshare_resource,
-            team_sync::team_push_profile,
+            team_sync::commands::get_team_status,
+            team_sync::commands::team_probe_server,
+            team_sync::commands::team_bootstrap,
+            team_sync::commands::team_login,
+            team_sync::commands::team_logout,
+            team_sync::commands::team_generate_vault_key,
+            team_sync::commands::team_set_vault_key,
+            team_sync::commands::team_sync_pull,
+            team_sync::commands::team_sync_all,
+            team_sync::commands::team_create_invite_code,
+            team_sync::commands::team_accept_invite_code,
+            team_sync::commands::team_share_profiles,
+            team_sync::commands::team_unshare_resource,
+            team_sync::commands::team_push_profile,
             team_sync::resources::team_list_resources,
             team_sync::resources::team_publish_resource,
             team_sync::resources::team_sync_resources,
@@ -2119,12 +2129,12 @@ pub fn run() {
             team_sync::devices::team_request_device,
             team_sync::devices::team_list_devices,
             team_sync::devices::team_approve_device,
-            team_sync::team_list_members,
-            team_sync::team_create_member,
-            team_sync::team_update_member,
-            team_sync::team_list_locks,
-            team_sync::team_force_unlock,
-            team_sync::team_list_audit_logs,
+            team_sync::commands::team_list_members,
+            team_sync::commands::team_create_member,
+            team_sync::commands::team_update_member,
+            team_sync::commands::team_list_locks,
+            team_sync::commands::team_force_unlock,
+            team_sync::commands::team_list_audit_logs,
             team_hub::team_hub_overview,
             team_hub::team_send_hub_message,
             team_hub::team_upload_hub_media,

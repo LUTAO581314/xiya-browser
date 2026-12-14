@@ -341,6 +341,25 @@ mod tests {
         }
     }
 
+    /// Already-exited process. Mode switch will not kill a window that ignores WM_CLOSE.
+    fn spawn_finished_child() -> Child {
+        let mut child = {
+            #[cfg(unix)]
+            {
+                Command::new("true").spawn().expect("spawn true")
+            }
+            #[cfg(windows)]
+            {
+                Command::new("cmd")
+                    .args(["/c", "exit"])
+                    .spawn()
+                    .expect("spawn cmd")
+            }
+        };
+        let _ = child.wait();
+        child
+    }
+
     async fn insert_session(
         ctx: &AppContext,
         profile_id: &str,
@@ -708,7 +727,7 @@ mod tests {
         };
         let ctx = test_ctx(&dir, state);
         ctx.team.remember_lease(profile_id, "lease-keep");
-        insert_session(&ctx, profile_id, true, spawn_sleeper()).await;
+        insert_session(&ctx, profile_id, true, spawn_finished_child()).await;
         let reaped = launcher::close_profile_for_switch_with_info(&ctx.sessions, profile_id)
             .await
             .expect("switch close")

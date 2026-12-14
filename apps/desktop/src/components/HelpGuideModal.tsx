@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { LEASE_HEARTBEAT_INTERVAL_SEC, LEASE_TTL_SEC, METADATA_SYNC_INTERVAL_SEC } from '../syncContract';
 import {
   BookOpen,
   Check,
@@ -94,7 +95,7 @@ const GUIDE_STEPS: GuideStep[] = [
     points: [
       '零门槛开服：在「团队管理 → 连接与同步」点击「在本机运行 Team 服务」即可拉起内置 Team Server（v0.7.1，默认 18900 端口），也支持通过 install-linux-1c1g.sh 在 1核1G Linux VPS 一键部署静态二进制服务端。',
       '管理员创建成员后自动生成微信 1-Click 邀请消息（xiya-team://v1/...），同事整段粘贴即可自动登录、写入零知识 Team Vault Key 并拉取授权分组资源。',
-      '有状态同步涵盖 Cookies、历史记录（History）、书签（Bookmarks）、绑定代理与扩展：关闭浏览器（含窗口 [X]、删除环境或退出应用）自动回传会话快照，另一台设备下次启动时拉取。每 30 秒后台同步的是环境配置、代理与扩展，不包含正在打开的 Cookie/历史快照。环境档案中的账号会随配置加密同步；浏览器里保存的密码不会同步。配合环境独占锁（TTL 90s / 30s 心跳续租）与 5 维责任追踪日志表（含 UTF-8 BOM CSV 报表导出），减少多人撞号与操作扯皮。'
+      `有状态同步涵盖 Cookies、历史记录（History）、书签（Bookmarks）、绑定代理与扩展：关闭浏览器（含窗口 [X]、删除环境或退出应用）自动回传会话快照，另一台设备下次启动时拉取。每 ${METADATA_SYNC_INTERVAL_SEC} 秒后台同步的是环境配置、代理与扩展，不包含正在打开的 Cookie/历史快照。环境档案中的账号会随配置加密同步；浏览器里保存的密码不会同步。配合环境独占锁（TTL ${LEASE_TTL_SEC}s / ${LEASE_HEARTBEAT_INTERVAL_SEC}s 心跳续租）与 5 维责任追踪日志表（含 UTF-8 BOM CSV 报表导出），减少多人撞号与操作扯皮。`
     ],
     tip: '外贸团队建议：1 台主力主机开服 + Tailscale 组网，或 1 台百元级 1H1G 轻量服务器即可支撑全团队端到端加密协同。'
   },

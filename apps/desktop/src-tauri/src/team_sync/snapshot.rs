@@ -1,0 +1,638 @@
+//! Session snapshots: pull before launch, push on close.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde_json::json;
+use sha2::{Digest, Sha256};
+
+use super::crypto::{decode_key, decrypt_payload, encrypt_payload, snapshot_aad};
+use super::http::{
+    auth_header, base_url, ensure_ok, extract_error, fetch_profiles, http_for_cfg, TeamRequestError,
+    DEFAULT_TIMEOUT_SECS, SNAPSHOT_TIMEOUT_SECS,
+};
+use super::lease::{acquire_lock, release_lock, spawn_heartbeat_for};
+use super::metadata::register_profile_metadata;
+use super::resources;
+use super::session_pack::{pack_session, unpack_session};
+use super::{
+    can_register_profile, config, report_audit_event, spill_team_events, with_current_team_session,
+    Envelope, Lease, ProfileMeta, TeamConfig,
+};
+use crate::models::Profile;
+use crate::AppContext;
+
+pub(super) async fn download_snapshot(
+    client: &reqwest::Client,
+    cfg: &TeamConfig,
+    profile_id: &str,
+    revision: u64,
+) -> Result<(u64, Option<String>, Vec<u8>), String> {
+    let resp = client
+        .get(format!(
+            "{}/api/v1/sync/profiles/{profile_id}/snapshot",
+            base_url(&cfg.server_url)
+        ))
+        .header("authorization", auth_header(cfg))
+        .send()
+        .await
+        .map_err(|error| format!("下载团队快照失败：{error}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let text = resp.text().await.unwrap_or_default();
+        return Err(extract_error(&text).unwrap_or_else(|| format!("下载团队快照失败：HTTP {}", status.as_u16())));
+    }
+    let header_revision = resp
+        .headers()
+        .get("x-snapshot-revision")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(revision);
+    let header_sha = resp
+        .headers()
+        .get("x-snapshot-sha256")
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.to_ascii_lowercase());
+    let body = resp
+        .bytes()
+        .await
+        .map_err(|error| format!("读取团队快照失败：{error}"))?;
+    Ok((header_revision, header_sha, body.to_vec()))
+}
+
+pub(crate) const SNAPSHOT_PENDING_FILE: &str = ".xiya-snapshot-pending";
+
+pub(crate) fn snapshot_pending_path(session_dir: &Path) -> PathBuf {
+    session_dir.join(SNAPSHOT_PENDING_FILE)
+}
+
+pub(crate) fn has_pending_snapshot(session_dir: &Path) -> bool {
+    snapshot_pending_path(session_dir).is_file()
+}
+
+pub(crate) fn mark_snapshot_pending(session_dir: &Path) {
+    let _ = fs::write(snapshot_pending_path(session_dir), b"pending");
+}
+
+pub(crate) fn clear_snapshot_pending(session_dir: &Path) {
+    let _ = fs::remove_file(snapshot_pending_path(session_dir));
+}
+
+pub(super) enum PushSnapshotOutcome {
+    Full(String),
+    MetadataOnlyWithWarning { warning: String },
+}
+
+pub(super) async fn push_profile_snapshot_outcome(
+    ctx: &AppContext,
+    cfg: &TeamConfig,
+    profile_id: &str,
+) -> Result<PushSnapshotOutcome, String> {
+    if cfg.role == "viewer" {
+        return Err("当前团队角色为 viewer，禁止上传会话快照".to_string());
+    }
+    let key = decode_key(&cfg.vault_key_base64)?;
+    let profile = ctx.read(|state| {
+        state
+            .profiles
+            .iter()
+            .find(|profile| profile.id == profile_id)
+            .cloned()
+            .ok_or_else(|| format!("找不到环境: {profile_id}"))
+    })?;
+    let client = http_for_cfg(cfg, SNAPSHOT_TIMEOUT_SECS)?;
+    if let Ok(server_profiles) = fetch_profiles(&client, cfg).await {
+        let _ = with_current_team_session(ctx, cfg, || {
+            ctx.team.set_sync(server_profiles, ctx.team.snapshot().locks)
+        });
+    }
+    let known = ctx
+        .team
+        .snapshot()
+        .profiles
+        .into_iter()
+        .find(|meta| meta.profile_id == profile_id);
+    let can_register = can_register_profile(&cfg.role);
+    if !can_register && known.is_none() {
+        return Err("仅 owner/admin 可首次登记团队环境".to_string());
+    }
+    // owner/admin 上传完整环境配置；operator 跳过元数据 upsert，只对云端已登记环境持锁上传快照。
+    let mut meta = if can_register {
+        register_profile_metadata(ctx, &client, cfg, &key, &profile, known.as_ref()).await?
+    } else {
+        known
+            .clone()
+            .ok_or_else(|| "仅 owner/admin 可首次登记团队环境".to_string())?
+    };
+    let session_dir = ctx.data_dir.join("profiles").join(&profile.id);
+    if !session_dir.is_dir() {
+        if can_register {
+            return Ok(PushSnapshotOutcome::Full(format!(
+                "已将环境「{}」的完整配置加密登记到团队目录（本地尚未启动，启动一次后再次推送即可上传登录态快照）",
+                profile.name
+            )));
+        }
+        return Err("本地会话目录不存在，请先启动一次该环境".to_string());
+    }
+    if session_dir.is_dir()
+        && crate::launcher::list_running_sessions(&ctx.sessions)
+            .await
+            .iter()
+            .any(|s| s.profile_id == profile_id)
+    {
+        return Err("环境正在运行中，请先关闭浏览器后再上传完整会话快照".to_string());
+    }
+    let upload_phase: Result<(Vec<u8>, Vec<String>, u64), TeamRequestError> = async {
+        let (lease, acquired_here) = match ctx.team.lease_for(profile_id) {
+            Some(lease_id) => (lease_id, false),
+            None => {
+                let lease = acquire_lock(&client, cfg, profile_id, &cfg.device_name).await?;
+                ctx.team.remember_lease(profile_id, &lease.lease_id);
+                (lease.lease_id, true)
+            }
+        };
+        let inner_res: Result<(Vec<u8>, Vec<String>, u64), TeamRequestError> = async {
+            let next_revision = meta.snapshot_revision + 1;
+            let (payload, files) = pack_session(&session_dir)?;
+            let envelope =
+                encrypt_payload(&key, &snapshot_aad(profile_id, next_revision), &payload)?;
+            let envelope_bytes = serde_json::to_vec(&envelope)
+                .map_err(|error| format!("序列化加密快照失败：{error}"))?;
+            let resp = client
+                .put(format!(
+                    "{}/api/v1/sync/profiles/{profile_id}/snapshot",
+                    base_url(&cfg.server_url)
+                ))
+                .header("authorization", auth_header(cfg))
+                .query(&[
+                    ("expectedRevision", next_revision.saturating_sub(1).to_string()),
+                    ("leaseId", lease.clone()),
+                ])
+                .header("content-type", "application/octet-stream")
+                .body(envelope_bytes)
+                .send()
+                .await
+                .map_err(|error| format!("上传团队快照失败：{error}"))?;
+            ensure_ok(resp).await?;
+            Ok((payload, files, next_revision))
+        }
+        .await;
+        if acquired_here {
+            let _ = release_lock(&client, cfg, profile_id, &lease, false).await;
+            ctx.team.forget_lease(profile_id);
+        }
+        inner_res
+    }
+    .await;
+
+    match upload_phase {
+        Ok((payload, files, next_revision)) => {
+            meta.snapshot_revision = next_revision;
+            meta.snapshot_size = payload.len() as u64;
+            let _ = with_current_team_session(ctx, cfg, || ctx.team.upsert_profile(meta));
+            ctx.team.push_event(format!(
+                "已加密上传环境「{}」快照（{} 个文件，{} KiB，revision {}）",
+                profile.name,
+                files.len(),
+                payload.len() / 1024,
+                next_revision
+            ));
+            Ok(PushSnapshotOutcome::Full(format!(
+                "已推送环境「{}」会话快照：{} 个文件，{} KiB，revision {}",
+                profile.name,
+                files.len(),
+                payload.len() / 1024,
+                next_revision
+            )))
+        }
+        Err(err) if can_register => {
+            let mut warning = format!(
+                "环境「{}」配置已共享，但会话快照上传失败：{err}",
+                profile.name
+            );
+            if err.is_payload_too_large() {
+                warning.push_str("（检测到服务端 Nginx/反代限制上传大小 HTTP 413，请在 Nginx 配置中添加 client_max_body_size 128m;）");
+            }
+            ctx.team.push_event(&warning);
+            Ok(PushSnapshotOutcome::MetadataOnlyWithWarning { warning })
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+pub(super) async fn push_profile_snapshot(
+    ctx: &AppContext,
+    cfg: &TeamConfig,
+    profile_id: &str,
+) -> Result<String, String> {
+    match push_profile_snapshot_outcome(ctx, cfg, profile_id).await? {
+        PushSnapshotOutcome::Full(msg) => Ok(msg),
+        PushSnapshotOutcome::MetadataOnlyWithWarning { warning } => Err(warning),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 启动前 / 关闭后的自动联动
+// ---------------------------------------------------------------------------
+
+/// 启动前：申请独占锁、必要时下载并解密团队快照覆盖本地会话目录。
+/// 返回 `Some(lease)` 表示需要心跳与关闭后上传；`None` 表示本机环境或单机模式。
+pub(crate) async fn prepare_launch(
+    ctx: &AppContext,
+    profile: &Profile,
+) -> Result<Option<Lease>, String> {
+    let cfg = config(ctx)?;
+    if !cfg.enabled || cfg.session_token.trim().is_empty() {
+        return Ok(None);
+    }
+    if cfg.role == "viewer" {
+        return Err("当前团队角色为 viewer，仅可查看，禁止启动环境".to_string());
+    }
+    if ctx.read(|state| Ok(resources::is_shared_configuration(state, &profile.id)))? {
+        // Team resource configurations keep an independent browser session on each device.
+        return Ok(None);
+    }
+    let client = http_for_cfg(&cfg, DEFAULT_TIMEOUT_SECS)?;
+    let profiles = match fetch_profiles(&client, &cfg).await {
+        Ok(profiles) => {
+            with_current_team_session(ctx, &cfg, || {
+                ctx.team.set_sync(profiles.clone(), ctx.team.snapshot().locks);
+            })?;
+            profiles
+        }
+        Err(error) => {
+            ctx.team.push_event(format!("拉取团队环境目录失败：{error}"));
+            Vec::new()
+        }
+    };
+    let Some(meta) = profiles.into_iter().find(|meta| meta.profile_id == profile.id) else {
+        // 未登记到团队目录的环境按本机环境处理，不申请锁、不同步快照。
+        return Ok(None);
+    };
+    let lease = acquire_lock(&client, &cfg, &profile.id, &cfg.device_name).await?;
+    ctx.team.remember_lease(&profile.id, &lease.lease_id);
+    ctx.team.push_event(format!(
+        "已获取「{}」独占锁（设备 {}，到期 {}）",
+        profile.name, lease.device_name, lease.expires_at
+    ));
+
+    let session_dir = ctx.data_dir.join("profiles").join(&profile.id);
+    if has_pending_snapshot(&session_dir) {
+        ctx.team.push_event(format!(
+            "环境「{}」本地有尚未上传成功的会话，已跳过云端快照覆盖",
+            profile.name
+        ));
+    } else if meta.snapshot_revision > 0 && !cfg.vault_key_base64.trim().is_empty() {
+        match download_and_apply_snapshot(ctx, &client, &cfg, &meta).await {
+            Ok(files) => ctx
+                .team
+                .push_event(format!("已下载并应用团队快照：{} 个会话文件", files)),
+            Err(error) => {
+                ctx.team.forget_lease(&profile.id);
+                let _ = release_lock(&client, &cfg, &profile.id, &lease.lease_id, false).await;
+                let msg = format!("下载团队快照失败，为避免本地过期数据污染已中止启动：{error}");
+                ctx.team.push_event(msg.clone());
+                spill_team_events(ctx, &profile.id);
+                return Err(msg);
+            }
+        }
+    }
+    spill_team_events(ctx, &profile.id);
+    Ok(Some(lease))
+}
+
+pub(super) async fn download_and_apply_snapshot(
+    ctx: &AppContext,
+    client: &reqwest::Client,
+    cfg: &TeamConfig,
+    meta: &ProfileMeta,
+) -> Result<usize, String> {
+    let key = decode_key(&cfg.vault_key_base64)?;
+    let (revision, expected_sha, body) =
+        download_snapshot(client, cfg, &meta.profile_id, meta.snapshot_revision).await?;
+    if let Some(expected) = expected_sha {
+        let actual = hex::encode(Sha256::digest(&body));
+        if actual != expected {
+            return Err("快照 SHA-256 校验失败，已拒绝写入本地".to_string());
+        }
+    }
+    let envelope: Envelope =
+        serde_json::from_slice(&body).map_err(|error| format!("快照信封格式错误：{error}"))?;
+    let aad = snapshot_aad(&meta.profile_id, revision);
+    let plaintext = decrypt_payload(&key, &aad, &envelope)?;
+    let session_dir = ctx.data_dir.join("profiles").join(&meta.profile_id);
+    fs::create_dir_all(&session_dir).map_err(|error| format!("创建会话目录失败：{error}"))?;
+    let files = unpack_session(&session_dir, &plaintext)?;
+    Ok(files.len())
+}
+
+/// 关闭后上传会话快照的结果。上传失败时保留独占锁，避免其他设备用旧快照覆盖本机 Cookie。
+pub(crate) struct SnapshotCloseReport {
+    pub team_session: bool,
+    pub uploaded: bool,
+    pub lock_released: bool,
+    pub error: Option<String>,
+}
+
+impl SnapshotCloseReport {
+    fn local_only() -> Self {
+        Self {
+            team_session: false,
+            uploaded: false,
+            lock_released: false,
+            error: None,
+        }
+    }
+}
+
+pub(crate) async fn finalize_close_with_report(
+    ctx: &AppContext,
+    profile: &Profile,
+    mode: &str,
+    duration_secs: u64,
+) -> SnapshotCloseReport {
+    let cfg = match config(ctx) {
+        Ok(cfg) => cfg,
+        Err(error) => {
+            ctx.team.push_event(format!("读取团队配置失败：{error}"));
+            ctx.team.note_error(error.clone());
+            return SnapshotCloseReport {
+                team_session: true,
+                uploaded: false,
+                lock_released: false,
+                error: Some(error),
+            };
+        }
+    };
+    if !cfg.enabled || cfg.session_token.trim().is_empty() {
+        ctx.team.forget_lease(&profile.id);
+        return SnapshotCloseReport::local_only();
+    }
+    let session_dir = ctx.data_dir.join("profiles").join(&profile.id);
+    let shared = ctx
+        .read(|state| Ok(resources::is_shared_configuration(state, &profile.id)))
+        .unwrap_or(false);
+    let has_lease = ctx.team.lease_for(&profile.id).is_some();
+    let registered = ctx
+        .team
+        .snapshot()
+        .profiles
+        .iter()
+        .any(|meta| meta.profile_id == profile.id);
+    let team_session =
+        !shared && (has_lease || registered || has_pending_snapshot(&session_dir));
+    if !team_session {
+        ctx.team.forget_lease(&profile.id);
+        report_session_closed(ctx, profile, mode, duration_secs, false);
+        return SnapshotCloseReport::local_only();
+    }
+    if cfg.role == "viewer" {
+        let released = release_held_lease(ctx, &cfg, profile).await;
+        ctx.team.push_event(format!(
+            "当前角色无法上传「{}」的会话快照，已按关闭处理独占锁",
+            profile.name
+        ));
+        report_session_closed(ctx, profile, mode, duration_secs, false);
+        return SnapshotCloseReport {
+            team_session: true,
+            uploaded: false,
+            lock_released: released,
+            error: None,
+        };
+    }
+    if !session_dir.is_dir() {
+        let released = release_held_lease(ctx, &cfg, profile).await;
+        ctx.team.push_event(format!(
+            "环境「{}」本地会话目录不存在，已释放独占锁",
+            profile.name
+        ));
+        report_session_closed(ctx, profile, mode, duration_secs, false);
+        spill_team_events(ctx, &profile.id);
+        return SnapshotCloseReport {
+            team_session: true,
+            uploaded: false,
+            lock_released: released,
+            error: None,
+        };
+    }
+
+    match upload_close_snapshot(ctx, &cfg, profile).await {
+        Ok(uploaded) => {
+            clear_snapshot_pending(&session_dir);
+            let released = release_held_lease(ctx, &cfg, profile).await;
+            spill_team_events(ctx, &profile.id);
+            report_session_closed(ctx, profile, mode, duration_secs, uploaded);
+            SnapshotCloseReport {
+                team_session: true,
+                uploaded,
+                lock_released: released,
+                error: None,
+            }
+        }
+        Err(error) => {
+            mark_snapshot_pending(&session_dir);
+            let message = error.to_string();
+            ctx.team.push_event(format!(
+                "关闭后上传团队快照失败，已保留独占锁与本地会话：{message}"
+            ));
+            ctx.team.note_error(message.clone());
+            if let Some(lease_id) = ctx.team.lease_for(&profile.id) {
+                spawn_heartbeat_for(ctx, &profile.id, &lease_id);
+            }
+            spill_team_events(ctx, &profile.id);
+            report_session_closed(ctx, profile, mode, duration_secs, false);
+            SnapshotCloseReport {
+                team_session: true,
+                uploaded: false,
+                lock_released: false,
+                error: Some(message),
+            }
+        }
+    }
+}
+
+pub(super) fn report_session_closed(
+    ctx: &AppContext,
+    profile: &Profile,
+    mode: &str,
+    duration_secs: u64,
+    snapshot_uploaded: bool,
+) {
+    report_audit_event(
+        ctx,
+        "session_closed",
+        Some(&profile.id),
+        json!({
+            "profileName": profile.name,
+            "mode": mode,
+            "durationSecs": duration_secs,
+            "snapshotUploaded": snapshot_uploaded,
+        }),
+    );
+}
+
+pub(super) async fn release_held_lease(ctx: &AppContext, cfg: &TeamConfig, profile: &Profile) -> bool {
+    let Some(lease_id) = ctx.team.lease_for(&profile.id) else {
+        return false;
+    };
+    let client = match http_for_cfg(cfg, DEFAULT_TIMEOUT_SECS) {
+        Ok(client) => client,
+        Err(error) => {
+            ctx.team.push_event(format!("释放独占锁失败：{error}"));
+            return false;
+        }
+    };
+    match release_lock(&client, cfg, &profile.id, &lease_id, false).await {
+        Ok(()) => {
+            ctx.team.forget_lease(&profile.id);
+            ctx.team.push_event(format!("已释放「{}」独占锁", profile.name));
+            true
+        }
+        Err(error) => {
+            if TeamRequestError::plain(error.clone()).is_lease_lost()
+                || error.contains("lease_lost")
+                || error.contains("lock_lost")
+                || error.contains("独占锁已失效")
+            {
+                ctx.team.forget_lease(&profile.id);
+                ctx.team
+                    .push_event(format!("「{}」的独占锁已失效，本地记录已清除", profile.name));
+                true
+            } else {
+                ctx.team.push_event(format!("释放独占锁失败：{error}"));
+                false
+            }
+        }
+    }
+}
+
+pub(super) async fn upload_close_snapshot(
+    ctx: &AppContext,
+    cfg: &TeamConfig,
+    profile: &Profile,
+) -> Result<bool, TeamRequestError> {
+    let client = http_for_cfg(cfg, SNAPSHOT_TIMEOUT_SECS)?;
+    let lease_id = if let Some(lease_id) = ctx.team.lease_for(&profile.id) {
+        lease_id
+    } else {
+        let lease = acquire_lock(&client, cfg, &profile.id, &cfg.device_name).await?;
+        ctx.team.remember_lease(&profile.id, &lease.lease_id);
+        spawn_heartbeat_for(ctx, &profile.id, &lease.lease_id);
+        lease.lease_id
+    };
+    match push_profile_snapshot_with_lease_retry(ctx, &client, cfg, profile, &lease_id).await {
+        Ok((uploaded, message)) => {
+            ctx.team.push_event(message);
+            Ok(uploaded)
+        }
+        Err(error) if error.is_lease_lost() => {
+            let lease = acquire_lock(&client, cfg, &profile.id, &cfg.device_name).await?;
+            ctx.team.remember_lease(&profile.id, &lease.lease_id);
+            spawn_heartbeat_for(ctx, &profile.id, &lease.lease_id);
+            let (uploaded, message) =
+                push_profile_snapshot_with_lease_retry(ctx, &client, cfg, profile, &lease.lease_id)
+                    .await?;
+            ctx.team.push_event(message);
+            Ok(uploaded)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+pub(super) async fn push_profile_snapshot_with_lease_retry(
+    ctx: &AppContext,
+    client: &reqwest::Client,
+    cfg: &TeamConfig,
+    profile: &Profile,
+    lease_id: &str,
+) -> Result<(bool, String), TeamRequestError> {
+    match push_profile_snapshot_with_lease(ctx, client, cfg, profile, lease_id).await {
+        Ok(result) => Ok(result),
+        Err(error) if error.is_revision_conflict() => {
+            if let Ok(profiles) = fetch_profiles(client, cfg).await {
+                let _ = with_current_team_session(ctx, cfg, || {
+                    ctx.team.set_sync(profiles, ctx.team.snapshot().locks);
+                });
+            }
+            push_profile_snapshot_with_lease(ctx, client, cfg, profile, lease_id).await
+        }
+        Err(error) => Err(error),
+    }
+}
+
+pub(super) async fn push_profile_snapshot_with_lease(
+    ctx: &AppContext,
+    client: &reqwest::Client,
+    cfg: &TeamConfig,
+    profile: &Profile,
+    lease_id: &str,
+) -> Result<(bool, String), TeamRequestError> {
+    let key = decode_key(&cfg.vault_key_base64)?;
+    let session_dir = ctx.data_dir.join("profiles").join(&profile.id);
+    if !session_dir.is_dir() {
+        return Err(TeamRequestError::plain("本地会话目录不存在"));
+    }
+    let known = ctx
+        .team
+        .snapshot()
+        .profiles
+        .into_iter()
+        .find(|meta| meta.profile_id == profile.id);
+    let next_revision = known
+        .as_ref()
+        .map(|meta| meta.snapshot_revision)
+        .unwrap_or(0)
+        + 1;
+    let (payload, files) = pack_session(&session_dir)?;
+    if files.is_empty() {
+        return Ok((
+            false,
+            "本机没有可同步的会话文件，跳过团队快照上传".to_string(),
+        ));
+    }
+    let envelope = encrypt_payload(&key, &snapshot_aad(&profile.id, next_revision), &payload)?;
+    let envelope_bytes = serde_json::to_vec(&envelope)
+        .map_err(|error| TeamRequestError::plain(format!("序列化加密快照失败：{error}")))?;
+    let resp = client
+        .put(format!(
+            "{}/api/v1/sync/profiles/{}/snapshot",
+            base_url(&cfg.server_url),
+            profile.id
+        ))
+        .header("authorization", auth_header(cfg))
+        .query(&[
+            ("expectedRevision", next_revision.saturating_sub(1).to_string()),
+            ("leaseId", lease_id.to_string()),
+        ])
+        .header("content-type", "application/octet-stream")
+        .body(envelope_bytes)
+        .send()
+        .await
+        .map_err(|error| TeamRequestError::plain(format!("上传团队快照失败：{error}")))?;
+    ensure_ok(resp).await?;
+    let meta = ProfileMeta {
+        profile_id: profile.id.clone(),
+        group: known
+            .as_ref()
+            .map(|meta| meta.group.clone())
+            .unwrap_or_else(|| profile.group.clone()),
+        revision: known.as_ref().map(|meta| meta.revision).unwrap_or(0),
+        encrypted_metadata: String::new(),
+        snapshot_revision: next_revision,
+        snapshot_size: payload.len() as u64,
+        updated_at: chrono::Local::now().to_rfc3339(),
+        updated_by: cfg.username.clone(),
+        active_lock: None,
+    };
+    let _ = with_current_team_session(ctx, cfg, || ctx.team.upsert_profile(meta));
+    Ok((
+        true,
+        format!(
+            "已加密上传环境「{}」快照（{} 个文件，{} KiB，revision {}）",
+            profile.name,
+            files.len(),
+            payload.len() / 1024,
+            next_revision
+        ),
+    ))
+}

@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { LEASE_HEARTBEAT_INTERVAL_SEC, LEASE_TTL_SEC, METADATA_SYNC_INTERVAL_SEC } from '../syncContract';
 import type { ComponentProps, FormEvent } from 'react';
 import {
   AlertCircle,
@@ -1285,7 +1286,7 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
                     {connected && status ? (
                       <>
                         当前账号 <span className="font-mono">@{status.username}</span>
-                        。关闭浏览器会回传 Cookie / 历史快照，下次启动再拉取；每 <span className="tabular-nums">30</span> 秒后台同步环境配置、代理与扩展（不含正在打开的会话快照）。敏感操作写入服务端责任追踪日志。
+                        。关闭浏览器会回传 Cookie / 历史快照，下次启动再拉取；每 <span className="tabular-nums">{METADATA_SYNC_INTERVAL_SEC}</span> 秒后台同步环境配置、代理与扩展（不含正在打开的会话快照）。敏感操作写入服务端责任追踪日志。
                       </>
                     ) : (
                       '所有环境数据保存在本机；连接 Team Server 后可共享 Cookie/历史快照、独占锁与全链路审计追踪。'
@@ -2059,7 +2060,7 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
                 </button>
               </div>
               <p className="text-xs text-[var(--muted)]">
-                同一环境同一时间只允许一人启动。锁 TTL 默认 <span className="tabular-nums">90</span> 秒，客户端每 <span className="tabular-nums">30</span> 秒心跳续租；持有者断线后到期自动释放。
+                同一环境同一时间只允许一人启动。锁 TTL 默认 <span className="tabular-nums">{LEASE_TTL_SEC}</span> 秒，客户端每 <span className="tabular-nums">{LEASE_HEARTBEAT_INTERVAL_SEC}</span> 秒心跳续租；持有者断线后到期自动释放。
               </p>
             </section>
 
