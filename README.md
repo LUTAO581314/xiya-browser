@@ -34,9 +34,9 @@ flowchart LR
 
 ## 快速下载与安装
 
-前往 [GitHub Releases 最新版本](https://github.com/LUTAO581314/xiya-browser/releases/latest) 下载开箱即用安装包。当前源码版本是桌面端 **v0.3.3**（Team Server 仍为 **v0.7.1**）；下面列出的是已发布安装包文件名，v0.3.3 安装包在下次发布后提供。
+前往 [GitHub Releases 最新版本](https://github.com/LUTAO581314/xiya-browser/releases/latest) 下载开箱即用安装包。当前版本为桌面端 **v0.3.3**（Team Server 为 **v0.7.1**）。
 
-- **`Xiya-Browser-0.3.2-windows-x64.msi`**：Windows x64 一体化桌面安装包，已内置 `FingerprintChromium 148.0.7778.215` 内核与许可证声明，安装后可从开始菜单直接启动。
+- **`Xiya-Browser-0.3.3-windows-x64.msi`**：Windows x64 一体化桌面安装包，已内置 `FingerprintChromium 148.0.7778.215` 内核与许可证声明，安装后可从开始菜单直接启动。
 - **`Xiya-Team-Server-0.7.1-linux-x86_64`** & **`install-linux-1c1g.sh`**：静态编译的 `x86_64-unknown-linux-musl` 服务端与 1 核 1G Linux VPS 一键部署脚本（支持 `ws_bin_v1` 原生二进制中继、全链路 `TCP_NODELAY`、自动 Swap、`systemd` 内存上限、异步流式零 OOM 快照、登录防爆破限流与 Nginx `128m` 大文件建议配置）。
 - **`Xiya-Team-Server-0.7.1-windows-x64.exe`**：Windows x64 独立服务端（桌面端「团队管理」亦内置免命令行一键开服）。
 - **`SHA256SUMS.txt`**：发行包 SHA-256 校验文件，安装前可用 `Get-FileHash -Algorithm SHA256` 或 `sha256sum -c` 核对完整性。
@@ -68,6 +68,7 @@ flowchart LR
 - **Team Server**（`apps/team-server`，纯 Rust 单二进制 + 内嵌 SQLite，AGPL-3.0）：4 角色 RBAC（server 端强制）、Argon2id 密码、Session Token 仅存 SHA-256、环境独占锁（TTL 90s + 心跳续租 + 管理员强制解锁）、乐观锁（`expectedRevision`）、全链路审计日志。
 - **端到端加密**：Team Server 绝不接收团队 Vault Key，也不存明文 Cookie / 账号密码 / 会话数据；桌面端用 AES-256-GCM（AAD 绑 `profileId` + `revision`）加密白名单会话文件（Cookies / Local Storage / Session Storage / IndexedDB / Preferences），严格排除各类 Cache 并防御 Tar 路径穿越。
 - **协作行为**：启动前申请独占锁（他人持有时提示持有者与设备）→ 必要时下载解密云端快照覆盖本地 → 心跳续租；关闭后加密上传新快照并释放锁；`viewer` 只读、`operator` 禁止导出 Cookie 与修改代理。
+- **快照冲突处理**：若提示云端会话已更新，客户端会保留本地会话并停止覆盖。请先备份本机环境数据，再联系团队管理员确认云端与本地数据并人工处理；不要直接删除待上传的本地会话。
 - **单机零回归与本机一键启动**：默认 `team.enabled = false`，不连接服务端时行为与 M2 完全一致；「团队管理 → 连接与同步」支持「在本机运行 Team 服务」一键启停内嵌服务端（支持 `127.0.0.1` 本机与 `0.0.0.0` 局域网/Tailscale 共享，展示共享连接地址并自动回填探测）。
 
 ### M4 远程监工台（出差/手机随时接管）
