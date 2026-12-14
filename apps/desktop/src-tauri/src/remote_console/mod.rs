@@ -24,7 +24,6 @@ use axum::{Json, Router};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use futures_util::{SinkExt, StreamExt};
 use subtle::ConstantTimeEq;
 use tauri::{AppHandle, Emitter, Manager, State as TauriState};
 use tokio::net::TcpListener;
@@ -686,6 +685,19 @@ fn push_detected_address(found: &mut Vec<NetworkAddress>, address: &str, alias: 
             kind: kind.to_string(),
         });
     }
+}
+
+#[cfg(windows)]
+unsafe fn utf16_ptr_to_string(ptr: *const u16) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    while unsafe { *ptr.add(len) } != 0 {
+        len += 1;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+    String::from_utf16_lossy(slice).trim().to_string()
 }
 
 #[cfg(windows)]

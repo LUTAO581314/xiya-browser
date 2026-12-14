@@ -14,7 +14,6 @@ use axum::{Json, Router};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use futures_util::{SinkExt, StreamExt};
 use subtle::ConstantTimeEq;
 use tauri::{AppHandle, Emitter, Manager, State as TauriState};
 use tokio::net::TcpListener;
@@ -47,19 +46,6 @@ use super::{
 };
 use super::screencast::{OVERVIEW_CDP_TIMEOUT, THUMBNAIL_TTL, ws_screencast};
 use super::input::{validate_navigate_url};
-
-#[cfg(windows)]
-unsafe fn utf16_ptr_to_string(ptr: *const u16) -> String {
-    if ptr.is_null() {
-        return String::new();
-    }
-    let mut len = 0usize;
-    while unsafe { *ptr.add(len) } != 0 {
-        len += 1;
-    }
-    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
-    String::from_utf16_lossy(slice).trim().to_string()
-}
 
 pub(super) async fn post_csrf_middleware(
     request: axum::http::Request<Body>,

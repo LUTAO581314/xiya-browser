@@ -1,5 +1,5 @@
 use std::time::Duration;
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::{Full, Limited};
 use hyper::body::Bytes;
 use hyper::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HOST, ORIGIN, WWW_AUTHENTICATE};
 use hyper::{HeaderMap, Method, Request, Response, StatusCode};
@@ -554,7 +554,7 @@ async fn mcp_hub_tools(
     id: &Value,
     name: &str,
     args: Map<String, Value>,
-    changed: &mut bool,
+    _changed: &mut bool,
 ) -> Result<Result<Value, String>, HttpResponse> {
     Ok(match name {
                 "list_team_posts" => {

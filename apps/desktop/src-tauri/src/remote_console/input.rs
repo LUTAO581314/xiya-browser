@@ -14,7 +14,7 @@ use axum::{Json, Router};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::SinkExt;
 use subtle::ConstantTimeEq;
 use tauri::{AppHandle, Emitter, Manager, State as TauriState};
 use tokio::net::TcpListener;
@@ -22,9 +22,6 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use crate::cdp;
 use crate::launcher::{active_agent_port, list_running_sessions};
-use crate::models::PersistedState;
-use crate::webhook::{self, WebhookConfig};
-use crate::AppContext;
 
 
 /// CDP `buttons` 位掩码：左键 1、右键 2、中键 4（移动/释放时为 0）。

@@ -1,7 +1,6 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 use futures_util::stream::{SplitSink, SplitStream};
-use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::net::TcpStream;
