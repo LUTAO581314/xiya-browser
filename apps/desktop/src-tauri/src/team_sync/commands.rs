@@ -1,7 +1,5 @@
 //! Tauri commands. Behavior lives in the sibling modules; these wrappers keep the IPC names stable.
 
-use tauri::State;
-
 use super::http::*;
 use super::crypto::*;
 use super::lease::*;
@@ -117,11 +115,38 @@ pub(crate) async fn team_login(
     Ok(build_status(&ctx, &config(&ctx)?))
 }
 
+pub(crate) async fn prepare_logout(ctx: &AppContext) -> Result<(), String> {
+    // Active team sessions must be closed before their credentials are discarded.
+    // For idle leases, persist an upload marker before dropping the in-memory lease.
+    let leases: Vec<String> = {
+        let inner = ctx.team.inner.lock().map_err(|_| "无法检查团队租约".to_string())?;
+        inner.leases.keys().cloned().collect()
+    };
+    let registered: std::collections::HashSet<String> = ctx.team.snapshot().profiles
+        .into_iter().map(|profile| profile.profile_id).collect();
+    {
+        let sessions = ctx.sessions.sessions.lock().await;
+        if sessions.keys().any(|id| leases.contains(id) || registered.contains(id)) {
+            return Err("请先关闭团队浏览器环境并完成会话上传后再退出".to_string());
+        }
+    }
+    for id in &leases {
+        let dir = ctx.data_dir.join("profiles").join(id);
+        if dir.is_dir() {
+            std::fs::write(snapshot_pending_path(&dir), b"pending")
+                .map_err(|error| format!("无法保留待上传会话：{error}"))?;
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub(crate) async fn team_logout(
     app: tauri::AppHandle,
     ctx: tauri::State<'_, AppContext>,
 ) -> Result<TeamStatus, String> {
+    let _lifecycle = ctx.profile_lifecycle.lock().await;
+    prepare_logout(&ctx).await?;
     let previous = ctx.change(|state| {
         let cfg = &mut state.team;
         let previous = cfg.clone();

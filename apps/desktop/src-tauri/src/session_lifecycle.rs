@@ -88,14 +88,19 @@ pub(crate) async fn finalize_reaped_session(
         })?
     };
     let profile = profile.unwrap_or_else(|| stub_profile(&reaped.profile_id));
-    let snapshot =
+    let mut snapshot =
         team_sync::finalize_close_with_report(ctx, &profile, &reaped.mode, reaped.duration_secs)
             .await;
+    if snapshot.error.is_none() && team_sync::has_pending_snapshot(&reaped.user_data_dir) {
+        snapshot.error = Some("会话快照尚未上传，本地数据已保留".to_string());
+    }
     let mut local_cleared = false;
     if matches!(reason, SessionEndReason::Close) && reaped.clear_on_close {
         if snapshot.error.is_none() {
-            launcher::cleanup_profile_on_close(&reaped.user_data_dir);
-            local_cleared = true;
+            match launcher::cleanup_profile_on_close(&reaped.user_data_dir) {
+                Ok(()) => local_cleared = true,
+                Err(error) => snapshot.error = Some(error),
+            }
         } else {
             ctx.team
                 .push_event("关闭清除已延后：团队快照尚未上传成功，本地 Cookie 已保留");
@@ -123,7 +128,9 @@ async fn finalize_idle_team_session(
             .cloned())
     })?;
     let Some(profile) = profile else {
-        if ctx.team.lease_for(profile_id).is_some() {
+        if ctx.team.lease_for(profile_id).is_some()
+            || team_sync::has_pending_snapshot(&ctx.data_dir.join("profiles").join(profile_id))
+        {
             let reaped = ReapedSession {
                 profile_id: profile_id.to_string(),
                 mode: "manual".to_string(),
@@ -531,6 +538,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn logged_out_pending_session_is_not_deleted_or_cleared() {
+        let dir = temp_root("pending-logged-out");
+        let id = "prof-pending1";
+        let cookie = write_cookie(&dir, id, b"unsynced cookie");
+        let session_dir = dir.join("profiles").join(id);
+        fs::write(session_dir.join(".xiya-snapshot-pending"), b"pending").unwrap();
+        let mut state = PersistedState::default();
+        state.profiles.push(sample_profile(id, true));
+        let ctx = test_ctx(&dir, state);
+        let reaped = ReapedSession {
+            profile_id: id.to_string(), mode: "manual".to_string(), duration_secs: 0,
+            user_data_dir: session_dir.clone(), clear_on_close: true,
+        };
+        let report = finalize_reaped_session(&ctx, &reaped, SessionEndReason::Close, "", false)
+            .await.unwrap();
+        assert!(report.error.is_some());
+        assert!(!report.local_cleared);
+        assert_eq!(fs::read(&cookie).unwrap(), b"unsynced cookie");
+        assert!(super::super::delete_profiles_in(&ctx, vec![id.to_string()]).await.is_err());
+        assert_eq!(fs::read(&cookie).unwrap(), b"unsynced cookie");
+        assert!(ctx.read(|state| Ok(state.profiles.iter().any(|p| p.id == id))).unwrap());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn logout_blocks_active_team_sessions_and_preserves_idle_leases() {
+        let dir = temp_root("logout-guard");
+        let id = "prof-team";
+        let cookie = write_cookie(&dir, id, b"unsynced");
+        let ctx = test_ctx(&dir, PersistedState::default());
+        ctx.team.remember_lease(id, "lease-1");
+        insert_session(&ctx, id, false, spawn_finished_child()).await;
+        assert!(team_sync::commands::prepare_logout(&ctx).await.is_err());
+        assert!(ctx.team.lease_for(id).is_some());
+        ctx.sessions.sessions.lock().await.remove(id);
+        insert_session(&ctx, "local-only", false, spawn_finished_child()).await;
+        team_sync::commands::prepare_logout(&ctx).await.unwrap();
+        assert!(team_sync::has_pending_snapshot(&dir.join("profiles").join(id)));
+        assert_eq!(fs::read(cookie).unwrap(), b"unsynced");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cleanup_refuses_pending_snapshot() {
+        let dir = temp_root("cleanup-pending");
+        let cookie = write_cookie(&dir, "prof-pending2", b"unsynced");
+        let session_dir = dir.join("profiles").join("prof-pending2");
+        fs::write(session_dir.join(".xiya-snapshot-pending"), b"pending").unwrap();
+        assert!(launcher::cleanup_profile_on_close(&session_dir).is_err());
+        assert_eq!(fs::read(cookie).unwrap(), b"unsynced");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn clear_on_close_uploads_cookies_before_local_cleanup() {
         let hits = Arc::new(Mutex::new(Vec::new()));
         let (origin, server) = spawn_mock(hits.clone(), |_method, path, _body| {
@@ -597,6 +658,7 @@ mod tests {
         let dir = temp_root("nolease");
         let profile_id = "prof-nolease";
         let _cookie = write_cookie(&dir, profile_id, b"cookie-after-heartbeat");
+        team_sync::record_applied_snapshot(&dir.join("profiles").join(profile_id), 4);
         let mut state = PersistedState::default();
         state.profiles = vec![sample_profile(profile_id, false)];
         state.team = team_config(&origin, &key);

@@ -111,6 +111,18 @@ pub(crate) fn local_snapshot_matches(session_dir: &Path, remote_revision: u64) -
     remote_revision > 0 && applied_snapshot_revision(session_dir) == Some(remote_revision)
 }
 
+fn snapshot_conflict_message() -> &'static str {
+    "团队快照版本冲突：云端会话已更新。本地会话已保留，请先备份并联系团队管理员处理，勿直接覆盖云端。"
+}
+
+fn snapshot_upload_error(error: TeamRequestError) -> TeamRequestError {
+    if error.is_revision_conflict() {
+        TeamRequestError::plain(snapshot_conflict_message())
+    } else {
+        error
+    }
+}
+
 pub(super) enum PushSnapshotOutcome {
     Full(String),
     MetadataOnlyWithWarning { warning: String },
@@ -185,7 +197,7 @@ pub(super) async fn push_profile_snapshot_outcome(
             }
         };
         let inner_res: Result<(Vec<u8>, Vec<String>, u64), TeamRequestError> = async {
-            let next_revision = meta.snapshot_revision + 1;
+            let next_revision = applied_snapshot_revision(&session_dir).unwrap_or(0) + 1;
             let packed_dir = session_dir.clone();
             let key_for_pack = key;
             let profile_for_aad = profile_id.to_string();
@@ -217,7 +229,7 @@ pub(super) async fn push_profile_snapshot_outcome(
                 .send()
                 .await
                 .map_err(|error| format!("上传团队快照失败：{error}"))?;
-            ensure_ok(resp).await?;
+            ensure_ok(resp).await.map_err(snapshot_upload_error)?;
             Ok((payload, files, next_revision))
         }
         .await;
@@ -232,6 +244,7 @@ pub(super) async fn push_profile_snapshot_outcome(
     match upload_phase {
             Ok((payload, files, next_revision)) => {
             record_applied_snapshot(&session_dir, next_revision);
+            clear_snapshot_pending(&session_dir);
             meta.snapshot_revision = next_revision;
             meta.snapshot_size = payload.len() as u64;
             let _ = with_current_team_session(ctx, cfg, || ctx.team.upsert_profile(meta));
@@ -251,6 +264,7 @@ pub(super) async fn push_profile_snapshot_outcome(
             )))
         }
         Err(err) if can_register => {
+            mark_snapshot_pending(&session_dir);
             let mut warning = format!(
                 "环境「{}」配置已共享，但会话快照上传失败：{err}",
                 profile.name
@@ -261,7 +275,10 @@ pub(super) async fn push_profile_snapshot_outcome(
             ctx.team.push_event(&warning);
             Ok(PushSnapshotOutcome::MetadataOnlyWithWarning { warning })
         }
-        Err(err) => Err(err.into()),
+        Err(err) => {
+            mark_snapshot_pending(&session_dir);
+            Err(err.into())
+        }
     }
 }
 
@@ -307,10 +324,16 @@ pub(crate) async fn prepare_launch(
         }
         Err(error) => {
             ctx.team.push_event(format!("拉取团队环境目录失败：{error}"));
+            if has_pending_snapshot(&ctx.data_dir.join("profiles").join(&profile.id)) {
+                return Err(format!("本地有尚未上传的团队会话，无法确认云端版本，已中止启动并保留本地会话：{error}"));
+            }
             Vec::new()
         }
     };
     let Some(meta) = profiles.into_iter().find(|meta| meta.profile_id == profile.id) else {
+        if has_pending_snapshot(&ctx.data_dir.join("profiles").join(&profile.id)) {
+            return Err("本地有尚未上传的团队会话，但团队目录中找不到该环境；已中止启动并保留本地会话".to_string());
+        }
         // 未登记到团队目录的环境按本机环境处理，不申请锁、不同步快照。
         return Ok(None);
     };
@@ -323,6 +346,15 @@ pub(crate) async fn prepare_launch(
 
     let session_dir = ctx.data_dir.join("profiles").join(&profile.id);
     if has_pending_snapshot(&session_dir) {
+        let base = applied_snapshot_revision(&session_dir).unwrap_or(0);
+        if base != meta.snapshot_revision {
+            ctx.team.forget_lease(&profile.id);
+            let _ = release_lock(&client, &cfg, &profile.id, &lease.lease_id, false).await;
+            let message = snapshot_conflict_message().to_string();
+            ctx.team.push_event(message.clone());
+            spill_team_events(ctx, &profile.id);
+            return Err(message);
+        }
         ctx.team.push_event(format!(
             "环境「{}」本地有尚未上传成功的会话，已跳过云端快照覆盖",
             profile.name
@@ -422,11 +454,23 @@ pub(crate) async fn finalize_close_with_report(
             };
         }
     };
+    let session_dir = ctx.data_dir.join("profiles").join(&profile.id);
+    if has_pending_snapshot(&session_dir)
+        && (!cfg.enabled || cfg.session_token.trim().is_empty() || cfg.role == "viewer")
+    {
+        let message = "本地有尚未上传的团队会话，请使用有上传权限的团队账号登录后处理；本地会话已保留".to_string();
+        ctx.team.note_error(message.clone());
+        return SnapshotCloseReport {
+            team_session: true,
+            uploaded: false,
+            lock_released: false,
+            error: Some(message),
+        };
+    }
     if !cfg.enabled || cfg.session_token.trim().is_empty() {
         ctx.team.forget_lease(&profile.id);
         return SnapshotCloseReport::local_only();
     }
-    let session_dir = ctx.data_dir.join("profiles").join(&profile.id);
     let shared = ctx
         .read(|state| Ok(resources::is_shared_configuration(state, &profile.id)))
         .unwrap_or(false);
@@ -437,8 +481,8 @@ pub(crate) async fn finalize_close_with_report(
         .profiles
         .iter()
         .any(|meta| meta.profile_id == profile.id);
-    let team_session =
-        !shared && (has_lease || registered || has_pending_snapshot(&session_dir));
+    let team_session = has_pending_snapshot(&session_dir)
+        || (!shared && (has_lease || registered));
     if !team_session {
         ctx.team.forget_lease(&profile.id);
         report_session_closed(ctx, profile, mode, duration_secs, false);
@@ -604,18 +648,8 @@ pub(super) async fn push_profile_snapshot_with_lease_retry(
     profile: &Profile,
     lease_id: &str,
 ) -> Result<(bool, String), TeamRequestError> {
-    match push_profile_snapshot_with_lease(ctx, client, cfg, profile, lease_id).await {
-        Ok(result) => Ok(result),
-        Err(error) if error.is_revision_conflict() => {
-            if let Ok(profiles) = fetch_profiles(client, cfg).await {
-                let _ = with_current_team_session(ctx, cfg, || {
-                    ctx.team.set_sync(profiles, ctx.team.snapshot().locks);
-                });
-            }
-            push_profile_snapshot_with_lease(ctx, client, cfg, profile, lease_id).await
-        }
-        Err(error) => Err(error),
-    }
+    push_profile_snapshot_with_lease(ctx, client, cfg, profile, lease_id).await
+        .map_err(snapshot_upload_error)
 }
 
 pub(super) async fn push_profile_snapshot_with_lease(
@@ -636,11 +670,9 @@ pub(super) async fn push_profile_snapshot_with_lease(
         .profiles
         .into_iter()
         .find(|meta| meta.profile_id == profile.id);
-    let next_revision = known
-        .as_ref()
-        .map(|meta| meta.snapshot_revision)
-        .unwrap_or(0)
-        + 1;
+    // The local files are based on the last snapshot actually applied, not the
+    // latest server metadata (which may have advanced while this device was offline).
+    let next_revision = applied_snapshot_revision(&session_dir).unwrap_or(0) + 1;
     let packed_dir = session_dir.clone();
     let profile_for_aad = profile.id.clone();
     let (payload, files, envelope) = tokio::task::spawn_blocking(move || {

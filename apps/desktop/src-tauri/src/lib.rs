@@ -809,6 +809,9 @@ pub(crate) async fn close_profile_if_current(
         "已关闭并释放进程与代理桥",
     )
     .await?;
+    if let Some(error) = report.error {
+        return Err(format!("环境已关闭，但会话处理失败：{error}"));
+    }
     Ok(report.closed)
 }
 

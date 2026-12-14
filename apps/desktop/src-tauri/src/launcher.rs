@@ -1240,7 +1240,10 @@ fn request_normal_close(pid: u32) {
     kill_pid_tree(pid);
 }
 
-pub(crate) fn cleanup_profile_on_close(user_data_dir: &Path) {
+pub(crate) fn cleanup_profile_on_close(user_data_dir: &Path) -> Result<(), String> {
+    if crate::team_sync::has_pending_snapshot(user_data_dir) {
+        return Err("会话快照尚未上传，本地数据已保留".to_string());
+    }
     // Clear all session state & caches while preserving Extensions and Bookmarks
     let default_dir = user_data_dir.join("Default");
     let targets = [
@@ -1265,13 +1268,16 @@ pub(crate) fn cleanup_profile_on_close(user_data_dir: &Path) {
         default_dir.join("GPUCache"),
     ];
     for t in targets {
-        if t.is_dir() {
-            let _ = fs::remove_dir_all(&t);
-        } else if t.is_file() {
-            let _ = fs::remove_file(&t);
-        }
+        let result = match fs::symlink_metadata(&t) {
+            Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(&t),
+            Ok(_) => fs::remove_file(&t),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => Err(error),
+        };
+        result.map_err(|error| format!("清理 {} 失败：{error}", t.display()))?;
     }
     crate::team_sync::clear_applied_snapshot(user_data_dir);
+    Ok(())
 }
 
 pub async fn close_profile_session(manager: &SessionManager, profile_id: &str) -> Result<bool, String> {

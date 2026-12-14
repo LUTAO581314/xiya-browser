@@ -1022,11 +1022,12 @@ fn heartbeat_failure_keeps_the_lease_classification() {
 }
 
 #[tokio::test]
-async fn revision_conflict_retry_uses_typed_status_not_message_contains() {
+async fn revision_conflict_preserves_local_snapshot_without_retry() {
     let calls = Arc::new(Mutex::new(0u32));
     let calls_srv = calls.clone();
     let (origin, server) = spawn_mock_http(move |method, path| {
         if method == "PUT" && path.contains("/snapshot") {
+            assert!(path.contains("expectedRevision=1"), "must use local base: {path}");
             let mut count = calls_srv.lock().unwrap();
             *count += 1;
             if *count == 1 {
@@ -1076,7 +1077,7 @@ async fn revision_conflict_retry_uses_typed_status_not_message_contains() {
         group: "default".to_string(),
         revision: 1,
         encrypted_metadata: String::new(),
-        snapshot_revision: 1,
+        snapshot_revision: 4,
         snapshot_size: 1,
         updated_at: String::new(),
         updated_by: "owner".to_string(),
@@ -1084,7 +1085,8 @@ async fn revision_conflict_retry_uses_typed_status_not_message_contains() {
     });
     let cfg = config(&ctx).unwrap();
     let client = http_for_cfg(&cfg, 5).unwrap();
-    let (uploaded, _) = push_profile_snapshot_with_lease_retry(
+    record_applied_snapshot(&dir.join("profiles/prof-retry"), 1);
+    let error = push_profile_snapshot_with_lease_retry(
         &ctx,
         &client,
         &cfg,
@@ -1092,9 +1094,11 @@ async fn revision_conflict_retry_uses_typed_status_not_message_contains() {
         "lease-retry",
     )
     .await
-    .expect("retry after typed revision conflict");
-    assert!(uploaded);
-    assert_eq!(*calls.lock().unwrap(), 2);
+    .expect_err("revision conflict must not retry");
+    assert!(error.to_string().contains("版本冲突"));
+    assert_eq!(*calls.lock().unwrap(), 1);
+    assert_eq!(fs::read(session.join("Cookies")).unwrap(), b"retry-cookie");
+    assert_eq!(snapshot::applied_snapshot_revision(&dir.join("profiles/prof-retry")), Some(1));
     server.abort();
     let _ = fs::remove_dir_all(dir);
 }
@@ -1111,7 +1115,7 @@ fn applied_snapshot_revision_skips_same_revision_and_follows_newer_or_clear() {
     snapshot::mark_snapshot_pending(&session);
     assert!(snapshot::has_pending_snapshot(&session));
     snapshot::clear_snapshot_pending(&session);
-    crate::launcher::cleanup_profile_on_close(&session);
+    crate::launcher::cleanup_profile_on_close(&session).unwrap();
     assert!(!snapshot::local_snapshot_matches(&session, 4));
     assert!(!session.join("Default").join("Cookies").exists());
     let _ = fs::remove_dir_all(dir);
@@ -1168,8 +1172,10 @@ async fn prepare_launch_skips_download_for_current_revision_and_pending_marker()
 
     snapshot::mark_snapshot_pending(&session);
     record_applied_snapshot(&session, 1);
-    let pending = prepare_launch(&ctx, &profile).await.expect("pending marker skips overwrite");
-    assert!(pending.is_some());
+    let error = prepare_launch(&ctx, &profile).await.expect_err("stale pending snapshot must not launch");
+    assert!(error.contains("版本冲突"));
+    assert!(snapshot::has_pending_snapshot(&session));
+    assert_eq!(snapshot::applied_snapshot_revision(&session), Some(1));
     assert_eq!(downloads.load(Ordering::SeqCst), 0);
     server.abort();
     let _ = fs::remove_dir_all(dir);
