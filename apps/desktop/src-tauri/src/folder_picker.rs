@@ -19,7 +19,10 @@ pub async fn choose_extension_folder(window: tauri::Window) -> Result<Option<Str
     #[cfg(not(windows))]
     {
         let _ = window;
-        Err("原生目录选择器仅在 Windows 桌面版提供，请手动输入扩展路径。".to_string())
+        tokio::task::spawn_blocking(|| portable::choose(false))
+            .await
+            .map_err(|error| format!("目录选择器失败：{error}"))?
+            .map(|paths| paths.into_iter().next())
     }
 }
 
@@ -44,7 +47,9 @@ pub async fn choose_media_files(window: tauri::Window) -> Result<Vec<String>, St
     #[cfg(not(windows))]
     {
         let _ = window;
-        Err("原生媒体文件选择器仅在 Windows 桌面版提供。".to_string())
+        tokio::task::spawn_blocking(|| portable::choose(true))
+            .await
+            .map_err(|error| format!("文件选择器失败：{error}"))?
     }
 }
 
@@ -159,5 +164,56 @@ mod native {
 
     fn dialog_error(error: windows::core::Error) -> String {
         format!("Windows 文件选择器出错：{error}")
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod portable {
+    use std::process::Command;
+
+    // The separator permits ordinary spaces and newlines in selected paths.
+    const SEPARATOR: char = '\u{1f}';
+
+    pub fn choose(multiple: bool) -> Result<Vec<String>, String> {
+        #[cfg(target_os = "linux")]
+        let output = {
+            let mut command = Command::new("zenity");
+            command.arg("--file-selection");
+            if multiple {
+                command.args(["--multiple", "--separator=\u{1f}", "--title=选择待发布视频或图片文件"]);
+            } else {
+                command.args(["--directory", "--title=选择已解压的扩展文件夹"]);
+            }
+            command.output().map_err(|error| format!("无法打开文件选择器，请安装 zenity：{error}"))?
+        };
+        #[cfg(target_os = "macos")]
+        let output = {
+            let script = if multiple {
+                "set chosen to choose file with prompt \"选择待发布视频或图片文件\" with multiple selections allowed\nset paths to {}\nrepeat with itemRef in chosen\nset end of paths to POSIX path of itemRef\nend repeat\nset AppleScript's text item delimiters to ASCII character 31\nreturn paths as text"
+            } else {
+                "return POSIX path of (choose folder with prompt \"选择已解压的扩展文件夹\")"
+            };
+            Command::new("osascript").args(["-e", script]).output()
+                .map_err(|error| format!("无法打开文件选择器：{error}"))?
+        };
+        if !output.status.success() {
+            #[cfg(target_os = "linux")]
+            if output.status.code() == Some(1) { return Ok(Vec::new()); }
+            #[cfg(target_os = "macos")]
+            if String::from_utf8_lossy(&output.stderr).contains("(-128)") { return Ok(Vec::new()); }
+            return Err(format!("文件选择器出错：{}", String::from_utf8_lossy(&output.stderr).trim()));
+        }
+        let text = String::from_utf8(output.stdout)
+            .map_err(|_| "所选路径无法转换为文本".to_string())?;
+        let text = text.strip_suffix('\n').unwrap_or(&text);
+        if text.is_empty() { return Ok(Vec::new()); }
+        Ok(if multiple { text.split(SEPARATOR).map(str::to_owned).collect() } else { vec![text.to_owned()] })
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+mod portable {
+    pub fn choose(_: bool) -> Result<Vec<String>, String> {
+        Err("当前平台不支持文件选择器".to_string())
     }
 }

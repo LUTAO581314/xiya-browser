@@ -280,7 +280,7 @@ export default function App() {
         {loadError ? (
           <div role="alert" className="space-y-2">
             <p className="font-semibold text-[var(--text)]">{loadError}</p>
-            <p>请确认数据目录可访问，并使用原 Windows 账户重新启动应用。</p>
+            <p>请确认数据目录及加密密钥可访问。Windows 用户请使用原账户；Linux 和 macOS 用户请确认 state.key 与 state.json 在同一数据目录中。</p>
           </div>
         ) : '正在加载 Xiya Browser...'}
       </div>
@@ -873,7 +873,7 @@ export default function App() {
               <div className="flex items-center justify-between gap-1.5">
                 <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text-secondary)]">
                   <ShieldCheck className="w-3.5 h-3.5 text-[var(--success)]" aria-hidden="true" />
-                  {dpapiProtected ? 'DPAPI 加密 · 零遥测' : '零遥测 · 本地存储'}
+                  {dpapiProtected ? 'DPAPI 加密 · 零遥测' : api.isTauri() ? '配置加密 · 零遥测' : '零遥测 · 本地存储'}
                 </span>
               </div>
               <div className="flex items-center justify-between gap-1.5 text-[var(--muted)] font-mono">

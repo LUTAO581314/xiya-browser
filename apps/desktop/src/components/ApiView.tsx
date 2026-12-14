@@ -371,7 +371,7 @@ console.log(await page.title());` : '';
             </div>
 
             {status?.error && <p role="alert" className="text-xs text-[var(--danger)]">{status.error}</p>}
-            {!api.isTauri() && <p className="text-xs text-[var(--muted)]">请在 Windows 桌面端配置本地 API。</p>}
+            {!api.isTauri() && <p className="text-xs text-[var(--muted)]">请在桌面端配置本地 API。</p>}
 
             {/* Copyable Base URL + MCP URL + Token Reveal Card */}
             <div className="grid gap-2.5 md:grid-cols-3">
@@ -1281,7 +1281,7 @@ function RemoteMonitoringPanel() {
         <PanelMessage notice={consoleNotice} />
         <div className="flex flex-wrap items-center gap-2">
           <button type="button" className={primaryButton} disabled={busy || !status} onClick={() => void saveConsole()}>保存并应用</button>
-          {!api.isTauri() && <span className="text-xs text-[var(--muted)]">请在 Windows 桌面端配置远程监工。</span>}
+          {!api.isTauri() && <span className="text-xs text-[var(--muted)]">请在桌面端配置远程监工。</span>}
         </div>
       </section>
 
@@ -1489,7 +1489,7 @@ function RemoteMonitoringPanel() {
               <button type="button" className={button} disabled={busy} onClick={() => void testWebhook()}>发送测试推送</button>
               <span className="text-xs text-[var(--muted)]">测试使用已保存的配置，请先保存后再测试。</span>
             </div>
-            {!api.isTauri() && <p className="text-xs text-[var(--muted)]">请在 Windows 桌面端配置手机告警推送。</p>}
+            {!api.isTauri() && <p className="text-xs text-[var(--muted)]">请在桌面端配置手机告警推送。</p>}
           </>
         )}
       </section>

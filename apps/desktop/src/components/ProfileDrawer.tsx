@@ -1644,10 +1644,10 @@ export function ProfileDrawer({
           <div className="xiya-subtle p-3 flex items-center justify-between gap-2">
             <span>配置文件中的凭据加密</span>
             <span className="xiya-badge" style={{
-              background: profile.diskEncrypted ? 'var(--success-soft)' : 'var(--bg-chip)',
-              color: profile.diskEncrypted ? 'var(--success)' : 'var(--muted)'
+              background: (profile.diskEncrypted || (api.isTauri() && !isWindowsDesktop())) ? 'var(--success-soft)' : 'var(--bg-chip)',
+              color: (profile.diskEncrypted || (api.isTauri() && !isWindowsDesktop())) ? 'var(--success)' : 'var(--muted)'
             }}>
-              {profile.diskEncrypted ? 'Windows DPAPI 已启用' : '当前不可用'}
+              {profile.diskEncrypted ? 'Windows DPAPI 已启用' : api.isTauri() && !isWindowsDesktop() ? '本地配置 AES-256-GCM 已启用' : '当前不可用'}
             </span>
           </div>
 

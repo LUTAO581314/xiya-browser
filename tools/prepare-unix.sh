@@ -9,7 +9,8 @@ curl -fsSL --retry 3 "$(jq -r .url <<<"$asset")" -o "$tmp/archive"
 echo "$(jq -r .sha256 <<<"$asset")  $tmp/archive" | shasum -a 256 -c -
 mkdir -p "$dest"
 if [[ "$key" = macos ]]; then
-  hdiutil attach "$tmp/archive" -nobrowse -readonly -mountpoint "$tmp/mount"
+  mv "$tmp/archive" "$tmp/browser.dmg"
+  hdiutil attach "$tmp/browser.dmg" -nobrowse -readonly -mountpoint "$tmp/mount"
   trap 'hdiutil detach "$tmp/mount"' EXIT
   ls -l "$tmp/mount"
   ditto "$tmp/mount/Chromium.app" "$dest/Chromium.app"

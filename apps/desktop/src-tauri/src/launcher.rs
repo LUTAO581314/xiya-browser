@@ -1201,7 +1201,7 @@ fn kill_pid_tree(pid: u32) {
     #[cfg(not(target_os = "windows"))]
     {
         let _ = Command::new("kill")
-            .args(["-TERM", &pid.to_string()])
+            .args(["-KILL", &pid.to_string()])
             .output();
     }
 }
@@ -1237,7 +1237,9 @@ fn request_normal_close(pid: u32) {
 
 #[cfg(not(windows))]
 fn request_normal_close(pid: u32) {
-    kill_pid_tree(pid);
+    let _ = Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .output();
 }
 
 pub(crate) fn cleanup_profile_on_close(user_data_dir: &Path) -> Result<(), String> {

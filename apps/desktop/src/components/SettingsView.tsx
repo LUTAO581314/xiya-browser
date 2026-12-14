@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
 import { Check, Cpu, FolderOpen, LayoutGrid, List, Moon, ShieldCheck, Sun } from 'lucide-react';
 import { AboutUpdatesView } from './AboutUpdatesView';
+import { api } from '../api';
+import { isWindowsDesktop } from '../utils/fingerprintOptions';
 import { ACCENTS } from '../theme';
 import type { AccentId, AppSettings, KernelInfo } from '../types';
 
@@ -121,6 +123,8 @@ function DefaultStartPage({ value, onSave }: { value: string; onSave: (url: stri
 }
 
 export function SettingsView({ settings, kernels, dataDir, dpapiProtected, onUpdateSettings, onOpenDataDir }: Props) {
+  const unixStateProtected = api.isTauri() && !isWindowsDesktop() && !dpapiProtected;
+  const stateProtected = dpapiProtected || unixStateProtected;
   const [subTab, setSubTab] = useState<SettingsSubTab>('appearance');
 
   const patch = (partial: Partial<AppSettings>) => {
@@ -494,19 +498,19 @@ export function SettingsView({ settings, kernels, dataDir, dpapiProtected, onUpd
           </div>
           <div className="flex items-start justify-between gap-4">
             <div className="space-y-0.5">
-              <div className="font-medium text-[var(--text)]">本地凭据加密（Windows DPAPI）</div>
-              <div className="text-[var(--muted)]">保护配置文件中的代理密码、账号密码、Cookie 和 2FA 密钥。</div>
+              <div className="font-medium text-[var(--text)]">本地配置加密（{dpapiProtected ? 'Windows DPAPI' : unixStateProtected ? 'AES-256-GCM' : '不可用'}）</div>
+              <div className="text-[var(--muted)]">保护应用配置中的代理密码、账号密码、Cookie 和 2FA 密钥。{unixStateProtected && ' 请将数据目录中的 state.key 与 state.json 一同安全备份；丢失密钥将无法解密配置。浏览器自身的数据由浏览器管理。'}</div>
             </div>
             <span
               className="xiya-badge shrink-0"
               style={{
-                background: dpapiProtected ? 'var(--success-soft)' : 'var(--bg-chip)',
-                color: dpapiProtected ? 'var(--success)' : 'var(--muted)',
+                background: stateProtected ? 'var(--success-soft)' : 'var(--bg-chip)',
+                color: stateProtected ? 'var(--success)' : 'var(--muted)',
                 borderColor: 'transparent'
               }}
             >
-              <span className="xiya-status-dot" style={{ background: dpapiProtected ? 'var(--success)' : 'var(--muted)' }} />
-              {dpapiProtected ? '已启用' : '当前不可用'}
+              <span className="xiya-status-dot" style={{ background: stateProtected ? 'var(--success)' : 'var(--muted)' }} />
+              {stateProtected ? '已启用' : '当前不可用'}
             </span>
           </div>
           <div className="flex items-start justify-between gap-4 pt-3 border-t border-[var(--border)]">
