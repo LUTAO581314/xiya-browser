@@ -652,7 +652,7 @@ export function ProfilesView({
                       disabled={selectedForDelete.length === 0 || sharingProfileId !== null}
                       onClick={() => void runShareProfiles(selectedForDelete.map((profile) => profile.id), batchShareGroup || undefined)}
                       className="xiya-btn inline-flex items-center gap-1.5 px-2.5 py-1 border border-[var(--accent-border)] text-[var(--accent)] bg-[var(--accent-soft)] cursor-pointer disabled:opacity-40 disabled:cursor-default"
-                      title="一键共享选中环境及其 Cookie、历史、凭据、代理与扩展到团队"
+                      title="一键共享选中环境及其 Cookie、历史、档案账号、代理与扩展到团队（不含浏览器已存密码）"
                     >
                       <CloudUpload className="w-3.5 h-3.5" aria-hidden="true" />
                       {sharingProfileId === '__batch__' ? '共享中…' : '共享到团队'}
@@ -839,7 +839,7 @@ export function ProfilesView({
                                     type="button"
                                     disabled={sharingProfileId !== null}
                                     onClick={() => void runShareProfiles([p.id])}
-                                    title="一键共享并同步配置、Cookie、历史、凭据、代理与扩展到团队"
+                                    title="一键共享并同步配置、Cookie、历史、档案账号、代理与扩展到团队（不含浏览器已存密码）"
                                     className="xiya-btn xiya-btn-ghost inline-flex items-center gap-1 px-2 py-1 text-xs cursor-pointer disabled:opacity-40"
                                     style={{ color: 'var(--accent)' }}
                                   >
@@ -961,7 +961,7 @@ export function ProfilesView({
                               type="button"
                               disabled={sharingProfileId !== null}
                               onClick={() => void runShareProfiles([p.id])}
-                              title="一键共享并同步配置、Cookie、历史、凭据、代理与扩展到团队"
+                              title="一键共享并同步配置、Cookie、历史、档案账号、代理与扩展到团队（不含浏览器已存密码）"
                               className="xiya-btn xiya-btn-ghost inline-flex items-center gap-1 px-2 py-1 text-xs cursor-pointer disabled:opacity-40"
                               style={{ color: 'var(--accent)' }}
                             >

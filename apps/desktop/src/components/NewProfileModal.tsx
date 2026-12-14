@@ -761,7 +761,7 @@ export function NewProfileModal({ groups, defaultGroup, proxies, useSystemFontFa
           {/* Account Credentials & Cookie Section */}
           <div className="xiya-subtle p-3 space-y-2.5">
             <div className="flex items-center justify-between">
-              <span className="font-semibold">账号信息与 Cookie（选填，仅存本地）</span>
+              <span className="font-semibold">账号信息与 Cookie（选填，共享时随环境配置同步）</span>
               <span
                 className="xiya-badge font-mono"
                 style={{

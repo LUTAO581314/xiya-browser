@@ -337,6 +337,15 @@ pub fn save_profile_guardrails_in(
             .ok_or_else(|| format!("找不到环境: {profile_id}"))?;
         profile.guardrails = guardrails.clone();
         Ok(guardrails)
+    })?;
+    ctx.team.mark_metadata_dirty(profile_id);
+    ctx.read(|state| {
+        state
+            .profiles
+            .iter()
+            .find(|profile| profile.id == profile_id)
+            .map(|profile| profile.guardrails.clone())
+            .ok_or_else(|| format!("找不到环境: {profile_id}"))
     })
 }
 

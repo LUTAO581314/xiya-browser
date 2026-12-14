@@ -605,6 +605,9 @@ pub struct ReapedSession {
     pub profile_id: String,
     pub mode: String,
     pub duration_secs: u64,
+    pub user_data_dir: PathBuf,
+    /// 关闭后是否清除 Cookie / 历史 / 缓存。团队会话须等快照上传成功后再清。
+    pub clear_on_close: bool,
 }
 
 impl RunningSession {
@@ -1214,7 +1217,7 @@ fn request_normal_close(pid: u32) {
     kill_pid_tree(pid);
 }
 
-fn cleanup_profile_on_close(user_data_dir: &Path) {
+pub(crate) fn cleanup_profile_on_close(user_data_dir: &Path) {
     // Clear all session state & caches while preserving Extensions and Bookmarks
     let default_dir = user_data_dir.join("Default");
     let targets = [
@@ -1321,13 +1324,13 @@ async fn close_session(
         if let Some(ref mut bridge) = session.bridge {
             bridge.stop();
         }
-        if session.clear_on_close && !switching {
-            cleanup_profile_on_close(&session.user_data_dir);
-        }
+        // 不在这里删除 Cookie。团队同步要先打包快照，clearOnClose 由会话结束流程在上传之后执行。
         return Ok(Some(ReapedSession {
             profile_id: session.profile_id,
             mode: session.mode,
             duration_secs: session.started_instant.elapsed().as_secs(),
+            user_data_dir: session.user_data_dir.clone(),
+            clear_on_close: session.clear_on_close && !switching,
         }));
     }
     Ok(None)
@@ -1384,13 +1387,12 @@ pub async fn reap_exited_sessions(manager: &SessionManager) -> Vec<ReapedSession
             if let Some(ref mut br) = sess.bridge {
                 br.stop();
             }
-            if sess.clear_on_close {
-                cleanup_profile_on_close(&sess.user_data_dir);
-            }
             reaped.push(ReapedSession {
                 profile_id: sess.profile_id,
                 mode: sess.mode,
                 duration_secs: sess.started_instant.elapsed().as_secs(),
+                user_data_dir: sess.user_data_dir.clone(),
+                clear_on_close: sess.clear_on_close,
             });
         }
     }
@@ -1435,10 +1437,22 @@ pub fn shutdown_all_sessions_blocking(manager: &SessionManager) {
         if let Some(ref mut br) = sess.bridge {
             br.stop();
         }
-        if sess.clear_on_close {
-            cleanup_profile_on_close(&sess.user_data_dir);
+    }
+}
+
+/// 关闭全部正在运行的会话，返回会话目录信息。不删除 Cookie。
+pub async fn close_all_sessions_with_info(manager: &SessionManager) -> Vec<ReapedSession> {
+    let ids: Vec<String> = {
+        let sessions = manager.sessions.lock().await;
+        sessions.keys().cloned().collect()
+    };
+    let mut reaped = Vec::new();
+    for id in ids {
+        if let Ok(Some(item)) = close_session(manager, &id, false).await {
+            reaped.push(item);
         }
     }
+    reaped
 }
 
 #[cfg(test)]

@@ -307,7 +307,8 @@ export default function App() {
     };
   }, [teamLoggedIn, teamCatalogScope]);
 
-  // 登录且配置 Vault Key 后：激活时静默全量同步一次，此后每 30 秒静默同步
+  // 登录且配置 Vault Key 后：激活时同步一次环境配置与团队资源，此后每 30 秒重复。
+  // 不上传正在打开的 Cookie/历史快照；那些在关闭浏览器时回传，下次启动再拉取。
   useEffect(() => {
     activeTeamSyncScope.current = teamSyncScope;
     if (!teamSyncScope || !api.isTauri()) return () => { activeTeamSyncScope.current = ''; };
@@ -588,7 +589,9 @@ export default function App() {
         void api.teamShareProfiles([id]).then((res) => {
           ++teamRefreshVersion.current;
           setTeamStatus(res.status);
-        }).catch(() => {});
+        }).catch((error) => {
+          notify(`环境已保存，但同步到团队失败：${String(error)}`, 'err');
+        });
       }
     } catch (e) {
       notify(String(e), 'err');

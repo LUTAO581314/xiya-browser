@@ -1,14 +1,14 @@
 # Xiya Browser（希雅浏览器）
 
 <p>
-  <img src="https://img.shields.io/badge/version-v0.3.2-4f8cff?style=flat-square" alt="Version v0.3.2" />
+  <img src="https://img.shields.io/badge/version-v0.3.3-4f8cff?style=flat-square" alt="Version v0.3.3" />
   <img src="https://img.shields.io/badge/license-AGPL--3.0-22c55e?style=flat-square" alt="License AGPL-3.0" />
   <img src="https://img.shields.io/badge/platform-Windows%20x64%20%2B%20Linux%20Server-0078d4?style=flat-square" alt="Platform Windows x64 + Linux Server" />
   <img src="https://img.shields.io/badge/stack-Tauri%202%20%2B%20Rust%20%2B%20React-f59e0b?style=flat-square" alt="Tech Stack" />
   <img src="https://img.shields.io/badge/kernel-FingerprintChromium%20148-38bdf8?style=flat-square" alt="Kernel FingerprintChromium 148" />
 </p>
 
-开源、免费、可商用的多账号指纹浏览器桌面客户端（基于 **Tauri 2 + Rust + React**，底层内核默认锁定经过 M0 全项实测通过的 **FingerprintChromium `148.0.7778.215`**）。支持单机全功能指纹环境、25 工具闭环 Local REST API / MCP + 物理级 AI 拟人化控号护栏、代理 IP 自动时区语言对齐、自托管 E2EE 全量团队协作与团队协同视频派单中心（Team Server v0.7.1），以及原生二进制零拷贝流移动端远程监工台 3.0。
+开源、免费、可商用的多账号指纹浏览器桌面客户端（基于 **Tauri 2 + Rust + React**，底层内核默认锁定经过 M0 全项实测通过的 **FingerprintChromium `148.0.7778.215`**）。支持单机全功能指纹环境、25 工具闭环 Local REST API / MCP + 物理级 AI 拟人化控号护栏、代理 IP 自动时区语言对齐、自托管 E2EE 团队协作与团队协同视频派单中心（桌面端 v0.3.3，Team Server v0.7.1），以及原生二进制零拷贝流移动端远程监工台 3.0。
 
 ## 核心能力总览
 
@@ -16,7 +16,7 @@
 |---|---|---|
 | **M1** | 单机指纹桌面端 | 双主题 UI（暗夜 / 日照）、自定义分组、独立用户目录与 `--fingerprint` 种子、高熵跨平台一致性体检、硬代理熔断转发桥（Kill-Switch）、MV3 扩展挂载、DPAPI 本地加密 |
 | **M2+** | 25 工具闭环 MCP & AI 防风控 | `127.0.0.1` Local REST API / MCP 25 工具闭环、官方 `xiya-agent-sdk.mjs`（WindMouse / 高斯采样 / 对数正态打字 / 惯性滚轮 + 团队派单与 `page_upload_files`）、无 `Runtime.enable` AXTree 与完整 `StorageState`、失焦保活欺骗与 AI 配额护栏 |
-| **M3+** | 自托管 E2EE 团队协作与协同中心（Server v0.7.1） | 微信一键接入码（`xiya-team://v1/...`）、角色/分组权限秒级热同步（`/auth/me`）、全量 Cookie/历史/书签/代理/扩展容错共享与 30s 静默同步、动态「团队协同」频道与派单池（64 KiB 异步流式上传 + 72h 清理）、Argon2id + 4 角色 RBAC、环境独占锁、29 类审计与 CSV、1H1G Linux 静态服务端 |
+| **M3+** | 自托管 E2EE 团队协作与协同中心（Server v0.7.1） | 微信一键接入码（`xiya-team://v1/...`）、角色/分组权限秒级热同步（`/auth/me`）、关闭浏览器回传 Cookie/历史/书签快照并在下次启动拉取；每 30 秒只同步环境配置、代理与扩展。动态「团队协同」频道与派单池（64 KiB 异步流式上传 + 72h 清理）、Argon2id + 4 角色 RBAC、环境独占锁、29 类审计与 CSV、1H1G Linux 静态服务端 |
 | **M4** | 远程监工台 3.0（Manus / Codex 全屏零边框接管） | Codex 式 16:10 实时缩略图巡检墙、`XYF1` 二进制无损帧 + 0ms 首帧直出、100% 满屏视口自动同步、多标签页管理（`+ 新页` / `新开` / `Alt+Enter` / `✕` / `target="_blank"` 自动切换）、电脑悬停药丸/手机右边缘把手、双端原生键盘/软键盘接管 |
 | **M5** | Team Server v0.7.1 二进制反向中继 | 桌面端主动外连 `/api/v1/relay/host`（`ws_bin_v1` 9B 零拷贝二进制隧道 + 优先队列 + `TCP_NODELAY`，自动兼容 v0.5.0/v0.6.0 JSON），公网零端口暴露；手机/电脑免装 VPN 直接通过 `/relay/<hostId>/remote` 远程控屏接管 |
 
@@ -34,7 +34,7 @@ flowchart LR
 
 ## 快速下载与安装
 
-前往 [GitHub Releases 最新版本](https://github.com/LUTAO581314/xiya-browser/releases/latest) 下载开箱即用安装包：
+前往 [GitHub Releases 最新版本](https://github.com/LUTAO581314/xiya-browser/releases/latest) 下载开箱即用安装包。当前源码版本是桌面端 **v0.3.3**（Team Server 仍为 **v0.7.1**）；下面列出的是已发布安装包文件名，v0.3.3 安装包在下次发布后提供。
 
 - **`Xiya-Browser-0.3.2-windows-x64.msi`**：Windows x64 一体化桌面安装包，已内置 `FingerprintChromium 148.0.7778.215` 内核与许可证声明，安装后可从开始菜单直接启动。
 - **`Xiya-Team-Server-0.7.1-linux-x86_64`** & **`install-linux-1c1g.sh`**：静态编译的 `x86_64-unknown-linux-musl` 服务端与 1 核 1G Linux VPS 一键部署脚本（支持 `ws_bin_v1` 原生二进制中继、全链路 `TCP_NODELAY`、自动 Swap、`systemd` 内存上限、异步流式零 OOM 快照、登录防爆破限流与 Nginx `128m` 大文件建议配置）。
@@ -136,7 +136,7 @@ curl http://127.0.0.1:18900/health
 
 1. **管理员初始化与分享**：在「团队管理 → 连接与同步」启动本机 Team 服务或连接云端服务端，创建首个 `owner`；在「成员与权限」可视化勾选成员授权分组并创建成员，自动生成包含服务器地址、账号与 Vault Key 的 **微信一键接入码（`xiya-team://v1/...`）**。
 2. **成员一键加入**：成员在「团队管理 → 连接与同步」顶部「收到团队接入码？一键粘贴加入」直接粘贴整段微信消息，点击「一键连接并同步全部资源」，自动完成登录、导入密钥与全量拉取。
-3. **一键共享环境与静默同步**：在「环境配置」或「团队资源」勾选环境点击「同步到团队 / 共享到团队」，自动打包环境配置、凭据、Cookies、浏览历史、书签及关联代理与扩展；已登录并配置密钥后每 30 秒后台静默增量同步。
+3. **一键共享与关闭回传**：在「环境配置」或「团队资源」勾选环境点击「同步到团队 / 共享到团队」，加密上传环境配置（含档案里填写的账号）、Cookies、浏览历史、书签及关联代理与扩展。关闭浏览器（按钮、窗口关闭、删除环境或退出应用）会把最新会话快照回传到云端，另一台设备下次启动该环境时拉取。已登录并配置密钥后，每 30 秒后台同步的是环境配置、代理与扩展，**不包含**正在打开的 Cookie/历史快照。浏览器「保存的密码」（`Login Data`）不同步。
 4. **全链路五维责任追踪**：「团队管理 → 责任追踪日志」按责任人、目标环境、29 类操作动作与条数检索（显示设备名与来源 IP），并支持一键导出 UTF-8 BOM CSV 报表。
 5. **团队协同中心与 AI 视频/作品派单（v0.2.3）**：登录 Team Server 后左侧栏自动出现 **「团队协同」**，支持分频道实时沟通、`choose_media_files` 流式上传待发视频、1H1G 媒体池 72h 自动清理与一键释放空间，并支持 AI 通过 `list_team_posts` → `download_team_media` → `page_upload_files` → `update_team_post_status` 全自动拉单发布并回填链接。
 

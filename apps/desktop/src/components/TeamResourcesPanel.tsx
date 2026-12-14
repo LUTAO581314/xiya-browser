@@ -120,7 +120,7 @@ export function TeamResourcesPanel({
   if (!connected) {
     return (
       <section className="xiya-card-interactive space-y-3 p-4">
-        <p className="text-[var(--text-secondary)]">连接 Team Server 并登录后，即可获取授权分组的团队环境、Cookie/历史快照、代理与扩展资源。</p>
+        <p className="text-[var(--text-secondary)]">连接 Team Server 并登录后，即可获取授权分组的团队环境、代理与扩展。Cookie/历史快照在启动环境时拉取，关闭浏览器时回传。</p>
         <button type="button" className="xiya-btn-primary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium" onClick={onConnect}>前往连接与同步</button>
       </section>
     );
@@ -174,7 +174,7 @@ export function TeamResourcesPanel({
             <div>
               <h2 className="text-sm font-semibold">1. 勾选环境一键全量共享</h2>
               <p className="text-[var(--muted)]">
-                自动打包所选环境的配置、账号凭据、Cookie/浏览历史快照及关联代理和扩展，跨分组资源自动隔离命名，无需手动逐项发布。
+                自动打包所选环境的配置（含档案中的账号，不含浏览器已存密码）、Cookie/浏览历史快照及关联代理和扩展，跨分组资源自动隔离命名，无需手动逐项发布。
               </p>
             </div>
             <div className="flex items-center gap-1.5">

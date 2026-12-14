@@ -862,7 +862,7 @@ export function ProfileDrawer({
           {/* Account Credentials Card */}
           <div className="xiya-subtle p-3 space-y-2.5">
             <div className="flex items-center justify-between gap-2">
-              <span className="font-semibold">账号凭据（选填，仅存本地）</span>
+              <span className="font-semibold">账号凭据（选填，共享时随环境配置同步）</span>
               <button
                 type="button"
                 disabled={!accountDirty}

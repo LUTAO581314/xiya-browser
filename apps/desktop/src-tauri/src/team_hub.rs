@@ -628,7 +628,7 @@ pub(crate) async fn delete_hub_post_in(ctx: &AppContext, post_id: String) -> Res
         .send()
         .await
         .map_err(|error| format!("删除团队作品失败：{error}"))?;
-    team_sync::ensure_ok(resp).await
+    team_sync::ensure_ok(resp).await.map_err(String::from)
 }
 
 async fn resolve_media_metadata(

@@ -14,6 +14,7 @@ pub mod models;
 pub mod proxy_bridge;
 pub mod relay;
 pub mod remote_console;
+mod session_lifecycle;
 mod session_tabs;
 mod inspection;
 pub mod storage;
@@ -24,6 +25,7 @@ mod updates;
 pub mod webhook;
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde::Deserialize;
@@ -34,7 +36,7 @@ use crate::extensions::{
 };
 use crate::kernel::{list_kernels as kernel_list, resolve_kernel_executable, resolve_kernel_root};
 use crate::launcher::{
-    close_profile_session, format_cli_preview, launch_profile_session, list_running_sessions,
+    format_cli_preview, launch_profile_session, list_running_sessions,
     resolve_effective_profile_with_proxy, shutdown_all_sessions_blocking, SessionManager,
 };
 use crate::models::{
@@ -596,6 +598,7 @@ fn update_profile_in(
         *slot = updated.clone();
         Ok((updated, changed_fields))
     })?;
+    ctx.team.mark_metadata_dirty(&updated.id);
     if !changed_fields.is_empty() {
         team_sync::report_audit_event(
             ctx,
@@ -641,6 +644,15 @@ pub(crate) fn bind_proxy_in(
             align_profile_with_proxy(slot, proxy, false, false);
         }
         Ok(slot.clone())
+    })?;
+    ctx.team.mark_metadata_dirty(profile_id);
+    ctx.read(|state| {
+        state
+            .profiles
+            .iter()
+            .find(|profile| profile.id == profile_id)
+            .cloned()
+            .ok_or_else(|| format!("找不到环境: {profile_id}"))
     })
 }
 
@@ -664,6 +676,15 @@ pub(crate) fn update_profile_tags_in(
             .ok_or_else(|| format!("找不到环境: {profile_id}"))?;
         slot.tags = normalized;
         Ok(slot.clone())
+    })?;
+    ctx.team.mark_metadata_dirty(profile_id);
+    ctx.read(|state| {
+        state
+            .profiles
+            .iter()
+            .find(|profile| profile.id == profile_id)
+            .cloned()
+            .ok_or_else(|| format!("找不到环境: {profile_id}"))
     })
 }
 
@@ -862,7 +883,19 @@ async fn delete_profiles_in(ctx: &AppContext, profile_ids: Vec<String>) -> Resul
         }
     }
     for id in &ids {
-        close_profile_session(&ctx.sessions, id).await?;
+        let report = session_lifecycle::end_profile_session_locked(
+            ctx,
+            id,
+            None,
+            session_lifecycle::SessionEndReason::Delete,
+            "删除环境前已关闭浏览器",
+        )
+        .await?;
+        if let Some(error) = report.error {
+            return Err(format!(
+                "环境「{id}」的会话快照未能上传，已保留本地数据与独占锁：{error}"
+            ));
+        }
     }
     let mut staged = Vec::new();
     let committed = (|| {
@@ -1117,9 +1150,8 @@ async fn launch_profile_inner(
     .await;
 
     if launch.is_err() {
-        if team_lease.is_some() || switched {
-            team_sync::abort_launch(ctx, &profile.id).await;
-        }
+        // 只有本次 prepare_launch 新拿到的租约才回滚。模式切换沿用旧租约，失败时必须留下。
+        session_lifecycle::rollback_failed_launch(ctx, &profile.id, team_lease.is_some()).await;
     } else if let Some(lease) = &team_lease {
         team_sync::spawn_heartbeat_for(ctx, &profile.id, &lease.lease_id);
     }
@@ -1315,37 +1347,15 @@ pub(crate) async fn close_profile_in(ctx: &AppContext, profile_id: String) -> Re
     close_profile_if_current(ctx, profile_id, None).await
 }
 
-async fn finalize_reaped_session_locked(
-    ctx: &AppContext,
-    reaped: &launcher::ReapedSession,
-    event_label: &str,
-) -> Result<(), String> {
-    let duration_secs = reaped.duration_secs;
-    let added_min = ((duration_secs + 30) / 60).max(if duration_secs > 0 { 1 } else { 0 });
-    let updated_profile = ctx.change(|state| {
-        if let Some(p) = state.profiles.iter_mut().find(|p| p.id == reaped.profile_id) {
-            let now = local_timestamp();
-            p.runtime_min = p.runtime_min.saturating_add(added_min);
-            p.recent_events.insert(0, format!("{now} {event_label}"));
-            p.recent_events.truncate(20);
-            Ok(Some(p.clone()))
-        } else {
-            Ok(None)
-        }
-    })?;
-    if let Some(profile) = updated_profile {
-        team_sync::finalize_close_with_report(ctx, &profile, &reaped.mode, duration_secs).await;
-    }
-    Ok(())
-}
-
 pub(crate) async fn reap_and_finalize_sessions_locked(ctx: &AppContext) {
     let reaped_list = launcher::reap_exited_sessions(&ctx.sessions).await;
     for reaped in reaped_list {
-        let _ = finalize_reaped_session_locked(
+        let _ = session_lifecycle::finalize_reaped_session(
             ctx,
             &reaped,
+            session_lifecycle::SessionEndReason::Close,
             "检测到浏览器窗口已关闭，已释放进程与代理桥",
+            true,
         )
         .await;
     }
@@ -1369,14 +1379,15 @@ pub(crate) async fn close_profile_if_current(
             return Ok(false);
         }
     }
-    if let Some(reaped) = launcher::close_profile_session_with_info(&ctx.sessions, &profile_id).await? {
-        finalize_reaped_session_locked(ctx, &reaped, "已关闭并释放进程与代理桥")
-            .await
-            .map_err(|error| format!("环境已关闭，保存关闭记录失败：{error}"))?;
-        Ok(true)
-    } else {
-        Ok(false)
-    }
+    let report = session_lifecycle::end_profile_session_locked(
+        ctx,
+        &profile_id,
+        pid,
+        session_lifecycle::SessionEndReason::Close,
+        "已关闭并释放进程与代理桥",
+    )
+    .await?;
+    Ok(report.closed)
 }
 
 #[tauri::command]
@@ -2143,20 +2154,39 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building Xiya Browser tauri application");
 
-    app.run(|app_handle, event| {
-        if let RunEvent::Exit = event {
+    let exit_sync_started = AtomicBool::new(false);
+    app.run(move |app_handle, event| match event {
+        RunEvent::ExitRequested { api, .. } => {
+            let ctx = app_handle.state::<AppContext>();
+            let auto_close = ctx
+                .read(|state| Ok(state.settings.auto_close_idle))
+                .unwrap_or(true);
+            if auto_close && !exit_sync_started.swap(true, Ordering::SeqCst) {
+                api.prevent_exit();
+                let handle = app_handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    let ctx = handle.state::<AppContext>();
+                    session_lifecycle::upload_and_close_all_sessions(&ctx).await;
+                    handle.exit(0);
+                });
+            }
+        }
+        RunEvent::Exit => {
             let ctx = app_handle.state::<AppContext>();
             ctx.local_api.stop();
             ctx.remote_console.stop();
             ctx.relay.stop();
             ctx.local_team_server.stop();
-            let auto_close = ctx
-                .read(|state| Ok(state.settings.auto_close_idle))
-                .unwrap_or(true);
-            if auto_close {
-                shutdown_all_sessions_blocking(&ctx.sessions);
+            if !exit_sync_started.load(Ordering::SeqCst) {
+                let auto_close = ctx
+                    .read(|state| Ok(state.settings.auto_close_idle))
+                    .unwrap_or(true);
+                if auto_close {
+                    shutdown_all_sessions_blocking(&ctx.sessions);
+                }
             }
         }
+        _ => {}
     });
 }
 

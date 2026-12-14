@@ -1285,7 +1285,7 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
                     {connected && status ? (
                       <>
                         当前账号 <span className="font-mono">@{status.username}</span>
-                        ，已激活每 <span className="tabular-nums">30</span> 秒后台静默增量同步；所有敏感操作均写入服务端责任追踪日志。
+                        。关闭浏览器会回传 Cookie / 历史快照，下次启动再拉取；每 <span className="tabular-nums">30</span> 秒后台同步环境配置、代理与扩展（不含正在打开的会话快照）。敏感操作写入服务端责任追踪日志。
                       </>
                     ) : (
                       '所有环境数据保存在本机；连接 Team Server 后可共享 Cookie/历史快照、独占锁与全链路审计追踪。'
@@ -1324,7 +1324,7 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
                 <div className="flex flex-wrap items-center gap-2 pt-1">
                   <button type="button" className={primaryButton} disabled={busy} onClick={() => void syncAllNow()}>
                     <RefreshCw className={`h-3.5 w-3.5 ${busy ? 'animate-spin' : ''}`} aria-hidden="true" />
-                    一键同步全部团队资源（环境 / Cookie / 历史 / 代理 / 插件）
+                    同步环境配置、代理与扩展（Cookie / 历史在关闭时回传）
                   </button>
                   <button type="button" className={button} disabled={busy} onClick={() => void logout()}>
                     <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
