@@ -1,14 +1,14 @@
 # Xiya Browser（希雅浏览器）
 
 <p>
-  <img src="https://img.shields.io/badge/version-v0.3.3-4f8cff?style=flat-square" alt="Version v0.3.3" />
+  <img src="https://img.shields.io/badge/version-v0.3.4-4f8cff?style=flat-square" alt="Version v0.3.4" />
   <img src="https://img.shields.io/badge/license-AGPL--3.0-22c55e?style=flat-square" alt="License AGPL-3.0" />
   <img src="https://img.shields.io/badge/platform-Windows%20x64%20%2B%20Linux%20x64%20%2B%20macOS%20ARM64-0078d4?style=flat-square" alt="Windows x64, Linux x64, macOS ARM64" />
   <img src="https://img.shields.io/badge/stack-Tauri%202%20%2B%20Rust%20%2B%20React-f59e0b?style=flat-square" alt="Tech Stack" />
   <img src="https://img.shields.io/badge/kernel-FingerprintChromium%20148-38bdf8?style=flat-square" alt="Kernel FingerprintChromium 148" />
 </p>
 
-开源、免费、可商用的多账号指纹浏览器桌面客户端（基于 **Tauri 2 + Rust + React**，底层内核默认锁定经过 M0 全项实测通过的 **FingerprintChromium `148.0.7778.215`**）。支持单机全功能指纹环境、25 工具闭环 Local REST API / MCP + 物理级 AI 拟人化控号护栏、代理 IP 自动时区语言对齐、自托管 E2EE 团队协作与团队协同视频派单中心（桌面端 v0.3.3，Team Server v0.7.1），以及原生二进制零拷贝流移动端远程监工台 3.0。
+开源、免费、可商用的多账号指纹浏览器桌面客户端（基于 **Tauri 2 + Rust + React**，底层内核默认锁定经过 M0 全项实测通过的 **FingerprintChromium `148.0.7778.215`**）。支持单机全功能指纹环境、25 工具闭环 Local REST API / MCP + 物理级 AI 拟人化控号护栏、代理 IP 自动时区语言对齐、自托管 E2EE 团队协作与团队协同视频派单中心（桌面端 v0.3.4，Team Server v0.7.1），以及原生二进制零拷贝流移动端远程监工台 3.0。
 
 ## 核心能力总览
 
@@ -36,9 +36,9 @@ flowchart LR
 
 **Linux 和 macOS 桌面端**　[下载 Ubuntu 24.04 x64 的 DEB 和 Apple Silicon 的 DMG](https://github.com/LUTAO581314/xiya-browser/releases/tag/v0.3.3-unix.1) · [安装、兼容性和备份说明](docs/unix-desktop.md)。macOS 包采用临时签名，尚未通过 Apple 公证。这两个平台的 Chromium 148 使用原生 Canvas 渲染以保证文字排版正常。
 
-前往 [GitHub Releases 最新版本](https://github.com/LUTAO581314/xiya-browser/releases/latest) 下载开箱即用安装包。当前版本为桌面端 **v0.3.3**（Team Server 为 **v0.7.1**）。
+前往 [GitHub Releases 最新版本](https://github.com/LUTAO581314/xiya-browser/releases/latest) 下载开箱即用安装包。当前版本为桌面端 **v0.3.4**（Team Server 为 **v0.7.1**）。
 
-- **`Xiya-Browser-0.3.3-windows-x64.msi`**：Windows x64 一体化桌面安装包，已内置 `FingerprintChromium 148.0.7778.215` 内核与许可证声明，安装后可从开始菜单直接启动。
+- **`Xiya-Browser-0.3.4-windows-x64.msi`**：Windows x64 一体化桌面安装包，已内置 `FingerprintChromium 148.0.7778.215` 内核与许可证声明，安装后可从开始菜单直接启动。
 - **`Xiya-Team-Server-0.7.1-linux-x86_64`** & **`install-linux-1c1g.sh`**：静态编译的 `x86_64-unknown-linux-musl` 服务端与 1 核 1G Linux VPS 一键部署脚本（支持 `ws_bin_v1` 原生二进制中继、全链路 `TCP_NODELAY`、自动 Swap、`systemd` 内存上限、异步流式零 OOM 快照、登录防爆破限流与 Nginx `128m` 大文件建议配置）。
 - **`Xiya-Team-Server-0.7.1-windows-x64.exe`**：Windows x64 独立服务端（桌面端「团队管理」亦内置免命令行一键开服）。
 - **`SHA256SUMS.txt`**：发行包 SHA-256 校验文件，安装前可用 `Get-FileHash -Algorithm SHA256` 或 `sha256sum -c` 核对完整性。

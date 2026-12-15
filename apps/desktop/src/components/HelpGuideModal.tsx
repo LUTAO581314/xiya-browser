@@ -46,7 +46,7 @@ const GUIDE_STEPS: GuideStep[] = [
     title: '环境隔离、指纹一致性体检与 AI 防风控护栏',
     subtitle: 'KPI 快捷筛选 + 右侧 7 标签粘性配置抽屉，兼顾高熵防关联与自动化安全配额',
     image: '/guide/guide-profiles.png',
-    imageAlt: 'Xiya Browser v0.3.3 环境配置与 AI 防风控护栏真实截图',
+    imageAlt: 'Xiya Browser v0.3.4 环境配置与 AI 防风控护栏真实截图',
     points: [
       '顶部 KPI 快捷筛选条（全部 / 运行中 / 人工接管 / 团队共享）配合 Ctrl+N 新建环境、Ctrl+K 快速搜索，高频切号一目了然；点击行内右侧即展开 7 标签粘性 ProfileDrawer（概览、指纹、网络、启动、数据、安全、活动）。',
       '内置「按绑定代理自动生成指纹」与 Kernel 148 高熵跨平台一致性体检（check_profile_consistency），自动校验 OS / UA / WebGL / 语言 / 时区对齐；开启「后台失焦/可见性保活欺骗（Focus/Visibility Spoof）」防止挂机被平台降权。',
@@ -61,7 +61,7 @@ const GUIDE_STEPS: GuideStep[] = [
     title: '海外代理批量导入、国家前缀识别与断流硬熔断',
     subtitle: '4 卡健康度 KPI、智能粘贴解析与 Proxy Kill-Switch 杜绝直连泄露',
     image: '/guide/guide-proxies.png',
-    imageAlt: 'Xiya Browser v0.3.3 网络代理健康看板与国别测活真实截图',
+    imageAlt: 'Xiya Browser v0.3.4 网络代理健康看板与国别测活真实截图',
     points: [
       '顶部 4 卡代理健康 KPI（全部 / 可用 / 异常 / 未测活）实时呈现节点质量；批量粘贴导入自动解析 socks5:// / http:// 及多种账号密码格式，并自动补全 2 位国家前缀（如 JP / US / DE / VN）与延迟色标。',
       '支持「按代理 IP 自动同步时区 / 语言 / 地理坐标（autoTimezoneByIp / autoLangByIp）」及期望国家防串线校验，启动时自动匹配目标市场地区特征。',
@@ -76,7 +76,7 @@ const GUIDE_STEPS: GuideStep[] = [
     title: '六项环境自检与无损清洗（完整保留登录态）',
     subtitle: '一键排查重复指纹种子、残留锁与磁盘冗余缓存，不丢 Cookie 与会话数据',
     image: '/guide/guide-hygiene.png',
-    imageAlt: 'Xiya Browser v0.3.3 六项环境自检与无损清洗真实截图',
+    imageAlt: 'Xiya Browser v0.3.4 六项环境自检与无损清洗真实截图',
     points: [
       '从「环境配置」或「团队管理」打开「环境清洗与自检」，即刻展示 4 项汇总 KPI 与 6 张检测卡片：FingerprintChromium 148 内核门禁、本地加密状态、指纹种子冲突、代理/扩展失效引用、SingletonLock 残留锁与缓存体积。',
       '勾选清洗项执行无损清理时，系统自动跳过正在运行中的浏览器窗口，安全释放 Cache / Code Cache / GPUCache 与崩溃转储文件。',
@@ -91,7 +91,7 @@ const GUIDE_STEPS: GuideStep[] = [
     title: '本机一键 Team 服务、1H1G 部署与五维责任审计',
     subtitle: '微信邀请码秒接入、全量有状态同步、独占锁防撞号与 5D 审计追溯',
     image: '/guide/guide-team.png',
-    imageAlt: 'Xiya Browser v0.3.3 本机 Team 服务与团队管理真实截图',
+    imageAlt: 'Xiya Browser v0.3.4 本机 Team 服务与团队管理真实截图',
     points: [
       '零门槛开服：在「团队管理 → 连接与同步」点击「在本机运行 Team 服务」即可拉起内置 Team Server（v0.7.1，默认 18900 端口），也支持通过 install-linux-1c1g.sh 在 1核1G Linux VPS 一键部署静态二进制服务端。',
       '管理员创建成员后自动生成微信 1-Click 邀请消息（xiya-team://v1/...），同事整段粘贴即可自动登录、写入零知识 Team Vault Key 并拉取授权分组资源。',
@@ -106,7 +106,7 @@ const GUIDE_STEPS: GuideStep[] = [
     title: '团队协同中心：1H1G 媒体池与 AI 发布派单闭环',
     subtitle: '动态侧栏协同台、断点续传大视频分发、一键生成 AI 指令与群聊同步',
     image: '/guide/guide-team-hub.png',
-    imageAlt: 'Xiya Browser v0.3.3 团队协同中心与 1H1G 媒体池真实截图',
+    imageAlt: 'Xiya Browser v0.3.4 团队协同中心与 1H1G 媒体池真实截图',
     points: [
       '登录 Team Server 后左侧栏动态显现「团队协同」入口（带待发计数徽标）：顶部 1H1G 媒体池健康度仪表盘实时监控 5GB 配额水位，支持 72h 自动清理过期文件与「一键释放已发布视频空间」。',
       '支持 64 KiB 分块流式上传多路成片，以及 Range 断点续传 + SHA-256 校验缓存下载至本机；每条待发作品卡片均提供「复制 AI 发布指令」一键按钮，直接喂给 Claude / Cursor / MCP Agent 自动领单发片。',
@@ -121,7 +121,7 @@ const GUIDE_STEPS: GuideStep[] = [
     title: '25 工具闭环 MCP、隐身拟人 SDK 与远程监工台 3.0',
     subtitle: '无 Runtime.enable 隐身控页、Webhook 告警直达与双端零边框反向中继接管',
     image: '/guide/guide-remote.png',
-    imageAlt: 'Xiya Browser v0.3.3 远程监工、反向中继与 Webhook 告警真实截图',
+    imageAlt: 'Xiya Browser v0.3.4 远程监工、反向中继与 Webhook 告警真实截图',
     points: [
       '「API → 本地 API 与 MCP」提供 Local REST API、25 工具闭环 MCP 端点及 tools/local-api/xiya-agent-sdk.mjs：支持无 Runtime.enable 的 AXTree 采集与沙盒目录文件上传、含 IndexedDB 的完整 StorageState 迁徙、WindMouse/高斯点击/对数正态打字与全键位输入、以及 Cookie Bot 养号巡检。',
       '当 AI 自动化触发验证码或风控时，自动标记 NEEDS_HUMAN_TAKEOVER 并通过飞书 / 企业微信 / Telegram / Bark Webhook 秒级推送含直达链接的手机告警。',
@@ -202,7 +202,7 @@ export function HelpGuideModal({ onClose }: Props) {
             </div>
             <div className="min-w-0">
               <h2 id="help-guide-title" className="text-sm font-semibold">
-                希雅指纹浏览器（Xiya Browser v0.3.3）· 使用说明与实战指南
+                希雅指纹浏览器（Xiya Browser v0.3.4）· 使用说明与实战指南
               </h2>
               <p className="text-[var(--muted)]">
                 卢涛团队自主研发 · 专为外贸多账号防关联、团队协同派单与 25-MCP AI 自动化打造
@@ -264,7 +264,7 @@ export function HelpGuideModal({ onClose }: Props) {
                 className="rounded-full px-2.5 py-0.5 text-[11px] font-medium"
                 style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
               >
-                v0.3.3 · 开源免费 · 外贸实战工具
+                v0.3.4 · 开源免费 · 外贸实战工具
               </span>
             </div>
 
@@ -426,7 +426,7 @@ export function HelpGuideModal({ onClose }: Props) {
         {/* Footer */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border)] bg-[var(--bg-elevated)] px-5 py-3 shrink-0 text-[var(--muted)]">
           <span>
-            Xiya Browser v0.3.3 · 卢涛团队开源外贸指纹浏览器 · 建议反馈：
+            Xiya Browser v0.3.4 · 卢涛团队开源外贸指纹浏览器 · 建议反馈：
             <span className="font-mono text-[var(--text)]">{CONTACT_EMAIL}</span>
           </span>
           <button
