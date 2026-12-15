@@ -1009,13 +1009,13 @@ fn heartbeat_failure_keeps_the_lease_classification() {
     );
     let conflict = TeamRequestError::from_http(
         409,
-        r#"{"error":{"code":"revision_conflict","message":"版本冲突"}}"#,
+        r#"{"error":{"code":"revision_conflict","message":"独占锁已失效 lock_lost"}}"#,
     );
     assert!(conflict.is_revision_conflict());
     assert!(!conflict.is_lease_lost());
     let lost = TeamRequestError::from_http(
         409,
-        r#"{"error":{"code":"lock_lost","message":"独占锁已失效"}}"#,
+        r#"{"error":{"code":"lock_lost","message":"版本冲突 revision_conflict"}}"#,
     );
     assert!(lost.is_lease_lost());
     assert!(!lost.is_revision_conflict());
@@ -1241,5 +1241,166 @@ fn reset_keeps_persisted_dirty_profile_ids() {
     assert!(ctx.team.is_metadata_dirty("prof-keep"));
     let loaded = crate::storage::load_state(&dir).expect("reload");
     assert!(loaded.team.dirty_profile_ids.iter().any(|id| id == "prof-keep"));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn release_failure_is_reported_and_stops_heartbeat() {
+    let (origin, server) = spawn_mock_http(|method, path| {
+        if method == "DELETE" && path == "/api/v1/profiles/p-held/lock" {
+            (
+                500,
+                r#"{"error":{"code":"server_error","message":"release failed"}}"#.to_string(),
+            )
+        } else {
+            (404, "{}".to_string())
+        }
+    })
+    .await;
+    let profile = test_profile("p-held");
+    let state = crate::models::PersistedState {
+        profiles: vec![profile.clone()],
+        team: TeamConfig {
+            enabled: true,
+            server_url: origin,
+            session_token: "tok".to_string(),
+            device_name: "pc".to_string(),
+            ..TeamConfig::default()
+        },
+        ..Default::default()
+    };
+    let (dir, ctx) = make_test_ctx("release-failure", state);
+    let cfg = config(&ctx).unwrap();
+    ctx.team.remember_lease("p-held", "lease-held");
+    assert!(ctx.team.try_begin_heartbeat("lease-held"));
+
+    let outcome = lease::release_held_lease(&ctx, &cfg, &profile).await;
+    assert!(matches!(outcome, lease::LeaseReleaseOutcome::Failed(_)));
+    assert_eq!(ctx.team.lease_for("p-held").as_deref(), Some("lease-held"));
+    assert!(!ctx.team.is_heartbeat_active("lease-held"));
+    let events = ctx.team.snapshot().events;
+    assert!(events.iter().any(|event| {
+        event.contains("释放独占锁失败")
+            && event.contains("本地租约记录已保留")
+            && event.contains("release failed")
+    }));
+
+    server.abort();
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn stale_release_reply_does_not_delete_newer_lease() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            let read = stream.read(&mut buf).await.unwrap();
+            request.extend_from_slice(&buf[..read]);
+            if read == 0 || request.windows(4).any(|window| window == b"\r\n\r\n") {
+                break;
+            }
+        }
+        assert!(String::from_utf8_lossy(&request).starts_with("DELETE "));
+        seen_tx.send(()).unwrap();
+        reply_rx.await.unwrap();
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+            .await
+            .unwrap();
+    });
+    let cfg = TeamConfig {
+        server_url: format!("http://{addr}"),
+        session_token: "tok".to_string(),
+        device_name: "pc".to_string(),
+        ..TeamConfig::default()
+    };
+    let (dir, ctx) = make_test_ctx("stale-release", Default::default());
+    ctx.team.remember_lease("p-release", "old-lease");
+    let client = http_for_cfg(&cfg, 5).unwrap();
+    let mut release = Box::pin(lease::release_lease_id(
+        &ctx,
+        &client,
+        &cfg,
+        "p-release",
+        "old-lease",
+    ));
+    tokio::select! {
+        seen = seen_rx => seen.unwrap(),
+        outcome = &mut release => panic!("release finished before reply: {outcome:?}"),
+    }
+    ctx.team.remember_lease("p-release", "new-lease");
+    reply_tx.send(()).unwrap();
+    assert_eq!(release.await, lease::LeaseReleaseOutcome::Released);
+    assert_eq!(ctx.team.lease_for("p-release").as_deref(), Some("new-lease"));
+    server.await.unwrap();
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn keep_local_conflict_returns_success_when_upload_warns_about_release() {
+    let (origin, server) = spawn_mock_http(|method, path| {
+        if method == "GET" && path == "/api/v1/sync/profiles" {
+            (
+                200,
+                r#"{"profiles":[{"profileId":"p-conflict","group":"default","revision":1,"snapshotRevision":3,"snapshotSize":0,"updatedAt":"t","updatedBy":"owner"}]}"#.to_string(),
+            )
+        } else if method == "POST" && path == "/api/v1/profiles/p-conflict/lock" {
+            (
+                200,
+                r#"{"leaseId":"lease-old","profileId":"p-conflict","holderUserId":"u1","holderUsername":"operator","deviceName":"pc","acquiredAt":"t","expiresAt":"t"}"#.to_string(),
+            )
+        } else if method == "PUT" && path.starts_with("/api/v1/sync/profiles/p-conflict/snapshot") {
+            (200, r#"{"ok":true}"#.to_string())
+        } else if method == "DELETE" && path == "/api/v1/profiles/p-conflict/lock" {
+            (
+                500,
+                r#"{"error":{"code":"server_error","message":"release failed"}}"#.to_string(),
+            )
+        } else {
+            (404, "{}".to_string())
+        }
+    })
+    .await;
+    let profile = test_profile("p-conflict");
+    let state = crate::models::PersistedState {
+        profiles: vec![profile],
+        team: TeamConfig {
+            enabled: true,
+            server_url: origin,
+            username: "operator".to_string(),
+            user_id: "u2".to_string(),
+            role: "operator".to_string(),
+            session_token: "tok".to_string(),
+            vault_key_base64: generate_vault_key(),
+            device_name: "pc".to_string(),
+            ..TeamConfig::default()
+        },
+        ..Default::default()
+    };
+    let (dir, ctx) = make_test_ctx("conflict-upload-warning", state);
+    let session_dir = dir.join("profiles/p-conflict");
+    fs::create_dir_all(session_dir.join("Default")).unwrap();
+    fs::write(session_dir.join("Default/Cookies"), b"cookie").unwrap();
+    record_applied_snapshot(&session_dir, 2);
+    snapshot::mark_snapshot_conflict(&session_dir);
+
+    let message = conflict::resolve_snapshot_conflict(&ctx, "p-conflict", "keep_local")
+        .await
+        .expect("uploaded snapshot with release warning must still be success");
+    assert!(message.contains("释放独占锁失败"));
+    assert!(message.contains("release failed"));
+    assert_eq!(snapshot::applied_snapshot_revision(&session_dir), Some(4));
+    assert!(!snapshot::has_pending_snapshot(&session_dir));
+    assert_eq!(ctx.team.lease_for("p-conflict").as_deref(), Some("lease-old"));
+
+    server.abort();
     let _ = fs::remove_dir_all(dir);
 }

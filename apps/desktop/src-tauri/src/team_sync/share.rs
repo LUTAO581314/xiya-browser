@@ -286,6 +286,10 @@ pub(crate) async fn team_share_profiles_in(
                         ));
                     }
                 }
+                Ok(PushSnapshotOutcome::UploadedWithWarning { warning }) => {
+                    profiles_shared += 1;
+                    errors.push(warning);
+                }
                 Ok(PushSnapshotOutcome::MetadataOnlyWithWarning { warning }) => {
                     profiles_shared += 1;
                     errors.push(warning);

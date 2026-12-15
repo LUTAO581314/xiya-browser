@@ -12,7 +12,10 @@ use super::http::{
     put_octets_with_retry, TeamRequestError,
     DEFAULT_TIMEOUT_SECS, SNAPSHOT_TIMEOUT_SECS,
 };
-use super::lease::{acquire_lock, release_lock, spawn_heartbeat_for};
+use super::lease::{
+    acquire_lock, release_held_lease, release_launch_lease, release_lease_id, spawn_heartbeat_for,
+    LeaseReleaseOutcome,
+};
 use super::metadata::register_profile_metadata;
 use super::resources;
 use super::session_pack::{pack_session, unpack_session};
@@ -90,10 +93,6 @@ pub(crate) fn is_snapshot_conflict_marked(session_dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
-pub(crate) fn is_snapshot_conflict_message(message: &str) -> bool {
-    message == snapshot_conflict_message()
-}
-
 pub(crate) const SNAPSHOT_APPLIED_FILE: &str = ".xiya-snapshot-applied";
 
 pub(crate) fn snapshot_applied_path(session_dir: &Path) -> PathBuf {
@@ -131,16 +130,58 @@ fn snapshot_conflict_message() -> &'static str {
     "团队快照版本冲突：云端会话已更新。本地会话已保留，请在「团队管理 → 环境独占锁」的待处理会话冲突中选择使用云端版本或保留本地版本。"
 }
 
-fn snapshot_upload_error(error: TeamRequestError) -> TeamRequestError {
-    if error.is_revision_conflict() {
-        TeamRequestError::plain(snapshot_conflict_message())
-    } else {
-        error
+#[derive(Debug, Clone)]
+pub(super) enum SnapshotUploadError {
+    RevisionConflict,
+    Request(TeamRequestError),
+}
+
+impl SnapshotUploadError {
+    pub(super) fn from_request(error: TeamRequestError) -> Self {
+        if error.is_revision_conflict() {
+            Self::RevisionConflict
+        } else {
+            Self::Request(error)
+        }
+    }
+
+    pub(super) fn is_revision_conflict(&self) -> bool {
+        matches!(self, Self::RevisionConflict)
+    }
+
+    pub(super) fn is_lease_lost(&self) -> bool {
+        matches!(self, Self::Request(error) if error.is_lease_lost())
+    }
+
+    fn is_payload_too_large(&self) -> bool {
+        matches!(self, Self::Request(error) if error.is_payload_too_large())
+    }
+}
+
+impl From<TeamRequestError> for SnapshotUploadError {
+    fn from(error: TeamRequestError) -> Self {
+        Self::from_request(error)
+    }
+}
+
+impl From<String> for SnapshotUploadError {
+    fn from(message: String) -> Self {
+        Self::Request(TeamRequestError::plain(message))
+    }
+}
+
+impl std::fmt::Display for SnapshotUploadError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RevisionConflict => formatter.write_str(snapshot_conflict_message()),
+            Self::Request(error) => error.fmt(formatter),
+        }
     }
 }
 
 pub(super) enum PushSnapshotOutcome {
     Full(String),
+    UploadedWithWarning { warning: String },
     MetadataOnlyWithWarning { warning: String },
 }
 
@@ -203,7 +244,10 @@ pub(super) async fn push_profile_snapshot_outcome(
     {
         return Err("环境正在运行中，请先关闭浏览器后再上传完整会话快照".to_string());
     }
-    let upload_phase: Result<(Vec<u8>, Vec<String>, u64), TeamRequestError> = async {
+    let upload_phase: Result<
+        (Vec<u8>, Vec<String>, u64, Option<String>),
+        (SnapshotUploadError, Option<String>),
+    > = async {
         let (lease, acquired_here) = match ctx.team.lease_for(profile_id) {
             Some(lease_id) => (lease_id, false),
             None => {
@@ -244,20 +288,35 @@ pub(super) async fn push_profile_snapshot_outcome(
                 envelope_bytes,
             )
             .await?;
-            ensure_ok(resp).await.map_err(snapshot_upload_error)?;
+            ensure_ok(resp).await?;
             Ok((payload, files, next_revision))
         }
         .await;
+        let mut release_error = None;
         if acquired_here {
-            let _ = release_lock(&client, cfg, profile_id, &lease, false).await;
-            ctx.team.forget_lease(profile_id);
+            match release_lease_id(ctx, &client, cfg, profile_id, &lease).await {
+                LeaseReleaseOutcome::Released | LeaseReleaseOutcome::AlreadyLost => {}
+                LeaseReleaseOutcome::NotHeld => {}
+                LeaseReleaseOutcome::Failed(error) => {
+                    release_error = Some(error.clone());
+                    ctx.team.push_event(format!(
+                        "环境「{}」释放独占锁失败，本地租约记录已保留：{error}",
+                        profile.name
+                    ));
+                }
+            }
         }
-        inner_res
+        match inner_res {
+            Ok((payload, files, next_revision)) => {
+                Ok((payload, files, next_revision, release_error))
+            }
+            Err(error) => Err((SnapshotUploadError::from_request(error), release_error)),
+        }
     }
     .await;
 
     match upload_phase {
-            Ok((payload, files, next_revision)) => {
+        Ok((payload, files, next_revision, release_error)) => {
             record_applied_snapshot(&session_dir, next_revision);
             clear_snapshot_pending(&session_dir);
             meta.snapshot_revision = next_revision;
@@ -270,6 +329,13 @@ pub(super) async fn push_profile_snapshot_outcome(
                 payload.len() / 1024,
                 next_revision
             ));
+            if let Some(release_error) = release_error {
+                let warning = format!(
+                    "环境「{}」快照已上传，但释放独占锁失败，本地租约记录已保留：{release_error}",
+                    profile.name
+                );
+                return Ok(PushSnapshotOutcome::UploadedWithWarning { warning });
+            }
             Ok(PushSnapshotOutcome::Full(format!(
                 "已推送环境「{}」会话快照：{} 个文件，{} KiB，revision {}",
                 profile.name,
@@ -278,21 +344,31 @@ pub(super) async fn push_profile_snapshot_outcome(
                 next_revision
             )))
         }
-        Err(err) if can_register => {
-            mark_snapshot_pending(&session_dir);
-            let mut warning = format!(
-                "环境「{}」配置已共享，但会话快照上传失败：{err}",
-                profile.name
-            );
-            if err.is_payload_too_large() {
-                warning.push_str("（检测到服务端 Nginx/反代限制上传大小 HTTP 413，请在 Nginx 配置中添加 client_max_body_size 128m;）");
+        Err((err, release_error)) => {
+            if err.is_revision_conflict() {
+                mark_snapshot_conflict(&session_dir);
+            } else {
+                mark_snapshot_pending(&session_dir);
             }
-            ctx.team.push_event(&warning);
-            Ok(PushSnapshotOutcome::MetadataOnlyWithWarning { warning })
-        }
-        Err(err) => {
-            mark_snapshot_pending(&session_dir);
-            Err(err.into())
+            let mut failure = err.to_string();
+            if let Some(release_error) = release_error {
+                failure.push_str(&format!(
+                    "；同时释放独占锁失败，本地租约记录已保留：{release_error}"
+                ));
+            }
+            if can_register {
+                let mut warning = format!(
+                    "环境「{}」配置已共享，但会话快照上传失败：{failure}",
+                    profile.name
+                );
+                if err.is_payload_too_large() {
+                    warning.push_str("（检测到服务端 Nginx/反代限制上传大小 HTTP 413，请在 Nginx 配置中添加 client_max_body_size 128m;）");
+                }
+                ctx.team.push_event(&warning);
+                Ok(PushSnapshotOutcome::MetadataOnlyWithWarning { warning })
+            } else {
+                Err(failure)
+            }
         }
     }
 }
@@ -303,7 +379,7 @@ pub(super) async fn push_profile_snapshot(
     profile_id: &str,
 ) -> Result<String, String> {
     match push_profile_snapshot_outcome(ctx, cfg, profile_id).await? {
-        PushSnapshotOutcome::Full(msg) => Ok(msg),
+        PushSnapshotOutcome::Full(msg) | PushSnapshotOutcome::UploadedWithWarning { warning: msg } => Ok(msg),
         PushSnapshotOutcome::MetadataOnlyWithWarning { warning } => Err(warning),
     }
 }
@@ -363,8 +439,7 @@ pub(crate) async fn prepare_launch(
     if has_pending_snapshot(&session_dir) {
         let base = applied_snapshot_revision(&session_dir).unwrap_or(0);
         if base != meta.snapshot_revision {
-            ctx.team.forget_lease(&profile.id);
-            let _ = release_lock(&client, &cfg, &profile.id, &lease.lease_id, false).await;
+            release_launch_lease(ctx, &client, &cfg, &profile.id, &profile.name, &lease.lease_id).await;
             mark_snapshot_conflict(&session_dir);
             let message = snapshot_conflict_message().to_string();
             ctx.team.push_event(message.clone());
@@ -387,8 +462,7 @@ pub(crate) async fn prepare_launch(
                 .team
                 .push_event(format!("已下载并应用团队快照：{} 个会话文件", files)),
             Err(error) => {
-                ctx.team.forget_lease(&profile.id);
-                let _ = release_lock(&client, &cfg, &profile.id, &lease.lease_id, false).await;
+                release_launch_lease(ctx, &client, &cfg, &profile.id, &profile.name, &lease.lease_id).await;
                 let msg = format!("下载团队快照失败，为避免本地过期数据污染已中止启动：{error}");
                 ctx.team.push_event(msg.clone());
                 spill_team_events(ctx, &profile.id);
@@ -457,6 +531,9 @@ pub(crate) async fn finalize_close_with_report(
     mode: &str,
     duration_secs: u64,
 ) -> SnapshotCloseReport {
+    if let Some(lease_id) = ctx.team.lease_for(&profile.id) {
+        ctx.team.end_heartbeat(&lease_id);
+    }
     let cfg = match config(ctx) {
         Ok(cfg) => cfg,
         Err(error) => {
@@ -505,68 +582,131 @@ pub(crate) async fn finalize_close_with_report(
         return SnapshotCloseReport::local_only();
     }
     if cfg.role == "viewer" {
-        let released = release_held_lease(ctx, &cfg, profile).await;
-        ctx.team.push_event(format!(
-            "当前角色无法上传「{}」的会话快照，已按关闭处理独占锁",
-            profile.name
-        ));
+        let release = release_held_lease(ctx, &cfg, profile).await;
+        let lock_released = release.lock_cleared();
+        let message = match &release {
+            LeaseReleaseOutcome::Released => format!(
+                "当前角色无法上传「{}」的会话快照，已释放独占锁",
+                profile.name
+            ),
+            LeaseReleaseOutcome::AlreadyLost => format!(
+                "当前角色无法上传「{}」的会话快照，独占锁已失效并已清除本地记录",
+                profile.name
+            ),
+            LeaseReleaseOutcome::NotHeld => format!(
+                "当前角色无法上传「{}」的会话快照，本机未持有独占锁",
+                profile.name
+            ),
+            LeaseReleaseOutcome::Failed(error) => format!(
+                "当前角色无法上传「{}」的会话快照，释放独占锁失败，本地租约记录已保留：{error}",
+                profile.name
+            ),
+        };
+        ctx.team.push_event(message);
+        let error = release.failure().map(|error| {
+            format!("当前角色无法上传团队会话，释放独占锁失败，本地租约记录已保留：{error}")
+        });
+        if let Some(error) = &error {
+            ctx.team.note_error(error.clone());
+        }
         report_session_closed(ctx, profile, mode, duration_secs, false);
         return SnapshotCloseReport {
             team_session: true,
             uploaded: false,
-            lock_released: released,
-            error: None,
+            lock_released,
+            error,
         };
     }
     if !session_dir.is_dir() {
-        let released = release_held_lease(ctx, &cfg, profile).await;
-        ctx.team.push_event(format!(
-            "环境「{}」本地会话目录不存在，已释放独占锁",
-            profile.name
-        ));
+        let release = release_held_lease(ctx, &cfg, profile).await;
+        let lock_released = release.lock_cleared();
+        let message = match &release {
+            LeaseReleaseOutcome::Released => format!(
+                "环境「{}」本地会话目录不存在，已释放独占锁",
+                profile.name
+            ),
+            LeaseReleaseOutcome::AlreadyLost => format!(
+                "环境「{}」本地会话目录不存在，独占锁已失效并已清除本地记录",
+                profile.name
+            ),
+            LeaseReleaseOutcome::NotHeld => format!(
+                "环境「{}」本地会话目录不存在，本机未持有独占锁",
+                profile.name
+            ),
+            LeaseReleaseOutcome::Failed(error) => format!(
+                "环境「{}」本地会话目录不存在，释放独占锁失败，本地租约记录已保留：{error}",
+                profile.name
+            ),
+        };
+        ctx.team.push_event(message);
+        let error = release.failure().map(|error| {
+            format!("本地会话目录不存在，释放独占锁失败，本地租约记录已保留：{error}")
+        });
+        if let Some(error) = &error {
+            ctx.team.note_error(error.clone());
+        }
         report_session_closed(ctx, profile, mode, duration_secs, false);
         spill_team_events(ctx, &profile.id);
         return SnapshotCloseReport {
             team_session: true,
             uploaded: false,
-            lock_released: released,
-            error: None,
+            lock_released,
+            error,
         };
     }
 
     match upload_close_snapshot(ctx, &cfg, profile).await {
         Ok(uploaded) => {
             clear_snapshot_pending(&session_dir);
-            let released = release_held_lease(ctx, &cfg, profile).await;
+            let release = release_held_lease(ctx, &cfg, profile).await;
+            let lock_released = release.lock_cleared();
+            let error = release.failure().map(|error| {
+                format!("团队快照已上传，但释放独占锁失败，本地租约记录已保留：{error}")
+            });
+            if let Some(error) = &error {
+                ctx.team.note_error(error.clone());
+            }
             spill_team_events(ctx, &profile.id);
             report_session_closed(ctx, profile, mode, duration_secs, uploaded);
             SnapshotCloseReport {
                 team_session: true,
                 uploaded,
-                lock_released: released,
-                error: None,
+                lock_released,
+                error,
             }
         }
         Err(error) => {
-            mark_snapshot_pending(&session_dir);
-            let message = error.to_string();
-            if is_snapshot_conflict_message(&message) {
+            if error.is_revision_conflict() {
                 mark_snapshot_conflict(&session_dir);
+            } else {
+                mark_snapshot_pending(&session_dir);
             }
-            // 浏览器已经关闭：无论冲突还是网络失败，都必须释放独占锁，
-            // 否则没人使用的环境会因心跳续租一直显示被占用。
-            // 数据安全由本地待上传标记与服务端 revision 校验保证。
-            let released = release_held_lease(ctx, &cfg, profile).await;
-            ctx.team.push_event(format!(
-                "关闭后上传团队快照失败，已释放独占锁并保留本地会话：{message}"
-            ));
+            let upload_error = error.to_string();
+            // 浏览器已经关闭：仍尝试释放独占锁；若释放失败，保留本地租约记录并如实报告。
+            let release = release_held_lease(ctx, &cfg, profile).await;
+            let lock_released = release.lock_cleared();
+            let message = match &release {
+                LeaseReleaseOutcome::Released => format!(
+                    "关闭后上传团队快照失败，已释放独占锁并保留本地会话：{upload_error}"
+                ),
+                LeaseReleaseOutcome::AlreadyLost => format!(
+                    "关闭后上传团队快照失败，独占锁已失效并已清除本地记录，本地会话已保留：{upload_error}"
+                ),
+                LeaseReleaseOutcome::NotHeld => format!(
+                    "关闭后上传团队快照失败，本机未持有独占锁，本地会话已保留：{upload_error}"
+                ),
+                LeaseReleaseOutcome::Failed(lock_error) => format!(
+                    "关闭后上传团队快照失败，且释放独占锁失败，本地会话和本地租约记录已保留：{upload_error}；锁错误：{lock_error}"
+                ),
+            };
+            ctx.team.push_event(message.clone());
             ctx.team.note_error(message.clone());
             spill_team_events(ctx, &profile.id);
             report_session_closed(ctx, profile, mode, duration_secs, false);
             SnapshotCloseReport {
                 team_session: true,
                 uploaded: false,
-                lock_released: released,
+                lock_released,
                 error: Some(message),
             }
         }
@@ -593,46 +733,11 @@ pub(super) fn report_session_closed(
     );
 }
 
-pub(super) async fn release_held_lease(ctx: &AppContext, cfg: &TeamConfig, profile: &Profile) -> bool {
-    let Some(lease_id) = ctx.team.lease_for(&profile.id) else {
-        return false;
-    };
-    let client = match http_for_cfg(cfg, DEFAULT_TIMEOUT_SECS) {
-        Ok(client) => client,
-        Err(error) => {
-            ctx.team.push_event(format!("释放独占锁失败：{error}"));
-            return false;
-        }
-    };
-    match release_lock(&client, cfg, &profile.id, &lease_id, false).await {
-        Ok(()) => {
-            ctx.team.forget_lease(&profile.id);
-            ctx.team.push_event(format!("已释放「{}」独占锁", profile.name));
-            true
-        }
-        Err(error) => {
-            if TeamRequestError::plain(error.clone()).is_lease_lost()
-                || error.contains("lease_lost")
-                || error.contains("lock_lost")
-                || error.contains("独占锁已失效")
-            {
-                ctx.team.forget_lease(&profile.id);
-                ctx.team
-                    .push_event(format!("「{}」的独占锁已失效，本地记录已清除", profile.name));
-                true
-            } else {
-                ctx.team.push_event(format!("释放独占锁失败：{error}"));
-                false
-            }
-        }
-    }
-}
-
 pub(super) async fn upload_close_snapshot(
     ctx: &AppContext,
     cfg: &TeamConfig,
     profile: &Profile,
-) -> Result<bool, TeamRequestError> {
+) -> Result<bool, SnapshotUploadError> {
     let client = http_for_cfg(cfg, SNAPSHOT_TIMEOUT_SECS)?;
     let lease_id = if let Some(lease_id) = ctx.team.lease_for(&profile.id) {
         lease_id
@@ -667,9 +772,10 @@ pub(super) async fn push_profile_snapshot_with_lease_retry(
     cfg: &TeamConfig,
     profile: &Profile,
     lease_id: &str,
-) -> Result<(bool, String), TeamRequestError> {
-    push_profile_snapshot_with_lease(ctx, client, cfg, profile, lease_id).await
-        .map_err(snapshot_upload_error)
+) -> Result<(bool, String), SnapshotUploadError> {
+    push_profile_snapshot_with_lease(ctx, client, cfg, profile, lease_id)
+        .await
+        .map_err(SnapshotUploadError::from_request)
 }
 
 pub(super) async fn push_profile_snapshot_with_lease(

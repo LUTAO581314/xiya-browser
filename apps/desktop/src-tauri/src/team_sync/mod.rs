@@ -41,6 +41,7 @@ mod http;
 mod lease;
 mod metadata;
 mod share;
+mod conflict;
 pub(crate) mod commands;
 mod runtime;
 pub(crate) use runtime::TeamRuntime;

@@ -261,9 +261,6 @@ impl TeamRequestError {
 
     pub(crate) fn is_lease_lost(&self) -> bool {
         matches!(self.code.as_str(), "lease_lost" | "lock_lost")
-            || self.message.contains("lease_lost")
-            || self.message.contains("lock_lost")
-            || self.message.contains("独占锁已失效")
     }
 
     pub(crate) fn is_revision_conflict(&self) -> bool {
@@ -271,8 +268,7 @@ impl TeamRequestError {
             return false;
         }
         self.code == "revision_conflict"
-            || self.message.contains("revision_conflict")
-            || self.status == Some(409)
+            || (self.code.is_empty() && self.status == Some(409))
     }
 
     pub(crate) fn is_payload_too_large(&self) -> bool {

@@ -30,7 +30,7 @@ pub(super) struct RuntimeInner {
     /// 本机改过、尚未成功共享的环境。30 秒元数据同步不得覆盖这些修改。
     pub(super) dirty_metadata: HashSet<String>,
     /// 正在心跳的 leaseId。同一租约只保留一个心跳任务。
-    pub(super)     heartbeats: HashSet<String>,
+    pub(super) heartbeats: HashSet<String>,
     /// profileId -> (revision, sha256 of encrypted metadata) already merged.
     applied_metadata: HashMap<String, (u64, String)>,
 }
@@ -178,10 +178,73 @@ impl TeamRuntime {
         }
     }
 
+    pub(crate) fn is_heartbeat_active(&self, lease_id: &str) -> bool {
+        self.inner
+            .lock()
+            .ok()
+            .is_some_and(|inner| inner.heartbeats.contains(lease_id))
+    }
+
+    pub(crate) fn rotate_heartbeat_lease(
+        &self,
+        profile_id: &str,
+        old_lease_id: &str,
+        new_lease_id: &str,
+    ) -> bool {
+        let Ok(mut inner) = self.inner.lock() else {
+            return false;
+        };
+        if inner.leases.get(profile_id).map(String::as_str) != Some(old_lease_id)
+            || !inner.heartbeats.contains(old_lease_id)
+            || inner.heartbeats.contains(new_lease_id)
+        {
+            return false;
+        }
+        inner.leases.insert(profile_id.to_string(), new_lease_id.to_string());
+        inner.heartbeats.remove(old_lease_id);
+        inner.heartbeats.insert(new_lease_id.to_string());
+        true
+    }
+
+    pub(crate) fn retain_lease_if_matches_or_empty(
+        &self,
+        profile_id: &str,
+        expected_lease_id: &str,
+        lease_id: &str,
+    ) -> bool {
+        let Ok(mut inner) = self.inner.lock() else {
+            return false;
+        };
+        let replace = match inner.leases.get(profile_id).map(String::as_str) {
+            None => true,
+            Some(current) => current == expected_lease_id,
+        };
+        if replace {
+            inner.leases.insert(profile_id.to_string(), lease_id.to_string());
+        }
+        replace
+    }
+
     pub(crate) fn forget_lease(&self, profile_id: &str) {
         if let Ok(mut inner) = self.inner.lock() {
+            if let Some(lease_id) = inner.leases.remove(profile_id) {
+                inner.locks.retain(|lease| lease.lease_id != lease_id);
+                inner.heartbeats.remove(&lease_id);
+            }
+        }
+    }
+
+    pub(crate) fn forget_lease_if(&self, profile_id: &str, lease_id: &str) -> bool {
+        let Ok(mut inner) = self.inner.lock() else {
+            return false;
+        };
+        let matched = inner.leases.get(profile_id).map(String::as_str) == Some(lease_id);
+        if matched {
             inner.leases.remove(profile_id);
         }
+        inner.locks.retain(|lease| lease.lease_id != lease_id);
+        inner.heartbeats.remove(lease_id);
+        matched
     }
 
     pub(crate) fn lease_for(&self, profile_id: &str) -> Option<String> {
