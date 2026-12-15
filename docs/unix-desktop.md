@@ -1,13 +1,13 @@
 # Linux 与 macOS 桌面端
 
-这两个版本使用独立的桌面安装包，保留 v0.3.3 的团队协议。已有 Team Server v0.7.1 不需要升级。
+这两个版本使用独立的桌面安装包，保留 v0.3.5 的团队协议。已有 Team Server v0.7.1 不需要升级。
 
 ## Linux x64
 
 面向 Ubuntu 24.04 桌面版。在下载目录中运行以下命令。安装后从应用菜单启动 Xiya Browser，使用普通用户运行。安装包将应用及内核安装到 `/opt/xiya-browser`，并通过 AppArmor 为固定路径下的 Chromium 启用其沙箱需要的用户命名空间。文件选择器使用 Zenity。
 
 ```sh
-sudo apt install ./Xiya-Browser-0.3.3-linux-x64.deb
+sudo apt install ./Xiya-Browser-0.3.5-linux-x64.deb
 ```
 
 ## macOS Apple Silicon
