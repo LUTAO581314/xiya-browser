@@ -251,7 +251,9 @@ pub(super) async fn push_profile_snapshot_outcome(
         let (lease, acquired_here) = match ctx.team.lease_for(profile_id) {
             Some(lease_id) => (lease_id, false),
             None => {
-                let lease = acquire_lock(&client, cfg, profile_id, &cfg.device_name).await?;
+                let lease = acquire_lock(&client, cfg, profile_id, &cfg.device_name)
+                    .await
+                    .map_err(|error| (SnapshotUploadError::from(error), None))?;
                 ctx.team.remember_lease(profile_id, &lease.lease_id);
                 (lease.lease_id, true)
             }
