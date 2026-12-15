@@ -495,6 +495,56 @@ mod recovery_tests {
     }
 
     #[test]
+    fn partial_backup_restores_moved_entries_and_keeps_unmoved_originals() {
+        let root = test_root("partial-backup");
+        let target = root.join("target");
+        fs::create_dir_all(target.join("Default/Local Storage/leveldb")).unwrap();
+        fs::write(target.join("Default/Cookies"), b"old-cookies").unwrap();
+        fs::write(target.join("Default/History"), b"old-history").unwrap();
+        fs::write(
+            target.join("Default/Local Storage/leveldb/000001.ldb"),
+            b"old-leveldb",
+        )
+        .unwrap();
+        fs::write(target.join(LOCAL_STATE_FILE), b"old-local-state").unwrap();
+
+        // 模拟备份阶段只移动了 Cookies，尚未写入 ready 标记。
+        let backup = target.join(UNPACK_BACKUP_DIR);
+        fs::create_dir_all(backup.join("Default")).unwrap();
+        fs::rename(
+            target.join("Default/Cookies"),
+            backup.join("Default/Cookies"),
+        )
+        .unwrap();
+        let stage = target.join(UNPACK_STAGE_DIR);
+        fs::create_dir_all(stage.join("Default")).unwrap();
+        fs::write(stage.join("Default/Cookies"), b"staged-cookies").unwrap();
+
+        recover_interrupted_unpack(&target).unwrap();
+
+        assert_eq!(
+            fs::read(target.join("Default/Cookies")).unwrap(),
+            b"old-cookies"
+        );
+        assert_eq!(
+            fs::read(target.join("Default/History")).unwrap(),
+            b"old-history"
+        );
+        assert_eq!(
+            fs::read(target.join("Default/Local Storage/leveldb/000001.ldb")).unwrap(),
+            b"old-leveldb"
+        );
+        assert_eq!(
+            fs::read(target.join(LOCAL_STATE_FILE)).unwrap(),
+            b"old-local-state"
+        );
+        assert!(!backup.exists());
+        assert!(!stage.exists());
+        assert!(!target.join(UNPACK_COMMITTED).exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn interrupted_unpack_restores_ready_backup_and_discards_new_files() {
         let root = test_root("recover-ready");
         let target = root.join("target");
