@@ -14,9 +14,11 @@ permissions:
 
 jobs:
   quality-gate:
-    name: Quality Gate (audit + Local API)
+    name: Quality Gate (audit + self-test + Local API)
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -24,6 +26,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Quality gate unit tests
+        run: python -m unittest discover -s tools/quality -p "test_*.py" -v
       - name: Static repository quality gate
         run: python tools/quality/check_quality.py
       - name: Check patch whitespace

@@ -29,6 +29,7 @@ SOURCE_ROOTS = (
 )
 SOURCE_SUFFIXES = {".rs", ".ts", ".tsx", ".mjs", ".js"}
 TEXT_SUFFIXES = SOURCE_SUFFIXES | {
+    ".py",
     ".md",
     ".json",
     ".yml",
@@ -41,7 +42,9 @@ TEXT_SUFFIXES = SOURCE_SUFFIXES | {
 }
 SKIP_DIRS = {".git", "node_modules", "target", "dist", ".venv", "__pycache__"}
 
-CONFLICT_RE = re.compile(r"(?m)^(?:<<<<<<<|=======|>>>>>>>)(?:[ \t].*)?$")
+CONFLICT_START_RE = re.compile(r"^<<<<<<<(?:[ \t].*)?$")
+CONFLICT_MIDDLE_RE = re.compile(r"^=======$")
+CONFLICT_END_RE = re.compile(r"^>>>>>>>(?:[ \t].*)?$")
 TODO_RE = re.compile(r"\b(?:TODO|FIXME|HACK|XXX)\b")
 OK_DISCARD_RE = re.compile(r"\.ok\s*\(\s*\)\s*\?")
 UNSAFE_RE = re.compile(r"\bunsafe\b")
@@ -152,6 +155,7 @@ def production_text(source: SourceFile) -> str:
 
 
 def scan_conflict_markers() -> list[str]:
+    """Detect real conflict blocks without flagging Markdown setext underlines."""
     findings: list[str] = []
     for path in sorted(ROOT.rglob("*")):
         if not path.is_file() or path.suffix.lower() not in TEXT_SUFFIXES:
@@ -160,9 +164,41 @@ def scan_conflict_markers() -> list[str]:
         if any(part in SKIP_DIRS for part in rel_path.parts):
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
+        open_start: tuple[int, str] | None = None
+        middle_lines: list[tuple[int, str]] = []
         for number, line in enumerate(text.splitlines(), 1):
-            if CONFLICT_RE.match(line):
+            if CONFLICT_START_RE.match(line):
+                if open_start is not None:
+                    findings.append(
+                        f"{rel_path.as_posix()}:{open_start[0]}: merge conflict marker"
+                    )
+                open_start = (number, line)
+                middle_lines = []
+            elif open_start is not None and CONFLICT_MIDDLE_RE.match(line):
+                middle_lines.append((number, line))
+            elif open_start is not None and CONFLICT_END_RE.match(line):
+                findings.append(
+                    f"{rel_path.as_posix()}:{open_start[0]}: merge conflict marker"
+                )
+                findings.extend(
+                    f"{rel_path.as_posix()}:{item[0]}: merge conflict marker"
+                    for item in middle_lines
+                )
+                findings.append(
+                    f"{rel_path.as_posix()}:{number}: merge conflict marker"
+                )
+                open_start = None
+                middle_lines = []
+            elif open_start is None and CONFLICT_END_RE.match(line):
                 findings.append(f"{rel_path.as_posix()}:{number}: merge conflict marker")
+        if open_start is not None:
+            findings.append(
+                f"{rel_path.as_posix()}:{open_start[0]}: merge conflict marker"
+            )
+            findings.extend(
+                f"{rel_path.as_posix()}:{item[0]}: merge conflict marker"
+                for item in middle_lines
+            )
     return findings
 
 
@@ -530,11 +566,12 @@ def render_report(stats: dict, errors: list[str], warnings: list[str], config: d
         "",
         "| 检查 | 位置 | 阻断条件 |",
         "|---|---|---|",
-        "| 合并冲突标记 | 全仓库文本文件 | 出现 `<<<<<<<`、`=======`、`>>>>>>>` |",
+        "| 合并冲突标记 | 全仓库文本文件 | 出现成对冲突块标记；孤立 `=======` 的 Markdown 标题不误报 |",
         "| 大型文件趋势提示 | `tools/quality/baseline.json` | 超过参考行数时仅输出提示，不阻断合并 |",
         "| 静默丢弃防回退 | 生产 Rust 源码 | 任意文件 `.ok()?` 数量超过基线 |",
         "| `unsafe` 防扩散 | 生产 Rust 源码 | 任意文件 `unsafe` 数量超过基线 |",
         "| 未完成标记 | 生产源码 | 出现 TODO/FIXME/HACK/XXX |",
+        "| 质量门禁自测 | `tools/quality/test_check_quality.py` | unittest 失败（由 CI 执行） |",
         "| Local API 客户端测试 | `tools/local-api/*.test.mjs` | Node 测试失败（由 CI 执行） |",
         "| 既有构建与测试 | `.github/workflows/ci.yml` | Rust / TypeScript / Vite 检查失败（由 CI 执行） |",
         "",
@@ -689,7 +726,11 @@ def main(argv: list[str] | None = None) -> int:
         report_path = args.report if args.report.is_absolute() else ROOT / args.report
         report_path.parent.mkdir(parents=True, exist_ok=True)
         report_path.write_text(render_report(stats, errors, warnings, config), encoding="utf-8", newline="\n")
-        print(f"quality report written: {report_path.relative_to(ROOT).as_posix()}")
+        try:
+            report_display = report_path.relative_to(ROOT).as_posix()
+        except ValueError:
+            report_display = str(report_path)
+        print(f"quality report written: {report_display}")
 
     if not args.quiet:
         print(

@@ -16,11 +16,12 @@
 
 | 检查 | 位置 | 阻断条件 |
 |---|---|---|
-| 合并冲突标记 | 全仓库文本文件 | 出现 `<<<<<<<`、`=======`、`>>>>>>>` |
+| 合并冲突标记 | 全仓库文本文件 | 出现成对冲突块标记；孤立 `=======` 的 Markdown 标题不误报 |
 | 大型文件趋势提示 | `tools/quality/baseline.json` | 超过参考行数时仅输出提示，不阻断合并 |
 | 静默丢弃防回退 | 生产 Rust 源码 | 任意文件 `.ok()?` 数量超过基线 |
 | `unsafe` 防扩散 | 生产 Rust 源码 | 任意文件 `unsafe` 数量超过基线 |
 | 未完成标记 | 生产源码 | 出现 TODO/FIXME/HACK/XXX |
+| 质量门禁自测 | `tools/quality/test_check_quality.py` | unittest 失败（由 CI 执行） |
 | Local API 客户端测试 | `tools/local-api/*.test.mjs` | Node 测试失败（由 CI 执行） |
 | 既有构建与测试 | `.github/workflows/ci.yml` | Rust / TypeScript / Vite 检查失败（由 CI 执行） |
 
