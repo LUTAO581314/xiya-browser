@@ -51,6 +51,7 @@ import type {
   TeamAuditLog,
   TeamInviteBundle,
   TeamLease,
+  SnapshotConflict,
   TeamStatus,
   TeamSyncAllResult,
   TeamUser
@@ -117,6 +118,7 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
 
   // 环境独占锁
   const [localLocks, setLocalLocks] = useState<TeamLease[] | null>(null);
+  const [conflicts, setConflicts] = useState<SnapshotConflict[]>([]);
   const [now, setNow] = useState(() => Date.now());
 
   // 责任追踪日志
@@ -622,8 +624,23 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
     await run(async () => {
       const list = await api.teamListLocks();
       setLocalLocks(list);
+      setConflicts(await api.teamSnapshotConflicts().catch(() => []));
       await onRefresh();
       if (notify) setMessage({ tone: 'ok', text: `已刷新独占锁，共 ${list.length} 个。` });
+    });
+  }
+
+  async function resolveConflict(item: SnapshotConflict, strategy: 'use_team' | 'keep_local'): Promise<void> {
+    const warn =
+      strategy === 'keep_local'
+        ? `确认用本机会话覆盖云端「${item.profileName}」？其他成员在云端已更新的 Cookie/历史将丢失。`
+        : `确认改用云端会话？本机「${item.profileName}」的会话会先备份到 conflict-backups 目录，再在下次启动时下载云端版本。`;
+    if (!window.confirm(warn)) return;
+    await run(async () => {
+      const text = await api.teamResolveSnapshotConflict(item.profileId, strategy);
+      setConflicts(await api.teamSnapshotConflicts().catch(() => []));
+      await onRefresh();
+      setMessage({ tone: 'ok', text });
     });
   }
 
@@ -1711,6 +1728,29 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
                 同一环境同一时间只允许一人启动。锁 TTL 默认 <span className="tabular-nums">{LEASE_TTL_SEC}</span> 秒，客户端每 <span className="tabular-nums">{LEASE_HEARTBEAT_INTERVAL_SEC}</span> 秒心跳续租；持有者断线后到期自动释放。
               </p>
             </section>
+
+            {conflicts.length > 0 && (
+              <section className="xiya-card space-y-2 border border-[var(--warning,#d97706)] p-4 text-xs">
+                <strong className="text-sm">待处理会话冲突（{conflicts.length}）</strong>
+                <p className="text-[var(--muted)]">
+                  这些环境在本机有未上传成功的会话，且云端版本可能已被其他设备更新。请选择保留哪一份；未处理前该环境无法启动，但不会占用独占锁。
+                </p>
+                {conflicts.map((item) => (
+                  <div key={item.profileId} className="flex flex-wrap items-center justify-between gap-2 rounded border border-[var(--border)] px-3 py-2">
+                    <div>
+                      <div className="font-medium">{item.profileName}</div>
+                      <div className="font-mono text-[var(--muted)]">
+                        {item.kind === 'conflict' ? '版本冲突' : '待上传'} · 本机基于 r{item.localRevision} · 云端 r{item.remoteRevision}
+                      </div>
+                    </div>
+                    <div className="flex gap-2">
+                      <button type="button" className={button} disabled={busy} onClick={() => void resolveConflict(item, 'use_team')}>使用云端版本（本地先备份）</button>
+                      <button type="button" className="xiya-btn-danger px-2.5 py-1 text-xs" disabled={busy} onClick={() => void resolveConflict(item, 'keep_local')}>保留本地并覆盖云端</button>
+                    </div>
+                  </div>
+                ))}
+              </section>
+            )}
 
             <div className="xiya-card overflow-hidden">
               <div className="overflow-x-auto">

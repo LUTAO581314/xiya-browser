@@ -353,6 +353,14 @@ export interface TeamUser {
   createdAt: string;
 }
 
+export interface SnapshotConflict {
+  profileId: string;
+  profileName: string;
+  kind: 'conflict' | 'pending' | string;
+  localRevision: number;
+  remoteRevision: number;
+}
+
 export interface TeamLease {
   leaseId: string;
   profileId: string;

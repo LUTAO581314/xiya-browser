@@ -78,6 +78,21 @@ pub(crate) fn clear_snapshot_pending(session_dir: &Path) {
     let _ = fs::remove_file(snapshot_pending_path(session_dir));
 }
 
+/// Marks the pending upload as a revision conflict that needs an explicit decision.
+pub(crate) fn mark_snapshot_conflict(session_dir: &Path) {
+    let _ = fs::write(snapshot_pending_path(session_dir), b"conflict");
+}
+
+pub(crate) fn is_snapshot_conflict_marked(session_dir: &Path) -> bool {
+    fs::read_to_string(snapshot_pending_path(session_dir))
+        .map(|text| text.trim() == "conflict")
+        .unwrap_or(false)
+}
+
+pub(crate) fn is_snapshot_conflict_message(message: &str) -> bool {
+    message == snapshot_conflict_message()
+}
+
 pub(crate) const SNAPSHOT_APPLIED_FILE: &str = ".xiya-snapshot-applied";
 
 pub(crate) fn snapshot_applied_path(session_dir: &Path) -> PathBuf {
@@ -112,7 +127,7 @@ pub(crate) fn local_snapshot_matches(session_dir: &Path, remote_revision: u64) -
 }
 
 fn snapshot_conflict_message() -> &'static str {
-    "团队快照版本冲突：云端会话已更新。本地会话已保留，请先备份并联系团队管理员处理，勿直接覆盖云端。"
+    "团队快照版本冲突：云端会话已更新。本地会话已保留，请在「团队管理 → 环境独占锁」的待处理会话冲突中选择使用云端版本或保留本地版本。"
 }
 
 fn snapshot_upload_error(error: TeamRequestError) -> TeamRequestError {
@@ -350,6 +365,7 @@ pub(crate) async fn prepare_launch(
         if base != meta.snapshot_revision {
             ctx.team.forget_lease(&profile.id);
             let _ = release_lock(&client, &cfg, &profile.id, &lease.lease_id, false).await;
+            mark_snapshot_conflict(&session_dir);
             let message = snapshot_conflict_message().to_string();
             ctx.team.push_event(message.clone());
             spill_team_events(ctx, &profile.id);
@@ -534,19 +550,23 @@ pub(crate) async fn finalize_close_with_report(
         Err(error) => {
             mark_snapshot_pending(&session_dir);
             let message = error.to_string();
+            if is_snapshot_conflict_message(&message) {
+                mark_snapshot_conflict(&session_dir);
+            }
+            // 浏览器已经关闭：无论冲突还是网络失败，都必须释放独占锁，
+            // 否则没人使用的环境会因心跳续租一直显示被占用。
+            // 数据安全由本地待上传标记与服务端 revision 校验保证。
+            let released = release_held_lease(ctx, &cfg, profile).await;
             ctx.team.push_event(format!(
-                "关闭后上传团队快照失败，已保留独占锁与本地会话：{message}"
+                "关闭后上传团队快照失败，已释放独占锁并保留本地会话：{message}"
             ));
             ctx.team.note_error(message.clone());
-            if let Some(lease_id) = ctx.team.lease_for(&profile.id) {
-                spawn_heartbeat_for(ctx, &profile.id, &lease_id);
-            }
             spill_team_events(ctx, &profile.id);
             report_session_closed(ctx, profile, mode, duration_secs, false);
             SnapshotCloseReport {
                 team_session: true,
                 uploaded: false,
-                lock_released: false,
+                lock_released: released,
                 error: Some(message),
             }
         }

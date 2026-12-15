@@ -1575,6 +1575,8 @@ pub fn run() {
             team_sync::commands::team_update_member,
             team_sync::commands::team_list_locks,
             team_sync::commands::team_force_unlock,
+        team_sync::commands::team_snapshot_conflicts,
+        team_sync::commands::team_resolve_snapshot_conflict,
             team_sync::commands::team_list_audit_logs,
             team_hub::team_hub_overview,
             team_hub::team_send_hub_message,

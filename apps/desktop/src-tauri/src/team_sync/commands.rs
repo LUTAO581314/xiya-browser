@@ -521,3 +521,134 @@ pub(crate) async fn team_sync_all(
 ) -> Result<TeamSyncAllResult, String> {
     team_sync_all_in(&ctx).await
 }
+
+// ---------------------------------------------------------------------------
+// 待处理会话冲突：本机有未上传成功的团队会话时，由用户明确选择保留哪一份。
+// ---------------------------------------------------------------------------
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SnapshotConflictItem {
+    profile_id: String,
+    profile_name: String,
+    /// `conflict`：云端已有更新版本；`pending`：只是尚未上传成功。
+    kind: String,
+    local_revision: u64,
+    remote_revision: u64,
+}
+
+fn pending_dirs(ctx: &AppContext) -> Vec<(String, String)> {
+    ctx.read(|state| {
+        Ok(state
+            .profiles
+            .iter()
+            .filter(|profile| {
+                has_pending_snapshot(&ctx.data_dir.join("profiles").join(&profile.id))
+            })
+            .map(|profile| (profile.id.clone(), profile.name.clone()))
+            .collect::<Vec<_>>())
+    })
+    .unwrap_or_default()
+}
+
+#[tauri::command]
+pub(crate) async fn team_snapshot_conflicts(
+    ctx: tauri::State<'_, AppContext>,
+) -> Result<Vec<SnapshotConflictItem>, String> {
+    let cfg = config(&ctx)?;
+    require_login(&cfg)?;
+    let items = pending_dirs(&ctx);
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let client = http_for_cfg(&cfg, DEFAULT_TIMEOUT_SECS)?;
+    let remote = fetch_profiles(&client, &cfg).await.unwrap_or_default();
+    Ok(items
+        .into_iter()
+        .map(|(profile_id, profile_name)| {
+            let dir = ctx.data_dir.join("profiles").join(&profile_id);
+            let local_revision = applied_snapshot_revision(&dir).unwrap_or(0);
+            let remote_revision = remote
+                .iter()
+                .find(|meta| meta.profile_id == profile_id)
+                .map(|meta| meta.snapshot_revision)
+                .unwrap_or(0);
+            let kind = if is_snapshot_conflict_marked(&dir) || local_revision != remote_revision {
+                "conflict"
+            } else {
+                "pending"
+            };
+            SnapshotConflictItem {
+                profile_id,
+                profile_name,
+                kind: kind.to_string(),
+                local_revision,
+                remote_revision,
+            }
+        })
+        .collect())
+}
+
+/// `strategy`：`use_team` 先把本地会话改名备份，再在下次启动时下载云端版本；
+/// `keep_local` 以本地会话覆盖云端（云端更新的内容会丢失）。
+#[tauri::command]
+pub(crate) async fn team_resolve_snapshot_conflict(
+    ctx: tauri::State<'_, AppContext>,
+    profile_id: String,
+    strategy: String,
+) -> Result<String, String> {
+    let cfg = config(&ctx)?;
+    require_login(&cfg)?;
+    if crate::launcher::list_running_sessions(&ctx.sessions)
+        .await
+        .iter()
+        .any(|session| session.profile_id == profile_id)
+    {
+        return Err("环境正在运行，请先关闭浏览器再处理会话冲突".into());
+    }
+    let dir = ctx.data_dir.join("profiles").join(&profile_id);
+    if !has_pending_snapshot(&dir) {
+        return Err("该环境没有待处理的会话冲突".into());
+    }
+    match strategy.as_str() {
+        "use_team" => {
+            let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+            let backup_root = ctx.data_dir.join("conflict-backups");
+            std::fs::create_dir_all(&backup_root).map_err(|e| format!("创建备份目录失败：{e}"))?;
+            let backup = backup_root.join(format!("{profile_id}-{stamp}"));
+            std::fs::rename(&dir, &backup).map_err(|e| format!("备份本地会话失败：{e}"))?;
+            ctx.team.forget_lease(&profile_id);
+            ctx.team.push_event(format!(
+                "环境 {profile_id} 已改用云端会话，本地版本备份在 {}",
+                backup.display()
+            ));
+            Ok(format!(
+                "已改用云端版本。本地会话已备份到 {}，下次启动该环境会自动下载云端会话",
+                backup.display()
+            ))
+        }
+        "keep_local" => {
+            let client = http_for_cfg(&cfg, DEFAULT_TIMEOUT_SECS)?;
+            let remote = fetch_profiles(&client, &cfg)
+                .await?
+                .into_iter()
+                .find(|meta| meta.profile_id == profile_id)
+                .ok_or_else(|| "团队目录中找不到该环境".to_string())?;
+            let previous = applied_snapshot_revision(&dir);
+            record_applied_snapshot(&dir, remote.snapshot_revision);
+            clear_snapshot_pending(&dir);
+            match push_profile_snapshot(&ctx, &cfg, &profile_id).await {
+                Ok(message) => Ok(format!("已用本地会话覆盖云端：{message}")),
+                Err(error) => {
+                    match previous {
+                        Some(revision) => record_applied_snapshot(&dir, revision),
+                        None => clear_applied_snapshot(&dir),
+                    }
+                    mark_snapshot_conflict(&dir);
+                    Err(error)
+                }
+            }
+        }
+        _ => Err("未知的处理方式".into()),
+    }
+}

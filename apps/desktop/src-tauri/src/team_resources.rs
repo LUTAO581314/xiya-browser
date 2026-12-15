@@ -67,6 +67,18 @@ pub(crate) struct LocalResourceRevision {
     pub(super) kind: ResourceKind,
     pub(super) resource_id: String,
     pub(super) revision: u64,
+    /// Hash of the last payload this device published; identical content is never republished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) content_hash: Option<String>,
+}
+
+fn payload_hash(group: &str, payload: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(group.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(payload);
+    hex::encode(hasher.finalize())
 }
 
 #[derive(Deserialize)]
@@ -215,6 +227,9 @@ fn record_revision(state: &mut PersistedState, cfg: &TeamConfig, meta: &Resource
             && origin.kind == meta.kind
             && origin.resource_id == meta.resource_id
     }) {
+        if meta.revision > origin.revision {
+            origin.content_hash = None;
+        }
         origin.revision = origin.revision.max(meta.revision);
     } else {
         state.team_resource_revisions.push(LocalResourceRevision {
@@ -222,6 +237,7 @@ fn record_revision(state: &mut PersistedState, cfg: &TeamConfig, meta: &Resource
             kind: meta.kind,
             resource_id: meta.resource_id.clone(),
             revision: meta.revision,
+            content_hash: None,
         });
     }
 }
@@ -430,6 +446,18 @@ async fn publish_one(
     let revision = previous.checked_add(1).ok_or("团队资源版本号超出范围")?;
     let dependencies = refreshed.unwrap_or(&resources);
     let payload = publish_payload(ctx, cfg, kind, resource_id, group, dependencies).await?;
+    let hash = payload_hash(group, &payload);
+    if let Some(existing) = existing {
+        let unchanged = ctx.read(|state| {
+            Ok(matching_revision(state, cfg, existing).is_some_and(|origin| {
+                origin.revision == existing.revision
+                    && origin.content_hash.as_deref() == Some(hash.as_str())
+            }))
+        })?;
+        if unchanged {
+            return Ok(existing.clone());
+        }
+    }
     let envelope = encrypt_payload(&key, &aad(kind, resource_id, revision, group), &payload)?;
     let bytes = serde_json::to_vec(&envelope).map_err(|e| format!("序列化资源密文失败：{e}"))?;
     if bytes.len() > kind.limit() {
@@ -459,6 +487,13 @@ async fn publish_one(
     ctx.change(|state| {
         active_session(state, cfg)?;
         record_revision(state, cfg, &meta);
+        if let Some(origin) = state.team_resource_revisions.iter_mut().find(|origin| {
+            origin.server_url == cfg.server_url
+                && origin.kind == meta.kind
+                && origin.resource_id == meta.resource_id
+        }) {
+            origin.content_hash = Some(hash.clone());
+        }
         Ok(())
     })?;
     Ok(meta)

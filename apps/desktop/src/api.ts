@@ -49,6 +49,7 @@ import type {
   TeamHealth,
   TeamInviteBundle,
   TeamLease,
+  SnapshotConflict,
   TeamResourceKind,
   TeamResourceMeta,
   TeamResourceSyncResult,
@@ -711,6 +712,14 @@ export const api = {
 
   async teamListLocks(): Promise<TeamLease[]> {
     return invoke<TeamLease[]>('team_list_locks');
+  },
+
+  async teamSnapshotConflicts(): Promise<SnapshotConflict[]> {
+    return invoke<SnapshotConflict[]>('team_snapshot_conflicts');
+  },
+
+  async teamResolveSnapshotConflict(profileId: string, strategy: 'use_team' | 'keep_local'): Promise<string> {
+    return invoke<string>('team_resolve_snapshot_conflict', { profileId, strategy });
   },
 
   async teamForceUnlock(profileId: string): Promise<TeamLease[]> {
