@@ -15,6 +15,17 @@ pub fn uses_dpapi() -> bool {
     cfg!(windows)
 }
 
+/// Windows only: wrap/unwrap bytes with the current user's DPAPI key.
+#[cfg(windows)]
+pub(crate) fn dpapi_protect(data: &[u8]) -> Result<Vec<u8>, String> {
+    dpapi::protect_bytes(data)
+}
+
+#[cfg(windows)]
+pub(crate) fn dpapi_unprotect(data: &[u8]) -> Result<Vec<u8>, String> {
+    dpapi::unprotect_bytes(data)
+}
+
 pub fn resolve_data_dir() -> PathBuf {
     if let Ok(custom) = std::env::var("XIYA_DATA_DIR") {
         let trimmed = custom.trim();

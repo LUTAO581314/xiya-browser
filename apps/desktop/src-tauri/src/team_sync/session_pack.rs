@@ -42,6 +42,59 @@ pub(crate) const UNPACK_STAGE_DIR: &str = ".xiya-unpack-stage";
 pub(crate) const UNPACK_BACKUP_DIR: &str = ".xiya-unpack-backup";
 pub(crate) const UNPACK_COMMITTED: &str = ".xiya-unpack-committed";
 
+/// 快照中携带的 Chromium `os_crypt` 主密钥（仅 Windows）。
+/// Windows 版 Chromium 用 DPAPI 保护 Cookie 加密密钥，换一台电脑或另一个 Windows 账户就解不开，
+/// 成员打开环境会被要求重新登录。打包时在本机解开密钥放进（已端到端加密的）快照，
+/// 解包时再用接收方自己的 DPAPI 重新保护并写回 `Local State`。
+pub(crate) const OS_KEY_ENTRY: &str = ".xiya-os-crypt-key";
+
+#[cfg(windows)]
+fn export_os_key(user_data_dir: &Path) -> Option<Vec<u8>> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let text = fs::read_to_string(user_data_dir.join("Local State")).ok()?;
+    let json: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let raw = STANDARD.decode(json["os_crypt"]["encrypted_key"].as_str()?).ok()?;
+    let key = crate::storage::dpapi_unprotect(raw.strip_prefix(b"DPAPI")?).ok()?;
+    (key.len() == 32).then_some(key)
+}
+
+#[cfg(not(windows))]
+fn export_os_key(_user_data_dir: &Path) -> Option<Vec<u8>> {
+    None
+}
+
+#[cfg(windows)]
+fn import_os_key(user_data_dir: &Path, key: &[u8]) -> Result<(), String> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    if key.len() != 32 {
+        return Err("快照中的浏览器加密密钥长度无效".to_string());
+    }
+    let path = user_data_dir.join("Local State");
+    let mut json = fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({}));
+    if !json["os_crypt"].is_object() {
+        json["os_crypt"] = serde_json::json!({});
+    }
+    let mut blob = b"DPAPI".to_vec();
+    blob.extend(crate::storage::dpapi_protect(key)?);
+    json["os_crypt"]["encrypted_key"] = serde_json::Value::String(STANDARD.encode(blob));
+    let bytes = serde_json::to_vec(&json).map_err(|e| format!("序列化 Local State 失败：{e}"))?;
+    let tmp = user_data_dir.join("Local State.xiya-tmp");
+    fs::write(&tmp, bytes).map_err(|e| format!("写入 Local State 失败：{e}"))?;
+    if path.exists() {
+        fs::remove_file(&path).map_err(|e| format!("替换 Local State 失败：{e}"))?;
+    }
+    fs::rename(&tmp, &path).map_err(|e| format!("提交 Local State 失败：{e}"))
+}
+
+#[cfg(not(windows))]
+fn import_os_key(_user_data_dir: &Path, _key: &[u8]) -> Result<(), String> {
+    Ok(())
+}
+
 const EXCLUDED_DIRS: &[&str] = &[
     "Cache",
     "Code Cache",
@@ -156,6 +209,17 @@ pub(crate) fn pack_session(user_data_dir: &Path) -> Result<(Vec<u8>, Vec<String>
         builder
             .append_data(&mut header, relative, data.as_slice())
             .map_err(|error| format!("写入快照失败：{error}"))?;
+    }
+    if !files.is_empty() {
+        if let Some(key) = export_os_key(user_data_dir) {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(key.len() as u64);
+            header.set_mode(0o600);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, OS_KEY_ENTRY, key.as_slice())
+                .map_err(|error| format!("写入快照失败：{error}"))?;
+        }
     }
     let encoder = builder
         .into_inner()
@@ -337,6 +401,7 @@ pub(crate) fn unpack_session(user_data_dir: &Path, bytes: &[u8]) -> Result<Vec<S
     let mut staged_dirs: Vec<String> = Vec::new();
     let mut staged_files: Vec<(String, Vec<u8>)> = Vec::new();
     let mut total: u64 = 0;
+    let mut os_key: Option<Vec<u8>> = None;
     let entries = archive
         .entries()
         .map_err(|error| format!("解析快照失败：{error}"))?;
@@ -352,6 +417,16 @@ pub(crate) fn unpack_session(user_data_dir: &Path, bytes: &[u8]) -> Result<Vec<S
             .replace('\\', "/");
         if invalid_relative_path(&path) {
             return Err(format!("快照包含非法路径，已拒绝解压：{path}"));
+        }
+        if path == OS_KEY_ENTRY {
+            let mut key = Vec::new();
+            entry
+                .by_ref()
+                .take(257)
+                .read_to_end(&mut key)
+                .map_err(|error| format!("读取快照条目失败：{error}"))?;
+            os_key = Some(key);
+            continue;
         }
         if !allowed_session_path(&path) {
             return Err(format!("快照包含白名单之外的路径，已拒绝解压：{path}"));
@@ -422,11 +497,50 @@ pub(crate) fn unpack_session(user_data_dir: &Path, bytes: &[u8]) -> Result<Vec<S
             let _ = fs::remove_dir_all(&backup);
             let _ = fs::remove_dir_all(&stage);
             let _ = fs::remove_file(&committed);
+            if let Some(key) = os_key {
+                import_os_key(user_data_dir, &key)?;
+            }
             Ok(written)
         }
         Err(error) => {
             let _ = recover_interrupted_unpack(user_data_dir);
             Err(error)
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod os_key_tests {
+    use super::*;
+    use base64::{engine::general_purpose::STANDARD, Engine};
+
+    fn write_state(dir: &Path, key: &[u8]) {
+        let mut blob = b"DPAPI".to_vec();
+        blob.extend(crate::storage::dpapi_protect(key).unwrap());
+        let json = serde_json::json!({ "os_crypt": { "encrypted_key": STANDARD.encode(blob) } });
+        fs::write(dir.join("Local State"), json.to_string()).unwrap();
+    }
+
+    #[test]
+    fn snapshot_carries_the_cookie_key_to_another_profile() {
+        let root = std::env::temp_dir().join(format!("xiya-oskey-{}", uuid::Uuid::new_v4()));
+        let src = root.join("src");
+        let dst = root.join("dst");
+        fs::create_dir_all(src.join("Default/Network")).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("Default/Network/Cookies"), b"cookie-db").unwrap();
+        let (key_a, key_b) = ([7u8; 32], [9u8; 32]);
+        write_state(&src, &key_a);
+        write_state(&dst, &key_b);
+        assert_eq!(export_os_key(&dst).unwrap(), key_b.to_vec());
+
+        let (bytes, files) = pack_session(&src).unwrap();
+        assert!(!files.iter().any(|name| name == OS_KEY_ENTRY));
+        unpack_session(&dst, &bytes).unwrap();
+
+        assert_eq!(export_os_key(&dst).unwrap(), key_a.to_vec());
+        assert!(!dst.join(OS_KEY_ENTRY).exists());
+        assert_eq!(fs::read(dst.join("Default/Network/Cookies")).unwrap(), b"cookie-db");
+        let _ = fs::remove_dir_all(&root);
     }
 }

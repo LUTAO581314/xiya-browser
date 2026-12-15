@@ -101,3 +101,12 @@ fn dpapi(data: &[u8], encrypt: bool) -> std::io::Result<Vec<u8>> {
     let bytes = unsafe { std::slice::from_raw_parts(output.0.pbData, output.0.cbData as usize) };
     Ok(bytes.to_vec())
 }
+
+
+pub(super) fn protect_bytes(data: &[u8]) -> Result<Vec<u8>, String> {
+    dpapi(data, true).map_err(|e| e.to_string())
+}
+
+pub(super) fn unprotect_bytes(data: &[u8]) -> Result<Vec<u8>, String> {
+    dpapi(data, false).map_err(|e| e.to_string())
+}
