@@ -4,8 +4,9 @@
 //! 解包先把新文件写入暂存目录，再把旧白名单挪到备份目录，最后改名落入目标路径。
 //! 中途崩溃时，下次解包会从备份恢复，避免「先删后写」留下空会话。
 
+use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 use flate2::read::GzDecoder;
@@ -41,6 +42,11 @@ pub(crate) const SESSION_WHITELIST: &[&str] = &[
 pub(crate) const UNPACK_STAGE_DIR: &str = ".xiya-unpack-stage";
 pub(crate) const UNPACK_BACKUP_DIR: &str = ".xiya-unpack-backup";
 pub(crate) const UNPACK_COMMITTED: &str = ".xiya-unpack-committed";
+const UNPACK_COMMITTED_TMP: &str = ".xiya-unpack-committed.tmp";
+const UNPACK_BACKUP_READY: &str = ".xiya-backup-ready";
+const UNPACK_LOCAL_STATE_ABSENT: &str = ".xiya-local-state-absent";
+const LOCAL_STATE_FILE: &str = "Local State";
+const LOCAL_STATE_TMP_FILE: &str = "Local State.xiya-tmp";
 
 /// 快照中携带的 Chromium `os_crypt` 主密钥（仅 Windows）。
 /// Windows 版 Chromium 用 DPAPI 保护 Cookie 加密密钥，换一台电脑或另一个 Windows 账户就解不开，
@@ -51,9 +57,11 @@ pub(crate) const OS_KEY_ENTRY: &str = ".xiya-os-crypt-key";
 #[cfg(windows)]
 fn export_os_key(user_data_dir: &Path) -> Option<Vec<u8>> {
     use base64::{engine::general_purpose::STANDARD, Engine};
-    let text = fs::read_to_string(user_data_dir.join("Local State")).ok()?;
+    let text = fs::read_to_string(user_data_dir.join(LOCAL_STATE_FILE)).ok()?;
     let json: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let raw = STANDARD.decode(json["os_crypt"]["encrypted_key"].as_str()?).ok()?;
+    let raw = STANDARD
+        .decode(json["os_crypt"]["encrypted_key"].as_str()?)
+        .ok()?;
     let key = crate::storage::dpapi_unprotect(raw.strip_prefix(b"DPAPI")?).ok()?;
     (key.len() == 32).then_some(key)
 }
@@ -69,7 +77,7 @@ fn import_os_key(user_data_dir: &Path, key: &[u8]) -> Result<(), String> {
     if key.len() != 32 {
         return Err("快照中的浏览器加密密钥长度无效".to_string());
     }
-    let path = user_data_dir.join("Local State");
+    let path = user_data_dir.join(LOCAL_STATE_FILE);
     let mut json = fs::read_to_string(&path)
         .ok()
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
@@ -82,7 +90,7 @@ fn import_os_key(user_data_dir: &Path, key: &[u8]) -> Result<(), String> {
     blob.extend(crate::storage::dpapi_protect(key)?);
     json["os_crypt"]["encrypted_key"] = serde_json::Value::String(STANDARD.encode(blob));
     let bytes = serde_json::to_vec(&json).map_err(|e| format!("序列化 Local State 失败：{e}"))?;
-    let tmp = user_data_dir.join("Local State.xiya-tmp");
+    let tmp = user_data_dir.join(LOCAL_STATE_TMP_FILE);
     fs::write(&tmp, bytes).map_err(|e| format!("写入 Local State 失败：{e}"))?;
     if path.exists() {
         fs::remove_file(&path).map_err(|e| format!("替换 Local State 失败：{e}"))?;
@@ -252,6 +260,50 @@ fn invalid_relative_path(relative: &str) -> bool {
         .any(|part| part.is_empty() || part == "." || part == "..")
 }
 
+fn remove_path(path: &Path) -> std::io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => {
+            fs::remove_dir_all(path)?;
+            Ok(true)
+        }
+        Ok(_) => {
+            fs::remove_file(path)?;
+            Ok(true)
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn is_backup_metadata(name: &OsStr) -> bool {
+    name == OsStr::new(UNPACK_BACKUP_READY)
+        || name == OsStr::new(UNPACK_LOCAL_STATE_ABSENT)
+        || name == OsStr::new(".xiya-backup-ready.tmp")
+        || name == OsStr::new(".xiya-local-state-absent.tmp")
+        || name == OsStr::new(".xiya-local-state-backup.tmp")
+}
+
+fn copy_file_atomically(source: &Path, dest: &Path) -> Result<(), String> {
+    let parent = dest
+        .parent()
+        .ok_or_else(|| "恢复会话文件失败：目标路径缺少父目录".to_string())?;
+    fs::create_dir_all(parent).map_err(|error| format!("恢复会话目录失败：{error}"))?;
+    let mut temp_name = OsString::from(".");
+    temp_name.push(dest.file_name().unwrap_or_else(|| OsStr::new("restore")));
+    temp_name.push(".xiya-restore-tmp");
+    let temp = parent.join(temp_name);
+    let _ = remove_path(&temp);
+    fs::copy(source, &temp).map_err(|error| format!("恢复会话文件失败：{error}"))?;
+    let committed = (|| {
+        remove_path(dest).map_err(|error| format!("恢复会话文件失败：{error}"))?;
+        fs::rename(&temp, dest).map_err(|error| format!("恢复会话文件失败：{error}"))
+    })();
+    if committed.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    committed
+}
+
 fn restore_backup_tree(backup: &Path, user_data_dir: &Path) -> Result<(), String> {
     fn walk(backup: &Path, user_data_dir: &Path, relative: &Path) -> Result<(), String> {
         let source = backup.join(relative);
@@ -264,6 +316,9 @@ fn restore_backup_tree(backup: &Path, user_data_dir: &Path) -> Result<(), String
                 .collect();
             entries.sort_by_key(|entry| entry.file_name());
             for entry in entries {
+                if relative.as_os_str().is_empty() && is_backup_metadata(&entry.file_name()) {
+                    continue;
+                }
                 walk(backup, user_data_dir, &relative.join(entry.file_name()))?;
             }
             return Ok(());
@@ -271,37 +326,62 @@ fn restore_backup_tree(backup: &Path, user_data_dir: &Path) -> Result<(), String
         if !metadata.is_file() {
             return Ok(());
         }
-        let dest = user_data_dir.join(relative);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent).map_err(|error| format!("恢复会话目录失败：{error}"))?;
-        }
-        if dest.exists() {
-            fs::remove_file(&dest).map_err(|error| format!("恢复会话文件失败：{error}"))?;
-        }
-        fs::rename(&source, &dest).map_err(|error| format!("恢复会话文件失败：{error}"))?;
-        Ok(())
+        copy_file_atomically(&source, &user_data_dir.join(relative))
+    }
+
+    if backup.join(UNPACK_LOCAL_STATE_ABSENT).is_file() {
+        let local_state = user_data_dir.join(LOCAL_STATE_FILE);
+        remove_path(&local_state).map_err(|error| format!("恢复 Local State 失败：{error}"))?;
     }
     walk(backup, user_data_dir, Path::new(""))
 }
 
-/// 若上次解包在替换过程中崩溃，把备份还原回用户目录，或在已提交标记存在时丢掉备份。
-pub(crate) fn recover_interrupted_unpack(user_data_dir: &Path) -> Result<(), String> {
+fn remove_session_paths(user_data_dir: &Path) -> Result<(), String> {
+    for prefix in SESSION_WHITELIST {
+        let path = user_data_dir.join(prefix);
+        remove_path(&path).map_err(|error| format!("回滚会话文件失败（{prefix}）：{error}"))?;
+    }
+    Ok(())
+}
+
+fn cleanup_committed_unpack(user_data_dir: &Path) -> Result<(), String> {
     let stage = user_data_dir.join(UNPACK_STAGE_DIR);
     let backup = user_data_dir.join(UNPACK_BACKUP_DIR);
     let committed = user_data_dir.join(UNPACK_COMMITTED);
-    if committed.is_file() {
-        let _ = fs::remove_dir_all(&backup);
-        let _ = fs::remove_dir_all(&stage);
-        let _ = fs::remove_file(&committed);
-        return Ok(());
-    }
-    if backup.is_dir() {
-        restore_backup_tree(&backup, user_data_dir)?;
+    if backup.exists() {
         fs::remove_dir_all(&backup).map_err(|error| format!("清理解包备份失败：{error}"))?;
     }
     if stage.exists() {
         fs::remove_dir_all(&stage).map_err(|error| format!("清理解包暂存失败：{error}"))?;
     }
+    let _ = fs::remove_file(user_data_dir.join(UNPACK_COMMITTED_TMP));
+    let _ = fs::remove_file(user_data_dir.join(LOCAL_STATE_TMP_FILE));
+    fs::remove_file(&committed).map_err(|error| format!("清理解包完成标记失败：{error}"))
+}
+
+/// 若上次解包在替换过程中崩溃，把备份还原回用户目录；若提交标记已落盘，只清理回滚数据。
+pub(crate) fn recover_interrupted_unpack(user_data_dir: &Path) -> Result<(), String> {
+    let stage = user_data_dir.join(UNPACK_STAGE_DIR);
+    let backup = user_data_dir.join(UNPACK_BACKUP_DIR);
+    let committed = user_data_dir.join(UNPACK_COMMITTED);
+    if committed.is_file() {
+        return cleanup_committed_unpack(user_data_dir);
+    }
+    let _ = fs::remove_file(user_data_dir.join(UNPACK_COMMITTED_TMP));
+    if backup.is_dir() {
+        if backup.join(UNPACK_BACKUP_READY).is_file() {
+            remove_session_paths(user_data_dir)?;
+        }
+        restore_backup_tree(&backup, user_data_dir)?;
+        if stage.exists() {
+            fs::remove_dir_all(&stage).map_err(|error| format!("清理解包暂存失败：{error}"))?;
+        }
+        fs::rename(&backup, &stage).map_err(|error| format!("清理解包备份失败：{error}"))?;
+        fs::remove_dir_all(&stage).map_err(|error| format!("清理解包备份失败：{error}"))?;
+    } else if stage.exists() {
+        fs::remove_dir_all(&stage).map_err(|error| format!("清理解包暂存失败：{error}"))?;
+    }
+    let _ = fs::remove_file(user_data_dir.join(LOCAL_STATE_TMP_FILE));
     Ok(())
 }
 
@@ -316,14 +396,76 @@ fn move_whitelist_to_backup(user_data_dir: &Path, backup: &Path) -> Result<(), S
             fs::create_dir_all(parent).map_err(|error| format!("创建解包备份目录失败：{error}"))?;
         }
         if dest.exists() {
-            if dest.is_dir() {
-                fs::remove_dir_all(&dest)
-                    .map_err(|error| format!("清理旧解包备份失败：{error}"))?;
-            } else {
-                fs::remove_file(&dest).map_err(|error| format!("清理旧解包备份失败：{error}"))?;
-            }
+            remove_path(&dest).map_err(|error| format!("清理旧解包备份失败：{error}"))?;
         }
         fs::rename(&existing, &dest).map_err(|error| format!("备份旧会话文件失败：{error}"))?;
+    }
+    Ok(())
+}
+
+fn backup_local_state(user_data_dir: &Path, backup: &Path) -> Result<(), String> {
+    let source = user_data_dir.join(LOCAL_STATE_FILE);
+    let metadata = match fs::symlink_metadata(&source) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            let temp = backup.join(".xiya-local-state-absent.tmp");
+            let marker = backup.join(UNPACK_LOCAL_STATE_ABSENT);
+            let _ = fs::remove_file(&temp);
+            if let Err(error) = fs::write(&temp, b"absent") {
+                let _ = fs::remove_file(&temp);
+                return Err(format!("记录 Local State 状态失败：{error}"));
+            }
+            if let Err(error) = fs::rename(&temp, &marker) {
+                let _ = fs::remove_file(&temp);
+                return Err(format!("记录 Local State 状态失败：{error}"));
+            }
+            return Ok(());
+        }
+        Err(error) => return Err(format!("读取 Local State 失败：{error}")),
+    };
+    if !metadata.is_file() {
+        return Err("本地 Local State 不是普通文件，无法安全备份".to_string());
+    }
+    let dest = backup.join(LOCAL_STATE_FILE);
+    let temp = backup.join(".xiya-local-state-backup.tmp");
+    let _ = fs::remove_file(&temp);
+    if let Err(error) = fs::copy(&source, &temp) {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("备份 Local State 失败：{error}"));
+    }
+    if let Err(error) = fs::rename(&temp, &dest) {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("备份 Local State 失败：{error}"));
+    }
+    Ok(())
+}
+
+fn write_backup_ready_marker(backup: &Path) -> Result<(), String> {
+    let temp = backup.join(".xiya-backup-ready.tmp");
+    let ready = backup.join(UNPACK_BACKUP_READY);
+    let _ = fs::remove_file(&temp);
+    if let Err(error) = fs::write(&temp, b"ready") {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("标记解包备份完成失败：{error}"));
+    }
+    if let Err(error) = fs::rename(&temp, &ready) {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("标记解包备份完成失败：{error}"));
+    }
+    Ok(())
+}
+
+fn write_commit_marker(user_data_dir: &Path) -> Result<(), String> {
+    let temp = user_data_dir.join(UNPACK_COMMITTED_TMP);
+    let committed = user_data_dir.join(UNPACK_COMMITTED);
+    let _ = fs::remove_file(&temp);
+    if let Err(error) = fs::write(&temp, b"ok") {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("标记解包完成失败：{error}"));
+    }
+    if let Err(error) = fs::rename(&temp, &committed) {
+        let _ = fs::remove_file(&temp);
+        return Err(format!("标记解包完成失败：{error}"));
     }
     Ok(())
 }
@@ -374,9 +516,7 @@ fn commit_stage(stage: &Path, user_data_dir: &Path) -> Result<Vec<String>, Strin
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).map_err(|error| format!("创建快照目录失败：{error}"))?;
         }
-        if dest.exists() {
-            fs::remove_file(&dest).map_err(|error| format!("替换会话文件失败：{error}"))?;
-        }
+        remove_path(&dest).map_err(|error| format!("替换会话文件失败：{error}"))?;
         fs::rename(&source, &dest).map_err(|error| format!("提交会话文件失败：{error}"))?;
         let relative_name = relative.to_string_lossy().replace('\\', "/");
         written.push(relative_name);
@@ -394,6 +534,20 @@ fn commit_stage(stage: &Path, user_data_dir: &Path) -> Result<Vec<String>, Strin
 /// 防御：绝对路径、`..` 穿越、Windows 盘符、符号链接、非白名单路径、超大体积。
 /// 落盘使用暂存目录 + 备份改名，崩溃后可由 [`recover_interrupted_unpack`] 还原旧会话。
 pub(crate) fn unpack_session(user_data_dir: &Path, bytes: &[u8]) -> Result<Vec<String>, String> {
+    unpack_session_with(user_data_dir, bytes, |dir, os_key| match os_key {
+        Some(key) => import_os_key(dir, key),
+        None => Ok(()),
+    })
+}
+
+fn unpack_session_with<F>(
+    user_data_dir: &Path,
+    bytes: &[u8],
+    finalize: F,
+) -> Result<Vec<String>, String>
+where
+    F: FnOnce(&Path, Option<&[u8]>) -> Result<(), String>,
+{
     recover_interrupted_unpack(user_data_dir)?;
     let decoder = GzDecoder::new(bytes);
     let mut archive = tar::Archive::new(decoder);
@@ -467,7 +621,6 @@ pub(crate) fn unpack_session(user_data_dir: &Path, bytes: &[u8]) -> Result<Vec<S
 
     let stage = user_data_dir.join(UNPACK_STAGE_DIR);
     let backup = user_data_dir.join(UNPACK_BACKUP_DIR);
-    let committed = user_data_dir.join(UNPACK_COMMITTED);
     if stage.exists() {
         fs::remove_dir_all(&stage).map_err(|error| format!("清理解包暂存失败：{error}"))?;
     }
@@ -487,25 +640,27 @@ pub(crate) fn unpack_session(user_data_dir: &Path, bytes: &[u8]) -> Result<Vec<S
     let swapped = (|| {
         fs::create_dir_all(&backup).map_err(|error| format!("创建解包备份失败：{error}"))?;
         move_whitelist_to_backup(user_data_dir, &backup)?;
+        backup_local_state(user_data_dir, &backup)?;
+        write_backup_ready_marker(&backup)?;
         let written = commit_stage(&stage, user_data_dir)?;
-        fs::write(&committed, b"ok").map_err(|error| format!("标记解包完成失败：{error}"))?;
+        finalize(user_data_dir, os_key.as_deref())?;
+        write_commit_marker(user_data_dir)?;
         Ok(written)
     })();
 
     match swapped {
         Ok(written) => {
-            let _ = fs::remove_dir_all(&backup);
-            let _ = fs::remove_dir_all(&stage);
-            let _ = fs::remove_file(&committed);
-            if let Some(key) = os_key {
-                import_os_key(user_data_dir, &key)?;
-            }
+            // 所有关键操作已成功，提交标记已落盘；清理失败时保留标记供下次启动继续清理。
+            let _ = cleanup_committed_unpack(user_data_dir);
             Ok(written)
         }
-        Err(error) => {
-            let _ = recover_interrupted_unpack(user_data_dir);
-            Err(error)
-        }
+        Err(error) => match recover_interrupted_unpack(user_data_dir) {
+            Ok(()) => Err(error),
+            Err(recovery_error) => Err(format!(
+                "{error}；自动恢复旧会话失败，备份已保留在 {}：{recovery_error}",
+                backup.display()
+            )),
+        },
     }
 }
 
@@ -540,7 +695,188 @@ mod os_key_tests {
 
         assert_eq!(export_os_key(&dst).unwrap(), key_a.to_vec());
         assert!(!dst.join(OS_KEY_ENTRY).exists());
-        assert_eq!(fs::read(dst.join("Default/Network/Cookies")).unwrap(), b"cookie-db");
+        assert_eq!(
+            fs::read(dst.join("Default/Network/Cookies")).unwrap(),
+            b"cookie-db"
+        );
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    fn test_root(tag: &str) -> PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("xiya-session-{tag}-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn packed_session(root: &Path, cookies: &[u8], history: Option<&[u8]>) -> Vec<u8> {
+        let source = root.join("source");
+        fs::create_dir_all(source.join("Default")).unwrap();
+        fs::write(source.join("Default/Cookies"), cookies).unwrap();
+        if let Some(history) = history {
+            fs::write(source.join("Default/History"), history).unwrap();
+        }
+        pack_session(&source).unwrap().0
+    }
+
+    #[test]
+    fn unpack_rolls_back_session_and_local_state_when_finalize_fails() {
+        let root = test_root("rollback");
+        let target = root.join("target");
+        let bytes = packed_session(&root, b"fresh-cookies", Some(b"fresh-history"));
+        fs::create_dir_all(target.join("Default")).unwrap();
+        fs::write(target.join("Default/Cookies"), b"old-cookies").unwrap();
+        fs::write(target.join(LOCAL_STATE_FILE), b"old-local-state").unwrap();
+
+        let error = unpack_session_with(&target, &bytes, |dir, _| {
+            fs::write(dir.join("Default/Cookies"), b"new-cookies").unwrap();
+            fs::write(dir.join("Default/History"), b"new-history").unwrap();
+            fs::write(dir.join(LOCAL_STATE_FILE), b"broken-local-state").unwrap();
+            Err("模拟关键恢复步骤失败".to_string())
+        })
+        .expect_err("finalize failure must fail the unpack");
+
+        assert!(
+            error.contains("模拟关键恢复步骤失败"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(
+            fs::read(target.join("Default/Cookies")).unwrap(),
+            b"old-cookies"
+        );
+        assert_eq!(
+            fs::read(target.join(LOCAL_STATE_FILE)).unwrap(),
+            b"old-local-state"
+        );
+        assert!(!target.join("Default/History").exists());
+        assert!(!target.join(UNPACK_BACKUP_DIR).exists());
+        assert!(!target.join(UNPACK_STAGE_DIR).exists());
+        assert!(!target.join(UNPACK_COMMITTED).exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn rollback_removes_local_state_created_during_failed_unpack() {
+        let root = test_root("absent-state");
+        let target = root.join("target");
+        let bytes = packed_session(&root, b"fresh-cookies", None);
+        fs::create_dir_all(target.join("Default")).unwrap();
+        fs::write(target.join("Default/Cookies"), b"old-cookies").unwrap();
+
+        unpack_session_with(&target, &bytes, |dir, _| {
+            fs::write(dir.join(LOCAL_STATE_FILE), b"new-local-state").unwrap();
+            Err("模拟密钥导入失败".to_string())
+        })
+        .expect_err("finalize failure must fail the unpack");
+
+        assert_eq!(
+            fs::read(target.join("Default/Cookies")).unwrap(),
+            b"old-cookies"
+        );
+        assert!(!target.join(LOCAL_STATE_FILE).exists());
+        assert!(!target.join(UNPACK_BACKUP_DIR).exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn unpack_keeps_backup_when_rollback_fails() {
+        let root = test_root("rollback-failed");
+        let target = root.join("target");
+        let bytes = packed_session(&root, b"fresh-cookies", None);
+        fs::create_dir_all(target.join("Default")).unwrap();
+        fs::write(target.join("Default/Cookies"), b"old-cookies").unwrap();
+
+        let error = unpack_session_with(&target, &bytes, |dir, _| {
+            fs::remove_dir_all(dir.join("Default")).unwrap();
+            fs::write(dir.join("Default"), b"block-rollback").unwrap();
+            Err("模拟关键恢复步骤失败".to_string())
+        })
+        .expect_err("finalize failure must fail the unpack");
+
+        assert!(
+            error.contains("模拟关键恢复步骤失败"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            error.contains("自动恢复旧会话失败"),
+            "unexpected error: {error}"
+        );
+        let backup = target.join(UNPACK_BACKUP_DIR);
+        assert!(backup.join(UNPACK_BACKUP_READY).is_file());
+        assert_eq!(
+            fs::read(backup.join("Default/Cookies")).unwrap(),
+            b"old-cookies"
+        );
+        assert!(!target.join(UNPACK_COMMITTED).exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn interrupted_unpack_restores_ready_backup_and_discards_new_files() {
+        let root = test_root("recover-ready");
+        let target = root.join("target");
+        fs::create_dir_all(target.join("Default")).unwrap();
+        fs::write(target.join("Default/Cookies"), b"old-cookies").unwrap();
+        fs::write(target.join(LOCAL_STATE_FILE), b"old-local-state").unwrap();
+
+        let backup = target.join(UNPACK_BACKUP_DIR);
+        fs::create_dir_all(backup.join("Default")).unwrap();
+        fs::rename(
+            target.join("Default/Cookies"),
+            backup.join("Default/Cookies"),
+        )
+        .unwrap();
+        fs::copy(target.join(LOCAL_STATE_FILE), backup.join(LOCAL_STATE_FILE)).unwrap();
+        fs::write(backup.join(UNPACK_BACKUP_READY), b"ready").unwrap();
+
+        fs::write(target.join("Default/Cookies"), b"new-cookies").unwrap();
+        fs::write(target.join("Default/History"), b"new-history").unwrap();
+        fs::write(target.join(LOCAL_STATE_FILE), b"broken-local-state").unwrap();
+        let stage = target.join(UNPACK_STAGE_DIR);
+        fs::create_dir_all(stage.join("Default")).unwrap();
+        fs::write(stage.join("Default/History"), b"staged-history").unwrap();
+
+        recover_interrupted_unpack(&target).unwrap();
+
+        assert_eq!(
+            fs::read(target.join("Default/Cookies")).unwrap(),
+            b"old-cookies"
+        );
+        assert_eq!(
+            fs::read(target.join(LOCAL_STATE_FILE)).unwrap(),
+            b"old-local-state"
+        );
+        assert!(!target.join("Default/History").exists());
+        assert!(!backup.exists());
+        assert!(!stage.exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn committed_unpack_discards_backup_instead_of_rolling_back() {
+        let root = test_root("committed");
+        let target = root.join("target");
+        fs::create_dir_all(target.join("Default")).unwrap();
+        fs::write(target.join("Default/Cookies"), b"new-cookies").unwrap();
+        let backup = target.join(UNPACK_BACKUP_DIR);
+        fs::create_dir_all(backup.join("Default")).unwrap();
+        fs::write(backup.join("Default/Cookies"), b"old-cookies").unwrap();
+        fs::write(backup.join(UNPACK_BACKUP_READY), b"ready").unwrap();
+        fs::write(target.join(UNPACK_COMMITTED), b"ok").unwrap();
+
+        recover_interrupted_unpack(&target).unwrap();
+
+        assert_eq!(
+            fs::read(target.join("Default/Cookies")).unwrap(),
+            b"new-cookies"
+        );
+        assert!(!backup.exists());
+        assert!(!target.join(UNPACK_COMMITTED).exists());
+        let _ = fs::remove_dir_all(root);
     }
 }
