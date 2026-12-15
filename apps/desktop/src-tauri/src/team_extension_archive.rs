@@ -9,7 +9,7 @@ use flate2::{bufread::GzDecoder, write::GzEncoder, Compression};
 use serde::Deserialize;
 use tar::{Archive, Builder, EntryType, Header};
 
-const MAX_COMPRESSED: usize = 16 * 1024 * 1024;
+const MAX_COMPRESSED: usize = 30 * 1024 * 1024;
 const MAX_UNPACKED: u64 = 64 * 1024 * 1024;
 const MAX_TAR_BYTES: u64 = 96 * 1024 * 1024;
 const MAX_ENTRIES: usize = 4096;
@@ -48,7 +48,7 @@ struct Compressed(Vec<u8>);
 impl Write for Compressed {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         if bytes.len() > MAX_COMPRESSED - self.0.len() {
-            return Err(io::Error::other("扩展压缩包超过 16 MiB"));
+            return Err(io::Error::other("扩展压缩包超过 30 MiB"));
         }
         self.0.extend_from_slice(bytes);
         Ok(bytes.len())
@@ -385,7 +385,7 @@ fn unpack_into(bytes: &[u8], root: &Path) -> Result<(), String> {
 /// Create and verify a fresh staging directory. Callers own its lifetime after success.
 pub(crate) fn unpack_extension(bytes: &[u8], destination: &Path) -> Result<(), String> {
     if bytes.is_empty() || bytes.len() > MAX_COMPRESSED {
-        return Err("扩展压缩包为空或超过 16 MiB".to_string());
+        return Err("扩展压缩包为空或超过 30 MiB".to_string());
     }
     let name = destination
         .file_name()

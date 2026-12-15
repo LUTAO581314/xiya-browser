@@ -21,7 +21,7 @@ mod tests;
 
 const RESOURCE_PATH: &str = "/api/v1/sync/resources";
 const CONFIG_LIMIT: usize = 256 * 1024;
-const EXTENSION_LIMIT: usize = 24 * 1024 * 1024;
+const EXTENSION_LIMIT: usize = 44 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

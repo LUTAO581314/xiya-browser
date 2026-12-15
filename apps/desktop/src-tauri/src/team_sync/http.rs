@@ -315,6 +315,38 @@ pub(crate) async fn ensure_ok(resp: reqwest::Response) -> Result<(), TeamRequest
     Err(TeamRequestError::from_http(status.as_u16(), &text))
 }
 
+/// 上传大体积密文：Cloudflare/Nginx 偶发的 502/503/504/524 与连接中断最多重试 3 次。
+/// 4xx（含 409 版本冲突、413 超限）绝不重试。
+pub(crate) async fn put_octets_with_retry(
+    client: &reqwest::Client,
+    url: &str,
+    authorization: &str,
+    query: &[(&str, String)],
+    body: Vec<u8>,
+) -> Result<reqwest::Response, String> {
+    const BACKOFF_SECS: [u64; 2] = [2, 6];
+    let mut attempt = 0usize;
+    loop {
+        let result = client
+            .put(url)
+            .header("authorization", authorization)
+            .query(query)
+            .header("content-type", "application/octet-stream")
+            .body(body.clone())
+            .send()
+            .await;
+        let retryable = match &result {
+            Ok(resp) => matches!(resp.status().as_u16(), 502 | 503 | 504 | 524),
+            Err(_) => true,
+        };
+        if !retryable || attempt >= BACKOFF_SECS.len() {
+            return result.map_err(|error| format!("上传团队快照失败：{error}"));
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(BACKOFF_SECS[attempt])).await;
+        attempt += 1;
+    }
+}
+
 pub(crate) async fn decode<T: DeserializeOwned>(resp: reqwest::Response) -> Result<T, String> {
     let status = resp.status();
     let text = resp

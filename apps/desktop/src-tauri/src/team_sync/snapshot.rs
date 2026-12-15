@@ -8,7 +8,8 @@ use sha2::{Digest, Sha256};
 
 use super::crypto::{decode_key, decrypt_payload, encrypt_payload, snapshot_aad};
 use super::http::{
-    auth_header, base_url, ensure_ok, extract_error, fetch_profiles, http_for_cfg, TeamRequestError,
+    auth_header, base_url, ensure_ok, extract_error, fetch_profiles, http_for_cfg,
+    put_octets_with_retry, TeamRequestError,
     DEFAULT_TIMEOUT_SECS, SNAPSHOT_TIMEOUT_SECS,
 };
 use super::lease::{acquire_lock, release_lock, spawn_heartbeat_for};
@@ -229,21 +230,20 @@ pub(super) async fn push_profile_snapshot_outcome(
             .map_err(|error| TeamRequestError::plain(format!("打包团队快照任务失败：{error}")))??;
             let envelope_bytes = serde_json::to_vec(&envelope)
                 .map_err(|error| format!("序列化加密快照失败：{error}"))?;
-            let resp = client
-                .put(format!(
+            let resp = put_octets_with_retry(
+                &client,
+                &format!(
                     "{}/api/v1/sync/profiles/{profile_id}/snapshot",
                     base_url(&cfg.server_url)
-                ))
-                .header("authorization", auth_header(cfg))
-                .query(&[
+                ),
+                &auth_header(cfg),
+                &[
                     ("expectedRevision", next_revision.saturating_sub(1).to_string()),
                     ("leaseId", lease.clone()),
-                ])
-                .header("content-type", "application/octet-stream")
-                .body(envelope_bytes)
-                .send()
-                .await
-                .map_err(|error| format!("上传团队快照失败：{error}"))?;
+                ],
+                envelope_bytes,
+            )
+            .await?;
             ensure_ok(resp).await.map_err(snapshot_upload_error)?;
             Ok((payload, files, next_revision))
         }
@@ -714,22 +714,22 @@ pub(super) async fn push_profile_snapshot_with_lease(
     let envelope = envelope.ok_or_else(|| TeamRequestError::plain("打包团队快照失败"))?;
     let envelope_bytes = serde_json::to_vec(&envelope)
         .map_err(|error| TeamRequestError::plain(format!("序列化加密快照失败：{error}")))?;
-    let resp = client
-        .put(format!(
+    let resp = put_octets_with_retry(
+        client,
+        &format!(
             "{}/api/v1/sync/profiles/{}/snapshot",
             base_url(&cfg.server_url),
             profile.id
-        ))
-        .header("authorization", auth_header(cfg))
-        .query(&[
+        ),
+        &auth_header(cfg),
+        &[
             ("expectedRevision", next_revision.saturating_sub(1).to_string()),
             ("leaseId", lease_id.to_string()),
-        ])
-        .header("content-type", "application/octet-stream")
-        .body(envelope_bytes)
-        .send()
-        .await
-        .map_err(|error| TeamRequestError::plain(format!("上传团队快照失败：{error}")))?;
+        ],
+        envelope_bytes,
+    )
+    .await
+    .map_err(TeamRequestError::plain)?;
     ensure_ok(resp).await?;
     let meta = ProfileMeta {
         profile_id: profile.id.clone(),
