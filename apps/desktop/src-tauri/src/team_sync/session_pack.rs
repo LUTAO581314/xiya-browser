@@ -260,18 +260,25 @@ fn invalid_relative_path(relative: &str) -> bool {
         .any(|part| part.is_empty() || part == "." || part == "..")
 }
 
-fn remove_path(path: &Path) -> std::io::Result<bool> {
+fn metadata_if_exists(path: &Path) -> std::io::Result<Option<fs::Metadata>> {
     match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_dir() => {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn remove_path(path: &Path) -> std::io::Result<bool> {
+    match metadata_if_exists(path)? {
+        Some(metadata) if metadata.is_dir() => {
             fs::remove_dir_all(path)?;
             Ok(true)
         }
-        Ok(_) => {
+        Some(_) => {
             fs::remove_file(path)?;
             Ok(true)
         }
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error),
+        None => Ok(false),
     }
 }
 
@@ -312,8 +319,8 @@ fn restore_backup_tree(backup: &Path, user_data_dir: &Path) -> Result<(), String
         if metadata.is_dir() {
             let mut entries: Vec<_> = fs::read_dir(&source)
                 .map_err(|error| format!("读取解包备份失败：{error}"))?
-                .filter_map(Result::ok)
-                .collect();
+                .collect::<Result<_, _>>()
+                .map_err(|error| format!("读取解包备份失败：{error}"))?;
             entries.sort_by_key(|entry| entry.file_name());
             for entry in entries {
                 if relative.as_os_str().is_empty() && is_backup_metadata(&entry.file_name()) {
@@ -329,9 +336,16 @@ fn restore_backup_tree(backup: &Path, user_data_dir: &Path) -> Result<(), String
         copy_file_atomically(&source, &user_data_dir.join(relative))
     }
 
-    if backup.join(UNPACK_LOCAL_STATE_ABSENT).is_file() {
-        let local_state = user_data_dir.join(LOCAL_STATE_FILE);
-        remove_path(&local_state).map_err(|error| format!("恢复 Local State 失败：{error}"))?;
+    let absent_marker = backup.join(UNPACK_LOCAL_STATE_ABSENT);
+    match metadata_if_exists(&absent_marker)
+        .map_err(|error| format!("读取解包备份失败：{error}"))?
+    {
+        Some(metadata) if metadata.is_file() => {
+            let local_state = user_data_dir.join(LOCAL_STATE_FILE);
+            remove_path(&local_state).map_err(|error| format!("恢复 Local State 失败：{error}"))?;
+        }
+        Some(_) => return Err("解包备份中的 Local State 状态标记无效".to_string()),
+        None => {}
     }
     walk(backup, user_data_dir, Path::new(""))
 }
@@ -348,11 +362,21 @@ fn cleanup_committed_unpack(user_data_dir: &Path) -> Result<(), String> {
     let stage = user_data_dir.join(UNPACK_STAGE_DIR);
     let backup = user_data_dir.join(UNPACK_BACKUP_DIR);
     let committed = user_data_dir.join(UNPACK_COMMITTED);
-    if backup.exists() {
-        fs::remove_dir_all(&backup).map_err(|error| format!("清理解包备份失败：{error}"))?;
+    match metadata_if_exists(&backup).map_err(|error| format!("检查解包备份失败：{error}"))?
+    {
+        Some(metadata) if metadata.is_dir() => {
+            fs::remove_dir_all(&backup).map_err(|error| format!("清理解包备份失败：{error}"))?;
+        }
+        Some(_) => return Err("解包备份路径不是目录".to_string()),
+        None => {}
     }
-    if stage.exists() {
-        fs::remove_dir_all(&stage).map_err(|error| format!("清理解包暂存失败：{error}"))?;
+    match metadata_if_exists(&stage).map_err(|error| format!("检查解包暂存失败：{error}"))?
+    {
+        Some(metadata) if metadata.is_dir() => {
+            fs::remove_dir_all(&stage).map_err(|error| format!("清理解包暂存失败：{error}"))?;
+        }
+        Some(_) => return Err("解包暂存路径不是目录".to_string()),
+        None => {}
     }
     let _ = fs::remove_file(user_data_dir.join(UNPACK_COMMITTED_TMP));
     let _ = fs::remove_file(user_data_dir.join(LOCAL_STATE_TMP_FILE));
@@ -364,22 +388,52 @@ pub(crate) fn recover_interrupted_unpack(user_data_dir: &Path) -> Result<(), Str
     let stage = user_data_dir.join(UNPACK_STAGE_DIR);
     let backup = user_data_dir.join(UNPACK_BACKUP_DIR);
     let committed = user_data_dir.join(UNPACK_COMMITTED);
-    if committed.is_file() {
-        return cleanup_committed_unpack(user_data_dir);
+    match metadata_if_exists(&committed)
+        .map_err(|error| format!("读取解包完成标记失败：{error}"))?
+    {
+        Some(metadata) if metadata.is_file() => return cleanup_committed_unpack(user_data_dir),
+        Some(_) => return Err("解包完成标记不是普通文件".to_string()),
+        None => {}
     }
     let _ = fs::remove_file(user_data_dir.join(UNPACK_COMMITTED_TMP));
-    if backup.is_dir() {
-        if backup.join(UNPACK_BACKUP_READY).is_file() {
-            remove_session_paths(user_data_dir)?;
+    match metadata_if_exists(&backup).map_err(|error| format!("读取解包备份失败：{error}"))?
+    {
+        Some(metadata) if metadata.is_dir() => {
+            let ready = backup.join(UNPACK_BACKUP_READY);
+            match metadata_if_exists(&ready)
+                .map_err(|error| format!("读取解包备份失败：{error}"))?
+            {
+                Some(metadata) if metadata.is_file() => remove_session_paths(user_data_dir)?,
+                Some(_) => return Err("解包备份完成标记无效".to_string()),
+                None => {}
+            }
+            restore_backup_tree(&backup, user_data_dir)?;
+            match metadata_if_exists(&stage)
+                .map_err(|error| format!("读取解包暂存失败：{error}"))?
+            {
+                Some(metadata) if metadata.is_dir() => {
+                    fs::remove_dir_all(&stage)
+                        .map_err(|error| format!("清理解包暂存失败：{error}"))?;
+                }
+                Some(_) => return Err("解包暂存路径不是目录".to_string()),
+                None => {}
+            }
+            fs::rename(&backup, &stage).map_err(|error| format!("清理解包备份失败：{error}"))?;
+            fs::remove_dir_all(&stage).map_err(|error| format!("清理解包备份失败：{error}"))?;
         }
-        restore_backup_tree(&backup, user_data_dir)?;
-        if stage.exists() {
-            fs::remove_dir_all(&stage).map_err(|error| format!("清理解包暂存失败：{error}"))?;
+        Some(_) => return Err("解包备份路径不是目录".to_string()),
+        None => {
+            match metadata_if_exists(&stage)
+                .map_err(|error| format!("读取解包暂存失败：{error}"))?
+            {
+                Some(metadata) if metadata.is_dir() => {
+                    fs::remove_dir_all(&stage)
+                        .map_err(|error| format!("清理解包暂存失败：{error}"))?;
+                }
+                Some(_) => return Err("解包暂存路径不是目录".to_string()),
+                None => {}
+            }
         }
-        fs::rename(&backup, &stage).map_err(|error| format!("清理解包备份失败：{error}"))?;
-        fs::remove_dir_all(&stage).map_err(|error| format!("清理解包备份失败：{error}"))?;
-    } else if stage.exists() {
-        fs::remove_dir_all(&stage).map_err(|error| format!("清理解包暂存失败：{error}"))?;
     }
     let _ = fs::remove_file(user_data_dir.join(LOCAL_STATE_TMP_FILE));
     Ok(())
@@ -388,14 +442,20 @@ pub(crate) fn recover_interrupted_unpack(user_data_dir: &Path) -> Result<(), Str
 fn move_whitelist_to_backup(user_data_dir: &Path, backup: &Path) -> Result<(), String> {
     for prefix in SESSION_WHITELIST {
         let existing = user_data_dir.join(prefix);
-        if !existing.exists() {
+        if metadata_if_exists(&existing)
+            .map_err(|error| format!("读取旧会话文件失败（{prefix}）：{error}"))?
+            .is_none()
+        {
             continue;
         }
         let dest = backup.join(prefix);
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).map_err(|error| format!("创建解包备份目录失败：{error}"))?;
         }
-        if dest.exists() {
+        if metadata_if_exists(&dest)
+            .map_err(|error| format!("读取旧解包备份失败：{error}"))?
+            .is_some()
+        {
             remove_path(&dest).map_err(|error| format!("清理旧解包备份失败：{error}"))?;
         }
         fs::rename(&existing, &dest).map_err(|error| format!("备份旧会话文件失败：{error}"))?;
@@ -481,8 +541,8 @@ fn commit_stage(stage: &Path, user_data_dir: &Path) -> Result<Vec<String>, Strin
         if relative.as_os_str().is_empty() {
             let mut entries: Vec<_> = fs::read_dir(&source)
                 .map_err(|error| format!("读取解包暂存失败：{error}"))?
-                .filter_map(Result::ok)
-                .collect();
+                .collect::<Result<_, _>>()
+                .map_err(|error| format!("读取解包暂存失败：{error}"))?;
             entries.sort_by_key(|entry| entry.file_name());
             for entry in entries {
                 walk(stage, user_data_dir, Path::new(&entry.file_name()), written)?;
@@ -496,8 +556,8 @@ fn commit_stage(stage: &Path, user_data_dir: &Path) -> Result<Vec<String>, Strin
                 .map_err(|error| format!("创建快照目录失败：{error}"))?;
             let mut entries: Vec<_> = fs::read_dir(&source)
                 .map_err(|error| format!("读取解包暂存失败：{error}"))?
-                .filter_map(Result::ok)
-                .collect();
+                .collect::<Result<_, _>>()
+                .map_err(|error| format!("读取解包暂存失败：{error}"))?;
             entries.sort_by_key(|entry| entry.file_name());
             for entry in entries {
                 walk(
@@ -621,8 +681,11 @@ where
 
     let stage = user_data_dir.join(UNPACK_STAGE_DIR);
     let backup = user_data_dir.join(UNPACK_BACKUP_DIR);
-    if stage.exists() {
-        fs::remove_dir_all(&stage).map_err(|error| format!("清理解包暂存失败：{error}"))?;
+    if metadata_if_exists(&stage)
+        .map_err(|error| format!("检查解包暂存失败：{error}"))?
+        .is_some()
+    {
+        remove_path(&stage).map_err(|error| format!("清理解包暂存失败：{error}"))?;
     }
     fs::create_dir_all(&stage).map_err(|error| format!("创建解包暂存失败：{error}"))?;
     for dir in &staged_dirs {
