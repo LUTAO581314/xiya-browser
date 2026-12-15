@@ -374,7 +374,33 @@ async fn publish_resource_in(
 ) -> Result<ResourceMeta, String> {
     let cfg = super::ensure_admin_role_async(ctx, "仅 Owner 或 Admin 可以发布团队资源").await?;
     let client = http_for_cfg(&cfg, 120)?;
-    publish_one(ctx, &cfg, &client, kind, &resource_id, group.trim(), None).await
+    let meta = publish_one(ctx, &cfg, &client, kind, &resource_id, group.trim(), None).await?;
+    align_other_groups(ctx, &cfg, &client, &meta).await;
+    Ok(meta)
+}
+
+/// 同一个代理/扩展已经发布到其它分组时，一并更新那些分组的副本，
+/// 否则各分组成员会拿到不同版本的同一资源。内容未变化的副本会被跳过。
+async fn align_other_groups(ctx: &AppContext, cfg: &TeamConfig, client: &Client, published: &ResourceMeta) {
+    if published.kind == ResourceKind::Profile {
+        return;
+    }
+    let Ok(resources) = list_resources(client, cfg).await else {
+        return;
+    };
+    let local_id = canonical_local_id(&published.resource_id).to_string();
+    for other in resources.iter().filter(|item| {
+        item.kind == published.kind
+            && item.group != published.group
+            && canonical_local_id(&item.resource_id) == local_id
+    }) {
+        if let Err(error) = publish_one(ctx, cfg, client, other.kind, &other.resource_id, &other.group, None).await {
+            ctx.team.push_event(format!(
+                "同步更新分组「{}」中的 {} 失败：{error}",
+                other.group, other.resource_id
+            ));
+        }
+    }
 }
 
 pub(super) async fn publish_scoped_resource(
@@ -642,6 +668,62 @@ fn stage_extension(data_dir: &Path, id: &str, payload: &[u8]) -> Result<Extensio
     }
 }
 
+/// 只删除 `team-extensions` 下被替换掉的旧解包目录，绝不碰其它路径。
+fn remove_team_extension_dir(data_dir: &Path, old: &Path, keep: &Path) {
+    let Ok(root) = fs::canonicalize(data_dir.join("team-extensions")) else {
+        return;
+    };
+    let Ok(old) = fs::canonicalize(old) else {
+        return;
+    };
+    let keep = fs::canonicalize(keep).unwrap_or_else(|_| keep.to_path_buf());
+    if old != keep && old.parent() == Some(root.as_path()) {
+        let _ = fs::remove_dir_all(old);
+    }
+}
+
+/// 清理 `team-extensions` 下没有任何扩展记录引用的遗留解包目录。
+/// 有环境正在运行时跳过，避免删到正在被浏览器加载的目录。
+async fn sweep_team_extension_orphans(ctx: &AppContext) -> usize {
+    if !crate::launcher::list_running_sessions(&ctx.sessions).await.is_empty() {
+        return 0;
+    }
+    let root = ctx.data_dir.join("team-extensions");
+    let Ok(entries) = fs::read_dir(&root) else {
+        return 0;
+    };
+    let referenced: HashSet<PathBuf> = ctx
+        .read(|state| {
+            Ok(state
+                .extensions
+                .iter()
+                .filter_map(|item| fs::canonicalize(&item.path).ok())
+                .collect())
+        })
+        .unwrap_or_default();
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(canonical) = fs::canonicalize(&path) else {
+            continue;
+        };
+        let recent = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|time| time.elapsed().ok())
+            .is_some_and(|age| age < std::time::Duration::from_secs(600));
+        if path.is_dir()
+            && !referenced.contains(&canonical)
+            && !recent
+            && fs::remove_dir_all(&path).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 async fn apply_resource(
     ctx: &AppContext,
     cfg: &TeamConfig,
@@ -698,16 +780,24 @@ async fn apply_resource(
                     .await
                     .map_err(|e| format!("解包团队扩展失败：{e}"))??;
             let staged_dir = PathBuf::from(&extension.path);
+            let mut previous_path: Option<String> = None;
             let result = ctx.change(|state| {
                 if skip_or_conflict(state, cfg, meta)? {
                     return Ok(false);
                 }
+                previous_path = state
+                    .extensions
+                    .iter()
+                    .find(|item| item.id == local_id)
+                    .map(|item| item.path.clone());
                 replace_item(&mut state.extensions, extension, |item| item.id == local_id);
                 record_revision(state, cfg, meta);
                 Ok(true)
             });
             if !matches!(&result, Ok(true)) {
                 let _ = fs::remove_dir_all(&staged_dir);
+            } else if let Some(previous) = previous_path {
+                remove_team_extension_dir(&ctx.data_dir, Path::new(&previous), &staged_dir);
             }
             result
         }
@@ -744,6 +834,37 @@ pub(crate) async fn team_sync_resources(
     sync_resources_in(&ctx).await
 }
 
+type FailureMap = std::collections::HashMap<String, (u32, std::time::Instant)>;
+
+fn sync_failures() -> &'static std::sync::Mutex<FailureMap> {
+    static FAILURES: std::sync::OnceLock<std::sync::Mutex<FailureMap>> = std::sync::OnceLock::new();
+    FAILURES.get_or_init(Default::default)
+}
+
+fn sync_failure_blocked(key: &str) -> bool {
+    sync_failures().lock().is_ok_and(|map| {
+        map.get(key)
+            .is_some_and(|(count, at)| *count >= 3 && at.elapsed() < std::time::Duration::from_secs(600))
+    })
+}
+
+fn sync_failure_record(key: &str) {
+    if let Ok(mut map) = sync_failures().lock() {
+        let entry = map.entry(key.to_string()).or_insert((0, std::time::Instant::now()));
+        if entry.1.elapsed() >= std::time::Duration::from_secs(600) {
+            entry.0 = 0;
+        }
+        entry.0 += 1;
+        entry.1 = std::time::Instant::now();
+    }
+}
+
+fn sync_failure_clear(key: &str) {
+    if let Ok(mut map) = sync_failures().lock() {
+        map.remove(key);
+    }
+}
+
 pub(super) async fn sync_resources_in(ctx: &AppContext) -> Result<SyncResult, String> {
     let cfg = config(ctx)?;
     require_login(&cfg)?;
@@ -765,6 +886,18 @@ pub(super) async fn sync_resources_in(ctx: &AppContext) -> Result<SyncResult, St
         errors: Vec::new(),
     };
     for meta in &result.resources {
+        let failure_key = format!(
+            "{}|{}|{}|{}",
+            cfg.server_url,
+            meta.kind.as_str(),
+            meta.resource_id,
+            meta.revision
+        );
+        if sync_failure_blocked(&failure_key) {
+            // 同一版本连续失败 3 次后退避 10 分钟，避免每 30 秒重复下载同一份密文。
+            result.skipped += 1;
+            continue;
+        }
         let outcome = async {
             if ctx.read(|state| skip_or_conflict(state, &cfg, meta))? {
                 return Ok::<bool, String>(false);
@@ -774,16 +907,26 @@ pub(super) async fn sync_resources_in(ctx: &AppContext) -> Result<SyncResult, St
         }
         .await;
         match outcome {
-            Ok(true) => result.imported += 1,
-            Ok(false) => result.skipped += 1,
-            Err(error) => result.errors.push(format!(
-                "{} {}：{error}",
-                meta.kind.as_str(),
-                meta.resource_id
-            )),
+            Ok(true) => {
+                sync_failure_clear(&failure_key);
+                result.imported += 1
+            }
+            Ok(false) => {
+                sync_failure_clear(&failure_key);
+                result.skipped += 1
+            }
+            Err(error) => {
+                sync_failure_record(&failure_key);
+                result.errors.push(format!(
+                    "{} {}：{error}",
+                    meta.kind.as_str(),
+                    meta.resource_id
+                ))
+            }
         }
     }
     ctx.read(|state| active_session(state, &cfg))?;
+    let _ = sweep_team_extension_orphans(ctx).await;
     Ok(result)
 }
 

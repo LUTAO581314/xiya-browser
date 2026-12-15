@@ -1741,6 +1741,7 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
                       <div className="font-medium">{item.profileName}</div>
                       <div className="font-mono text-[var(--muted)]">
                         {item.kind === 'conflict' ? '版本冲突' : '待上传'} · 本机基于 r{item.localRevision} · 云端 r{item.remoteRevision}
+                        {item.remoteUpdatedBy ? ` · 最近由 @${item.remoteUpdatedBy} 于 ${formatTime(item.remoteUpdatedAt)} 更新` : ''}
                       </div>
                     </div>
                     <div className="flex gap-2">

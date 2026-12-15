@@ -359,6 +359,8 @@ export interface SnapshotConflict {
   kind: 'conflict' | 'pending' | string;
   localRevision: number;
   remoteRevision: number;
+  remoteUpdatedBy: string;
+  remoteUpdatedAt: string;
 }
 
 export interface TeamLease {

@@ -535,6 +535,8 @@ pub(crate) struct SnapshotConflictItem {
     kind: String,
     local_revision: u64,
     remote_revision: u64,
+    remote_updated_by: String,
+    remote_updated_at: String,
 }
 
 fn pending_dirs(ctx: &AppContext) -> Vec<(String, String)> {
@@ -573,6 +575,11 @@ pub(crate) async fn team_snapshot_conflicts(
                 .find(|meta| meta.profile_id == profile_id)
                 .map(|meta| meta.snapshot_revision)
                 .unwrap_or(0);
+            let (remote_updated_by, remote_updated_at) = remote
+                .iter()
+                .find(|meta| meta.profile_id == profile_id)
+                .map(|meta| (meta.updated_by.clone(), meta.updated_at.clone()))
+                .unwrap_or_default();
             let kind = if is_snapshot_conflict_marked(&dir) || local_revision != remote_revision {
                 "conflict"
             } else {
@@ -584,6 +591,8 @@ pub(crate) async fn team_snapshot_conflicts(
                 kind: kind.to_string(),
                 local_revision,
                 remote_revision,
+                remote_updated_by,
+                remote_updated_at,
             }
         })
         .collect())

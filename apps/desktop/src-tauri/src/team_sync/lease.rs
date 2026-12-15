@@ -175,7 +175,7 @@ pub(crate) fn spawn_heartbeat(
                                     lease_id = lease.lease_id;
                                     transient_errors = 0;
                                     runtime.push_event(format!(
-                                        "环境 {profile_id} 的独占锁已重新获取"
+                                        "环境 {profile_id} 的独占锁已重新获取。锁失效期间其他设备可能使用过该环境，关闭时若出现版本冲突，请到「团队管理 → 环境独占锁」处理"
                                     ));
                                 }
                                 Err(error) => {
