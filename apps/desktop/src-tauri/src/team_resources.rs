@@ -444,7 +444,19 @@ async fn publish_one(
     }
     let previous = existing.map_or(0, |meta| meta.revision);
     let revision = previous.checked_add(1).ok_or("团队资源版本号超出范围")?;
-    let dependencies = refreshed.unwrap_or(&resources);
+    // 依赖检查要同时看服务器上已发布的资源和本批刚发布的资源；
+    // 只看本批会把“已在同一分组发布过的扩展/代理”误判为缺失。
+    let mut merged: Vec<ResourceMeta> = resources.clone();
+    for fresh in refreshed.unwrap_or(&[]) {
+        match merged
+            .iter_mut()
+            .find(|item| item.kind == fresh.kind && item.resource_id == fresh.resource_id)
+        {
+            Some(slot) => *slot = fresh.clone(),
+            None => merged.push(fresh.clone()),
+        }
+    }
+    let dependencies: &[ResourceMeta] = &merged;
     let payload = publish_payload(ctx, cfg, kind, resource_id, group, dependencies).await?;
     let hash = payload_hash(group, &payload);
     if let Some(existing) = existing {
