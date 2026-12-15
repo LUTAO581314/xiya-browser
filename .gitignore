@@ -21,3 +21,7 @@ kernel/*/
 apps/desktop/src-tauri/gen/schemas/
 data/
 apps/team-server/data/
+
+# Python tooling caches
+__pycache__/
+*.pyc

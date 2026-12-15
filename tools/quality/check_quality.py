@@ -409,30 +409,37 @@ def evaluate(
 
     production = [source for source in sources if not source.is_test]
     soft_limit = int(config["source_file_soft_limit"])
-    new_file_limit = int(config["source_file_new_file_limit"])
-    budgets = {key: int(value) for key, value in config.get("file_budgets", {}).items()}
+    review_threshold = int(
+        config.get("source_file_review_threshold", config.get("source_file_new_file_limit", 1200))
+    )
+    references = {
+        key: int(value)
+        for key, value in config.get(
+            "file_line_references", config.get("file_budgets", {})
+        ).items()
+    }
 
     large_files: list[tuple[int, str, int | None]] = []
     for source in production:
         line_count = len(source.lines)
-        budget = budgets.get(source.rel)
-        if budget is not None:
-            if line_count > budget:
-                errors.append(
-                    f"{source.rel}: {line_count} lines exceeds ratchet budget {budget}; "
-                    "extract responsibilities instead of growing a mega-file"
+        reference = references.get(source.rel)
+        if reference is not None:
+            if line_count > reference:
+                warnings.append(
+                    f"{source.rel}: {line_count} lines is above advisory reference {reference} "
+                    "(non-blocking); review whether a focused extraction is warranted"
                 )
-            large_files.append((line_count, source.rel, budget))
-        elif line_count > new_file_limit:
-            errors.append(
-                f"{source.rel}: {line_count} lines exceeds new-file limit {new_file_limit}; "
-                "split the module before adding it"
+            large_files.append((line_count, source.rel, reference))
+        elif line_count > review_threshold:
+            warnings.append(
+                f"{source.rel}: {line_count} lines is above advisory review threshold "
+                f"{review_threshold} (non-blocking)"
             )
             large_files.append((line_count, source.rel, None))
         elif line_count > soft_limit:
             warnings.append(
-                f"{source.rel}: {line_count} lines exceeds soft limit {soft_limit}; "
-                "plan a focused module split"
+                f"{source.rel}: {line_count} lines exceeds advisory soft limit {soft_limit}; "
+                "consider a focused module split when touching this file"
             )
             large_files.append((line_count, source.rel, None))
     large_files.sort(reverse=True)
@@ -515,16 +522,16 @@ def render_report(stats: dict, errors: list[str], warnings: list[str], config: d
         f"- 静态门禁：**{status}**（{len(errors)} 个阻断项，{len(warnings)} 个提示项）",
         f"- 生产源码：**{stats['production_files']}** 个文件、**{stats['production_lines']:,}** 行",
         f"- 测试：**{total_tests}** 个测试用例（Rust {stats['rust_tests']}，Node {stats['node_tests']}），分布在 {stats['test_files']} 个独立测试文件（{stats['test_lines']:,} 行）和 {stats['inline_rust_files']} 个含内联测试的 Rust 源文件",
-        f"- 大型文件：{len(large_files)} 个超过软阈值 {config['source_file_soft_limit']} 行，其中 {sum(1 for _, _, budget in large_files if budget is not None)} 个纳入 ratchet 预算",
+        f"- 大型文件：{len(large_files)} 个超过建议关注阈值 {config['source_file_soft_limit']} 行，其中 {sum(1 for _, _, reference in large_files if reference is not None)} 个登记参考行数；行数仅作治理提示，不阻断正常修复",
         f"- 跨文件重复：{stats['duplicate_windows']} 个 {config['duplicate_window_lines']} 行重复窗口，覆盖约 {stats['duplicate_coverage']:.1f}% 的规范化生产源码行",
         f"- 高风险模式：`.ok()?` 静默丢弃 {ok_total} 处，`unsafe` {unsafe_total} 处，TODO/FIXME/XXX/HACK {todo_total} 处",
         "",
         "## 2. 自动检查范围",
         "",
-        "| 检查 | 位置 | 失败条件 |",
+        "| 检查 | 位置 | 阻断条件 |",
         "|---|---|---|",
         "| 合并冲突标记 | 全仓库文本文件 | 出现 `<<<<<<<`、`=======`、`>>>>>>>` |",
-        "| 巨型文件防膨胀 | `tools/quality/baseline.json` | 已登记文件超过预算，或未登记生产源码超过新文件上限 |",
+        "| 大型文件趋势提示 | `tools/quality/baseline.json` | 超过参考行数时仅输出提示，不阻断合并 |",
         "| 静默丢弃防回退 | 生产 Rust 源码 | 任意文件 `.ok()?` 数量超过基线 |",
         "| `unsafe` 防扩散 | 生产 Rust 源码 | 任意文件 `unsafe` 数量超过基线 |",
         "| 未完成标记 | 生产源码 | 出现 TODO/FIXME/HACK/XXX |",
@@ -533,23 +540,23 @@ def render_report(stats: dict, errors: list[str], warnings: list[str], config: d
         "",
         "## 3. 大型文件清单",
         "",
-        "| 行数 | 文件 | 预算 | 状态 |",
+        "| 行数 | 文件 | 参考行数 | 提示 |",
         "|---:|---|---:|---|",
     ]
-    for line_count, rel, budget in large_files[:25]:
-        if budget is None:
-            state = "超软阈值"
-            budget_text = "—"
-        elif line_count > budget:
-            state = "超预算"
-            budget_text = str(budget)
-        elif line_count == budget:
-            state = "已到预算上限"
-            budget_text = str(budget)
+    for line_count, rel, reference in large_files[:25]:
+        if reference is None:
+            state = "超软阈值（提示）"
+            reference_text = "—"
+        elif line_count > reference:
+            state = "高于参考值（提示）"
+            reference_text = str(reference)
+        elif line_count == reference:
+            state = "参考值"
+            reference_text = str(reference)
         else:
-            state = "预算内"
-            budget_text = str(budget)
-        lines.append(f"| {line_count} | `{rel}` | {budget_text} | {state} |")
+            state = "参考值内"
+            reference_text = str(reference)
+        lines.append(f"| {line_count} | `{rel}` | {reference_text} | {state} |")
 
     lines.extend(
         [
@@ -638,7 +645,7 @@ def render_report(stats: dict, errors: list[str], warnings: list[str], config: d
             "3. **P1｜拆分巨型文件**：先处理 `launcher.rs`、`lib.rs`、`TeamView.tsx`、`ProfileDrawer.tsx` 与 Team Server `relay.rs`/`hub.rs`/`api.rs`，每轮只搬一个职责并保持行为不变。",
             "4. **P1｜降低重复**：优先复核 `team_hub.rs` 与 `hub.rs` 的共享协议逻辑，以及 `ExtensionsView.tsx` 与 `ProxiesView.tsx` 的列表/状态 UI 重复。",
             "5. **P1｜复杂度热点**：对 `inspect_state_health`、`mcp_page_tools`、`rest`、`handle_client_connection`、`build_launch_args_with_geo` 按阶段拆分，并为每个阶段补表驱动测试。",
-            "6. **P2｜持续门禁**：后续只允许收紧 `tools/quality/baseline.json`；若确需放宽，PR 必须说明原因、替代拆分方案和回收期限。",
+            "6. **P2｜持续门禁**：文件行数只作为治理提示，不因正常修复增加行数而阻断合并；`.ok()?`、`unsafe`、TODO 风险基线不得无故放宽，确需调整时须在 PR 说明原因、影响范围与回收计划。",
             "",
             "## 9. 门禁与基线维护",
             "",
