@@ -1253,6 +1253,11 @@ pub(crate) fn cleanup_profile_on_close(user_data_dir: &Path) -> Result<(), Strin
     if crate::team_sync::has_pending_snapshot(user_data_dir) {
         return Err("会话快照尚未上传，本地数据已保留".to_string());
     }
+    // Preserve the applied cloud revision while marking that this device's local
+    // session files are now intentionally empty and must be pulled again on launch.
+    crate::team_sync::mark_snapshot_cleared(user_data_dir).map_err(|error| {
+        format!("标记本地会话已清除失败，未删除任何会话文件：{error}")
+    })?;
     // Clear all session state & caches while preserving Extensions and Bookmarks
     let default_dir = user_data_dir.join("Default");
     let targets = [
@@ -1285,7 +1290,6 @@ pub(crate) fn cleanup_profile_on_close(user_data_dir: &Path) -> Result<(), Strin
         };
         result.map_err(|error| format!("清理 {} 失败：{error}", t.display()))?;
     }
-    crate::team_sync::clear_applied_snapshot(user_data_dir);
     Ok(())
 }
 

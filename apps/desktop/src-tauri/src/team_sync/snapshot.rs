@@ -82,6 +82,26 @@ pub(crate) fn clear_snapshot_pending(session_dir: &Path) {
     let _ = fs::remove_file(snapshot_pending_path(session_dir));
 }
 
+pub(crate) const SNAPSHOT_CLEARED_FILE: &str = ".xiya-snapshot-cleared";
+
+pub(crate) fn snapshot_cleared_path(session_dir: &Path) -> PathBuf {
+    session_dir.join(SNAPSHOT_CLEARED_FILE)
+}
+
+pub(crate) fn mark_snapshot_cleared(session_dir: &Path) -> Result<(), String> {
+    let path = snapshot_cleared_path(session_dir);
+    fs::write(&path, b"cleared")
+        .map_err(|error| format!("写入会话清除标记失败（{}）：{error}", path.display()))
+}
+
+pub(crate) fn clear_snapshot_cleared(session_dir: &Path) {
+    let _ = fs::remove_file(snapshot_cleared_path(session_dir));
+}
+
+pub(crate) fn is_snapshot_cleared(session_dir: &Path) -> bool {
+    snapshot_cleared_path(session_dir).is_file()
+}
+
 /// Marks the pending upload as a revision conflict that needs an explicit decision.
 pub(crate) fn mark_snapshot_conflict(session_dir: &Path) {
     let _ = fs::write(snapshot_pending_path(session_dir), b"conflict");
@@ -99,7 +119,9 @@ pub(crate) fn snapshot_applied_path(session_dir: &Path) -> PathBuf {
     session_dir.join(SNAPSHOT_APPLIED_FILE)
 }
 
-/// Revision of the snapshot whose files are still in this profile directory.
+/// Revision of the last cloud snapshot applied to, or uploaded from, this profile directory.
+/// A successful clear-on-close keeps this baseline revision and marks the local session cleared
+/// separately, so the next upload does not incorrectly fall back to revision 0.
 pub(crate) fn applied_snapshot_revision(session_dir: &Path) -> Option<u64> {
     let text = fs::read_to_string(snapshot_applied_path(session_dir)).ok()?;
     let revision = text.trim().parse::<u64>().ok()?;
@@ -116,14 +138,18 @@ pub(crate) fn record_applied_snapshot(session_dir: &Path, revision: u64) {
     }
     let _ = fs::create_dir_all(session_dir);
     let _ = fs::write(snapshot_applied_path(session_dir), revision.to_string());
+    clear_snapshot_cleared(session_dir);
 }
 
 pub(crate) fn clear_applied_snapshot(session_dir: &Path) {
     let _ = fs::remove_file(snapshot_applied_path(session_dir));
+    clear_snapshot_cleared(session_dir);
 }
 
 pub(crate) fn local_snapshot_matches(session_dir: &Path, remote_revision: u64) -> bool {
-    remote_revision > 0 && applied_snapshot_revision(session_dir) == Some(remote_revision)
+    remote_revision > 0
+        && !is_snapshot_cleared(session_dir)
+        && applied_snapshot_revision(session_dir) == Some(remote_revision)
 }
 
 fn snapshot_conflict_message() -> &'static str {
@@ -243,6 +269,12 @@ pub(super) async fn push_profile_snapshot_outcome(
             .any(|s| s.profile_id == profile_id)
     {
         return Err("环境正在运行中，请先关闭浏览器后再上传完整会话快照".to_string());
+    }
+    if is_snapshot_cleared(&session_dir) {
+        return Ok(PushSnapshotOutcome::Full(format!(
+            "环境「{}」的本地会话已按关闭清理策略清除，尚未启动；启动一次拉取云端快照后再上传",
+            profile.name
+        )));
     }
     let upload_phase: Result<
         (Vec<u8>, Vec<String>, u64, Option<String>),
@@ -375,6 +407,23 @@ pub(super) async fn push_profile_snapshot_outcome(
     }
 }
 
+fn backup_legacy_pending_session(
+    ctx: &AppContext,
+    profile_id: &str,
+    session_dir: &Path,
+) -> Result<PathBuf, String> {
+    let backup_root = ctx.data_dir.join("conflict-backups");
+    fs::create_dir_all(&backup_root)
+        .map_err(|error| format!("创建旧版会话备份目录失败：{error}"))?;
+    let backup = backup_root.join(format!(
+        "{profile_id}-legacy-{}",
+        uuid::Uuid::new_v4()
+    ));
+    fs::rename(session_dir, &backup)
+        .map_err(|error| format!("备份缺少版本标记的本地会话失败：{error}"))?;
+    Ok(backup)
+}
+
 pub(super) async fn push_profile_snapshot(
     ctx: &AppContext,
     cfg: &TeamConfig,
@@ -438,41 +487,88 @@ pub(crate) async fn prepare_launch(
     ));
 
     let session_dir = ctx.data_dir.join("profiles").join(&profile.id);
-    if has_pending_snapshot(&session_dir) {
-        let base = applied_snapshot_revision(&session_dir).unwrap_or(0);
-        if base != meta.snapshot_revision {
-            release_launch_lease(ctx, &client, &cfg, &profile.id, &profile.name, &lease.lease_id).await;
-            mark_snapshot_conflict(&session_dir);
-            let message = snapshot_conflict_message().to_string();
-            ctx.team.push_event(message.clone());
-            spill_team_events(ctx, &profile.id);
-            return Err(message);
+    let mut skip_download = has_pending_snapshot(&session_dir);
+    if skip_download {
+        match applied_snapshot_revision(&session_dir) {
+            Some(base) if base != meta.snapshot_revision => {
+                release_launch_lease(ctx, &client, &cfg, &profile.id, &profile.name, &lease.lease_id).await;
+                mark_snapshot_conflict(&session_dir);
+                let message = snapshot_conflict_message().to_string();
+                ctx.team.push_event(message.clone());
+                spill_team_events(ctx, &profile.id);
+                return Err(message);
+            }
+            Some(_) => {
+                ctx.team.push_event(format!(
+                    "环境「{}」本地有尚未上传成功的会话，已跳过云端快照覆盖",
+                    profile.name
+                ));
+            }
+            None if meta.snapshot_revision == 0 => {
+                ctx.team.push_event(format!(
+                    "环境「{}」本地有尚未上传成功的会话，云端尚无快照，继续使用本地会话",
+                    profile.name
+                ));
+            }
+            None => {
+                if cfg.vault_key_base64.trim().is_empty() {
+                    release_launch_lease(ctx, &client, &cfg, &profile.id, &profile.name, &lease.lease_id).await;
+                    let message = format!(
+                        "环境「{}」缺少本地快照版本标记且未配置 Vault Key，无法拉取云端快照，已保留本地会话",
+                        profile.name
+                    );
+                    ctx.team.push_event(message.clone());
+                    spill_team_events(ctx, &profile.id);
+                    return Err(message);
+                }
+                match backup_legacy_pending_session(ctx, &profile.id, &session_dir) {
+                    Ok(backup) => {
+                        skip_download = false;
+                        ctx.team.push_event(format!(
+                            "环境「{}」缺少旧版快照版本标记，已将待上传会话备份到 {}，继续拉取云端快照",
+                            profile.name,
+                            backup.display()
+                        ));
+                    }
+                    Err(error) => {
+                        release_launch_lease(ctx, &client, &cfg, &profile.id, &profile.name, &lease.lease_id).await;
+                        let message = format!(
+                            "环境「{}」缺少旧版快照版本标记，备份本地待上传会话失败，已保留原目录并中止启动：{error}",
+                            profile.name
+                        );
+                        ctx.team.push_event(message.clone());
+                        spill_team_events(ctx, &profile.id);
+                        return Err(message);
+                    }
+                }
+            }
         }
-        ctx.team.push_event(format!(
-            "环境「{}」本地有尚未上传成功的会话，已跳过云端快照覆盖",
-            profile.name
-        ));
-    } else if meta.snapshot_revision > 0 && !cfg.vault_key_base64.trim().is_empty() {
+    }
+    if !skip_download && meta.snapshot_revision > 0 && !cfg.vault_key_base64.trim().is_empty() {
         if local_snapshot_matches(&session_dir, meta.snapshot_revision) {
             ctx.team.push_event(format!(
                 "环境「{}」本地会话已是团队快照 revision {}，已跳过下载",
                 profile.name, meta.snapshot_revision
             ));
         } else {
-        match download_and_apply_snapshot(ctx, &client, &cfg, &meta).await {
-            Ok(files) => ctx
-                .team
-                .push_event(format!("已下载并应用团队快照：{} 个会话文件", files)),
-            Err(error) => {
-                release_launch_lease(ctx, &client, &cfg, &profile.id, &profile.name, &lease.lease_id).await;
-                let msg = format!("下载团队快照失败，为避免本地过期数据污染已中止启动：{error}");
-                ctx.team.push_event(msg.clone());
-                spill_team_events(ctx, &profile.id);
-                return Err(msg);
+            match download_and_apply_snapshot(ctx, &client, &cfg, &meta).await {
+                Ok(files) => ctx
+                    .team
+                    .push_event(format!("已下载并应用团队快照：{} 个会话文件", files)),
+                Err(error) => {
+                    release_launch_lease(ctx, &client, &cfg, &profile.id, &profile.name, &lease.lease_id).await;
+                    let msg = format!("下载团队快照失败，为避免本地过期数据污染已中止启动：{error}");
+                    ctx.team.push_event(msg.clone());
+                    spill_team_events(ctx, &profile.id);
+                    return Err(msg);
+                }
             }
         }
-        }
     }
+    // A successful launch that reused local data (for example when the cloud has
+    // no snapshot yet) starts a fresh local session, so the pre-launch cleared
+    // marker no longer applies.
+    clear_snapshot_cleared(&session_dir);
     spill_team_events(ctx, &profile.id);
     Ok(Some(lease))
 }
@@ -791,6 +887,12 @@ pub(super) async fn push_profile_snapshot_with_lease(
     let session_dir = ctx.data_dir.join("profiles").join(&profile.id);
     if !session_dir.is_dir() {
         return Err(TeamRequestError::plain("本地会话目录不存在"));
+    }
+    if is_snapshot_cleared(&session_dir) {
+        return Ok((
+            false,
+            format!("环境「{}」的本地会话已清除，跳过空会话快照上传", profile.name),
+        ));
     }
     let known = ctx
         .team

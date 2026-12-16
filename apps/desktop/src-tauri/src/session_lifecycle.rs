@@ -622,6 +622,18 @@ mod tests {
             !cookie.exists(),
             "clearOnClose should remove cookies after a successful upload"
         );
+        let session_dir = dir.join("profiles").join(profile_id);
+        assert_eq!(
+            fs::read_to_string(session_dir.join(".xiya-snapshot-applied"))
+                .unwrap()
+                .trim(),
+            "1",
+            "clearOnClose must keep the successfully uploaded revision as the next base"
+        );
+        assert!(
+            session_dir.join(".xiya-snapshot-cleared").is_file(),
+            "cleared local data must force the next launch to pull the same cloud revision"
+        );
         let hits = hits.lock().unwrap();
         let snapshot = hits
             .iter()
