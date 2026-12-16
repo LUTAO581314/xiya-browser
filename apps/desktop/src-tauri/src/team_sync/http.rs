@@ -208,7 +208,7 @@ pub(crate) fn extract_error(text: &str) -> Option<String> {
         .filter(|message| !message.trim().is_empty())
 }
 
-/// Team Server HTTP 失败。关闭上传与快照重试按状态码和错误码分支，不再匹配错误文案。
+/// Team Server HTTP 失败。错误码决定分类，错误文案只用于展示。
 #[derive(Debug, Clone)]
 pub(crate) struct TeamRequestError {
     pub status: Option<u16>,
@@ -259,10 +259,14 @@ impl TeamRequestError {
         }
     }
 
+    /// 仅结构化 `lease_lost`/`lock_lost` 错误码表示租约丢失，忽略文案内容。
     pub(crate) fn is_lease_lost(&self) -> bool {
         matches!(self.code.as_str(), "lease_lost" | "lock_lost")
     }
 
+    /// 上传冲突分类。结构化租约丢失错误码优先；其次是结构化
+    /// `revision_conflict`，再次是旧版无错误码或纯文本 409。
+    /// 释放锁路径另外把 HTTP 403/404/409 视为租约已不存在。
     pub(crate) fn is_revision_conflict(&self) -> bool {
         if self.is_lease_lost() {
             return false;

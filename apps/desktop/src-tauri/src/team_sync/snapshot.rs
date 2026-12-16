@@ -43,8 +43,20 @@ pub(super) async fn download_snapshot(
         .map_err(|error| format!("下载团队快照失败：{error}"))?;
     let status = resp.status();
     if !status.is_success() {
-        let text = resp.text().await.unwrap_or_default();
-        return Err(extract_error(&text).unwrap_or_else(|| format!("下载团队快照失败：HTTP {}", status.as_u16())));
+        let status_code = status.as_u16();
+        let text = resp
+            .text()
+            .await
+            .map_err(|error| format!("读取团队快照 HTTP {status_code} 错误响应失败：{error}"))?;
+        let detail = extract_error(&text).unwrap_or_else(|| {
+            let snippet: String = text.chars().take(300).collect();
+            if snippet.trim().is_empty() {
+                format!("HTTP {status_code}")
+            } else {
+                format!("HTTP {status_code}：{snippet}")
+            }
+        });
+        return Err(format!("下载团队快照失败：{detail}"));
     }
     let header_revision = resp
         .headers()
@@ -60,7 +72,7 @@ pub(super) async fn download_snapshot(
     let body = resp
         .bytes()
         .await
-        .map_err(|error| format!("读取团队快照失败：{error}"))?;
+        .map_err(|error| format!("读取团队快照响应体失败：{error}"))?;
     Ok((header_revision, header_sha, body.to_vec()))
 }
 
@@ -557,7 +569,7 @@ pub(crate) async fn prepare_launch(
                     .push_event(format!("已下载并应用团队快照：{} 个会话文件", files)),
                 Err(error) => {
                     release_launch_lease(ctx, &client, &cfg, &profile.id, &profile.name, &lease.lease_id).await;
-                    let msg = format!("下载团队快照失败，为避免本地过期数据污染已中止启动：{error}");
+                    let msg = format!("团队快照同步失败，为避免本地过期数据污染已中止启动：{error}");
                     ctx.team.push_event(msg.clone());
                     spill_team_events(ctx, &profile.id);
                     return Err(msg);
@@ -579,27 +591,31 @@ pub(super) async fn download_and_apply_snapshot(
     cfg: &TeamConfig,
     meta: &ProfileMeta,
 ) -> Result<usize, String> {
-    let key = decode_key(&cfg.vault_key_base64)?;
+    let key = decode_key(&cfg.vault_key_base64)
+        .map_err(|error| format!("解析团队快照密钥失败：{error}"))?;
     let (revision, expected_sha, body) =
         download_snapshot(client, cfg, &meta.profile_id, meta.snapshot_revision).await?;
     if let Some(expected) = expected_sha {
         let actual = hex::encode(Sha256::digest(&body));
         if actual != expected {
-            return Err("快照 SHA-256 校验失败，已拒绝写入本地".to_string());
+            return Err("团队快照 SHA-256 校验失败，已拒绝写入本地".to_string());
         }
     }
-    let envelope: Envelope =
-        serde_json::from_slice(&body).map_err(|error| format!("快照信封格式错误：{error}"))?;
+    let envelope: Envelope = serde_json::from_slice(&body)
+        .map_err(|error| format!("解析团队快照信封失败：{error}"))?;
     let aad = snapshot_aad(&meta.profile_id, revision);
     let plaintext = tokio::task::spawn_blocking(move || decrypt_payload(&key, &aad, &envelope))
         .await
-        .map_err(|error| format!("解密团队快照任务失败：{error}"))??;
+        .map_err(|error| format!("执行团队快照解密任务失败：{error}"))?
+        .map_err(|error| format!("解密团队快照失败：{error}"))?;
     let session_dir = ctx.data_dir.join("profiles").join(&meta.profile_id);
-    fs::create_dir_all(&session_dir).map_err(|error| format!("创建会话目录失败：{error}"))?;
+    fs::create_dir_all(&session_dir)
+        .map_err(|error| format!("准备团队快照会话目录失败：{error}"))?;
     let session_for_unpack = session_dir.clone();
     let files = tokio::task::spawn_blocking(move || unpack_session(&session_for_unpack, &plaintext))
         .await
-        .map_err(|error| format!("解包团队快照任务失败：{error}"))??;
+        .map_err(|error| format!("执行团队快照解包任务失败：{error}"))?
+        .map_err(|error| format!("解包团队快照失败：{error}"))?;
     record_applied_snapshot(&session_dir, revision);
     Ok(files.len())
 }

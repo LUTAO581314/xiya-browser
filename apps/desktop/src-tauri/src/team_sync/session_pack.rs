@@ -276,7 +276,8 @@ fn unpack_session_with<F>(
 where
     F: FnOnce(&Path, Option<&[u8]>) -> Result<(), String>,
 {
-    recovery::recover_interrupted_unpack(user_data_dir)?;
+    recovery::recover_interrupted_unpack(user_data_dir)
+        .map_err(|error| format!("恢复上次中断的解包失败：{error}"))?;
     let decoder = GzDecoder::new(bytes);
     let mut archive = tar::Archive::new(decoder);
     archive.set_ignore_zeros(true);
