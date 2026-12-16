@@ -12,8 +12,10 @@ use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 
-/// 会话快照白名单：只同步登录态、历史、书签与扩展设置，绝不打包浏览器缓存。
-/// 不含 Chromium `Login Data`（浏览器保存的密码库）；是否纳入同步仍未决定。
+/// 会话快照白名单：只同步登录态、历史、书签、保存的密码与扩展设置，
+/// 绝不打包浏览器缓存。`Login Data` 是 Chromium 保存的密码库，与 Cookie
+/// 一样由 os_crypt 密钥加密；密钥携带目前仅 Windows 间有效，跨系统
+/// （macOS/Linux）打开仍可能解不开，不要据此宣称跨系统免登录。
 pub(crate) const SESSION_WHITELIST: &[&str] = &[
     "Default/Network/Cookies",
     "Default/Network/Cookies-journal",
@@ -29,6 +31,12 @@ pub(crate) const SESSION_WHITELIST: &[&str] = &[
     "Default/Visited Links",
     "Default/Web Data",
     "Default/Web Data-journal",
+    "Default/Login Data",
+    "Default/Login Data-journal",
+    "Default/Login Data-wal",
+    "Default/Login Data For Account",
+    "Default/Login Data For Account-journal",
+    "Default/Login Data For Account-wal",
     "Default/Local Storage/leveldb",
     "Default/Session Storage",
     "Default/IndexedDB",

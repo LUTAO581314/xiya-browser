@@ -18,7 +18,7 @@ use super::lease::{
 };
 use super::metadata::register_profile_metadata;
 use super::resources;
-use super::session_pack::{pack_session, unpack_session};
+use super::session_pack::{pack_session, unpack_session, SESSION_WHITELIST};
 use super::{
     can_register_profile, config, report_audit_event, spill_team_events, with_current_team_session,
     Envelope, Lease, ProfileMeta, TeamConfig,
@@ -112,6 +112,38 @@ pub(crate) fn clear_snapshot_cleared(session_dir: &Path) {
 
 pub(crate) fn is_snapshot_cleared(session_dir: &Path) -> bool {
     snapshot_cleared_path(session_dir).is_file()
+}
+
+/// 本地会话已被 clearOnClose 清除时的启动判定。清除后本地是空会话，
+/// 云端有快照时必须先拉取成功才能启动，绝不能删标记放行空会话，
+/// 否则关闭时可能把空会话当新版本上传覆盖云端。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ClearedLaunchDecision {
+    /// 本地未清除，走既有 pending/下载判定。
+    NotCleared,
+    /// 云端有快照且 Vault Key 已配置：强制拉取，成功后标记由
+    /// `record_applied_snapshot` 清除。
+    PullCloud,
+    /// 云端尚无快照：合法的新会话，启动后可清除标记。
+    FreshSession,
+    /// 云端有快照但未配置 Vault Key：fail-closed，保留标记并中止启动。
+    RefuseMissingVault,
+}
+
+pub(super) fn cleared_launch_decision(
+    cleared: bool,
+    remote_revision: u64,
+    vault_configured: bool,
+) -> ClearedLaunchDecision {
+    if !cleared {
+        ClearedLaunchDecision::NotCleared
+    } else if remote_revision == 0 {
+        ClearedLaunchDecision::FreshSession
+    } else if vault_configured {
+        ClearedLaunchDecision::PullCloud
+    } else {
+        ClearedLaunchDecision::RefuseMissingVault
+    }
 }
 
 /// Marks the pending upload as a revision conflict that needs an explicit decision.
@@ -419,6 +451,40 @@ pub(super) async fn push_profile_snapshot_outcome(
     }
 }
 
+fn copy_backup_path(source: &Path, dest: &Path) -> Result<(), String> {
+    let metadata = match fs::symlink_metadata(source) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("读取旧版会话文件失败：{error}")),
+    };
+    if metadata.is_file() {
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|error| format!("创建旧版会话备份目录失败：{error}"))?;
+        }
+        fs::copy(source, dest).map_err(|error| format!("备份旧版会话文件失败：{error}"))?;
+        return Ok(());
+    }
+    if !metadata.is_dir() {
+        // 符号链接等非常规条目不跟随复制，避免备份逃逸出会话目录。
+        return Ok(());
+    }
+    fs::create_dir_all(dest).map_err(|error| format!("创建旧版会话备份目录失败：{error}"))?;
+    let mut entries: Vec<_> = fs::read_dir(source)
+        .map_err(|error| format!("读取旧版会话目录失败：{error}"))?
+        .collect::<Result<_, _>>()
+        .map_err(|error| format!("读取旧版会话目录失败：{error}"))?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        copy_backup_path(&entry.path(), &dest.join(entry.file_name()))?;
+    }
+    Ok(())
+}
+
+/// 备份缺少版本标记的待上传会话：只复制白名单文件（及 pending 标记与
+/// `Local State`，供人工恢复时解密），原目录不移动。后续下载/解密/解包
+/// 失败时原目录完整保留；成功时解包只替换白名单文件，扩展本体等
+/// 非白名单文件原地保留。
 fn backup_legacy_pending_session(
     ctx: &AppContext,
     profile_id: &str,
@@ -431,8 +497,26 @@ fn backup_legacy_pending_session(
         "{profile_id}-legacy-{}",
         uuid::Uuid::new_v4()
     ));
-    fs::rename(session_dir, &backup)
-        .map_err(|error| format!("备份缺少版本标记的本地会话失败：{error}"))?;
+    let copied = (|| {
+        fs::create_dir_all(&backup)
+            .map_err(|error| format!("创建旧版会话备份目录失败：{error}"))?;
+        for prefix in SESSION_WHITELIST {
+            copy_backup_path(&session_dir.join(prefix), &backup.join(prefix))?;
+        }
+        copy_backup_path(
+            &snapshot_pending_path(session_dir),
+            &snapshot_pending_path(&backup),
+        )?;
+        copy_backup_path(
+            &session_dir.join("Local State"),
+            &backup.join("Local State"),
+        )
+    })();
+    if let Err(error) = copied {
+        // 备份不完整时删掉半成品，避免误以为已有可恢复副本；原目录未动。
+        let _ = fs::remove_dir_all(&backup);
+        return Err(error);
+    }
     Ok(backup)
 }
 
@@ -499,7 +583,27 @@ pub(crate) async fn prepare_launch(
     ));
 
     let session_dir = ctx.data_dir.join("profiles").join(&profile.id);
-    let mut skip_download = has_pending_snapshot(&session_dir);
+    let cleared_decision = cleared_launch_decision(
+        is_snapshot_cleared(&session_dir),
+        meta.snapshot_revision,
+        !cfg.vault_key_base64.trim().is_empty(),
+    );
+    if cleared_decision == ClearedLaunchDecision::RefuseMissingVault {
+        release_launch_lease(ctx, &client, &cfg, &profile.id, &profile.name, &lease.lease_id).await;
+        let message = format!(
+            "环境「{}」本地会话已按关闭清理策略清除，云端有快照 revision {}，但未配置 Vault Key，无法拉取；已中止启动以免空会话覆盖云端，请先配置 Vault Key 后重试",
+            profile.name, meta.snapshot_revision
+        );
+        ctx.team.push_event(message.clone());
+        spill_team_events(ctx, &profile.id);
+        return Err(message);
+    }
+    // 本地已清除时 pending 标记对应的是空会话，不能挡住拉取云端快照。
+    let force_pull = cleared_decision == ClearedLaunchDecision::PullCloud;
+    let mut skip_download = has_pending_snapshot(&session_dir) && !force_pull;
+    // 旧版 pending 会话已备份、改为拉云端时，成功应用后要清掉本地 pending
+    // 标记，否则下次启动还会误判本地有未上传会话。
+    let mut legacy_pending_backed_up = force_pull && has_pending_snapshot(&session_dir);
     if skip_download {
         match applied_snapshot_revision(&session_dir) {
             Some(base) if base != meta.snapshot_revision => {
@@ -536,8 +640,9 @@ pub(crate) async fn prepare_launch(
                 match backup_legacy_pending_session(ctx, &profile.id, &session_dir) {
                     Ok(backup) => {
                         skip_download = false;
+                        legacy_pending_backed_up = true;
                         ctx.team.push_event(format!(
-                            "环境「{}」缺少旧版快照版本标记，已将待上传会话备份到 {}，继续拉取云端快照",
+                            "环境「{}」缺少旧版快照版本标记，已将待上传会话文件备份到 {}（原目录保留），继续拉取云端快照",
                             profile.name,
                             backup.display()
                         ));
@@ -564,9 +669,13 @@ pub(crate) async fn prepare_launch(
             ));
         } else {
             match download_and_apply_snapshot(ctx, &client, &cfg, &meta).await {
-                Ok(files) => ctx
-                    .team
-                    .push_event(format!("已下载并应用团队快照：{} 个会话文件", files)),
+                Ok(files) => {
+                    if legacy_pending_backed_up {
+                        clear_snapshot_pending(&session_dir);
+                    }
+                    ctx.team
+                        .push_event(format!("已下载并应用团队快照：{} 个会话文件", files))
+                }
                 Err(error) => {
                     release_launch_lease(ctx, &client, &cfg, &profile.id, &profile.name, &lease.lease_id).await;
                     let msg = format!("团队快照同步失败，为避免本地过期数据污染已中止启动：{error}");
@@ -577,10 +686,14 @@ pub(crate) async fn prepare_launch(
             }
         }
     }
-    // A successful launch that reused local data (for example when the cloud has
-    // no snapshot yet) starts a fresh local session, so the pre-launch cleared
-    // marker no longer applies.
-    clear_snapshot_cleared(&session_dir);
+    // 只在合法新会话（云端无快照）或本地未清除时清标记；PullCloud 成功时
+    // 标记已由 record_applied_snapshot 清除，失败路径在此之前已中止启动。
+    if matches!(
+        cleared_decision,
+        ClearedLaunchDecision::NotCleared | ClearedLaunchDecision::FreshSession
+    ) {
+        clear_snapshot_cleared(&session_dir);
+    }
     spill_team_events(ctx, &profile.id);
     Ok(Some(lease))
 }
