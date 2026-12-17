@@ -389,10 +389,7 @@ fn restore_db(path: &Path, kind: DbKind, key: &SchemeKey) -> Result<(), String> 
 
 /// 解包后把快照里的便携登录态重新加密为本机格式。
 pub(super) fn restore_portable_credentials(user_data_dir: &Path) -> Result<(), String> {
-    ensure_host_key(user_data_dir)?;
-    let Some(key) = SchemeKey::local(user_data_dir) else {
-        return Ok(());
-    };
+    let mut key: Option<SchemeKey> = None;
     for (relative, kind) in DATABASES {
         let path = user_data_dir.join(relative);
         if !path.is_file() {
@@ -401,7 +398,17 @@ pub(super) fn restore_portable_credentials(user_data_dir: &Path) -> Result<(), S
         if !database_has_marker(&path)? {
             continue;
         }
-        restore_db(&path, *kind, &key)
+        if key.is_none() {
+            ensure_host_key(user_data_dir)?;
+            key = SchemeKey::local(user_data_dir);
+            if key.is_none() {
+                return Ok(());
+            }
+        }
+        let Some(local_key) = key.as_ref() else {
+            continue;
+        };
+        restore_db(&path, *kind, local_key)
             .map_err(|error| format!("恢复登录态失败（{relative}）：{error}"))?;
     }
     Ok(())
@@ -531,6 +538,21 @@ mod tests {
     }
 
     #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn restore_without_markers_keeps_local_state_and_databases_untouched() {
+        let dir = temp_dir("no-marker");
+        fs::create_dir_all(dir.join("Default/Network")).unwrap();
+        fs::write(dir.join("Local State"), b"local-state").unwrap();
+        fs::write(dir.join("Default/Network/Cookies"), b"cloud-v5").unwrap();
+        restore_portable_credentials(&dir).unwrap();
+        assert_eq!(fs::read(dir.join("Local State")).unwrap(), b"local-state");
+        assert_eq!(
+            fs::read(dir.join("Default/Network/Cookies")).unwrap(),
+            b"cloud-v5"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn packs_a_real_cookie_database_into_portable_markers() {
         let dir = temp_dir("pack");
