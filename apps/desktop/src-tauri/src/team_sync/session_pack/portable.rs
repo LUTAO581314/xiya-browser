@@ -537,7 +537,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[cfg(not(target_os = "windows"))]
     #[test]
     fn restore_without_markers_keeps_local_state_and_databases_untouched() {
         let dir = temp_dir("no-marker");
@@ -553,6 +552,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(not(target_os = "windows"))]
     #[test]
     fn packs_a_real_cookie_database_into_portable_markers() {
         let dir = temp_dir("pack");
