@@ -34,7 +34,7 @@ flowchart LR
 
 ## 快速下载与安装
 
-**Linux 和 macOS 桌面端**　[下载 Ubuntu 24.04 x64 的 DEB 和 Apple Silicon 的 DMG](https://github.com/LUTAO581314/xiya-browser/releases/tag/v0.3.5) · [安装、兼容性和备份说明](docs/unix-desktop.md)。macOS 包采用临时签名，尚未通过 Apple 公证。这两个平台的 Chromium 148 使用原生 Canvas 渲染以保证文字排版正常。
+**Linux 和 macOS 桌面端**　[下载 Ubuntu 24.04 x64 的 DEB 和 Apple Silicon 的 DMG](https://github.com/LUTAO581314/xiya-browser/releases/tag/v0.3.5) · [安装、兼容性和备份说明](docs/unix-desktop.md)。macOS 包采用临时签名，尚未通过 Apple 公证。内置的 Canvas 文本指标修复扩展会校准 Chromium 148 上被指纹噪声缩小的 `measureText` 文本宽度，保留 Canvas 指纹伪装的同时保证文字排版正常。
 
 前往 [GitHub Releases 最新版本](https://github.com/LUTAO581314/xiya-browser/releases/latest) 下载开箱即用安装包。当前版本为桌面端 **v0.3.5**（Team Server 为 **v0.7.1**）。
 
@@ -139,7 +139,7 @@ curl http://127.0.0.1:18900/health
 
 1. **管理员初始化与分享**：在「团队管理 → 连接与同步」启动本机 Team 服务或连接云端服务端，创建首个 `owner`；在「成员与权限」可视化勾选成员授权分组并创建成员，自动生成包含服务器地址、账号与 Vault Key 的 **微信一键接入码（`xiya-team://v1/...`）**。
 2. **成员一键加入**：成员在「团队管理 → 连接与同步」顶部「收到团队接入码？一键粘贴加入」直接粘贴整段微信消息，点击「一键连接并同步全部资源」，自动完成登录、导入密钥与全量拉取。
-3. **一键共享与关闭回传**：在「环境配置」或「团队资源」勾选环境点击「同步到团队 / 共享到团队」，加密上传环境配置（含档案里填写的账号）、Cookies、浏览历史、书签及关联代理与扩展。关闭浏览器（按钮、窗口关闭、删除环境或退出应用）会把最新会话快照回传到云端，另一台设备下次启动该环境时拉取。已登录并配置密钥后，每 30 秒后台同步的是环境配置、代理与扩展，**不包含**正在打开的 Cookie/历史快照。浏览器「保存的密码」（`Login Data`）不同步。
+3. **一键共享与关闭回传**：在「环境配置」或「团队资源」勾选环境点击「同步到团队 / 共享到团队」，加密上传环境配置（含档案里填写的账号）、Cookies、浏览历史、书签及关联代理与扩展。关闭浏览器（按钮、窗口关闭、删除环境或退出应用）会把最新会话快照回传到云端，另一台设备下次启动该环境时拉取。已登录并配置密钥后，每 30 秒后台同步的是环境配置、代理与扩展，**不包含**正在打开的 Cookie/历史快照。浏览器「保存的密码」（`Login Data`）随会话快照端到端加密同步；它与 Cookie 一样绑定 os_crypt 密钥：Windows 之间由快照携带 DPAPI 保护的密钥，macOS 使用 Chromium 的 mock keychain、Linux 使用 basic password store 派生固定密钥；快照打包时会把可解密的 Cookie / Login Data 转为便携格式，解包时按目标系统的密钥重新加密，因此 Windows、macOS、Linux 之间也可以跨系统迁移登录态（Linux 旧版 keyring 加密的旧 Cookie 需重新登录一次）。
 4. **全链路五维责任追踪**：「团队管理 → 责任追踪日志」按责任人、目标环境、29 类操作动作与条数检索（显示设备名与来源 IP），并支持一键导出 UTF-8 BOM CSV 报表。
 5. **团队协同中心与 AI 视频/作品派单（v0.2.3）**：登录 Team Server 后左侧栏自动出现 **「团队协同」**，支持分频道实时沟通、`choose_media_files` 流式上传待发视频、1H1G 媒体池 72h 自动清理与一键释放空间，并支持 AI 通过 `list_team_posts` → `download_team_media` → `page_upload_files` → `update_team_post_status` 全自动拉单发布并回填链接。
 

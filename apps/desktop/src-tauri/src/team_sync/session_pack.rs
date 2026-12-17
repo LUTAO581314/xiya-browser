@@ -12,8 +12,13 @@ use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 
-/// 会话快照白名单：只同步登录态、历史、书签与扩展设置，绝不打包浏览器缓存。
-/// 不含 Chromium `Login Data`（浏览器保存的密码库）；是否纳入同步仍未决定。
+/// 会话快照白名单：只同步登录态、历史、书签、保存的密码与扩展设置，
+/// 绝不打包浏览器缓存。`Login Data` 是 Chromium 保存的密码库，与 Cookie
+/// 一样由 os_crypt 密钥加密。Windows 会把 DPAPI 保护的密钥放进快照；
+/// macOS 启动 Chromium 时固定使用 `--use-mock-keychain`，Linux 固定
+/// `--password-store=basic`，使各地都能派生确定性密钥。打包时还会把能解开
+/// 的 Cookie / Login Data 转成便携标记，解包时按目标系统重新加密，
+/// 因此 Windows / macOS / Linux 之间都可以迁移登录态。
 pub(crate) const SESSION_WHITELIST: &[&str] = &[
     "Default/Network/Cookies",
     "Default/Network/Cookies-journal",
@@ -29,6 +34,12 @@ pub(crate) const SESSION_WHITELIST: &[&str] = &[
     "Default/Visited Links",
     "Default/Web Data",
     "Default/Web Data-journal",
+    "Default/Login Data",
+    "Default/Login Data-journal",
+    "Default/Login Data-wal",
+    "Default/Login Data For Account",
+    "Default/Login Data For Account-journal",
+    "Default/Login Data For Account-wal",
     "Default/Local Storage/leveldb",
     "Default/Session Storage",
     "Default/IndexedDB",
@@ -44,12 +55,14 @@ pub(crate) const UNPACK_COMMITTED: &str = ".xiya-unpack-committed";
 const LOCAL_STATE_FILE: &str = "Local State";
 const LOCAL_STATE_TMP_FILE: &str = "Local State.xiya-tmp";
 
+mod portable;
 mod recovery;
 
 /// 快照中携带的 Chromium `os_crypt` 主密钥（仅 Windows）。
 /// Windows 版 Chromium 用 DPAPI 保护 Cookie 加密密钥，换一台电脑或另一个 Windows 账户就解不开，
 /// 成员打开环境会被要求重新登录。打包时在本机解开密钥放进（已端到端加密的）快照，
 /// 解包时再用接收方自己的 DPAPI 重新保护并写回 `Local State`。
+/// macOS 不写这个条目：启动参数固定 `--use-mock-keychain`，在每台 Mac 上得到同一把确定性密钥。
 pub(crate) const OS_KEY_ENTRY: &str = ".xiya-os-crypt-key";
 
 #[cfg(windows)]
@@ -189,23 +202,47 @@ pub(crate) fn pack_session(user_data_dir: &Path) -> Result<(Vec<u8>, Vec<String>
         files.extend(full_paths.into_iter().zip(relative_paths));
     }
     files.sort_by(|a, b| a.1.cmp(&b.1));
+
+    // Cookie / Login Data 先解密为便携标记（在临时副本上操作，失败则保留原文件）。
+    let mut overrides: std::collections::HashMap<String, Vec<u8>> =
+        std::collections::HashMap::new();
+    let mut skipped: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (relative, kind) in portable::DATABASES {
+        if !user_data_dir.join(relative).is_file() {
+            continue;
+        }
+        if let Some(bytes) = portable::make_portable_db(user_data_dir, relative, *kind) {
+            overrides.insert((*relative).to_string(), bytes);
+            skipped.insert(format!("{relative}-wal"));
+            skipped.insert(format!("{relative}-journal"));
+        }
+    }
+
     let encoder = GzEncoder::new(Vec::new(), Compression::default());
     let mut builder = tar::Builder::new(encoder);
+    let mut packed_paths: Vec<String> = Vec::new();
     for (full, relative) in &files {
-        let mut attempt = 0;
-        let (meta, data) = loop {
-            match fs::File::open(full).and_then(|mut file| {
-                let meta = file.metadata()?;
-                let mut buf = Vec::with_capacity(meta.len().min(4 * 1024 * 1024) as usize);
-                file.read_to_end(&mut buf)?;
-                Ok((meta, buf))
-            }) {
-                Ok(pair) => break pair,
-                Err(error) if error.raw_os_error() == Some(32) && attempt < 4 => {
-                    attempt += 1;
-                    std::thread::sleep(std::time::Duration::from_millis(120));
+        if skipped.contains(relative) {
+            continue;
+        }
+        let meta = fs::metadata(full).map_err(|error| format!("读取会话文件失败：{error}"))?;
+        let data = if let Some(portable) = overrides.get(relative) {
+            portable.clone()
+        } else {
+            let mut attempt = 0;
+            loop {
+                match fs::File::open(full).and_then(|mut file| {
+                    let mut buf = Vec::with_capacity(meta.len().min(4 * 1024 * 1024) as usize);
+                    file.read_to_end(&mut buf)?;
+                    Ok(buf)
+                }) {
+                    Ok(buf) => break buf,
+                    Err(error) if error.raw_os_error() == Some(32) && attempt < 4 => {
+                        attempt += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(120));
+                    }
+                    Err(error) => return Err(format!("读取会话文件失败：{error}")),
                 }
-                Err(error) => return Err(format!("读取会话文件失败：{error}")),
             }
         };
         let mut header = tar::Header::new_gnu();
@@ -215,8 +252,9 @@ pub(crate) fn pack_session(user_data_dir: &Path) -> Result<(Vec<u8>, Vec<String>
         builder
             .append_data(&mut header, relative, data.as_slice())
             .map_err(|error| format!("写入快照失败：{error}"))?;
+        packed_paths.push(relative.clone());
     }
-    if !files.is_empty() {
+    if !packed_paths.is_empty() {
         if let Some(key) = export_os_key(user_data_dir) {
             let mut header = tar::Header::new_gnu();
             header.set_size(key.len() as u64);
@@ -233,10 +271,7 @@ pub(crate) fn pack_session(user_data_dir: &Path) -> Result<(Vec<u8>, Vec<String>
     let bytes = encoder
         .finish()
         .map_err(|error| format!("压缩快照失败：{error}"))?;
-    Ok((
-        bytes,
-        files.into_iter().map(|(_, relative)| relative).collect(),
-    ))
+    Ok((bytes, packed_paths))
 }
 
 fn invalid_relative_path(relative: &str) -> bool {
@@ -262,9 +297,11 @@ fn invalid_relative_path(relative: &str) -> bool {
 /// 防御：绝对路径、`..` 穿越、Windows 盘符、符号链接、非白名单路径、超大体积。
 /// 落盘使用暂存目录 + 备份改名，崩溃后可由 `recovery::recover_interrupted_unpack` 还原旧会话。
 pub(crate) fn unpack_session(user_data_dir: &Path, bytes: &[u8]) -> Result<Vec<String>, String> {
-    unpack_session_with(user_data_dir, bytes, |dir, os_key| match os_key {
-        Some(key) => import_os_key(dir, key),
-        None => Ok(()),
+    unpack_session_with(user_data_dir, bytes, |dir, os_key| {
+        if let Some(key) = os_key {
+            import_os_key(dir, key)?;
+        }
+        portable::restore_portable_credentials(dir)
     })
 }
 

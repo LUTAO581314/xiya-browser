@@ -6,6 +6,7 @@ on:
 
 permissions:
   contents: read
+  actions: write
 jobs:
   native:
     strategy:
@@ -64,3 +65,19 @@ jobs:
           path: release-out/*
           compression-level: 0
           if-no-files-found: error
+  retry-macos:
+    needs: native
+    if: failure() && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Retry macOS job once when GitHub could not allocate a runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          jobs=$(gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/jobs?per_page=100")
+          if echo "$jobs" | jq -e '[.jobs[] | select(.name | test("macos"; "i")) | select(.conclusion == "failure" and (.steps | length) == 0)] | length > 0' > /dev/null; then
+            gh run rerun "${{ github.run_id }}" --failed
+          else
+            echo "Failure was not a macOS runner acquisition failure; not retrying."
+            exit 1
+          fi

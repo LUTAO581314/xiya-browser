@@ -9,7 +9,10 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
 use crate::cdp;
-use crate::extensions::resolve_profile_extension_paths;
+use crate::extensions::{
+    ensure_internal_canvas_extension, kernel_may_have_scaled_canvas_metrics,
+    resolve_profile_extension_paths,
+};
 use crate::kernel::resolve_kernel_executable;
 use crate::models::{
     AppSettings, ExtensionItem, IpCheckResult, Profile, ProxyConfig, RunningSessionView,
@@ -754,6 +757,20 @@ pub fn build_launch_args_with_geo(
         format!("--fingerprint-platform={}", profile.os),
     ];
 
+    // macOS Chromium stores the os_crypt key in the login Keychain. That key is
+    // generated on each Mac and cannot travel in a team snapshot, so members
+    // opening a synced session on another Mac would be asked to log in again.
+    // The mock keychain makes Chromium derive the same deterministic key on every
+    // Mac, keeping synced cookies and Login Data decryptable across devices.
+    #[cfg(target_os = "macos")]
+    args.push("--use-mock-keychain".to_string());
+
+    // Linux Chromium picks the cookie key from the desktop keyring. A team
+    // session synced from another machine cannot carry that key, so use the
+    // deterministic basic store whose key is derived from the fixed password.
+    #[cfg(target_os = "linux")]
+    args.push("--password-store=basic".to_string());
+
     if !profile.os_version.trim().is_empty() {
         args.push(format!(
             "--fingerprint-platform-version={}",
@@ -879,13 +896,6 @@ pub fn build_launch_args_with_geo(
     if let Some(ref custom) = custom_disable_spoofing {
         // Keep the user's effective custom list and retain the requested font fallback.
         disabled_spoofs = custom.split(',').map(str::trim).filter(|token| !token.is_empty()).collect();
-    }
-    // Chromium 148's Canvas text metrics are broken on Unix; use native Canvas rendering.
-    // Apply this after custom arguments so the workaround cannot be inadvertently removed.
-    let needs_native_canvas = cfg!(any(target_os = "linux", target_os = "macos"))
-        && settings.kernel_version.split('.').next() == Some("148");
-    if needs_native_canvas && !disabled_spoofs.contains(&"canvas") {
-        disabled_spoofs.push("canvas");
     }
     if use_system_fonts && !disabled_spoofs.contains(&"font") {
         disabled_spoofs.push("font");
@@ -1047,12 +1057,18 @@ pub async fn launch_profile_session(
         None
     };
 
-    let ext_paths = resolve_profile_extension_paths(
+    let mut ext_paths = resolve_profile_extension_paths(
         &effective_profile.platform,
         &effective_profile.group,
         &effective_profile.extension_ids,
         all_extensions,
     );
+    if cfg!(any(target_os = "linux", target_os = "macos"))
+        && kernel_may_have_scaled_canvas_metrics(&settings.kernel_version)
+    {
+        let canvas_fix = ensure_internal_canvas_extension(data_dir)?;
+        ext_paths.push(canvas_fix.to_string_lossy().into_owned());
+    }
     let args = build_launch_args_with_geo(
         &effective_profile,
         settings,
@@ -1065,6 +1081,13 @@ pub async fn launch_profile_session(
 
     let mut cmd = Command::new(&kernel_exe);
     cmd.args(&args);
+    #[cfg(unix)]
+    {
+        // Own process group so closing the profile also terminates renderer,
+        // GPU and utility child processes instead of orphaning them.
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let tz_env = effective_profile.timezone.trim();
     if !tz_env.is_empty() {
         cmd.env("TZ", tz_env);
@@ -1092,7 +1115,7 @@ pub async fn launch_profile_session(
         if let Some(ref mut bridge) = bridge {
             bridge.stop();
         }
-        let _ = child.kill();
+        kill_pid_tree(pid);
         let _ = child.wait();
         return Err(format!("环境「{}」已在运行中，单实例锁禁止重复打开", profile.name));
     }
@@ -1207,8 +1230,24 @@ fn kill_pid_tree(pid: u32) {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = Command::new("kill")
-            .args(["-KILL", &pid.to_string()])
+        signal_pid(pid, "-KILL");
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn signal_pid(pid: u32, signal: &str) {
+    // The browser is launched as its own process-group leader. Signaling the
+    // group first prevents orphaned renderer/GPU helpers; fall back to the
+    // single process for sessions started before process groups were used.
+    let group = format!("-{pid}");
+    let group_ok = Command::new("/bin/kill")
+        .args([signal, "--", &group])
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false);
+    if !group_ok {
+        let _ = Command::new("/bin/kill")
+            .args([signal, "--", &pid.to_string()])
             .output();
     }
 }
@@ -1244,9 +1283,7 @@ fn request_normal_close(pid: u32) {
 
 #[cfg(not(windows))]
 fn request_normal_close(pid: u32) {
-    let _ = Command::new("kill")
-        .args(["-TERM", &pid.to_string()])
-        .output();
+    signal_pid(pid, "-TERM");
 }
 
 pub(crate) fn cleanup_profile_on_close(user_data_dir: &Path) -> Result<(), String> {
@@ -1601,6 +1638,23 @@ mod tests {
     }
 
     #[test]
+    fn macos_uses_mock_keychain_so_team_sessions_survive_machine_changes() {
+        let args = build_launch_args(
+            &sample_profile(),
+            &AppSettings::default(),
+            Path::new("data"),
+            None,
+            None,
+            &[],
+        );
+        assert_eq!(
+            args.iter().any(|arg| arg == "--use-mock-keychain"),
+            cfg!(target_os = "macos"),
+            "mock keychain must only be forced on macOS"
+        );
+    }
+
+    #[test]
     fn custom_args_support_quoted_values_and_keep_profile_identity() {
         let mut profile = sample_profile();
         profile.custom_args = r#"--user-agent="Desktop Test" --fingerprint=123 /USER-DATA-DIR="C:\Other Profile" --profile-directory=Default --no-proxy-server --remote-allow-origins=* --disable-gpu"#.to_string();
@@ -1736,30 +1790,34 @@ mod tests {
 
         let args = build(&profile);
         let modules: Vec<&str> = args.iter().filter_map(|arg| arg.strip_prefix("--disable-spoofing=")).collect();
-        let native_canvas = cfg!(any(target_os = "linux", target_os = "macos"));
-        assert_eq!(modules, [if native_canvas { "audio,font,canvas" } else { "audio,font" }]);
+        assert_eq!(modules, ["audio,font"]);
         assert!(args.iter().any(|arg| arg == "--disable-gpu"));
 
         profile.custom_args = "--disable-spoofing=audio".into();
-        let expected = if native_canvas { "--disable-spoofing=audio,canvas,font" } else { "--disable-spoofing=audio,font" };
-        assert!(build(&profile).iter().any(|arg| arg == expected));
+        assert!(build(&profile).iter().any(|arg| arg == "--disable-spoofing=audio,font"));
 
         profile.custom_args = "--disable-spoofing=audio --disable-spoofing=".into();
-        let expected = if native_canvas { "--disable-spoofing=canvas,font" } else { "--disable-spoofing=font" };
-        assert!(build(&profile).iter().any(|arg| arg == expected));
+        assert!(build(&profile).iter().any(|arg| arg == "--disable-spoofing=font"));
 
-        // Default v0.3.1 AppSettings keeps per-profile font spoofing active.
+        // Canvas spoofing stays enabled; the bundled extension repairs text metrics on 148+.
         let default_args = build_launch_args(&sample_profile(), &AppSettings::default(), Path::new("data"), None, None, &[]);
-        assert_eq!(default_args.iter().any(|arg| arg == "--disable-spoofing=canvas"), native_canvas);
+        assert!(!default_args.iter().any(|arg| arg == "--disable-spoofing=canvas"));
         assert!(!default_args.iter().any(|arg| arg.split('=').next() == Some("--disable-spoofing") && arg.contains("font")));
     }
 
     #[test]
-    fn native_canvas_fallback_is_limited_to_148() {
-        let profile = sample_profile();
-        let settings = AppSettings { kernel_version: "150.0.7871.186".into(), ..Default::default() };
-        let args = build_launch_args(&profile, &settings, Path::new("data"), None, None, &[]);
-        assert!(!args.iter().any(|arg| arg.starts_with("--disable-spoofing=")));
+    fn unix_password_store_and_mock_keychain_are_deterministic() {
+        let args = build_launch_args(&sample_profile(), &AppSettings::default(), Path::new("data"), None, None, &[]);
+        assert_eq!(
+            args.iter().any(|arg| arg == "--password-store=basic"),
+            cfg!(target_os = "linux"),
+            "Linux must use the deterministic basic password store"
+        );
+        assert_eq!(
+            args.iter().any(|arg| arg == "--use-mock-keychain"),
+            cfg!(target_os = "macos"),
+            "macOS must use the deterministic mock keychain"
+        );
     }
 
     #[test]
@@ -2341,22 +2399,32 @@ function run(argv) {
         drop(listener);
 
         let settings = AppSettings::default();
+        let mut extension_paths: Vec<String> = Vec::new();
+        if cfg!(any(target_os = "linux", target_os = "macos"))
+            && crate::extensions::kernel_may_have_scaled_canvas_metrics(&settings.kernel_version)
+        {
+            extension_paths.push(
+                crate::extensions::ensure_internal_canvas_extension(&user_data_dir)
+                    .expect("prepare internal canvas extension")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
         let mut args = build_launch_args(
             prof,
             &settings,
             &user_data_dir,
             None,
             Some(cdp_port),
-            &[],
+            &extension_paths,
         );
         #[cfg(not(target_os = "macos"))]
         args.push("--headless=new".to_string());
-        // A keychain panel would sit over the real window and keep it from becoming key.
+        // build_launch_args already passes --use-mock-keychain on macOS so no
+        // keychain panel can sit over the real window and keep it from becoming key.
         #[cfg(target_os = "macos")]
         {
             clear_macos_quarantine(chrome_exe);
-            args.push("--use-mock-keychain".to_string());
-            args.push("--password-store=basic".to_string());
             args.push("--window-position=40,40".to_string());
         }
         args.push("--no-first-run".to_string());
@@ -2638,12 +2706,9 @@ function run(argv) {
 
         let w1 = r1["measureTextWidth"].as_f64().unwrap();
         let w2 = r2["measureTextWidth"].as_f64().unwrap();
-        #[cfg(windows)]
         assert!(
             (w1 - w2).abs() > 1e-7,
             "different seeds should produce distinct measureText widths: w1={w1}, w2={w2}"
         );
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        assert!((w1 - w2).abs() < 1e-7, "native text widths should match: w1={w1}, w2={w2}");
     }
 }

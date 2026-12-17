@@ -33,7 +33,8 @@ use serde::Deserialize;
 use tauri::{Emitter, Manager, RunEvent, State};
 
 use crate::extensions::{
-    inspect_extension_dir, resolve_profile_extension_paths, scan_data_extensions,
+    ensure_internal_canvas_extension, inspect_extension_dir, kernel_may_have_scaled_canvas_metrics,
+    resolve_profile_extension_paths, scan_data_extensions,
 };
 use crate::kernel::{list_kernels as kernel_list, resolve_kernel_executable, resolve_kernel_root};
 use crate::launcher::{
@@ -1088,12 +1089,19 @@ async fn get_profile_cli_preview(
         let last_check = proxy_opt.and_then(|px| px.last_check.as_ref());
         let effective_prof = resolve_effective_profile_with_proxy(prof, proxy_opt, last_check);
         let user_data_dir = ctx.data_dir.join("profiles").join(&effective_prof.id);
-        let ext_paths = resolve_profile_extension_paths(
+        let mut ext_paths = resolve_profile_extension_paths(
             &effective_prof.platform,
             &effective_prof.group,
             &effective_prof.extension_ids,
             &guard.extensions,
         );
+        if cfg!(any(target_os = "linux", target_os = "macos"))
+            && kernel_may_have_scaled_canvas_metrics(&guard.settings.kernel_version)
+        {
+            let canvas_fix = ensure_internal_canvas_extension(&ctx.data_dir)
+                .map_err(|e| format!("准备内置扩展失败: {e}"))?;
+            ext_paths.push(canvas_fix.to_string_lossy().into_owned());
+        }
         let bridge_hint = effective_prof.proxy_id.as_ref().map(|_| 18100);
         let cdp_hint = if effective_prof.default_mode == "agent" {
             Some(19200)
