@@ -391,17 +391,17 @@ fn installer_command(package: &Path) -> Result<Command, String> {
 }
 
 #[cfg(target_os = "macos")]
-fn current_app_bundle() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
+fn current_app_bundle() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|error| format!("无法定位当前应用：{error}"))?;
     exe.ancestors()
         .find(|path| path.extension().is_some_and(|ext| ext == "app"))
         .map(Path::to_path_buf)
+        .ok_or_else(|| "当前不是从 Xiya 浏览器应用包运行，请打开官方发布页手动安装".to_string())
 }
 
 #[cfg(target_os = "macos")]
 fn install_macos_app(source_app: &Path) -> Result<(), String> {
-    let target = current_app_bundle()
-        .ok_or("当前不是从 Xiya 浏览器应用包运行，请打开官方发布页手动安装")?;
+    let target = current_app_bundle()?;
     if target.starts_with("/Volumes") {
         return Err("应用正在从只读安装镜像运行，请先将 Xiya 浏览器拖入“应用程序”再更新".into());
     }

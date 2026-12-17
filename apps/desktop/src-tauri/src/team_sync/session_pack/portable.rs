@@ -117,7 +117,9 @@ fn decrypt_gcm(key: &[u8], payload: &[u8]) -> Option<Vec<u8>> {
     if key.len() < 32 || payload.len() < 12 + 16 {
         return None;
     }
-    let cipher = Aes256Gcm::new_from_slice(&key[..32]).ok()?;
+    let Ok(cipher) = Aes256Gcm::new_from_slice(&key[..32]) else {
+        return None;
+    };
     cipher
         .decrypt(Nonce::from_slice(&payload[..12]), &payload[12..])
         .ok()
@@ -128,10 +130,14 @@ fn encrypt_gcm(key: &[u8], plain: &[u8]) -> Option<Vec<u8>> {
     if key.len() < 32 {
         return None;
     }
-    let cipher = Aes256Gcm::new_from_slice(&key[..32]).ok()?;
+    let Ok(cipher) = Aes256Gcm::new_from_slice(&key[..32]) else {
+        return None;
+    };
     let id = uuid::Uuid::new_v4();
     let nonce = &id.as_bytes()[..12];
-    let ciphertext = cipher.encrypt(Nonce::from_slice(nonce), plain).ok()?;
+    let Ok(ciphertext) = cipher.encrypt(Nonce::from_slice(nonce), plain) else {
+        return None;
+    };
     let mut out = b"v10".to_vec();
     out.extend_from_slice(nonce);
     out.extend_from_slice(&ciphertext);
@@ -144,7 +150,9 @@ fn decrypt_cbc(key: &[u8], payload: &[u8]) -> Option<Vec<u8>> {
     if key.len() < 16 || payload.is_empty() || payload.len() % 16 != 0 {
         return None;
     }
-    let key: [u8; 16] = key[..16].try_into().ok()?;
+    let Ok(key): Result<[u8; 16], _> = key[..16].try_into() else {
+        return None;
+    };
     let iv = [b' '; 16];
     cbc::Decryptor::<Aes128>::new(&key.into(), &iv.into())
         .decrypt_padded_vec_mut::<Pkcs7>(payload)
@@ -157,7 +165,9 @@ fn encrypt_cbc(key: &[u8], plain: &[u8]) -> Option<Vec<u8>> {
     if key.len() < 16 {
         return None;
     }
-    let key: [u8; 16] = key[..16].try_into().ok()?;
+    let Ok(key): Result<[u8; 16], _> = key[..16].try_into() else {
+        return None;
+    };
     let iv = [b' '; 16];
     let ciphertext = cbc::Encryptor::<Aes128>::new(&key.into(), &iv.into())
         .encrypt_padded_vec_mut::<Pkcs7>(plain);
@@ -186,11 +196,13 @@ fn blob_path(base: &Path, suffix: &str) -> PathBuf {
 }
 
 fn copy_database_files(source: &Path, copy: &Path) -> Option<()> {
-    fs::copy(source, copy).ok()?;
+    if fs::copy(source, copy).is_err() {
+        return None;
+    }
     for suffix in ["-wal", "-shm", "-journal"] {
         let from = blob_path(source, suffix);
-        if from.is_file() {
-            fs::copy(&from, blob_path(copy, suffix)).ok()?;
+        if from.is_file() && fs::copy(&from, blob_path(copy, suffix)).is_err() {
+            return None;
         }
     }
     Some(())
@@ -205,14 +217,13 @@ fn convert_rows_to_portable(
         DbKind::Cookies => ("cookies", "encrypted_value"),
         DbKind::Logins => ("logins", "password_value"),
     };
-    let mut select = conn
-        .prepare(&format!("SELECT rowid, {column} FROM {table}"))
-        .ok()?;
-    let rows: Vec<(i64, Option<Vec<u8>>)> = select
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-        .ok()?
-        .filter_map(Result::ok)
-        .collect();
+    let Ok(mut select) = conn.prepare(&format!("SELECT rowid, {column} FROM {table}")) else {
+        return None;
+    };
+    let Ok(mapped) = select.query_map([], |row| Ok((row.get(0)?, row.get(1)?))) else {
+        return None;
+    };
+    let rows: Vec<(i64, Option<Vec<u8>>)> = mapped.filter_map(Result::ok).collect();
     drop(select);
     let mut updates = Vec::new();
     for (rowid, blob) in rows {
@@ -227,11 +238,13 @@ fn convert_rows_to_portable(
     if updates.is_empty() {
         return Some(false);
     }
-    let mut update = conn
-        .prepare(&format!("UPDATE {table} SET {column}=?1 WHERE rowid=?2"))
-        .ok()?;
+    let Ok(mut update) = conn.prepare(&format!("UPDATE {table} SET {column}=?1 WHERE rowid=?2")) else {
+        return None;
+    };
     for (rowid, blob) in &updates {
-        update.execute(params![blob, rowid]).ok()?;
+        if update.execute(params![blob, rowid]).is_err() {
+            return None;
+        }
     }
     Some(true)
 }
@@ -249,13 +262,19 @@ pub(super) fn make_portable_db(
         return None;
     }
     let temp = std::env::temp_dir().join(format!("xiya-portable-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&temp).ok()?;
+    if fs::create_dir_all(&temp).is_err() {
+        return None;
+    }
     let result = (|| -> Option<Vec<u8>> {
         let name = Path::new(relative).file_name()?;
         let copy = temp.join(name);
         copy_database_files(&source, &copy)?;
-        let conn = Connection::open(&copy).ok()?;
-        conn.busy_timeout(Duration::from_secs(3)).ok()?;
+        let Ok(conn) = Connection::open(&copy) else {
+            return None;
+        };
+        if conn.busy_timeout(Duration::from_secs(3)).is_err() {
+            return None;
+        }
         if !convert_rows_to_portable(&conn, kind, &key)? {
             return None;
         }
