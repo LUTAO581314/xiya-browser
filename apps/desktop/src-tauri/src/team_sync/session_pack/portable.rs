@@ -303,32 +303,89 @@ fn read_chromium_safe_storage_secret() -> Result<Option<Vec<u8>>, String> {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn ensure_secure_store_available() -> Result<(), String> {
-    if read_chromium_safe_storage_secret()?.is_some() {
+fn ensure_secure_store_available_with(
+    mut read_secret: impl FnMut() -> Result<Option<Vec<u8>>, String>,
+    mut store_secret: impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    if read_secret()?.is_some() {
         return Ok(());
     }
     let secret = uuid::Uuid::new_v4().simple().to_string();
-    let mut input = secret.as_bytes().to_vec();
-    input.push(b'\n');
-    let output = run_secret_tool(
-        &[
-            "store",
-            "--label=Chromium Safe Storage",
-            "xdg:schema",
-            "chrome_libsecret_os_crypt_password_v2",
-        ],
-        Some(&input),
-    )?;
-    if !output.status.success() {
-        return Err(format!(
-            "Linux Secret Service 无法创建 Chromium Safe Storage 密钥（退出码 {:?}）",
-            output.status.code()
-        ));
-    }
-    if read_chromium_safe_storage_secret()?.as_deref() != Some(secret.as_bytes()) {
+    store_secret(secret.as_bytes())?;
+    if read_secret()?.as_deref() != Some(secret.as_bytes()) {
         return Err("Linux Secret Service 未能持久化 Chromium Safe Storage 密钥".to_string());
     }
     Ok(())
+}
+
+#[cfg(all(target_os = "linux", not(test)))]
+pub(super) fn ensure_secure_store_available() -> Result<(), String> {
+    ensure_secure_store_available_with(read_chromium_safe_storage_secret, |secret| {
+        let mut input = secret.to_vec();
+        input.push(b'\n');
+        let output = run_secret_tool(
+            &[
+                "store",
+                "--label=Chromium Safe Storage",
+                "xdg:schema",
+                "chrome_libsecret_os_crypt_password_v2",
+            ],
+            Some(&input),
+        )?;
+        if !output.status.success() {
+            return Err(format!(
+                "Linux Secret Service 无法创建 Chromium Safe Storage 密钥（退出码 {:?}）",
+                output.status.code()
+            ));
+        }
+        Ok(())
+    })
+}
+
+#[cfg(all(target_os = "linux", test))]
+pub(super) fn ensure_secure_store_available() -> Result<(), String> {
+    // Keep launch tests independent of the host desktop keyring.
+    ensure_secure_store_available_with(
+        || Ok(Some(b"test-safe-storage".to_vec())),
+        |_| unreachable!("an existing test key must not be stored again"),
+    )
+}
+
+#[cfg(all(target_os = "linux", test))]
+#[test]
+fn secure_store_rejects_unavailable_service() {
+    let error = ensure_secure_store_available_with(
+        || Err("Secret Service unavailable".to_string()),
+        |_| unreachable!("store must not run when lookup fails"),
+    )
+    .expect_err("missing Secret Service must fail closed");
+    assert_eq!(error, "Secret Service unavailable");
+}
+
+#[cfg(all(target_os = "linux", test))]
+#[test]
+fn secure_store_rejects_failed_key_persistence() {
+    let error =
+        ensure_secure_store_available_with(|| Ok(None), |_| Err("keyring is locked".to_string()))
+            .expect_err("failed key storage must fail closed");
+    assert_eq!(error, "keyring is locked");
+}
+
+#[cfg(all(target_os = "linux", test))]
+#[test]
+fn secure_store_verifies_created_key() {
+    use std::cell::RefCell;
+
+    let stored = RefCell::new(None);
+    ensure_secure_store_available_with(
+        || Ok(stored.borrow().clone()),
+        |secret| {
+            *stored.borrow_mut() = Some(secret.to_vec());
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert!(stored.borrow().is_some());
 }
 
 fn blob_path(base: &Path, suffix: &str) -> PathBuf {
