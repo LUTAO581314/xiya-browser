@@ -71,7 +71,18 @@
         ctx.local_api.stop();
         assert!(!ctx.data_dir.join("api.port").exists());
         assert!(!ctx.data_dir.join("api.endpoint.json").exists());
-        assert!(lock_discovery(&ctx.data_dir).is_ok());
+        // A concurrently spawned child can inherit the lock fd until it execs.
+        // Retry briefly so the test checks release, not fork-timing luck.
+        let mut reacquired = None;
+        for _ in 0..100 {
+            if let Ok(lock) = lock_discovery(&ctx.data_dir) {
+                reacquired = Some(lock);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(reacquired.is_some(), "discovery lock was not released after stop");
+        drop(reacquired);
         fs::remove_dir_all(&ctx.data_dir).unwrap();
     }
 

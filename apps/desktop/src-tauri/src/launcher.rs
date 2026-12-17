@@ -1242,8 +1242,8 @@ fn signal_pid(pid: u32, signal: &str) {
     let group = format!("-{pid}");
     let group_ok = Command::new("/bin/kill")
         .args([signal, "--", &group])
-        .status()
-        .map(|status| status.success())
+        .output()
+        .map(|output| output.status.success())
         .unwrap_or(false);
     if !group_ok {
         let _ = Command::new("/bin/kill")
