@@ -24,6 +24,8 @@ else
   pnpm tauri build --bundles app
   dist="$stage/Xiya Browser.app"
   ditto 'src-tauri/target/release/bundle/macos/Xiya Browser.app' "$dist"
+  plutil -remove LSRequiresCarbon "$dist/Contents/Info.plist" 2>/dev/null || true
+  plutil -replace LSMinimumSystemVersion -string "12.0" "$dist/Contents/Info.plist"
   resources="$dist/Contents/Resources"
   exe="$dist/Contents/MacOS/xiya-browser"
 fi
@@ -53,6 +55,7 @@ else
   dot_clean -m "$dist"
   codesign --force --sign - "$dist"
   codesign --verify --strict --verbose "$dist"
+  plutil -extract LSMinimumSystemVersion raw "$dist/Contents/Info.plist" | grep -qx '12.0'
 fi
 test -x "$exe"
 test -x "$browser"

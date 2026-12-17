@@ -43,7 +43,7 @@ pub(crate) struct AppUpdateStatus {
     current_version: String,
     latest_version: String,
     update_available: bool,
-    has_windows_installer: bool,
+    has_platform_installer: bool,
     can_install_update: bool,
 }
 
@@ -61,8 +61,28 @@ struct Installer {
     sha256: [u8; 32],
 }
 
-fn windows_installer_supported() -> bool {
-    cfg!(all(target_os = "windows", target_arch = "x86_64"))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InstallerKind {
+    WindowsMsi,
+    MacosDmg,
+}
+
+fn host_installer_kind() -> Option<InstallerKind> {
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        Some(InstallerKind::WindowsMsi)
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        Some(InstallerKind::MacosDmg)
+    }
+    #[cfg(not(any(
+        all(target_os = "windows", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    )))]
+    {
+        None
+    }
 }
 
 fn stable_version(raw: &str) -> Result<Version, String> {
@@ -83,12 +103,19 @@ fn release_version(release: &Release) -> Result<Version, String> {
     stable_version(tag)
 }
 
-fn installer_name(version: &Version) -> String {
-    format!("Xiya-Browser-{version}-windows-x64.msi")
+fn installer_name_for(version: &Version, kind: InstallerKind) -> String {
+    match kind {
+        InstallerKind::WindowsMsi => format!("Xiya-Browser-{version}-windows-x64.msi"),
+        InstallerKind::MacosDmg => format!("Xiya-Browser-{version}-macos-arm64.dmg"),
+    }
 }
 
-fn verified_installer(release: &Release, version: &Version) -> Option<Installer> {
-    let file_name = installer_name(version);
+fn verified_installer_for(
+    release: &Release,
+    version: &Version,
+    kind: InstallerKind,
+) -> Option<Installer> {
+    let file_name = installer_name_for(version, kind);
     let asset = release
         .assets
         .iter()
@@ -120,19 +147,19 @@ fn verified_installer(release: &Release, version: &Version) -> Option<Installer>
 
 fn release_status(current: &Version, release: Release) -> Result<AppUpdateStatus, String> {
     let latest = release_version(&release)?;
-    let expected_msi = installer_name(&latest);
+    let host_kind = host_installer_kind();
     let update_available = latest.cmp_precedence(current).is_gt();
+    let has_platform_installer = host_kind.is_some_and(|kind| {
+        let expected = installer_name_for(&latest, kind);
+        release.assets.iter().any(|asset| asset.name == expected)
+    });
     Ok(AppUpdateStatus {
         current_version: current.to_string(),
         latest_version: latest.to_string(),
         update_available,
-        has_windows_installer: release
-            .assets
-            .iter()
-            .any(|asset| asset.name == expected_msi),
+        has_platform_installer,
         can_install_update: update_available
-            && windows_installer_supported()
-            && verified_installer(&release, &latest).is_some(),
+            && host_kind.is_some_and(|kind| verified_installer_for(&release, &latest, kind).is_some()),
     })
 }
 
@@ -354,6 +381,7 @@ async fn ensure_no_running_profiles(ctx: &AppContext) -> Result<(), String> {
     }
 }
 
+#[cfg(target_os = "windows")]
 fn installer_command(package: &Path) -> Result<Command, String> {
     let windows = std::env::var_os("SystemRoot").ok_or("找不到 Windows 系统目录")?;
     let executable = PathBuf::from(windows).join("System32").join("msiexec.exe");
@@ -362,16 +390,103 @@ fn installer_command(package: &Path) -> Result<Command, String> {
     Ok(command)
 }
 
+#[cfg(target_os = "macos")]
+fn current_app_bundle() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    exe.ancestors()
+        .find(|path| path.extension().is_some_and(|ext| ext == "app"))
+        .map(Path::to_path_buf)
+}
+
+#[cfg(target_os = "macos")]
+fn install_macos_app(source_app: &Path) -> Result<(), String> {
+    let target = current_app_bundle()
+        .ok_or("当前不是从 Xiya 浏览器应用包运行，请打开官方发布页手动安装")?;
+    if target.starts_with("/Volumes") {
+        return Err("应用正在从只读安装镜像运行，请先将 Xiya 浏览器拖入“应用程序”再更新".into());
+    }
+    let parent = target
+        .parent()
+        .ok_or("找不到应用安装目录，无法替换应用")?;
+    let stamp = uuid::Uuid::new_v4();
+    let staged = parent.join(format!(".XiyaBrowser.update-{stamp}.app"));
+    let backup = parent.join(format!(".XiyaBrowser.old-{stamp}.app"));
+    let copy = Command::new("/usr/bin/ditto")
+        .arg(source_app)
+        .arg(&staged)
+        .output()
+        .map_err(|error| format!("无法复制新版本应用：{error}"))?;
+    if !copy.status.success() {
+        let _ = std::fs::remove_dir_all(&staged);
+        return Err(format!(
+            "无法复制新版本应用：{}",
+            String::from_utf8_lossy(&copy.stderr).trim()
+        ));
+    }
+    if let Err(error) = std::fs::rename(&target, &backup) {
+        let _ = std::fs::remove_dir_all(&staged);
+        return Err(format!("无法替换正在使用的应用：{error}"));
+    }
+    if let Err(error) = std::fs::rename(&staged, &target) {
+        let _ = std::fs::rename(&backup, &target);
+        let _ = std::fs::remove_dir_all(&staged);
+        return Err(format!("无法安装新版本应用：{error}"));
+    }
+    let _ = std::fs::remove_dir_all(&backup);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn install_macos_dmg(dmg: &Path) -> Result<String, String> {
+    let mount = std::env::temp_dir().join(format!("xiya-update-mount-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&mount).map_err(|error| format!("无法创建挂载目录：{error}"))?;
+    let attach = Command::new("/usr/bin/hdiutil")
+        .args(["attach", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint"])
+        .arg(&mount)
+        .arg(dmg)
+        .output();
+    let attached = match attach {
+        Ok(output) if output.status.success() => true,
+        Ok(output) => {
+            let _ = std::fs::remove_dir(&mount);
+            return Err(format!(
+                "无法挂载 macOS 安装镜像：{}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        Err(error) => {
+            let _ = std::fs::remove_dir(&mount);
+            return Err(format!("无法挂载 macOS 安装镜像：{error}"));
+        }
+    };
+    let result = (|| -> Result<String, String> {
+        let source_app = std::fs::read_dir(&mount)
+            .map_err(|error| format!("无法读取安装镜像：{error}"))?
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| path.is_dir() && path.extension().is_some_and(|ext| ext == "app"))
+            .ok_or("安装镜像内未找到 Xiya 浏览器应用")?;
+        install_macos_app(&source_app)?;
+        Ok("校验通过，新版本应用已写入，请退出并重新打开 Xiya 浏览器完成更新。".to_string())
+    })();
+    if attached {
+        let _ = Command::new("/usr/bin/hdiutil")
+            .args(["detach", "-quiet"])
+            .arg(&mount)
+            .output();
+    }
+    let _ = std::fs::remove_dir(&mount);
+    result
+}
+
 #[tauri::command]
 pub(crate) async fn install_app_update(
     app: AppHandle,
     ctx: State<'_, AppContext>,
     version: String,
     progress: Channel<UpdateDownloadProgress>,
-) -> Result<(), String> {
-    if !windows_installer_supported() {
-        return Err("一键更新适用于 Windows x64".into());
-    }
+) -> Result<String, String> {
+    let kind = host_installer_kind().ok_or("一键更新仅支持 Windows x64 与 macOS Apple Silicon")?;
     let in_progress = INSTALL_IN_PROGRESS
         .try_lock()
         .map_err(|_| "更新正在进行中")?;
@@ -382,23 +497,55 @@ pub(crate) async fn install_app_update(
     if !latest.cmp_precedence(current).is_gt() || latest != stable_version(&version)? {
         return Err("可更新版本已变化，请重新检查更新".into());
     }
-    let installer = verified_installer(&release, &latest)
-        .ok_or("当前版本的 Windows 安装包缺少有效校验信息，请打开官方发布页")?;
+    let installer = verified_installer_for(&release, &latest, kind).ok_or_else(|| {
+        if kind == InstallerKind::MacosDmg {
+            "当前版本的 macOS 安装包缺少有效校验信息，请打开官方发布页"
+        } else {
+            "当前版本的 Windows 安装包缺少有效校验信息，请打开官方发布页"
+        }
+    })?;
     let download = download_installer(current, &installer, |status| {
         let _ = progress.send(status);
     })
     .await?;
     let _lifecycle = ctx.profile_lifecycle.lock().await;
     ensure_no_running_profiles(&ctx).await?;
-    let mut child = installer_command(&download.path)?
-        .spawn()
-        .map_err(|error| format!("无法打开 Windows 安装程序：{error}"))?;
-    std::thread::spawn(move || {
-        let _ = child.wait();
-        drop(download);
-        drop(in_progress);
-    });
-    Ok(())
+    match kind {
+        InstallerKind::WindowsMsi => {
+            #[cfg(target_os = "windows")]
+            {
+                let mut child = installer_command(&download.path)?
+                    .spawn()
+                    .map_err(|error| format!("无法打开 Windows 安装程序：{error}"))?;
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                    drop(download);
+                    drop(in_progress);
+                });
+                Ok("校验通过，请在 Windows 安装窗口完成更新。".to_string())
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                Err("Windows 更新只能在 Windows x64 上安装".to_string())
+            }
+        }
+        InstallerKind::MacosDmg => {
+            #[cfg(target_os = "macos")]
+            {
+                let dmg = download.path.clone();
+                let message = tokio::task::spawn_blocking(move || install_macos_dmg(&dmg))
+                    .await
+                    .map_err(|error| format!("更新安装任务异常：{error}"))??;
+                drop(download);
+                drop(in_progress);
+                Ok(message)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                Err("macOS 更新只能在 macOS 上安装".to_string())
+            }
+        }
+    }
 }
 
 #[tauri::command]
@@ -422,19 +569,20 @@ pub(crate) fn open_app_release(version: Option<String>) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    fn release(tag: &str, installer: bool) -> Release {
-        let assets = if installer {
-            vec![ReleaseAsset {
-                name: format!("Xiya-Browser-{}-windows-x64.msi", &tag[1..]),
-                state: "uploaded".into(),
-                size: 128,
-                digest: Some(format!("sha256:{}", "ab".repeat(32))),
-                browser_download_url: Some(format!(
-                    "{RELEASE_PAGE}/download/{tag}/Xiya-Browser-{}-windows-x64.msi",
-                    &tag[1..]
-                )),
-            }]
-        } else {
+    fn asset(tag: &str, kind: InstallerKind) -> ReleaseAsset {
+        let version = &tag[1..];
+        let name = installer_name_for(&Version::parse(version).unwrap(), kind);
+        ReleaseAsset {
+            name: name.clone(),
+            state: "uploaded".into(),
+            size: 128,
+            digest: Some(format!("sha256:{}", "ab".repeat(32))),
+            browser_download_url: Some(format!("{RELEASE_PAGE}/download/{tag}/{name}")),
+        }
+    }
+
+    fn release_with(tag: &str, kinds: &[InstallerKind]) -> Release {
+        let assets = if kinds.is_empty() {
             vec![ReleaseAsset {
                 name: "SHA256SUMS.txt".to_string(),
                 state: String::new(),
@@ -442,6 +590,8 @@ mod tests {
                 digest: None,
                 browser_download_url: None,
             }]
+        } else {
+            kinds.iter().map(|kind| asset(tag, *kind)).collect()
         };
         Release {
             tag_name: tag.to_string(),
@@ -452,33 +602,47 @@ mod tests {
     }
 
     #[test]
-    fn compares_stable_versions_numerically_and_checks_msi() {
+    fn compares_stable_versions_numerically_and_checks_the_host_installer() {
         let current = Version::parse("0.1.9").unwrap();
-        let newer = release_status(&current, release("v0.1.10", true)).unwrap();
-        assert!(newer.update_available && newer.has_windows_installer);
-        assert_eq!(newer.can_install_update, windows_installer_supported());
+        let both = release_with("v0.1.10", &[InstallerKind::WindowsMsi, InstallerKind::MacosDmg]);
+        let newer = release_status(&current, both).unwrap();
+        assert!(newer.update_available);
+        assert_eq!(newer.has_platform_installer, host_installer_kind().is_some());
+        assert_eq!(newer.can_install_update, host_installer_kind().is_some());
         assert_eq!(newer.latest_version, "0.1.10");
-        let same = release_status(&current, release("v0.1.9", false)).unwrap();
-        assert!(!same.update_available && !same.has_windows_installer);
-        let older = release_status(&current, release("v0.1.8", true)).unwrap();
+        let same = release_status(&current, release_with("v0.1.9", &[])).unwrap();
+        assert!(!same.update_available && !same.has_platform_installer);
+        let older = release_status(&current, release_with("v0.1.8", &[InstallerKind::WindowsMsi])).unwrap();
         assert!(!older.update_available);
         assert!(!older.can_install_update);
+        let no_asset = release_status(&current, release_with("v0.1.10", &[])).unwrap();
+        assert!(!no_asset.has_platform_installer && !no_asset.can_install_update);
     }
 
     #[test]
-    fn installer_requires_the_exact_official_asset_and_a_valid_sha256() {
-        let mut release = release("v1.2.3", true);
-        let version = release_version(&release).unwrap();
-        let installer = verified_installer(&release, &version).unwrap();
-        assert!(verify_download(&installer, 128, &[0xab; 32]).is_ok());
-        assert!(verify_download(&installer, 127, &[0xab; 32]).is_err());
-        assert!(verify_download(&installer, 128, &[0xaa; 32]).is_err());
-        release.assets[0].digest = None;
-        assert!(verified_installer(&release, &version).is_none());
-        release.assets[0].digest = Some(format!("sha256:{}", "ab".repeat(32)));
-        release.assets[0].browser_download_url =
-            Some("https://github.com/another/project/file.msi".into());
-        assert!(verified_installer(&release, &version).is_none());
+    fn installers_require_the_exact_official_asset_and_a_valid_sha256() {
+        for kind in [InstallerKind::WindowsMsi, InstallerKind::MacosDmg] {
+            let mut release = release_with("v1.2.3", &[kind]);
+            let version = release_version(&release).unwrap();
+            let installer = verified_installer_for(&release, &version, kind).unwrap();
+            assert!(verify_download(&installer, 128, &[0xab; 32]).is_ok());
+            assert!(verify_download(&installer, 127, &[0xab; 32]).is_err());
+            assert!(verify_download(&installer, 128, &[0xaa; 32]).is_err());
+            release.assets[0].digest = None;
+            assert!(verified_installer_for(&release, &version, kind).is_none());
+            release.assets[0].digest = Some(format!("sha256:{}", "ab".repeat(32)));
+            release.assets[0].browser_download_url =
+                Some("https://github.com/another/project/file".into());
+            assert!(verified_installer_for(&release, &version, kind).is_none());
+        }
+        assert_eq!(
+            installer_name_for(&Version::new(0, 3, 5), InstallerKind::MacosDmg),
+            "Xiya-Browser-0.3.5-macos-arm64.dmg"
+        );
+        assert_eq!(
+            installer_name_for(&Version::new(0, 3, 5), InstallerKind::WindowsMsi),
+            "Xiya-Browser-0.3.5-windows-x64.msi"
+        );
         assert!(!github_https(
             &Url::parse("http://github.com/test").unwrap(),
             &["github.com"]
@@ -490,12 +654,13 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "downloads the current official Windows MSI from GitHub"]
-    async fn downloads_and_verifies_the_official_msi() {
+    #[ignore = "downloads the current official installer from GitHub"]
+    async fn downloads_and_verifies_the_official_installer() {
         let current = Version::new(0, 0, 0);
         let release = fetch_latest_release(&current).await.unwrap();
         let version = release_version(&release).unwrap();
-        let installer = verified_installer(&release, &version).unwrap();
+        let kind = host_installer_kind().unwrap_or(InstallerKind::WindowsMsi);
+        let installer = verified_installer_for(&release, &version, kind).unwrap();
         let downloaded = download_installer(&current, &installer, |_| {})
             .await
             .unwrap();
@@ -503,22 +668,24 @@ mod tests {
             std::fs::metadata(&downloaded.path).unwrap().len(),
             installer.size
         );
-        let mut header = [0_u8; 8];
-        std::io::Read::read_exact(
-            &mut std::fs::File::open(&downloaded.path).unwrap(),
-            &mut header,
-        )
-        .unwrap();
-        assert_eq!(header, [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]);
+        if kind == InstallerKind::WindowsMsi {
+            let mut header = [0_u8; 8];
+            std::io::Read::read_exact(
+                &mut std::fs::File::open(&downloaded.path).unwrap(),
+                &mut header,
+            )
+            .unwrap();
+            assert_eq!(header, [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]);
+        }
     }
 
     #[test]
     fn rejects_nonstable_release_and_nonversion_url_input() {
         let current = Version::parse("1.0.0").unwrap();
-        let mut draft = release("v2.0.0", true);
+        let mut draft = release_with("v2.0.0", &[InstallerKind::WindowsMsi]);
         draft.draft = true;
         assert!(release_status(&current, draft).is_err());
-        assert!(release_status(&current, release("v2.0.0-beta.1", false)).is_err());
+        assert!(release_status(&current, release_with("v2.0.0-beta.1", &[])).is_err());
         assert!(release_url(Some("../other")).is_err());
         assert_eq!(
             release_url(Some("1.2.3")).unwrap(),

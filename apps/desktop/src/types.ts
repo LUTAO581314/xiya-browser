@@ -7,7 +7,7 @@ export interface AppUpdateStatus {
   currentVersion: string;
   latestVersion: string;
   updateAvailable: boolean;
-  hasWindowsInstaller: boolean;
+  hasPlatformInstaller: boolean;
   canInstallUpdate: boolean;
 }
 

@@ -9,7 +9,8 @@ type CheckState =
   | { status: 'error'; message: string };
 
 type InstallState =
-  | { status: 'idle' | 'opened' }
+  | { status: 'idle' }
+  | { status: 'opened'; message: string }
   | { status: 'downloading'; progress?: UpdateDownloadProgress }
   | { status: 'error'; message: string };
 
@@ -32,7 +33,7 @@ export function AboutUpdatesView() {
 
   const checking = check.status === 'checking';
   const result = check.status === 'complete' ? check.result : undefined;
-  const showDownload = result?.updateAvailable && result.hasWindowsInstaller;
+  const showDownload = result?.updateAvailable && result.hasPlatformInstaller;
   const installing = install.status === 'downloading';
   const downloadPercent =
     install.status === 'downloading' && install.progress && install.progress.total > 0
@@ -55,10 +56,10 @@ export function AboutUpdatesView() {
     if (!result?.canInstallUpdate || installing) return;
     setInstall({ status: 'downloading' });
     try {
-      await api.installAppUpdate(result.latestVersion, (progress) => {
+      const message = await api.installAppUpdate(result.latestVersion, (progress) => {
         setInstall((previous) => previous.status === 'downloading' ? { status: 'downloading', progress } : previous);
       });
-      setInstall({ status: 'opened' });
+      setInstall({ status: 'opened', message });
     } catch (error) {
       setInstall({ status: 'error', message: String(error) });
     }
@@ -139,7 +140,7 @@ export function AboutUpdatesView() {
             <Sparkles className="w-4 h-4 shrink-0" aria-hidden="true" />
             <p>
               发现新版本 <span className="font-mono font-semibold">{result.latestVersion}</span>
-              {!result.hasWindowsInstaller && ' · 该版本暂未提供 Windows 安装包'}
+              {!result.hasPlatformInstaller && ' · 该版本暂未提供当前平台安装包'}
             </p>
           </div>
         )}
@@ -175,7 +176,7 @@ export function AboutUpdatesView() {
         {install.status === 'opened' && (
           <div className="xiya-subtle px-3.5 py-2.5 flex items-center gap-2 text-[var(--success)]" style={{ background: 'var(--success-soft)', borderColor: 'transparent' }}>
             <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
-            <p>校验通过，请在 Windows 安装窗口完成更新。</p>
+            <p>{install.message}</p>
           </div>
         )}
       </div>

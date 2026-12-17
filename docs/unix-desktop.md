@@ -16,9 +16,11 @@ sudo apt install ./Xiya-Browser-0.3.5-linux-x64.deb
 
 ### 团队会话与登录态
 
-macOS 上 Chromium 默认把 Cookie 和保存密码的 os_crypt 密钥放在系统 Keychain（`Chromium Safe Storage`）里，每台 Mac 各自独立生成，无法随团队快照带走，所以成员换一台 Mac 打开共享环境时会被要求重新登录。为此 macOS 版启动内核时固定附加 `--use-mock-keychain`，让 Chromium 用内置的固定口令派生确定性密钥，Cookie 与 `Login Data` 就能随团队快照跨 Mac 解密。
+macOS 上 Chromium 默认把 Cookie 和保存密码的 os_crypt 密钥放在系统 Keychain（`Chromium Safe Storage`）里，每台 Mac 各自独立生成，无法随团队快照带走，所以成员换一台 Mac 打开共享环境时会被要求重新登录。为此 macOS 版启动内核时固定附加 `--use-mock-keychain`，Linux 固定附加 `--password-store=basic`，让 Chromium 用内置的固定口令派生确定性密钥。
 
-代价是这个确定性密钥不算机密，macOS 本地浏览器环境的 Cookie/密码库静态加密因此弱于系统 Keychain 保护；请依赖磁盘加密与系统账户权限。升级到带此改动的版本后，之前用系统 Keychain 密钥加密的 Cookie 无法解密，需要重新登录一次。Windows 与 macOS 之间仍不通用。
+快照打包时还会把能解开的 Cookie 与 `Login Data` 行转换成带 `xiya-portable-v1:` 前缀的明文标记（标记只在端到端加密的快照内部出现），解包时再按接收端系统（Windows 的 DPAPI 主密钥、macOS 的 mock keychain、Linux 的 basic store）重新加密。因此 Windows、macOS、Linux 之间都可以迁移登录态。解不开的旧行会保持原样。
+
+代价是这个确定性密钥不算机密，macOS 与 Linux 本地浏览器环境的 Cookie/密码库静态加密因此弱于系统 Keychain 保护；请依赖磁盘加密与系统账户权限。升级到带此改动的版本后，之前用系统 Keychain / keyring 密钥加密的旧 Cookie 无法解密，需要重新登录一次。
 
 ## 配置和备份
 
@@ -26,4 +28,4 @@ macOS 上 Chromium 默认把 Cookie 和保存密码的 os_crypt 密钥放在系�
 
 关闭应用后备份整个数据目录。配置文件 `state.json` 使用 AES-256-GCM 加密，解密依赖同一目录的 `state.key`。密钥文件仅限当前用户读取，恢复时需保留权限。两份文件同时泄露会暴露配置。配置加密不涵盖浏览器用户目录。Windows DPAPI 配置不能直接复制到这些系统。
 
-升级时请使用对应平台的新包，程序内的 MSI 安装功能仅适用于 Windows。
+升级时请使用对应平台的新包。Windows 版提供应用内一键更新，macOS 版可在应用内下载并校验 DMG 后自动替换应用，Linux 版请重新下载安装包。

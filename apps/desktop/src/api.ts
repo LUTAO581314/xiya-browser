@@ -130,10 +130,10 @@ export const api = {
     return invoke<AppUpdateStatus>('check_app_update');
   },
 
-  async installAppUpdate(version: string, onProgress: (progress: UpdateDownloadProgress) => void): Promise<void> {
+  async installAppUpdate(version: string, onProgress: (progress: UpdateDownloadProgress) => void): Promise<string> {
     const progress = new Channel<UpdateDownloadProgress>();
     progress.onmessage = onProgress;
-    return invoke<void>('install_app_update', { version, progress });
+    return invoke<string>('install_app_update', { version, progress });
   },
 
   async openAppRelease(version?: string): Promise<void> {
