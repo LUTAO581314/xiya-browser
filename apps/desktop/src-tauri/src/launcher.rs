@@ -754,6 +754,14 @@ pub fn build_launch_args_with_geo(
         format!("--fingerprint-platform={}", profile.os),
     ];
 
+    // macOS Chromium stores the os_crypt key in the login Keychain. That key is
+    // generated on each Mac and cannot travel in a team snapshot, so members
+    // opening a synced session on another Mac would be asked to log in again.
+    // The mock keychain makes Chromium derive the same deterministic key on every
+    // Mac, keeping synced cookies and Login Data decryptable across devices.
+    #[cfg(target_os = "macos")]
+    args.push("--use-mock-keychain".to_string());
+
     if !profile.os_version.trim().is_empty() {
         args.push(format!(
             "--fingerprint-platform-version={}",
@@ -1601,6 +1609,23 @@ mod tests {
     }
 
     #[test]
+    fn macos_uses_mock_keychain_so_team_sessions_survive_machine_changes() {
+        let args = build_launch_args(
+            &sample_profile(),
+            &AppSettings::default(),
+            Path::new("data"),
+            None,
+            None,
+            &[],
+        );
+        assert_eq!(
+            args.iter().any(|arg| arg == "--use-mock-keychain"),
+            cfg!(target_os = "macos"),
+            "mock keychain must only be forced on macOS"
+        );
+    }
+
+    #[test]
     fn custom_args_support_quoted_values_and_keep_profile_identity() {
         let mut profile = sample_profile();
         profile.custom_args = r#"--user-agent="Desktop Test" --fingerprint=123 /USER-DATA-DIR="C:\Other Profile" --profile-directory=Default --no-proxy-server --remote-allow-origins=* --disable-gpu"#.to_string();
@@ -2351,12 +2376,11 @@ function run(argv) {
         );
         #[cfg(not(target_os = "macos"))]
         args.push("--headless=new".to_string());
-        // A keychain panel would sit over the real window and keep it from becoming key.
+        // build_launch_args already passes --use-mock-keychain on macOS so no
+        // keychain panel can sit over the real window and keep it from becoming key.
         #[cfg(target_os = "macos")]
         {
             clear_macos_quarantine(chrome_exe);
-            args.push("--use-mock-keychain".to_string());
-            args.push("--password-store=basic".to_string());
             args.push("--window-position=40,40".to_string());
         }
         args.push("--no-first-run".to_string());

@@ -14,8 +14,10 @@ use flate2::Compression;
 
 /// 会话快照白名单：只同步登录态、历史、书签、保存的密码与扩展设置，
 /// 绝不打包浏览器缓存。`Login Data` 是 Chromium 保存的密码库，与 Cookie
-/// 一样由 os_crypt 密钥加密；密钥携带目前仅 Windows 间有效，跨系统
-/// （macOS/Linux）打开仍可能解不开，不要据此宣称跨系统免登录。
+/// 一样由 os_crypt 密钥加密。Windows 会把 DPAPI 保护的密钥放进快照；
+/// macOS 启动 Chromium 时固定使用 `--use-mock-keychain`，在各台 Mac 上派生
+/// 相同的确定性密钥。因此 Windows 之间、macOS 之间可以跨设备免登录；
+/// Windows 与 macOS/Linux 之间仍可能解不开，不要据此宣称跨系统免登录。
 pub(crate) const SESSION_WHITELIST: &[&str] = &[
     "Default/Network/Cookies",
     "Default/Network/Cookies-journal",
@@ -58,6 +60,7 @@ mod recovery;
 /// Windows 版 Chromium 用 DPAPI 保护 Cookie 加密密钥，换一台电脑或另一个 Windows 账户就解不开，
 /// 成员打开环境会被要求重新登录。打包时在本机解开密钥放进（已端到端加密的）快照，
 /// 解包时再用接收方自己的 DPAPI 重新保护并写回 `Local State`。
+/// macOS 不写这个条目：启动参数固定 `--use-mock-keychain`，在每台 Mac 上得到同一把确定性密钥。
 pub(crate) const OS_KEY_ENTRY: &str = ".xiya-os-crypt-key";
 
 #[cfg(windows)]

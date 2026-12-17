@@ -14,6 +14,12 @@ sudo apt install ./Xiya-Browser-0.3.5-linux-x64.deb
 
 只面向 ARM64。内置的 Chromium 148 不支持 Intel Mac。打开 DMG，将 Xiya Browser 拖进“应用程序”。当前打包使用本地临时签名，没有 Apple Developer ID 签名或公证，macOS 可能阻止启动。
 
+### 团队会话与登录态
+
+macOS 上 Chromium 默认把 Cookie 和保存密码的 os_crypt 密钥放在系统 Keychain（`Chromium Safe Storage`）里，每台 Mac 各自独立生成，无法随团队快照带走，所以成员换一台 Mac 打开共享环境时会被要求重新登录。为此 macOS 版启动内核时固定附加 `--use-mock-keychain`，让 Chromium 用内置的固定口令派生确定性密钥，Cookie 与 `Login Data` 就能随团队快照跨 Mac 解密。
+
+代价是这个确定性密钥不算机密，macOS 本地浏览器环境的 Cookie/密码库静态加密因此弱于系统 Keychain 保护；请依赖磁盘加密与系统账户权限。升级到带此改动的版本后，之前用系统 Keychain 密钥加密的 Cookie 无法解密，需要重新登录一次。Windows 与 macOS 之间仍不通用。
+
 ## 配置和备份
 
 第一次使用时，Linux 将配置保存在 `$XDG_DATA_HOME/xiya-browser/data`，没有设置时使用 `~/.local/share/xiya-browser/data`。macOS 使用 `~/Library/Application Support/XiyaBrowser/data`。如果已有 `~/.xiya-browser/data` 下的旧配置，会继续使用原目录。
