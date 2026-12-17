@@ -37,7 +37,8 @@
     "apps/desktop/src-tauri/src/folder_picker.rs": 3,
     "apps/desktop/src-tauri/src/launcher.rs": 4,
     "apps/desktop/src-tauri/src/storage_dpapi.rs": 3,
-    "apps/desktop/src-tauri/src/remote_console/network.rs": 9
+    "apps/desktop/src-tauri/src/remote_console/network.rs": 9,
+    "apps/desktop/src-tauri/src/team_sync/session_pack/portable.rs": 1
   },
   "todo_baselines": {}
 }

@@ -409,8 +409,26 @@ mod tests {
             .join("Default")
             .join("Cookies");
         fs::create_dir_all(cookie.parent().unwrap()).unwrap();
-        fs::write(&cookie, bytes).unwrap();
+        let conn = rusqlite::Connection::open(&cookie).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE cookies (host_key TEXT, value TEXT, encrypted_value BLOB);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cookies (host_key, value, encrypted_value) VALUES ('example.test', ?1, X'')",
+            [String::from_utf8_lossy(bytes).as_ref()],
+        )
+        .unwrap();
         cookie
+    }
+
+    fn read_cookie(path: &Path) -> Option<Vec<u8>> {
+        let conn = rusqlite::Connection::open(path).ok()?;
+        conn.query_row("SELECT value FROM cookies", [], |row| {
+            row.get::<_, String>(0)
+        })
+        .ok()
+        .map(String::into_bytes)
     }
 
     struct MockHit {
@@ -530,7 +548,7 @@ mod tests {
         let _ = fs::create_dir_all(&dir);
         let ok = unpack_session(&dir, &plain)
             .ok()
-            .map(|_| fs::read(dir.join("Default/Cookies")).ok())
+            .map(|_| read_cookie(&dir.join("Default/Cookies")))
             .flatten()
             .is_some_and(|bytes| bytes == cookie);
         let _ = fs::remove_dir_all(dir);
@@ -555,10 +573,14 @@ mod tests {
             .await.unwrap();
         assert!(report.error.is_some());
         assert!(!report.local_cleared);
-        assert_eq!(fs::read(&cookie).unwrap(), b"unsynced cookie");
-        assert!(super::super::delete_profiles_in(&ctx, vec![id.to_string()]).await.is_err());
-        assert_eq!(fs::read(&cookie).unwrap(), b"unsynced cookie");
-        assert!(ctx.read(|state| Ok(state.profiles.iter().any(|p| p.id == id))).unwrap());
+        assert_eq!(read_cookie(&cookie).unwrap(), b"unsynced cookie");
+        assert!(super::super::delete_profiles_in(&ctx, vec![id.to_string()])
+            .await
+            .is_err());
+        assert_eq!(read_cookie(&cookie).unwrap(), b"unsynced cookie");
+        assert!(ctx
+            .read(|state| Ok(state.profiles.iter().any(|p| p.id == id)))
+            .unwrap());
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -575,8 +597,10 @@ mod tests {
         ctx.sessions.sessions.lock().await.remove(id);
         insert_session(&ctx, "local-only", false, spawn_finished_child()).await;
         team_sync::commands::prepare_logout(&ctx).await.unwrap();
-        assert!(team_sync::has_pending_snapshot(&dir.join("profiles").join(id)));
-        assert_eq!(fs::read(cookie).unwrap(), b"unsynced");
+        assert!(team_sync::has_pending_snapshot(
+            &dir.join("profiles").join(id)
+        ));
+        assert_eq!(read_cookie(&cookie).unwrap(), b"unsynced");
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -587,7 +611,7 @@ mod tests {
         let session_dir = dir.join("profiles").join("prof-pending2");
         fs::write(session_dir.join(".xiya-snapshot-pending"), b"pending").unwrap();
         assert!(launcher::cleanup_profile_on_close(&session_dir).is_err());
-        assert_eq!(fs::read(cookie).unwrap(), b"unsynced");
+        assert_eq!(read_cookie(&cookie).unwrap(), b"unsynced");
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -810,7 +834,7 @@ mod tests {
             .expect("session");
         assert!(!reaped.clear_on_close);
         assert!(cookie.is_file());
-        assert_eq!(fs::read(&cookie).unwrap(), b"cookie-during-switch");
+        assert_eq!(read_cookie(&cookie).unwrap(), b"cookie-during-switch");
         assert_eq!(
             ctx.team.lease_for(profile_id).as_deref(),
             Some("lease-keep")

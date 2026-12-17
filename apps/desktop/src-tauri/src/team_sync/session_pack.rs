@@ -12,34 +12,22 @@ use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 
-/// 会话快照白名单：只同步登录态、历史、书签、保存的密码与扩展设置，
-/// 绝不打包浏览器缓存。`Login Data` 是 Chromium 保存的密码库，与 Cookie
-/// 一样由 os_crypt 密钥加密。Windows 会把 DPAPI 保护的密钥放进快照；
-/// macOS 启动 Chromium 时固定使用 `--use-mock-keychain`，Linux 固定
-/// `--password-store=basic`，使各地都能派生确定性密钥。打包时还会把能解开
-/// 的 Cookie / Login Data 转成便携标记，解包时按目标系统重新加密，
-/// 因此 Windows / macOS / Linux 之间都可以迁移登录态。
+/// 会话快照白名单只包含运行会话所需数据，不包含 Chromium 保存的密码库。
 pub(crate) const SESSION_WHITELIST: &[&str] = &[
     "Default/Network/Cookies",
     "Default/Network/Cookies-journal",
     "Default/Network/Cookies-wal",
+    "Default/Network/Cookies-shm",
     "Default/Cookies",
     "Default/Cookies-journal",
     "Default/Cookies-wal",
+    "Default/Cookies-shm",
     "Default/History",
     "Default/History-journal",
     "Default/History-wal",
     "Default/Bookmarks",
     "Default/Bookmarks.bak",
     "Default/Visited Links",
-    "Default/Web Data",
-    "Default/Web Data-journal",
-    "Default/Login Data",
-    "Default/Login Data-journal",
-    "Default/Login Data-wal",
-    "Default/Login Data For Account",
-    "Default/Login Data For Account-journal",
-    "Default/Login Data For Account-wal",
     "Default/Local Storage/leveldb",
     "Default/Session Storage",
     "Default/IndexedDB",
@@ -58,12 +46,44 @@ const LOCAL_STATE_TMP_FILE: &str = "Local State.xiya-tmp";
 mod portable;
 mod recovery;
 
-/// 快照中携带的 Chromium `os_crypt` 主密钥（仅 Windows）。
-/// Windows 版 Chromium 用 DPAPI 保护 Cookie 加密密钥，换一台电脑或另一个 Windows 账户就解不开，
-/// 成员打开环境会被要求重新登录。打包时在本机解开密钥放进（已端到端加密的）快照，
-/// 解包时再用接收方自己的 DPAPI 重新保护并写回 `Local State`。
-/// macOS 不写这个条目：启动参数固定 `--use-mock-keychain`，在每台 Mac 上得到同一把确定性密钥。
-pub(crate) const OS_KEY_ENTRY: &str = ".xiya-os-crypt-key";
+#[cfg(target_os = "linux")]
+pub(crate) fn ensure_secure_store_available() -> Result<(), String> {
+    portable::ensure_secure_store_available()
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn migrate_legacy_linux_cookie_store(user_data_dir: &Path) -> Result<(), String> {
+    if !portable::has_legacy_linux_cookie_rows(user_data_dir)? {
+        return Ok(());
+    }
+
+    let encoder = GzEncoder::new(Vec::new(), Compression::default());
+    let mut builder = tar::Builder::new(encoder);
+    for (relative, kind) in portable::DATABASES {
+        if let Some(bytes) = portable::make_portable_db(user_data_dir, relative, *kind)? {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(bytes.len() as u64);
+            header.set_mode(0o600);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, relative, bytes.as_slice())
+                .map_err(|error| format!("暂存旧版 Linux Cookie 迁移失败：{error}"))?;
+        }
+    }
+    let encoder = builder
+        .into_inner()
+        .map_err(|error| format!("生成旧版 Linux Cookie 迁移快照失败：{error}"))?;
+    let bytes = encoder
+        .finish()
+        .map_err(|error| format!("压缩旧版 Linux Cookie 迁移快照失败：{error}"))?;
+    unpack_session(user_data_dir, &bytes)
+        .map_err(|error| format!("迁移旧版 Linux Cookie 失败，本地原始数据已保留：{error}"))?;
+    Ok(())
+}
+
+/// 旧版快照曾携带 Windows `os_crypt` 密钥。只用于内存转换旧版 Cookie，
+/// 绝不写入接收端 `Local State`，避免影响本机密码库。
+const LEGACY_OS_KEY_ENTRY: &str = ".xiya-os-crypt-key";
 
 #[cfg(windows)]
 fn export_os_key(user_data_dir: &Path) -> Option<Vec<u8>> {
@@ -83,34 +103,45 @@ fn export_os_key(_user_data_dir: &Path) -> Option<Vec<u8>> {
 }
 
 #[cfg(windows)]
-fn import_os_key(user_data_dir: &Path, key: &[u8]) -> Result<(), String> {
+fn persist_generated_os_key(user_data_dir: &Path, key: &[u8]) -> Result<(), String> {
     use base64::{engine::general_purpose::STANDARD, Engine};
     if key.len() != 32 {
-        return Err("快照中的浏览器加密密钥长度无效".to_string());
+        return Err("新生成的 Windows Chromium 密钥长度无效".to_string());
     }
     let path = user_data_dir.join(LOCAL_STATE_FILE);
-    let mut json = fs::read_to_string(&path)
-        .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .filter(serde_json::Value::is_object)
-        .unwrap_or_else(|| serde_json::json!({}));
+    let mut json = match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_file() => {
+            let text = fs::read_to_string(&path)
+                .map_err(|error| format!("读取 Local State 失败：{error}"))?;
+            let value: serde_json::Value = serde_json::from_str(&text)
+                .map_err(|error| format!("解析 Local State 失败：{error}"))?;
+            if !value.is_object() {
+                return Err("Local State 根节点不是对象，未覆盖本机数据".to_string());
+            }
+            value
+        }
+        Ok(_) => return Err("Local State 不是普通文件，未覆盖本机数据".to_string()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(error) => return Err(format!("检查 Local State 失败：{error}")),
+    };
     if !json["os_crypt"].is_object() {
         json["os_crypt"] = serde_json::json!({});
     }
     let mut blob = b"DPAPI".to_vec();
     blob.extend(crate::storage::dpapi_protect(key)?);
     json["os_crypt"]["encrypted_key"] = serde_json::Value::String(STANDARD.encode(blob));
-    let bytes = serde_json::to_vec(&json).map_err(|e| format!("序列化 Local State 失败：{e}"))?;
+    let bytes =
+        serde_json::to_vec(&json).map_err(|error| format!("序列化 Local State 失败：{error}"))?;
     let tmp = user_data_dir.join(LOCAL_STATE_TMP_FILE);
-    fs::write(&tmp, bytes).map_err(|e| format!("写入 Local State 失败：{e}"))?;
+    fs::write(&tmp, bytes).map_err(|error| format!("写入 Local State 失败：{error}"))?;
     if path.exists() {
-        fs::remove_file(&path).map_err(|e| format!("替换 Local State 失败：{e}"))?;
+        fs::remove_file(&path).map_err(|error| format!("替换 Local State 失败：{error}"))?;
     }
-    fs::rename(&tmp, &path).map_err(|e| format!("提交 Local State 失败：{e}"))
+    fs::rename(&tmp, &path).map_err(|error| format!("提交 Local State 失败：{error}"))
 }
 
 #[cfg(not(windows))]
-fn import_os_key(_user_data_dir: &Path, _key: &[u8]) -> Result<(), String> {
+fn persist_generated_os_key(_user_data_dir: &Path, _key: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
@@ -128,6 +159,18 @@ const EXCLUDED_DIRS: &[&str] = &[
 const MAX_ENTRIES: usize = 50_000;
 const MAX_TOTAL_UNPACKED: u64 = 1024 * 1024 * 1024; // 1 GiB
 const MAX_SINGLE_FILE: u64 = 256 * 1024 * 1024; // 256 MiB
+
+fn legacy_password_database(relative: &str) -> bool {
+    matches!(
+        relative,
+        "Default/Login Data"
+            | "Default/Login Data-journal"
+            | "Default/Login Data-wal"
+            | "Default/Login Data For Account"
+            | "Default/Login Data For Account-journal"
+            | "Default/Login Data For Account-wal"
+    )
+}
 
 fn excluded_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
@@ -203,18 +246,22 @@ pub(crate) fn pack_session(user_data_dir: &Path) -> Result<(Vec<u8>, Vec<String>
     }
     files.sort_by(|a, b| a.1.cmp(&b.1));
 
-    // Cookie / Login Data 先解密为便携标记（在临时副本上操作，失败则保留原文件）。
+    // Cookie 数据库在内存中转换；任何有效凭据解密失败都会中止整个快照。
     let mut overrides: std::collections::HashMap<String, Vec<u8>> =
         std::collections::HashMap::new();
     let mut skipped: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (relative, _) in portable::DATABASES {
+        skipped.insert(format!("{relative}-shm"));
+    }
     for (relative, kind) in portable::DATABASES {
         if !user_data_dir.join(relative).is_file() {
             continue;
         }
-        if let Some(bytes) = portable::make_portable_db(user_data_dir, relative, *kind) {
+        if let Some(bytes) = portable::make_portable_db(user_data_dir, relative, *kind)? {
             overrides.insert((*relative).to_string(), bytes);
             skipped.insert(format!("{relative}-wal"));
             skipped.insert(format!("{relative}-journal"));
+            skipped.insert(format!("{relative}-shm"));
         }
     }
 
@@ -226,6 +273,9 @@ pub(crate) fn pack_session(user_data_dir: &Path) -> Result<(Vec<u8>, Vec<String>
             continue;
         }
         let meta = fs::metadata(full).map_err(|error| format!("读取会话文件失败：{error}"))?;
+        if meta.len() > MAX_SINGLE_FILE {
+            return Err(format!("会话文件超出单文件上限：{relative}"));
+        }
         let data = if let Some(portable) = overrides.get(relative) {
             portable.clone()
         } else {
@@ -253,17 +303,6 @@ pub(crate) fn pack_session(user_data_dir: &Path) -> Result<(Vec<u8>, Vec<String>
             .append_data(&mut header, relative, data.as_slice())
             .map_err(|error| format!("写入快照失败：{error}"))?;
         packed_paths.push(relative.clone());
-    }
-    if !packed_paths.is_empty() {
-        if let Some(key) = export_os_key(user_data_dir) {
-            let mut header = tar::Header::new_gnu();
-            header.set_size(key.len() as u64);
-            header.set_mode(0o600);
-            header.set_cksum();
-            builder
-                .append_data(&mut header, OS_KEY_ENTRY, key.as_slice())
-                .map_err(|error| format!("写入快照失败：{error}"))?;
-        }
     }
     let encoder = builder
         .into_inner()
@@ -297,11 +336,11 @@ fn invalid_relative_path(relative: &str) -> bool {
 /// 防御：绝对路径、`..` 穿越、Windows 盘符、符号链接、非白名单路径、超大体积。
 /// 落盘使用暂存目录 + 备份改名，崩溃后可由 `recovery::recover_interrupted_unpack` 还原旧会话。
 pub(crate) fn unpack_session(user_data_dir: &Path, bytes: &[u8]) -> Result<Vec<String>, String> {
-    unpack_session_with(user_data_dir, bytes, |dir, os_key| {
-        if let Some(key) = os_key {
-            import_os_key(dir, key)?;
+    unpack_session_with(user_data_dir, bytes, |dir, local_key| {
+        if let Some(key) = local_key {
+            persist_generated_os_key(dir, key)?;
         }
-        portable::restore_portable_credentials(dir)
+        Ok(())
     })
 }
 
@@ -321,7 +360,8 @@ where
     let mut staged_dirs: Vec<String> = Vec::new();
     let mut staged_files: Vec<(String, Vec<u8>)> = Vec::new();
     let mut total: u64 = 0;
-    let mut os_key: Option<Vec<u8>> = None;
+    let mut local_os_key: Option<Vec<u8>> = None;
+    let mut legacy_os_key: Option<Vec<u8>> = None;
     let entries = archive
         .entries()
         .map_err(|error| format!("解析快照失败：{error}"))?;
@@ -338,14 +378,27 @@ where
         if invalid_relative_path(&path) {
             return Err(format!("快照包含非法路径，已拒绝解压：{path}"));
         }
-        if path == OS_KEY_ENTRY {
-            let mut key = Vec::new();
+        if legacy_password_database(&path) {
+            continue;
+        }
+        if path == LEGACY_OS_KEY_ENTRY {
+            if legacy_os_key.is_some() {
+                return Err("旧快照包含重复的 Windows 密钥条目，已拒绝解包".to_string());
+            }
+            let size = entry.size();
+            if size > 256 {
+                return Err("旧快照中的 Windows 密钥条目长度无效，已拒绝解包".to_string());
+            }
+            let mut key = Vec::with_capacity(size as usize);
             entry
                 .by_ref()
-                .take(257)
+                .take(size.saturating_add(1))
                 .read_to_end(&mut key)
-                .map_err(|error| format!("读取快照条目失败：{error}"))?;
-            os_key = Some(key);
+                .map_err(|error| format!("读取旧快照密钥条目失败：{error}"))?;
+            if key.len() as u64 != size {
+                return Err("旧快照中的 Windows 密钥条目长度不一致，已拒绝解包".to_string());
+            }
+            legacy_os_key = Some(key);
             continue;
         }
         if !allowed_session_path(&path) {
@@ -385,6 +438,34 @@ where
         staged_files.push((path, buffer));
     }
 
+    if let Some(source_key) = legacy_os_key.as_deref() {
+        for (path, bytes) in &mut staged_files {
+            if let Some(kind) = portable::database_kind(path) {
+                if !portable::contains_marker(bytes) {
+                    *bytes =
+                        portable::convert_legacy_windows_database_bytes(bytes, kind, source_key)?;
+                }
+            }
+        }
+    }
+    let has_portable_database = staged_files.iter().any(|(path, bytes)| {
+        portable::database_kind(path).is_some() && portable::contains_marker(bytes)
+    });
+    if has_portable_database {
+        let (key, generated_key) = portable::prepare_restore_key(user_data_dir)?;
+        local_os_key = generated_key;
+        for (path, bytes) in &mut staged_files {
+            if let Some(kind) = portable::database_kind(path) {
+                *bytes = portable::restore_portable_db_bytes(bytes, kind, &key)?;
+            } else if portable::is_cookie_database_sidecar(path) && portable::contains_marker(bytes)
+            {
+                return Err(format!(
+                    "快照 Cookie 数据库旁路文件仍含便携凭据，已拒绝写入：{path}"
+                ));
+            }
+        }
+    }
+
     let stage = user_data_dir.join(UNPACK_STAGE_DIR);
     if recovery::metadata_if_exists(&stage)
         .map_err(|error| format!("检查解包暂存失败：{error}"))?
@@ -405,7 +486,7 @@ where
         fs::write(&target, buffer).map_err(|error| format!("写入会话文件失败：{error}"))?;
     }
 
-    recovery::apply_staged_session(user_data_dir, &stage, os_key.as_deref(), finalize)
+    recovery::apply_staged_session(user_data_dir, &stage, local_os_key.as_deref(), finalize)
 }
 
 #[cfg(all(test, windows))]
@@ -420,29 +501,189 @@ mod os_key_tests {
         fs::write(dir.join("Local State"), json.to_string()).unwrap();
     }
 
+    fn legacy_key_archive(key: &[u8]) -> Vec<u8> {
+        let encoder = GzEncoder::new(Vec::new(), Compression::default());
+        let mut builder = tar::Builder::new(encoder);
+        let mut header = tar::Header::new_gnu();
+        header.set_size(key.len() as u64);
+        header.set_mode(0o600);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, LEGACY_OS_KEY_ENTRY, key)
+            .unwrap();
+        builder.into_inner().unwrap().finish().unwrap()
+    }
+
+    fn legacy_cookie_archive(key: &[u8], cookies: &[u8]) -> Vec<u8> {
+        let encoder = GzEncoder::new(Vec::new(), Compression::default());
+        let mut builder = tar::Builder::new(encoder);
+        for (path, data) in [
+            (LEGACY_OS_KEY_ENTRY, key),
+            ("Default/Network/Cookies", cookies),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o600);
+            header.set_cksum();
+            builder.append_data(&mut header, path, data).unwrap();
+        }
+        builder.into_inner().unwrap().finish().unwrap()
+    }
+
+    fn encrypt_windows_cookie(key: &[u8; 32], value: &[u8]) -> Vec<u8> {
+        use aes_gcm::{aead::Aead, Aes256Gcm, KeyInit, Nonce};
+        let cipher = Aes256Gcm::new_from_slice(key).unwrap();
+        let nonce = [3u8; 12];
+        let ciphertext = cipher.encrypt(Nonce::from_slice(&nonce), value).unwrap();
+        let mut blob = b"v10".to_vec();
+        blob.extend_from_slice(&nonce);
+        blob.extend_from_slice(&ciphertext);
+        blob
+    }
+
+    fn legacy_cookie_db_bytes(key: &[u8; 32], value: &[u8]) -> Vec<u8> {
+        let root =
+            std::env::temp_dir().join(format!("xiya-legacy-cookie-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("Cookies");
+        let source = rusqlite::Connection::open(&path).unwrap();
+        source
+            .execute_batch(
+                "CREATE TABLE cookies (host_key TEXT, value TEXT, encrypted_value BLOB);",
+            )
+            .unwrap();
+        source
+            .execute(
+                "INSERT INTO cookies (host_key, value, encrypted_value) \
+                 VALUES ('legacy.test', '', ?1)",
+                [encrypt_windows_cookie(key, value)],
+            )
+            .unwrap();
+        drop(source);
+        let bytes = fs::read(path).unwrap();
+        let _ = fs::remove_dir_all(root);
+        bytes
+    }
+
+    fn has_legacy_key_entry(bytes: &[u8]) -> bool {
+        let decoder = GzDecoder::new(bytes);
+        let mut archive = tar::Archive::new(decoder);
+        archive
+            .entries()
+            .unwrap()
+            .any(|entry| entry.unwrap().path().unwrap().to_string_lossy() == LEGACY_OS_KEY_ENTRY)
+    }
+
     #[test]
-    fn snapshot_carries_the_cookie_key_to_another_profile() {
+    fn new_snapshot_keeps_the_receivers_local_os_key() {
         let root = std::env::temp_dir().join(format!("xiya-oskey-{}", uuid::Uuid::new_v4()));
         let src = root.join("src");
         let dst = root.join("dst");
         fs::create_dir_all(src.join("Default/Network")).unwrap();
         fs::create_dir_all(&dst).unwrap();
-        fs::write(src.join("Default/Network/Cookies"), b"cookie-db").unwrap();
+        let cookies = rusqlite::Connection::open(src.join("Default/Network/Cookies")).unwrap();
+        cookies
+            .execute_batch(
+                "CREATE TABLE cookies (host_key TEXT, value TEXT, encrypted_value BLOB);",
+            )
+            .unwrap();
+        drop(cookies);
         let (key_a, key_b) = ([7u8; 32], [9u8; 32]);
         write_state(&src, &key_a);
         write_state(&dst, &key_b);
         assert_eq!(export_os_key(&dst).unwrap(), key_b.to_vec());
 
         let (bytes, files) = pack_session(&src).unwrap();
-        assert!(!files.iter().any(|name| name == OS_KEY_ENTRY));
+        assert!(files.iter().any(|name| name == "Default/Network/Cookies"));
+        assert!(!has_legacy_key_entry(&bytes));
         unpack_session(&dst, &bytes).unwrap();
 
-        assert_eq!(export_os_key(&dst).unwrap(), key_a.to_vec());
-        assert!(!dst.join(OS_KEY_ENTRY).exists());
-        assert_eq!(
-            fs::read(dst.join("Default/Network/Cookies")).unwrap(),
-            b"cookie-db"
-        );
+        assert_eq!(export_os_key(&dst).unwrap(), key_b.to_vec());
+        let restored = rusqlite::Connection::open(dst.join("Default/Network/Cookies")).unwrap();
+        let cookie_count: i64 = restored
+            .query_row("SELECT COUNT(*) FROM cookies", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(cookie_count, 0);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn legacy_snapshot_key_does_not_replace_local_password_key_or_database() {
+        let root = std::env::temp_dir().join(format!("xiya-oskey-legacy-{}", uuid::Uuid::new_v4()));
+        let dst = root.join("dst");
+        fs::create_dir_all(dst.join("Default")).unwrap();
+        let (key_a, key_b) = ([7u8; 32], [9u8; 32]);
+        write_state(&dst, &key_b);
+        fs::write(dst.join("Default/Login Data"), b"local-password-database").unwrap();
+
+        unpack_session(&dst, &legacy_key_archive(&key_a)).unwrap();
+
+        assert_eq!(export_os_key(&dst).unwrap(), key_b.to_vec());
+        assert_eq!(
+            fs::read(dst.join("Default/Login Data")).unwrap(),
+            b"local-password-database"
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn legacy_windows_cookie_snapshot_uses_source_key_only_for_in_memory_conversion() {
+        let root = std::env::temp_dir().join(format!("xiya-oskey-cookie-{}", uuid::Uuid::new_v4()));
+        let dst = root.join("dst");
+        fs::create_dir_all(dst.join("Default/Network")).unwrap();
+        let (key_a, key_b) = ([7u8; 32], [9u8; 32]);
+        write_state(&dst, &key_b);
+        fs::write(dst.join("Default/Login Data"), b"local-password-database").unwrap();
+
+        let bytes = legacy_cookie_archive(
+            &key_a,
+            &legacy_cookie_db_bytes(&key_a, b"legacy-cookie"),
+        );
+
+        unpack_session(&dst, &bytes).unwrap();
+
+        assert_eq!(export_os_key(&dst).unwrap(), key_b.to_vec());
+        assert_eq!(
+            fs::read(dst.join("Default/Login Data")).unwrap(),
+            b"local-password-database"
+        );
+        let portable =
+            portable::make_portable_db(&dst, "Default/Network/Cookies", portable::DbKind::Cookies)
+                .unwrap()
+                .unwrap();
+        let expected = [
+            portable::PORTABLE_MARKER,
+            STANDARD.encode(b"legacy-cookie").as_bytes(),
+        ]
+        .concat();
+        assert!(portable
+            .windows(expected.len())
+            .any(|window| window == expected));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn failed_local_key_persistence_rolls_back_cookie_and_preserves_local_state() {
+        let root =
+            std::env::temp_dir().join(format!("xiya-oskey-rollback-{}", uuid::Uuid::new_v4()));
+        let dst = root.join("dst");
+        fs::create_dir_all(dst.join("Default/Network")).unwrap();
+        let local_state = b"not-json";
+        fs::write(dst.join(LOCAL_STATE_FILE), local_state).unwrap();
+        let key_a = [7u8; 32];
+        let bytes = legacy_cookie_archive(
+            &key_a,
+            &legacy_cookie_db_bytes(&key_a, b"legacy-cookie"),
+        );
+
+        let error =
+            unpack_session(&dst, &bytes).expect_err("invalid Local State must abort restore");
+
+        assert!(error.contains("解析 Local State 失败"));
+        assert_eq!(fs::read(dst.join(LOCAL_STATE_FILE)).unwrap(), local_state);
+        assert!(!dst.join("Default/Network/Cookies").exists());
+        assert!(!dst.join(UNPACK_BACKUP_DIR).exists());
+        assert!(!dst.join(UNPACK_STAGE_DIR).exists());
+        let _ = fs::remove_dir_all(root);
     }
 }

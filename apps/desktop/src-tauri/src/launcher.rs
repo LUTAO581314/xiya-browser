@@ -765,11 +765,9 @@ pub fn build_launch_args_with_geo(
     #[cfg(target_os = "macos")]
     args.push("--use-mock-keychain".to_string());
 
-    // Linux Chromium picks the cookie key from the desktop keyring. A team
-    // session synced from another machine cannot carry that key, so use the
-    // deterministic basic store whose key is derived from the fixed password.
+    // Keep Chromium's os_crypt key in the desktop Secret Service keyring.
     #[cfg(target_os = "linux")]
-    args.push("--password-store=basic".to_string());
+    args.push("--password-store=gnome-libsecret".to_string());
 
     if !profile.os_version.trim().is_empty() {
         args.push(format!(
@@ -1041,8 +1039,9 @@ pub async fn launch_profile_session(
         resolve_effective_profile_with_proxy(profile, proxy, resolved_check.as_ref());
     let kernel_exe = resolve_kernel_executable(&settings.kernel_version)?;
     let user_data_dir = data_dir.join("profiles").join(&profile.id);
-    fs::create_dir_all(&user_data_dir)
-        .map_err(|e| format!("创建环境数据目录失败: {e}"))?;
+    fs::create_dir_all(&user_data_dir).map_err(|e| format!("创建环境数据目录失败: {e}"))?;
+    #[cfg(target_os = "linux")]
+    crate::team_sync::migrate_legacy_linux_cookie_store(&user_data_dir)?;
     apply_chromium_preferences(&user_data_dir, &effective_profile)?;
 
     let mut bridge = match proxy {
@@ -1806,12 +1805,20 @@ mod tests {
     }
 
     #[test]
-    fn unix_password_store_and_mock_keychain_are_deterministic() {
-        let args = build_launch_args(&sample_profile(), &AppSettings::default(), Path::new("data"), None, None, &[]);
+    fn unix_cookie_stores_use_the_platform_keyring() {
+        let args = build_launch_args(
+            &sample_profile(),
+            &AppSettings::default(),
+            Path::new("data"),
+            None,
+            None,
+            &[],
+        );
         assert_eq!(
-            args.iter().any(|arg| arg == "--password-store=basic"),
+            args.iter()
+                .any(|arg| arg == "--password-store=gnome-libsecret"),
             cfg!(target_os = "linux"),
-            "Linux must use the deterministic basic password store"
+            "Linux must use the Secret Service password store"
         );
         assert_eq!(
             args.iter().any(|arg| arg == "--use-mock-keychain"),

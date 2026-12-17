@@ -1,4 +1,5 @@
 use super::*;
+use std::path::Path;
 
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -33,6 +34,26 @@ fn raw_tar_gz(name: &[u8], data: &[u8]) -> Vec<u8> {
     let mut builder = tar::Builder::new(encoder);
     builder.append(&header, data).expect("append raw entry");
     builder.into_inner().expect("builder inner").finish().expect("finish gzip")
+}
+
+fn write_cookie_database(path: &Path, value: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.execute_batch("CREATE TABLE cookies (host_key TEXT, value TEXT, encrypted_value BLOB);")
+        .unwrap();
+    conn.execute(
+        "INSERT INTO cookies (host_key, value, encrypted_value) VALUES ('example.test', ?1, X'')",
+        [value],
+    )
+    .unwrap();
+}
+
+fn read_cookie_database(path: &Path) -> String {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.query_row("SELECT value FROM cookies", [], |row| row.get(0))
+        .unwrap()
 }
 
 #[test]
@@ -84,8 +105,12 @@ fn crypto_rejects_wrong_aad_and_wrong_key() {
 #[test]
 fn whitelist_accepts_only_session_paths() {
     assert!(allowed_session_path("Default/Cookies"));
+    assert!(allowed_session_path("Default/Cookies-shm"));
     assert!(allowed_session_path("Default/Network/Cookies"));
-    assert!(allowed_session_path("Default/Local Storage/leveldb/000001.ldb"));
+    assert!(allowed_session_path("Default/Network/Cookies-shm"));
+    assert!(allowed_session_path(
+        "Default/Local Storage/leveldb/000001.ldb"
+    ));
     assert!(!allowed_session_path("Default/Cache/data_0"));
     assert!(!allowed_session_path("Default/Code Cache/js/abc"));
     assert!(!allowed_session_path("Default/Network/Cookies/../../evil"));
@@ -97,9 +122,8 @@ fn pack_session_excludes_cache_and_lock_files() {
     fs::create_dir_all(source.join("Default/Local Storage/leveldb")).unwrap();
     fs::create_dir_all(source.join("Default/Cache")).unwrap();
     fs::create_dir_all(source.join("Default/Code Cache")).unwrap();
-    fs::create_dir_all(source.join("Default/Network")).unwrap();
-    fs::write(source.join("Default/Cookies"), b"cookie-db").unwrap();
-    fs::write(source.join("Default/Network/Cookies"), b"network-cookie-db").unwrap();
+    write_cookie_database(&source.join("Default/Cookies"), "");
+    write_cookie_database(&source.join("Default/Network/Cookies"), "");
     fs::write(source.join("Default/Login Data"), b"login-data-db").unwrap();
     fs::write(
         source.join("Default/Login Data For Account"),
@@ -113,31 +137,64 @@ fn pack_session_excludes_cache_and_lock_files() {
 
     let (bytes, files) = pack_session(&source).expect("pack");
     assert!(files.iter().any(|file| file == "Default/Cookies"));
-    assert!(files.iter().any(|file| file == "Default/Login Data"));
+    assert!(!files.iter().any(|file| file.contains("Login Data")));
     assert!(files
         .iter()
-        .any(|file| file == "Default/Login Data For Account"));
-    assert!(files.iter().any(|file| file == "Default/Local Storage/leveldb/000001.ldb"));
+        .any(|file| file == "Default/Local Storage/leveldb/000001.ldb"));
     assert!(!files.iter().any(|file| file.contains("Cache")));
     assert!(!files.iter().any(|file| file.contains("LOCK")));
 
     let target = temp_dir("pack-dst");
+    fs::create_dir_all(target.join("Default")).unwrap();
+    fs::write(target.join("Default/Login Data"), b"local-password-db").unwrap();
+    fs::write(
+        target.join("Default/Login Data For Account"),
+        b"local-account-password-db",
+    )
+    .unwrap();
     let written = unpack_session(&target, &bytes).expect("unpack");
     assert!(target.join("Default/Cookies").is_file());
     assert_eq!(
         fs::read(target.join("Default/Login Data")).unwrap(),
-        b"login-data-db",
-        "saved-password database must round-trip through the snapshot"
+        b"local-password-db",
+        "session snapshots must not replace the local saved-password database"
     );
     assert_eq!(
         fs::read(target.join("Default/Login Data For Account")).unwrap(),
-        b"login-data-account-db"
+        b"local-account-password-db"
     );
     assert!(target.join("Default/Local Storage/leveldb/000001.ldb").is_file());
     assert!(!target.join("Default/Cache/data_0").exists());
     assert_eq!(written.len(), files.len());
     let _ = fs::remove_dir_all(source);
     let _ = fs::remove_dir_all(target);
+}
+
+#[test]
+fn unpack_ignores_saved_password_databases_from_legacy_snapshots() {
+    for (archive_path, local, file_name) in [
+        (
+            b"Default/Login Data".as_slice(),
+            b"keep-passwords".as_slice(),
+            "Login Data",
+        ),
+        (
+            b"Default/Login Data For Account".as_slice(),
+            b"keep-account-passwords".as_slice(),
+            "Login Data For Account",
+        ),
+    ] {
+        let target = temp_dir("legacy-password");
+        fs::create_dir_all(target.join("Default")).unwrap();
+        fs::write(target.join("Default").join(file_name), local).unwrap();
+        let archive = raw_tar_gz(archive_path, b"old-snapshot-passwords");
+        unpack_session(&target, &archive).expect("legacy password entries are ignored");
+        assert_eq!(
+            fs::read(target.join("Default").join(file_name)).unwrap(),
+            local
+        );
+        fs::remove_dir_all(target).unwrap();
+    }
 }
 
 #[test]
@@ -455,14 +512,6 @@ fn whitelist_includes_history_bookmarks_and_extension_settings() {
         "Default/Bookmarks",
         "Default/Bookmarks.bak",
         "Default/Visited Links",
-        "Default/Web Data",
-        "Default/Web Data-journal",
-        "Default/Login Data",
-        "Default/Login Data-journal",
-        "Default/Login Data-wal",
-        "Default/Login Data For Account",
-        "Default/Login Data For Account-journal",
-        "Default/Login Data For Account-wal",
         "Default/Network/Cookies",
         "Default/Network/Cookies-wal",
         "Default/Extension State/000003.log",
@@ -470,6 +519,15 @@ fn whitelist_includes_history_bookmarks_and_extension_settings() {
         "Default/Sync Extension Settings/ext1/000001.ldb",
     ] {
         assert!(allowed_session_path(allowed), "expected allowed: {allowed}");
+    }
+    for excluded in [
+        "Default/Web Data",
+        "Default/Web Data-journal",
+        "Default/Login Data",
+        "Default/Login Data-wal",
+        "Default/Login Data For Account",
+    ] {
+        assert!(!allowed_session_path(excluded), "must exclude: {excluded}");
     }
     assert!(!allowed_session_path("Default/Cache/data_0"));
     assert!(!allowed_session_path("Default/Code Cache/js/1"));
@@ -628,7 +686,10 @@ fn encrypted_snapshot_revision_body(
 ) -> String {
     let source = temp_dir("snapshot-source");
     fs::create_dir_all(source.join("Default/Network")).unwrap();
-    fs::write(source.join("Default/Network/Cookies"), cookie).unwrap();
+    write_cookie_database(
+        &source.join("Default/Network/Cookies"),
+        std::str::from_utf8(cookie).unwrap(),
+    );
     let (payload, _) = pack_session(&source).unwrap();
     let key = decode_key(key_base64).unwrap();
     let envelope = encrypt_payload(&key, &snapshot_aad(profile_id, revision), &payload).unwrap();
@@ -827,7 +888,7 @@ async fn team_share_profiles_continues_on_extension_and_snapshot_413_and_release
     .unwrap();
     let session_default = dir.join("profiles/p-413/Default");
     fs::create_dir_all(&session_default).unwrap();
-    fs::write(session_default.join("Cookies"), b"cookie-bytes").unwrap();
+    write_cookie_database(&session_default.join("Cookies"), "cookie-bytes");
 
     ctx.change(|s| {
         s.extensions.push(crate::models::ExtensionItem {
@@ -933,13 +994,16 @@ fn unpack_restores_backup_when_the_archive_is_invalid() {
 fn unpack_commit_leaves_no_stage_or_backup() {
     let source = temp_dir("unpack-clean-src");
     fs::create_dir_all(source.join("Default")).unwrap();
-    fs::write(source.join("Default/Cookies"), b"fresh-cookies").unwrap();
+    write_cookie_database(&source.join("Default/Cookies"), "fresh-cookies");
     let (bytes, _) = pack_session(&source).unwrap();
     let target = temp_dir("unpack-clean-dst");
     fs::create_dir_all(target.join("Default")).unwrap();
     fs::write(target.join("Default/Cookies"), b"stale-cookies").unwrap();
     unpack_session(&target, &bytes).unwrap();
-    assert_eq!(fs::read(target.join("Default/Cookies")).unwrap(), b"fresh-cookies");
+    assert_eq!(
+        read_cookie_database(&target.join("Default/Cookies")),
+        "fresh-cookies"
+    );
     assert!(!target.join(session_pack::UNPACK_BACKUP_DIR).exists());
     assert!(!target.join(session_pack::UNPACK_STAGE_DIR).exists());
     assert!(!target.join(session_pack::UNPACK_COMMITTED).exists());
@@ -1112,7 +1176,7 @@ async fn revision_conflict_preserves_local_snapshot_without_retry() {
     );
     let session = dir.join("profiles/prof-retry/Default");
     fs::create_dir_all(&session).unwrap();
-    fs::write(session.join("Cookies"), b"retry-cookie").unwrap();
+    write_cookie_database(&session.join("Cookies"), "retry-cookie");
     ctx.team.upsert_profile(ProfileMeta {
         profile_id: "prof-retry".to_string(),
         group: "default".to_string(),
@@ -1138,8 +1202,14 @@ async fn revision_conflict_preserves_local_snapshot_without_retry() {
     .expect_err("revision conflict must not retry");
     assert!(error.to_string().contains("版本冲突"));
     assert_eq!(*calls.lock().unwrap(), 1);
-    assert_eq!(fs::read(session.join("Cookies")).unwrap(), b"retry-cookie");
-    assert_eq!(snapshot::applied_snapshot_revision(&dir.join("profiles/prof-retry")), Some(1));
+    assert_eq!(
+        read_cookie_database(&session.join("Cookies")),
+        "retry-cookie"
+    );
+    assert_eq!(
+        snapshot::applied_snapshot_revision(&dir.join("profiles/prof-retry")),
+        Some(1)
+    );
     server.abort();
     let _ = fs::remove_dir_all(dir);
 }
@@ -1457,7 +1527,7 @@ async fn keep_local_conflict_returns_success_when_upload_warns_about_release() {
     let (dir, ctx) = make_test_ctx("conflict-upload-warning", state);
     let session_dir = dir.join("profiles/p-conflict");
     fs::create_dir_all(session_dir.join("Default")).unwrap();
-    fs::write(session_dir.join("Default/Cookies"), b"cookie").unwrap();
+    write_cookie_database(&session_dir.join("Default/Cookies"), "cookie");
     record_applied_snapshot(&session_dir, 2);
     snapshot::mark_snapshot_conflict(&session_dir);
 
@@ -1533,8 +1603,8 @@ async fn prepare_launch_pulls_cloud_snapshot_for_markerless_legacy_profile() {
     assert!(lease.is_some());
     assert_eq!(downloads.load(Ordering::SeqCst), 1);
     assert_eq!(
-        fs::read(session.join("Default/Network/Cookies")).unwrap(),
-        b"cloud-legacy"
+        read_cookie_database(&session.join("Default/Network/Cookies")),
+        "cloud-legacy"
     );
     assert_eq!(snapshot::applied_snapshot_revision(&session), Some(3));
     assert!(!snapshot::has_pending_snapshot(&session));
@@ -1612,8 +1682,8 @@ async fn prepare_launch_backs_up_pending_markerless_session_before_pulling_cloud
     assert!(lease.is_some());
     assert_eq!(downloads.load(Ordering::SeqCst), 1);
     assert_eq!(
-        fs::read(session.join("Default/Network/Cookies")).unwrap(),
-        b"cloud-v5"
+        read_cookie_database(&session.join("Default/Network/Cookies")),
+        "cloud-v5"
     );
     assert_eq!(snapshot::applied_snapshot_revision(&session), Some(5));
     assert!(!snapshot::has_pending_snapshot(&session));
@@ -1787,8 +1857,8 @@ async fn restart_after_clear_on_close_repulls_same_revision_instead_of_conflicti
     assert!(lease.is_some());
     assert_eq!(downloads.load(Ordering::SeqCst), 1);
     assert_eq!(
-        fs::read(session.join("Default/Network/Cookies")).unwrap(),
-        b"cloud-v4"
+        read_cookie_database(&session.join("Default/Network/Cookies")),
+        "cloud-v4"
     );
     assert_eq!(snapshot::applied_snapshot_revision(&session), Some(4));
     assert!(!snapshot::is_snapshot_cleared(&session));
@@ -1809,6 +1879,25 @@ fn cleared_launch_decision_is_fail_closed_without_vault_key() {
         snapshot::cleared_launch_decision(true, 5, false),
         RefuseMissingVault
     );
+}
+
+#[test]
+fn shared_configuration_does_not_mask_an_active_state_snapshot() {
+    assert!(!snapshot::stateful_team_session_required(
+        true, true, 0, false, false
+    ));
+    assert!(snapshot::stateful_team_session_required(
+        true, true, 3, false, false
+    ));
+    assert!(snapshot::stateful_team_session_required(
+        true, true, 0, true, false
+    ));
+    assert!(snapshot::stateful_team_session_required(
+        true, true, 0, false, true
+    ));
+    assert!(!snapshot::stateful_team_session_required(
+        true, false, 0, false, false
+    ));
 }
 
 #[tokio::test]

@@ -128,7 +128,8 @@ export function TeamResourcesPanel({
 
   const teamProfiles = status?.profiles ?? [];
   const sharedDeps = resources.filter((r) => r.kind === 'proxy' || r.kind === 'extension');
-  const legacyProfileTemplates = resources.filter((r) => r.kind === 'profile');
+  const profileTemplates = resources.filter((r) => r.kind === 'profile');
+  const profileTemplateIds = new Set(profileTemplates.map((resource) => canonicalLocalId(resource.resourceId)));
 
   return (
     <div className="space-y-3" aria-busy={busyKey !== null}>
@@ -174,7 +175,7 @@ export function TeamResourcesPanel({
             <div>
               <h2 className="text-sm font-semibold">1. 勾选环境一键全量共享</h2>
               <p className="text-[var(--muted)]">
-                自动打包所选环境的配置（含档案中的账号，不含浏览器已存密码）、Cookie/浏览历史快照及关联代理和扩展，跨分组资源自动隔离命名，无需手动逐项发布。
+                自动打包所选环境的配置（含档案中的账号，不含浏览器已存密码）及关联代理和扩展；仅历史有状态共享环境继续包含 Cookie/浏览历史快照。配置模板在各设备使用独立浏览器会话，不传输 Cookie、浏览历史或快照，跨分组资源自动隔离命名。
               </p>
             </div>
             <div className="flex items-center gap-1.5">
@@ -205,6 +206,7 @@ export function TeamResourcesPanel({
                 const checked = selectedProfileIds.has(profile.id);
                 const proxy = profile.proxyId ? proxiesById.get(profile.proxyId) : undefined;
                 const sharedMeta = teamProfiles.find((m) => m.profileId === profile.id);
+                const isConfigurationTemplate = profileTemplateIds.has(profile.id);
                 return (
                   <label
                     key={profile.id}
@@ -222,7 +224,7 @@ export function TeamResourcesPanel({
                       <span className="xiya-badge bg-[var(--bg-chip)] border border-[var(--border)] text-[11px] text-[var(--muted)]">
                         {profile.group || 'default'}
                       </span>
-                      {sharedMeta && (
+                      {isConfigurationTemplate && sharedMeta && sharedMeta.snapshotRevision > 0 ? (
                         <span
                           className="xiya-badge tabular-nums border text-[11px]"
                           style={{
@@ -230,10 +232,39 @@ export function TeamResourcesPanel({
                             borderColor: 'rgba(34, 197, 94, 0.35)',
                             color: 'var(--success)'
                           }}
+                          title={`配置模板独立同步；状态快照仍有效 · 快照 v${sharedMeta.snapshotRevision} · 配置 v${sharedMeta.revision}`}
                         >
-                          已共享 · 快照 v{sharedMeta.snapshotRevision}
+                          模板 + 快照 v{sharedMeta.snapshotRevision}
                         </span>
-                      )}
+                      ) : isConfigurationTemplate ? (
+                        <span
+                          className="xiya-badge border text-[11px]"
+                          style={{
+                            background: 'var(--accent-soft)',
+                            borderColor: 'var(--accent-border)',
+                            color: 'var(--accent)'
+                          }}
+                          title="仅同步配置模板；各设备使用独立会话，不传输 Cookie、浏览历史或快照。"
+                        >
+                          不同步会话
+                        </span>
+                      ) : sharedMeta ? (
+                        <span
+                          className="xiya-badge tabular-nums border text-[11px]"
+                          style={{
+                            background: sharedMeta.snapshotRevision > 0 ? 'var(--success-soft)' : 'var(--accent-soft)',
+                            borderColor: sharedMeta.snapshotRevision > 0 ? 'rgba(34, 197, 94, 0.35)' : 'var(--accent-border)',
+                            color: sharedMeta.snapshotRevision > 0 ? 'var(--success)' : 'var(--accent)'
+                          }}
+                          title={sharedMeta.snapshotRevision > 0
+                            ? `快照 v${sharedMeta.snapshotRevision} · 配置 v${sharedMeta.revision}`
+                            : '当前暂无会话快照；已共享配置，关闭一次浏览器后将自动上传快照'}
+                        >
+                          {sharedMeta.snapshotRevision > 0
+                            ? `已共享 · 快照 v${sharedMeta.snapshotRevision}`
+                            : '已共享 · 暂无快照'}
+                        </span>
+                      ) : null}
                     </span>
                     <span className="text-[var(--muted)] font-mono tabular-nums truncate">
                       {proxy ? `代理: ${proxy.label}` : '直连'} · #{profile.seed}
@@ -287,7 +318,7 @@ export function TeamResourcesPanel({
               </span>
             </div>
             <p className="text-[var(--muted)]">
-              展示服务端所有已授权的共享环境、配置版本、快照版本与占用锁；启动时自动校验锁与同步快照。
+              展示服务端所有已授权的历史有状态共享环境、配置版本、快照版本与占用锁；启动时自动校验锁与同步快照。
             </p>
           </div>
           <div className="flex flex-wrap gap-1.5">
@@ -435,18 +466,18 @@ export function TeamResourcesPanel({
       </section>
 
       {/* Section 3: 共享代理与扩展目录 */}
-      <section aria-label="共享代理与扩展目录" className="xiya-card-interactive space-y-3 p-4">
+      <section aria-label="共享配置模板、代理与扩展目录" className="xiya-card-interactive space-y-3 p-4">
         <div className="flex flex-wrap items-center gap-2">
-          <h2 className="text-sm font-semibold">3. 共享代理与扩展目录</h2>
+          <h2 className="text-sm font-semibold">3. 共享配置模板、代理与扩展目录</h2>
           <span className="xiya-badge tabular-nums bg-[var(--bg-chip)] border border-[var(--border)] text-[var(--muted)]">
-            {sharedDeps.length + legacyProfileTemplates.length} 项
+            {sharedDeps.length + profileTemplates.length} 项
           </span>
         </div>
         <p className="text-[var(--muted)]">
-          随环境自动加密打包或单独发布的团队代理节点与浏览器扩展（支持跨分组同名资源自动隔离）。
+          随环境共享或单独发布的团队配置模板、代理节点与浏览器扩展（支持跨分组同名资源自动隔离）。配置模板本身不传输会话；已登记的状态快照在上方目录中独立显示与同步。
         </p>
 
-        {sharedDeps.length > 0 || legacyProfileTemplates.length > 0 ? (
+        {sharedDeps.length > 0 || profileTemplates.length > 0 ? (
           <div className="overflow-x-auto rounded-lg border border-[var(--border)]">
             <table className="xiya-table w-full text-left text-xs">
               <thead>
@@ -459,17 +490,39 @@ export function TeamResourcesPanel({
                 </tr>
               </thead>
               <tbody>
-                {[...sharedDeps, ...legacyProfileTemplates].map((resource) => {
+                {[...sharedDeps, ...profileTemplates].map((resource) => {
                   const localId = canonicalLocalId(resource.resourceId);
                   const proxyItem = resource.kind === 'proxy' ? proxiesById.get(localId) : undefined;
                   const extItem = resource.kind === 'extension' ? extensionsById.get(localId) : undefined;
                   const profileItem = resource.kind === 'profile' ? profilesById.get(localId) : undefined;
+                  const stateMeta = resource.kind === 'profile'
+                    ? teamProfiles.find((meta) => meta.profileId === localId)
+                    : undefined;
                   const displayName = proxyItem?.label || extItem?.name || profileItem?.name || localId;
                   const localSynced = Boolean(extItem?.enabled || proxyItem || profileItem);
                   return (
                     <tr key={`${resource.kind}:${resource.resourceId}`}>
                       <td className="px-2.5 py-2 break-all">
-                        <span className="font-medium">{displayName}</span>
+                        <span className="inline-flex flex-wrap items-center gap-1.5">
+                          <span className="font-medium">{displayName}</span>
+                          {resource.kind === 'profile' && (
+                            <span
+                              className="xiya-badge border text-[11px]"
+                              style={{
+                                background: 'var(--accent-soft)',
+                                borderColor: 'var(--accent-border)',
+                                color: 'var(--accent)'
+                              }}
+                              title={stateMeta && stateMeta.snapshotRevision > 0
+                                ? `配置模板独立同步；状态快照仍有效 · 快照 v${stateMeta.snapshotRevision}`
+                                : '团队配置模板；每台设备使用独立浏览器会话，Cookie、浏览历史与快照不会在设备间传输。'}
+                            >
+                              {stateMeta && stateMeta.snapshotRevision > 0
+                                ? `模板 + 快照 v${stateMeta.snapshotRevision}`
+                                : '配置模板 · 不同步会话'}
+                            </span>
+                          )}
+                        </span>
                         <span className="block text-[var(--muted)] tabular-nums">
                           {TYPES[resource.kind]} · v{resource.revision}
                         </span>
@@ -534,7 +587,7 @@ export function TeamResourcesPanel({
             </table>
           </div>
         ) : (
-          <p className="py-2 text-[var(--muted)]">当前目录暂无共享代理或扩展。共享绑定了代理/扩展的环境时会自动同步到这里。</p>
+          <p className="py-2 text-[var(--muted)]">当前目录暂无共享配置模板、代理或扩展。共享环境时，相关资源会出现在这里。</p>
         )}
       </section>
 

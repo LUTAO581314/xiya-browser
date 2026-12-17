@@ -214,9 +214,31 @@ export function ProfilesView({
 
   const shareBadge = (profileId: string) => {
     if (!teamConnected) return null;
-    const meta = teamProfilesById.get(profileId);
     const hasTemplate = teamResourceCreators.has(profileId);
-    if (!meta && !hasTemplate) {
+    const meta = teamProfilesById.get(profileId);
+    if (hasTemplate && meta && meta.snapshotRevision > 0) {
+      return (
+        <span
+          className="xiya-badge tabular-nums shrink-0"
+          style={{ background: 'var(--success-soft)', color: 'var(--success)' }}
+          title={`配置模板独立同步；状态快照仍有效 · 快照 v${meta.snapshotRevision} · 配置 v${meta.revision}`}
+        >
+          团队共享 · 快照 v{meta.snapshotRevision}
+        </span>
+      );
+    }
+    if (hasTemplate) {
+      return (
+        <span
+          className="xiya-badge shrink-0"
+          style={{ background: 'var(--accent-soft)', color: 'var(--accent)', borderColor: 'var(--accent-border)' }}
+          title="仅同步环境配置模板；各设备使用独立浏览器会话，不传输 Cookie、浏览历史或状态快照。"
+        >
+          配置模板 · 不同步会话
+        </span>
+      );
+    }
+    if (!meta) {
       if (!teamManager) return null;
       return (
         <span className="inline-flex items-center gap-1 shrink-0">
@@ -264,7 +286,7 @@ export function ProfilesView({
       <span
         className="xiya-badge shrink-0"
         style={{ background: 'var(--accent-soft)', color: 'var(--accent)', borderColor: 'var(--accent-border)' }}
-        title="已共享配置到团队，关闭一次浏览器后将自动上传快照"
+        title="当前暂无会话快照；已共享配置，关闭一次浏览器后将自动上传快照"
       >
         团队共享 · 仅配置
       </span>

@@ -37,7 +37,7 @@ cbc = { version = "0.1", features = ["alloc"] }
 pbkdf2 = { version = "0.12", features = ["hmac"] }
 hmac = "0.12"
 sha1 = "0.10"
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.32", features = ["bundled", "backup", "serialize"] }
 flate2 = "1"
 tar = "0.4"
 axum = { version = "0.8", features = ["ws"] }

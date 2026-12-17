@@ -1,24 +1,28 @@
-//! 跨操作系统传递 Chromium 登录态。
+//! 跨操作系统传递 Chromium Cookie。
 //!
-//! Chromium 在不同系统上用不同的主密钥加密 Cookie 与保存的密码：
 //! Windows 用 `Local State` 里的 32 字节密钥 + AES-256-GCM；macOS 用
-//! Keychain（我们固定 `--use-mock-keychain`，派生密钥为 "mock_password" +
-//! PBKDF2-HMAC-SHA1/1003）或 Linux 的 "peanuts"（`--password-store=basic`）
-//! + AES-128-CBC。直接拷贝 Cookie 数据库到另一个系统是解不开的。
+//! 固定的 mock keychain 派生 AES-128-CBC 密钥；Linux 使用 Secret Service
+//! 中 Chromium 的 Safe Storage 密钥。旧 Linux basic-store `v10` 仅用于读取
+//! 迁移，绝不用作新的本地加密。
 //!
-//! 打包时把能解开的行替换为 `xiya-portable-v1:` + base64 的明文标记，
-//! 解包时再用目标系统自己的密钥重新加密。快照本身仍然端到端加密，
-//! 标记只在快照内部出现。解不开的行保持原样，不会破坏用户已有的数据。
+//! 转换通过 SQLite online backup 在内存中完成；遇到未知格式、损坏或错误密钥
+//! 会中止整个快照。便携标记只在已端到端加密的快照内存缓冲区中短暂存在，
+//! 解包后会先在内存中重新加密，再写入磁盘暂存目录。
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::process::{Command, Output, Stdio};
+#[cfg(target_os = "linux")]
+use std::thread;
 use std::time::Duration;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
-use rusqlite::{params, Connection};
+use rusqlite::{backup::Backup, params, Connection, DatabaseName, OpenFlags};
 
 #[cfg(target_os = "windows")]
-use super::{export_os_key, import_os_key};
+use super::export_os_key;
 
 /// 标记前缀。后接标准 base64 编码的原始明文。
 pub(super) const PORTABLE_MARKER: &[u8] = b"xiya-portable-v1:";
@@ -26,17 +30,15 @@ pub(super) const PORTABLE_MARKER: &[u8] = b"xiya-portable-v1:";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DbKind {
     Cookies,
-    Logins,
 }
 
 /// 需要做跨系统转换的数据库（均为会话白名单内路径）。
 pub(super) const DATABASES: &[(&str, DbKind)] = &[
     ("Default/Network/Cookies", DbKind::Cookies),
     ("Default/Cookies", DbKind::Cookies),
-    ("Default/Login Data", DbKind::Logins),
-    ("Default/Login Data For Account", DbKind::Logins),
 ];
 
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LocalScheme {
     Windows,
@@ -44,64 +46,84 @@ enum LocalScheme {
     Linux,
 }
 
-struct SchemeKey {
+#[derive(Clone)]
+pub(super) struct SchemeKey {
     scheme: LocalScheme,
     key: Vec<u8>,
 }
 
 impl SchemeKey {
-    fn local(user_data_dir: &Path) -> Option<Self> {
+    fn local(user_data_dir: &Path) -> Result<Option<Self>, String> {
         #[cfg(target_os = "windows")]
         {
-            let key = export_os_key(user_data_dir)?;
+            let Some(key) = export_os_key(user_data_dir) else {
+                return Ok(None);
+            };
             if key.len() != 32 {
-                return None;
+                return Err("Windows Chromium os_crypt 密钥长度无效".to_string());
             }
-            Some(Self {
+            Ok(Some(Self {
                 scheme: LocalScheme::Windows,
                 key,
-            })
+            }))
         }
         #[cfg(target_os = "macos")]
         {
             let _ = user_data_dir;
-            Some(Self {
+            Ok(Some(Self {
                 scheme: LocalScheme::Macos,
                 key: derive_cbc_key(b"mock_password", 1003).to_vec(),
-            })
+            }))
         }
         #[cfg(target_os = "linux")]
         {
             let _ = user_data_dir;
-            Some(Self {
+            let Some(secret) = read_chromium_safe_storage_secret()? else {
+                return Ok(None);
+            };
+            Ok(Some(Self {
                 scheme: LocalScheme::Linux,
-                key: derive_cbc_key(b"peanuts", 1).to_vec(),
-            })
+                key: derive_cbc_key(&secret, 1).to_vec(),
+            }))
         }
         #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         {
             let _ = user_data_dir;
-            None
+            Ok(None)
         }
     }
 
     fn decrypt(&self, blob: &[u8]) -> Option<Vec<u8>> {
-        let payload = blob
-            .strip_prefix(b"v10")
-            .or_else(|| blob.strip_prefix(b"v11"))?;
+        let (version, payload) = if let Some(payload) = blob.strip_prefix(b"v10") {
+            (10, payload)
+        } else if let Some(payload) = blob.strip_prefix(b"v11") {
+            (11, payload)
+        } else {
+            return None;
+        };
         if payload.is_empty() {
             return None;
         }
         match self.scheme {
-            LocalScheme::Windows => decrypt_gcm(&self.key, payload),
-            LocalScheme::Macos | LocalScheme::Linux => decrypt_cbc(&self.key, payload),
+            LocalScheme::Windows if version == 10 => decrypt_gcm(&self.key, payload),
+            LocalScheme::Windows => None,
+            LocalScheme::Macos => decrypt_cbc(&self.key, payload),
+            LocalScheme::Linux if version == 10 => {
+                decrypt_cbc(&derive_cbc_key(b"peanuts", 1), payload)
+            }
+            LocalScheme::Linux if version == 11 && !self.key.is_empty() => {
+                decrypt_cbc(&self.key, payload)
+            }
+            LocalScheme::Linux => None,
         }
     }
 
     fn encrypt(&self, plain: &[u8]) -> Option<Vec<u8>> {
         match self.scheme {
             LocalScheme::Windows => encrypt_gcm(&self.key, plain),
-            LocalScheme::Macos | LocalScheme::Linux => encrypt_cbc(&self.key, plain),
+            LocalScheme::Macos => encrypt_cbc(b"v10", &self.key, plain),
+            LocalScheme::Linux if !self.key.is_empty() => encrypt_cbc(b"v11", &self.key, plain),
+            LocalScheme::Linux => None,
         }
     }
 }
@@ -159,7 +181,7 @@ fn decrypt_cbc(key: &[u8], payload: &[u8]) -> Option<Vec<u8>> {
         .ok()
 }
 
-fn encrypt_cbc(key: &[u8], plain: &[u8]) -> Option<Vec<u8>> {
+fn encrypt_cbc(version: &[u8], key: &[u8], plain: &[u8]) -> Option<Vec<u8>> {
     use aes::Aes128;
     use cbc::cipher::{block_padding::Pkcs7, BlockEncryptMut, KeyIvInit};
     if key.len() < 16 {
@@ -171,7 +193,7 @@ fn encrypt_cbc(key: &[u8], plain: &[u8]) -> Option<Vec<u8>> {
     let iv = [b' '; 16];
     let ciphertext = cbc::Encryptor::<Aes128>::new(&key.into(), &iv.into())
         .encrypt_padded_vec_mut::<Pkcs7>(plain);
-    let mut out = b"v10".to_vec();
+    let mut out = version.to_vec();
     out.extend_from_slice(&ciphertext);
     Some(out)
 }
@@ -184,9 +206,129 @@ fn to_portable(plain: &[u8]) -> Vec<u8> {
     out
 }
 
+#[cfg(test)]
 fn from_portable(blob: &[u8]) -> Option<Vec<u8>> {
     let encoded = blob.strip_prefix(PORTABLE_MARKER)?;
     STANDARD.decode(encoded).ok()
+}
+
+#[cfg(target_os = "linux")]
+const SECRET_TOOL_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[cfg(target_os = "linux")]
+fn run_secret_tool(args: &[&str], input: Option<&[u8]>) -> Result<Output, String> {
+    use std::time::Instant;
+
+    let mut command = Command::new("secret-tool");
+    command
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        });
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("无法启动 Linux Secret Service 客户端 secret-tool：{error}"))?;
+    if let Some(input) = input {
+        use std::io::Write;
+        let Some(mut stdin) = child.stdin.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("无法连接 secret-tool 输入流".to_string());
+        };
+        if let Err(error) = stdin.write_all(input) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("写入 Linux Secret Service 请求失败：{error}"));
+        }
+    }
+
+    let deadline = Instant::now() + SECRET_TOOL_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                return child
+                    .wait_with_output()
+                    .map_err(|error| format!("读取 Linux Secret Service 响应失败：{error}"));
+            }
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(25)),
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("Linux Secret Service 请求超时".to_string());
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("检查 Linux Secret Service 请求失败：{error}"));
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_chromium_safe_storage_secret() -> Result<Option<Vec<u8>>, String> {
+    let output = run_secret_tool(
+        &[
+            "lookup",
+            "xdg:schema",
+            "chrome_libsecret_os_crypt_password_v2",
+        ],
+        None,
+    )?;
+    if output.status.success() {
+        let mut secret = output.stdout.as_slice();
+        if let Some(without_newline) = secret.strip_suffix(b"\n") {
+            secret = without_newline;
+        }
+        if let Some(without_carriage_return) = secret.strip_suffix(b"\r") {
+            secret = without_carriage_return;
+        }
+        let secret = secret.to_vec();
+        if secret.is_empty() || secret.len() > 1024 {
+            return Err("Chromium Safe Storage 密钥为空或超出大小上限".to_string());
+        }
+        return Ok(Some(secret));
+    }
+    if output.status.code() == Some(1) {
+        return Ok(None);
+    }
+    Err(format!(
+        "Linux Secret Service 查询失败（退出码 {:?}）",
+        output.status.code()
+    ))
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn ensure_secure_store_available() -> Result<(), String> {
+    if read_chromium_safe_storage_secret()?.is_some() {
+        return Ok(());
+    }
+    let secret = uuid::Uuid::new_v4().simple().to_string();
+    let mut input = secret.as_bytes().to_vec();
+    input.push(b'\n');
+    let output = run_secret_tool(
+        &[
+            "store",
+            "--label=Chromium Safe Storage",
+            "xdg:schema",
+            "chrome_libsecret_os_crypt_password_v2",
+        ],
+        Some(&input),
+    )?;
+    if !output.status.success() {
+        return Err(format!(
+            "Linux Secret Service 无法创建 Chromium Safe Storage 密钥（退出码 {:?}）",
+            output.status.code()
+        ));
+    }
+    if read_chromium_safe_storage_secret()?.as_deref() != Some(secret.as_bytes()) {
+        return Err("Linux Secret Service 未能持久化 Chromium Safe Storage 密钥".to_string());
+    }
+    Ok(())
 }
 
 fn blob_path(base: &Path, suffix: &str) -> PathBuf {
@@ -195,223 +337,444 @@ fn blob_path(base: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn copy_database_files(source: &Path, copy: &Path) -> Option<()> {
-    if fs::copy(source, copy).is_err() {
-        return None;
+fn validate_cookie_database_files(source: &Path, relative: &str) -> Result<(), String> {
+    let metadata = fs::symlink_metadata(source)
+        .map_err(|error| format!("读取 Cookie 数据库大小失败：{error}"))?;
+    if !metadata.is_file() {
+        return Err(format!("Cookie 数据库不是普通文件：{}", source.display()));
     }
+    let mut total_size = metadata.len();
     for suffix in ["-wal", "-shm", "-journal"] {
-        let from = blob_path(source, suffix);
-        if from.is_file() && fs::copy(&from, blob_path(copy, suffix)).is_err() {
-            return None;
+        let sidecar = blob_path(source, suffix);
+        match fs::symlink_metadata(&sidecar) {
+            Ok(metadata) if metadata.is_file() => {
+                total_size = total_size.saturating_add(metadata.len());
+            }
+            Ok(_) => {
+                return Err(format!(
+                    "Cookie 数据库旁路文件类型无效：{}",
+                    sidecar.display()
+                ))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!("读取 Cookie 数据库旁路文件失败：{error}"));
+            }
         }
     }
-    Some(())
+    if total_size > super::MAX_SINGLE_FILE {
+        return Err(format!("Cookie 数据库超出单文件上限：{relative}"));
+    }
+    Ok(())
+}
+
+fn open_database_snapshot(source: &Path) -> Result<Connection, String> {
+    let mut header = [0u8; 16];
+    fs::File::open(source)
+        .and_then(|mut file| file.read_exact(&mut header))
+        .map_err(|error| format!("读取 Chromium Cookie 数据库头失败：{error}"))?;
+    if &header != b"SQLite format 3\0" {
+        return Err("Chromium Cookie 数据库头无效或数据库已损坏".to_string());
+    }
+    let source_conn = Connection::open_with_flags(
+        source,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|error| format!("打开 Chromium Cookie 数据库失败：{error}"))?;
+    source_conn
+        .busy_timeout(Duration::from_secs(3))
+        .map_err(|error| format!("设置 Cookie 数据库超时失败：{error}"))?;
+    let mut snapshot = Connection::open_in_memory()
+        .map_err(|error| format!("创建内存 Cookie 数据库失败：{error}"))?;
+    snapshot
+        .busy_timeout(Duration::from_secs(3))
+        .map_err(|error| format!("设置内存数据库超时失败：{error}"))?;
+    let backup = Backup::new(&source_conn, &mut snapshot)
+        .map_err(|error| format!("创建 Cookie 数据库内存快照失败：{error}"))?;
+    backup
+        .run_to_completion(64, Duration::from_millis(25), None)
+        .map_err(|error| format!("读取 Cookie 数据库内存快照失败：{error}"))?;
+    drop(backup);
+    snapshot
+        .pragma_update(None, "journal_mode", "DELETE")
+        .map_err(|error| format!("规范化内存 Cookie 数据库日志模式失败：{error}"))?;
+    Ok(snapshot)
+}
+
+fn serialize_database(conn: &mut Connection) -> Result<Vec<u8>, String> {
+    conn.pragma_update(None, "journal_mode", "DELETE")
+        .map_err(|error| format!("规范化内存 Cookie 数据库日志模式失败：{error}"))?;
+    let data = conn
+        .serialize(DatabaseName::Main)
+        .map_err(|error| format!("序列化内存 Cookie 数据库失败：{error}"))?;
+    let mut bytes = data.to_vec();
+    if bytes.len() < 100 || !bytes.starts_with(b"SQLite format 3\0") {
+        return Err("序列化后的 Cookie 数据库头无效".to_string());
+    }
+    if !matches!(bytes[18], 1 | 2) || !matches!(bytes[19], 1 | 2) {
+        return Err("序列化后的 Cookie 数据库日志版本无效".to_string());
+    }
+    // The online backup carries committed WAL pages, so the standalone image
+    // must not advertise that it still depends on a WAL sidecar.
+    bytes[18] = 1;
+    bytes[19] = 1;
+    Ok(bytes)
+}
+
+fn read_credential_rows(
+    conn: &Connection,
+    kind: DbKind,
+) -> Result<Vec<(i64, Option<Vec<u8>>)>, String> {
+    let (table, column) = match kind {
+        DbKind::Cookies => ("cookies", "encrypted_value"),
+    };
+    let mut select = conn
+        .prepare(&format!("SELECT rowid, {column} FROM {table}"))
+        .map_err(|error| format!("Cookie 数据库结构不兼容：{error}"))?;
+    let rows = select
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .map_err(|error| format!("读取 Cookie 数据库凭据失败：{error}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("读取 Cookie 数据库凭据失败：{error}"))?;
+    Ok(rows)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn has_legacy_linux_cookie_rows(user_data_dir: &Path) -> Result<bool, String> {
+    let mut legacy_found = false;
+    for (relative, kind) in DATABASES {
+        let source = user_data_dir.join(relative);
+        match fs::symlink_metadata(&source) {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => {
+                return Err(format!(
+                    "Linux Cookie 数据库不是普通文件：{}",
+                    source.display()
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(format!("读取 Linux Cookie 数据库失败：{error}"));
+            }
+        }
+        validate_cookie_database_files(&source, relative)?;
+        let mut conn = open_database_snapshot(&source)?;
+        for (rowid, blob) in read_credential_rows(&conn, *kind)? {
+            let Some(blob) = blob.filter(|blob| !blob.is_empty()) else {
+                continue;
+            };
+            if blob.starts_with(PORTABLE_MARKER) {
+                return Err(format!(
+                    "本地 Cookie 数据库第 {rowid} 行仍含便携凭据标记，拒绝启动迁移"
+                ));
+            }
+            if blob.starts_with(b"v10") {
+                legacy_found = true;
+            } else if !blob.starts_with(b"v11") {
+                return Err(format!(
+                    "本地 Cookie 数据库第 {rowid} 行使用未知加密格式，拒绝启动迁移"
+                ));
+            }
+        }
+    }
+    Ok(legacy_found)
 }
 
 fn convert_rows_to_portable(
-    conn: &Connection,
+    conn: &mut Connection,
     kind: DbKind,
     key: &SchemeKey,
-) -> Option<bool> {
+) -> Result<usize, String> {
     let (table, column) = match kind {
         DbKind::Cookies => ("cookies", "encrypted_value"),
-        DbKind::Logins => ("logins", "password_value"),
     };
-    let Ok(mut select) = conn.prepare(&format!("SELECT rowid, {column} FROM {table}")) else {
-        return None;
-    };
-    let Ok(mapped) = select.query_map([], |row| Ok((row.get(0)?, row.get(1)?))) else {
-        return None;
-    };
-    let rows: Vec<(i64, Option<Vec<u8>>)> = mapped.filter_map(Result::ok).collect();
-    drop(select);
+    let tx = conn
+        .transaction()
+        .map_err(|error| format!("开启 Cookie 数据库转换事务失败：{error}"))?;
+    let rows = read_credential_rows(&tx, kind)?;
     let mut updates = Vec::new();
     for (rowid, blob) in rows {
-        let Some(blob) = blob else { continue };
-        if blob.is_empty() || blob.starts_with(PORTABLE_MARKER) {
+        let Some(blob) = blob.filter(|blob| !blob.is_empty()) else {
             continue;
+        };
+        if let Some(encoded) = blob.strip_prefix(PORTABLE_MARKER) {
+            if STANDARD.decode(encoded).is_err() {
+                return Err(format!("Cookie 数据库第 {rowid} 行的便携凭据标记已损坏"));
+            }
+            return Err(format!(
+                "本地 Cookie 数据库第 {rowid} 行仍含未恢复的便携凭据标记"
+            ));
         }
-        if let Some(plain) = key.decrypt(&blob) {
-            updates.push((rowid, to_portable(&plain)));
-        }
+        let version = if blob.starts_with(b"v10") {
+            "v10"
+        } else if blob.starts_with(b"v11") {
+            "v11"
+        } else {
+            return Err(format!(
+                "Cookie 数据库第 {rowid} 行使用未知加密格式，已拒绝部分快照"
+            ));
+        };
+        let plain = key.decrypt(&blob).ok_or_else(|| {
+            format!("Cookie 数据库第 {rowid} 行的 {version} 凭据无法解密（密钥错误或数据损坏）")
+        })?;
+        updates.push((rowid, to_portable(&plain)));
     }
-    if updates.is_empty() {
-        return Some(false);
-    }
-    let Ok(mut update) = conn.prepare(&format!("UPDATE {table} SET {column}=?1 WHERE rowid=?2")) else {
-        return None;
-    };
     for (rowid, blob) in &updates {
-        if update.execute(params![blob, rowid]).is_err() {
-            return None;
-        }
+        tx.execute(
+            &format!("UPDATE {table} SET {column}=?1 WHERE rowid=?2"),
+            params![blob, rowid],
+        )
+        .map_err(|error| format!("转换 Cookie 数据库第 {rowid} 行失败：{error}"))?;
     }
-    Some(true)
+    tx.commit()
+        .map_err(|error| format!("提交 Cookie 数据库转换失败：{error}"))?;
+    Ok(updates.len())
 }
 
-/// 把一个 Chromium 登录数据库转换为便携标记版本，返回转换后的主数据库字节。
-/// 无法解密任何行、数据库结构不符或转换失败时返回 None，调用方应保留原始文件。
+/// 将 Cookie 数据库复制到内存并转换便携凭据；不在文件系统创建明文副本。
 pub(super) fn make_portable_db(
     user_data_dir: &Path,
     relative: &str,
     kind: DbKind,
-) -> Option<Vec<u8>> {
-    let key = SchemeKey::local(user_data_dir)?;
+) -> Result<Option<Vec<u8>>, String> {
     let source = user_data_dir.join(relative);
+    make_portable_db_using_key(&source, relative, kind, None, user_data_dir)
+}
+
+fn make_portable_db_using_key(
+    source: &Path,
+    relative: &str,
+    kind: DbKind,
+    supplied_key: Option<&SchemeKey>,
+    user_data_dir: &Path,
+) -> Result<Option<Vec<u8>>, String> {
     if !source.is_file() {
-        return None;
+        return Ok(None);
     }
-    let temp = std::env::temp_dir().join(format!("xiya-portable-{}", uuid::Uuid::new_v4()));
-    if fs::create_dir_all(&temp).is_err() {
-        return None;
-    }
-    let result = (|| -> Option<Vec<u8>> {
-        let name = Path::new(relative).file_name()?;
-        let copy = temp.join(name);
-        copy_database_files(&source, &copy)?;
-        let Ok(conn) = Connection::open(&copy) else {
-            return None;
+    validate_cookie_database_files(source, relative)?;
+    let mut conn = open_database_snapshot(&source)?;
+    let rows = read_credential_rows(&conn, kind)?;
+    let mut has_encrypted_values = false;
+    let mut requires_secure_linux_key = false;
+    for (rowid, blob) in rows {
+        let Some(blob) = blob.filter(|blob| !blob.is_empty()) else {
+            continue;
         };
-        if conn.busy_timeout(Duration::from_secs(3)).is_err() {
-            return None;
+        if blob.starts_with(PORTABLE_MARKER) {
+            return Err(format!("本地 Cookie 数据库第 {rowid} 行仍含便携凭据标记"));
         }
-        if !convert_rows_to_portable(&conn, kind, &key)? {
-            return None;
+        if !blob.starts_with(b"v10") && !blob.starts_with(b"v11") {
+            return Err(format!(
+                "Cookie 数据库第 {rowid} 行使用未知加密格式，已拒绝部分快照"
+            ));
         }
-        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-        let _ = conn.pragma_update(None, "journal_mode", "DELETE");
-        drop(conn);
-        let wal = blob_path(&copy, "-wal");
-        if fs::metadata(&wal).map(|meta| meta.len() > 0).unwrap_or(false) {
-            return None;
-        }
-        fs::read(&copy).ok()
-    })();
-    let _ = fs::remove_dir_all(&temp);
-    result
+        requires_secure_linux_key |= blob.starts_with(b"v11");
+        has_encrypted_values = true;
+    }
+    if !has_encrypted_values {
+        return Ok(None);
+    }
+    let local_key;
+    let key = if let Some(key) = supplied_key {
+        key
+    } else if cfg!(target_os = "linux") && !requires_secure_linux_key {
+        local_key = SchemeKey {
+            scheme: LocalScheme::Linux,
+            key: Vec::new(),
+        };
+        &local_key
+    } else {
+        local_key = SchemeKey::local(user_data_dir)?.ok_or_else(|| {
+            if cfg!(target_os = "linux") {
+                "Linux Chromium Safe Storage 密钥不可用，无法迁移 v11 Cookie".to_string()
+            } else {
+                "无法读取当前平台的 Chromium Cookie 密钥".to_string()
+            }
+        })?;
+        &local_key
+    };
+    let converted = convert_rows_to_portable(&mut conn, kind, key)?;
+    if converted == 0 {
+        return Ok(None);
+    }
+    let bytes = serialize_database(&mut conn)?;
+    if bytes.len() as u64 > super::MAX_SINGLE_FILE {
+        return Err(format!("转换后的 Cookie 数据库超出单文件上限：{relative}"));
+    }
+    Ok(Some(bytes))
+}
+
+pub(super) fn convert_legacy_windows_database_bytes(
+    bytes: &[u8],
+    kind: DbKind,
+    source_key: &[u8],
+) -> Result<Vec<u8>, String> {
+    if source_key.len() != 32 {
+        return Err("旧快照中的 Windows Chromium 密钥长度无效".to_string());
+    }
+    let mut conn = deserialize_database(bytes)?;
+    let key = SchemeKey {
+        scheme: LocalScheme::Windows,
+        key: source_key.to_vec(),
+    };
+    if convert_rows_to_portable(&mut conn, kind, &key)? == 0 {
+        return Ok(bytes.to_vec());
+    }
+    serialize_database(&mut conn)
 }
 
 /// Windows 解包后如果目标配置还没有 `os_crypt` 密钥，则生成一把新密钥。
 /// 只有不存在任何 Local State 密钥时才会走到这里，不会破坏已有登录态。
-fn ensure_host_key(user_data_dir: &Path) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    {
-        if export_os_key(user_data_dir).is_some() {
-            return Ok(());
-        }
-        let mut key = [0u8; 32];
-        key[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
-        key[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
-        import_os_key(user_data_dir, &key)
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = user_data_dir;
-        Ok(())
-    }
+pub(super) fn database_kind(path: &str) -> Option<DbKind> {
+    DATABASES
+        .iter()
+        .find_map(|(database, kind)| (*database == path).then_some(*kind))
 }
 
-fn contains_marker(bytes: &[u8]) -> bool {
+pub(super) fn is_cookie_database_sidecar(path: &str) -> bool {
+    ["-wal", "-journal", "-shm"]
+        .iter()
+        .any(|suffix| path.strip_suffix(suffix).and_then(database_kind).is_some())
+}
+
+pub(super) fn contains_marker(bytes: &[u8]) -> bool {
     bytes
         .windows(PORTABLE_MARKER.len())
         .any(|window| window == PORTABLE_MARKER)
 }
 
-fn database_has_marker(path: &Path) -> Result<bool, String> {
-    let main = fs::read(path).map_err(|error| format!("读取会话数据库失败：{error}"))?;
-    if contains_marker(&main) {
-        return Ok(true);
+fn deserialize_database(bytes: &[u8]) -> Result<Connection, String> {
+    if bytes.is_empty() || bytes.len() as u64 > super::MAX_SINGLE_FILE {
+        return Err("Cookie 数据库字节长度无效".to_string());
     }
-    for suffix in ["-wal", "-journal"] {
-        let sidecar = blob_path(path, suffix);
-        if let Ok(bytes) = fs::read(&sidecar) {
-            if contains_marker(&bytes) {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
-}
-
-fn restore_db(path: &Path, kind: DbKind, key: &SchemeKey) -> Result<(), String> {
-    let (table, column) = match kind {
-        DbKind::Cookies => ("cookies", "encrypted_value"),
-        DbKind::Logins => ("logins", "password_value"),
+    let mut conn = Connection::open_in_memory()
+        .map_err(|error| format!("创建内存 Cookie 数据库失败：{error}"))?;
+    // SAFETY: SQLite allocated this buffer, it is unique and large enough for the
+    // serialized image, and OwnedData takes ownership of that same allocation.
+    let data = unsafe {
+        let raw = rusqlite::ffi::sqlite3_malloc64(bytes.len() as u64).cast::<u8>();
+        let pointer = std::ptr::NonNull::new(raw)
+            .ok_or_else(|| "为内存 Cookie 数据库分配空间失败".to_string())?;
+        pointer
+            .as_ptr()
+            .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
+        rusqlite::serialize::OwnedData::from_raw_nonnull(pointer, bytes.len())
     };
-    let mut conn = Connection::open(path).map_err(|error| error.to_string())?;
-    conn.busy_timeout(Duration::from_secs(3))
-        .map_err(|error| error.to_string())?;
-    {
-        let tx = conn.transaction().map_err(|error| error.to_string())?;
-        let mut updates = Vec::new();
-        {
-            let mut select = tx
-                .prepare(&format!("SELECT rowid, {column} FROM {table}"))
-                .map_err(|error| error.to_string())?;
-            let rows = select
-                .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<Vec<u8>>>(1)?)))
-                .map_err(|error| error.to_string())?;
-            for row in rows {
-                let (rowid, blob) = row.map_err(|error| error.to_string())?;
-                let Some(blob) = blob else { continue };
-                let Some(plain) = from_portable(&blob) else {
-                    continue;
-                };
-                let encrypted = key
-                    .encrypt(&plain)
-                    .ok_or_else(|| "无法用本机密钥加密登录态".to_string())?;
-                updates.push((rowid, encrypted));
-            }
-        }
-        for (rowid, blob) in updates {
-            match kind {
-                DbKind::Cookies => {
-                    tx.execute(
-                        "UPDATE cookies SET encrypted_value=?1, value='' WHERE rowid=?2",
-                        params![blob, rowid],
-                    )
-                    .map_err(|error| error.to_string())?;
-                }
-                DbKind::Logins => {
-                    tx.execute(
-                        "UPDATE logins SET password_value=?1 WHERE rowid=?2",
-                        params![blob, rowid],
-                    )
-                    .map_err(|error| error.to_string())?;
-                }
-            }
-        }
-        tx.commit().map_err(|error| error.to_string())?;
-    }
-    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-    Ok(())
+    conn.deserialize(DatabaseName::Main, data, false)
+        .map_err(|error| format!("解析内存 Cookie 数据库失败：{error}"))?;
+    Ok(conn)
 }
 
-/// 解包后把快照里的便携登录态重新加密为本机格式。
-pub(super) fn restore_portable_credentials(user_data_dir: &Path) -> Result<(), String> {
-    let mut key: Option<SchemeKey> = None;
-    for (relative, kind) in DATABASES {
-        let path = user_data_dir.join(relative);
-        if !path.is_file() {
-            continue;
-        }
-        if !database_has_marker(&path)? {
-            continue;
-        }
-        if key.is_none() {
-            ensure_host_key(user_data_dir)?;
-            key = SchemeKey::local(user_data_dir);
-            if key.is_none() {
-                return Ok(());
-            }
-        }
-        let Some(local_key) = key.as_ref() else {
+fn restore_portable_rows(
+    conn: &mut Connection,
+    kind: DbKind,
+    key: &SchemeKey,
+) -> Result<usize, String> {
+    let tx = conn
+        .transaction()
+        .map_err(|error| format!("开启 Cookie 恢复事务失败：{error}"))?;
+    let rows = read_credential_rows(&tx, kind)?;
+    let mut updates = Vec::new();
+    for (rowid, blob) in rows {
+        let Some(blob) = blob.filter(|blob| !blob.is_empty()) else {
             continue;
         };
-        restore_db(&path, *kind, local_key)
-            .map_err(|error| format!("恢复登录态失败（{relative}）：{error}"))?;
+        if let Some(encoded) = blob.strip_prefix(PORTABLE_MARKER) {
+            let plain = STANDARD
+                .decode(encoded)
+                .map_err(|error| format!("快照 Cookie 第 {rowid} 行的便携标记损坏：{error}"))?;
+            let encrypted = key
+                .encrypt(&plain)
+                .ok_or_else(|| "无法使用本机密钥重新加密 Cookie".to_string())?;
+            updates.push((rowid, encrypted));
+        } else if blob.starts_with(b"v10") || blob.starts_with(b"v11") {
+            return Err(format!(
+                "快照 Cookie 第 {rowid} 行未转换为便携格式，已拒绝部分恢复"
+            ));
+        } else {
+            return Err(format!("快照 Cookie 第 {rowid} 行使用未知格式，已拒绝恢复"));
+        }
     }
-    Ok(())
+    for (rowid, blob) in &updates {
+        tx.execute(
+            "UPDATE cookies SET encrypted_value=?1, value='' WHERE rowid=?2",
+            params![blob, rowid],
+        )
+        .map_err(|error| format!("重新加密 Cookie 第 {rowid} 行失败：{error}"))?;
+    }
+    tx.commit()
+        .map_err(|error| format!("提交 Cookie 恢复事务失败：{error}"))?;
+    Ok(updates.len())
+}
+
+pub(super) fn prepare_restore_key(
+    user_data_dir: &Path,
+) -> Result<(SchemeKey, Option<Vec<u8>>), String> {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(key) = export_os_key(user_data_dir) {
+            return Ok((
+                SchemeKey {
+                    scheme: LocalScheme::Windows,
+                    key,
+                },
+                None,
+            ));
+        }
+        let mut key = [0u8; 32];
+        key[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        key[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        return Ok((
+            SchemeKey {
+                scheme: LocalScheme::Windows,
+                key: key.to_vec(),
+            },
+            Some(key.to_vec()),
+        ));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = user_data_dir;
+        return Ok((
+            SchemeKey {
+                scheme: LocalScheme::Macos,
+                key: derive_cbc_key(b"mock_password", 1003).to_vec(),
+            },
+            None,
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let key = SchemeKey::local(user_data_dir)?
+            .filter(|key| !key.key.is_empty())
+            .ok_or_else(|| {
+                "Linux Chromium Safe Storage 密钥不可用；未写入解包暂存目录".to_string()
+            })?;
+        return Ok((key, None));
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        let _ = user_data_dir;
+        Err("当前平台不支持恢复 Chromium Cookie".to_string())
+    }
+}
+
+pub(super) fn restore_portable_db_bytes(
+    bytes: &[u8],
+    kind: DbKind,
+    key: &SchemeKey,
+) -> Result<Vec<u8>, String> {
+    let mut conn = deserialize_database(bytes)?;
+    let rows = read_credential_rows(&conn, kind)?;
+    if !rows.iter().any(|(_, blob)| {
+        blob.as_deref()
+            .map(|blob| blob.starts_with(PORTABLE_MARKER))
+            .unwrap_or(false)
+    }) {
+        return Ok(bytes.to_vec());
+    }
+    restore_portable_rows(&mut conn, kind, key)?;
+    serialize_database(&mut conn)
 }
 
 #[cfg(test)]
@@ -441,146 +804,296 @@ mod tests {
     fn linux_key() -> SchemeKey {
         SchemeKey {
             scheme: LocalScheme::Linux,
-            key: derive_cbc_key(b"peanuts", 1).to_vec(),
+            key: derive_cbc_key(b"test-safe-storage", 1).to_vec(),
         }
     }
 
+    fn create_cookie_db(path: &Path, rows: &[(&str, Vec<u8>)]) {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE cookies (host_key TEXT, value TEXT, encrypted_value BLOB);",
+        )
+        .unwrap();
+        for (host, value) in rows {
+            conn.execute(
+                "INSERT INTO cookies (host_key, value, encrypted_value) VALUES (?1, '', ?2)",
+                params![host, value],
+            )
+            .unwrap();
+        }
+    }
+
+    fn cookie_bytes(bytes: &[u8]) -> Vec<u8> {
+        let conn = deserialize_database(bytes).unwrap();
+        let rows = read_credential_rows(&conn, DbKind::Cookies).unwrap();
+        let (_, blob) = rows.into_iter().next().unwrap();
+        blob.unwrap()
+    }
+
     #[test]
-    fn round_trips_credentials_across_windows_macos_and_linux() {
+    fn round_trips_supported_windows_mac_and_linux_cookie_formats() {
         let plaintext = b"cookie-value-\x00-\xff".to_vec();
-        for source in [windows_key(), mac_key(), linux_key()] {
-            let blob = source.encrypt(&plaintext).unwrap();
-            assert_eq!(source.decrypt(&blob).unwrap(), plaintext);
+        let windows = windows_key();
+        let mac = mac_key();
+        let linux = linux_key();
+        let linux_basic = SchemeKey {
+            scheme: LocalScheme::Linux,
+            key: Vec::new(),
+        };
+        let cases = [
+            (windows.clone(), windows.encrypt(&plaintext).unwrap()),
+            (mac.clone(), mac.encrypt(&plaintext).unwrap()),
+            (
+                linux_basic.clone(),
+                encrypt_cbc(b"v10", &derive_cbc_key(b"peanuts", 1), &plaintext).unwrap(),
+            ),
+            (linux.clone(), linux.encrypt(&plaintext).unwrap()),
+        ];
+        let targets = [windows, mac, linux];
+        for (source, encrypted) in cases {
+            assert_eq!(source.decrypt(&encrypted).unwrap(), plaintext);
             let portable = to_portable(&plaintext);
             assert_eq!(from_portable(&portable).unwrap(), plaintext);
-            for target in [windows_key(), mac_key(), linux_key()] {
-                let reencrypted = target.encrypt(&from_portable(&portable).unwrap()).unwrap();
+            for target in &targets {
+                let reencrypted = target.encrypt(&plaintext).unwrap();
                 assert_eq!(target.decrypt(&reencrypted).unwrap(), plaintext);
             }
         }
     }
 
     #[test]
-    fn converts_cookie_and_login_rows_and_restores_with_another_platform_key() {
-        let dir = temp_dir("db");
+    fn converts_in_memory_database_and_restores_with_target_key() {
+        let source_key = windows_key();
+        let target_key = linux_key();
+        let cookie = source_key.encrypt(b"cookie-secret").unwrap();
+        let dir = temp_dir("convert");
         let path = dir.join("Cookies");
-        let windows = windows_key();
-        let mac = mac_key();
-        {
-            let conn = Connection::open(&path).unwrap();
-            conn.execute_batch(
-                "CREATE TABLE cookies (host_key TEXT, value TEXT, encrypted_value BLOB);
-                 CREATE TABLE logins (origin_url TEXT, password_value BLOB);",
-            )
-            .unwrap();
-            let cookie = windows.encrypt(b"cookie-secret").unwrap();
-            let password = windows.encrypt(b"password-secret").unwrap();
-            conn.execute(
-                "INSERT INTO cookies (host_key, value, encrypted_value) VALUES ('example.com', '', ?1)",
-                params![cookie],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO logins (origin_url, password_value) VALUES ('https://example.com', ?1)",
-                params![password],
-            )
-            .unwrap();
-        }
-        {
-            let conn = Connection::open(&path).unwrap();
-            let changed = convert_rows_to_portable(&conn, DbKind::Cookies, &windows).unwrap();
-            assert!(changed);
-        }
-        {
-            let conn = Connection::open(&path).unwrap();
-            let changed = convert_rows_to_portable(&conn, DbKind::Logins, &windows).unwrap();
-            assert!(changed);
-        }
-        assert!(database_has_marker(&path).unwrap());
-        restore_db(&path, DbKind::Cookies, &mac).unwrap();
-        restore_db(&path, DbKind::Logins, &mac).unwrap();
-        assert!(!database_has_marker(&path).unwrap());
-        let conn = Connection::open(&path).unwrap();
-        let cookie: Vec<u8> = conn
-            .query_row("SELECT encrypted_value FROM cookies", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(mac.decrypt(&cookie).unwrap(), b"cookie-secret");
-        let password: Vec<u8> = conn
-            .query_row("SELECT password_value FROM logins", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(mac.decrypt(&password).unwrap(), b"password-secret");
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn leaves_plain_and_unreadable_rows_untouched() {
-        let dir = temp_dir("raw");
-        let path = dir.join("Cookies");
-        {
-            let conn = Connection::open(&path).unwrap();
-            conn.execute_batch(
-                "CREATE TABLE cookies (host_key TEXT, value TEXT, encrypted_value BLOB);",
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO cookies VALUES ('a', 'plain', X'010203')",
-                [],
-            )
-            .unwrap();
-        }
-        {
-            let conn = Connection::open(&path).unwrap();
-            let changed = convert_rows_to_portable(&conn, DbKind::Cookies, &mac_key()).unwrap();
-            assert!(!changed);
-        }
-        assert!(!database_has_marker(&path).unwrap());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn restore_without_markers_keeps_local_state_and_databases_untouched() {
-        let dir = temp_dir("no-marker");
-        fs::create_dir_all(dir.join("Default/Network")).unwrap();
-        fs::write(dir.join("Local State"), b"local-state").unwrap();
-        fs::write(dir.join("Default/Network/Cookies"), b"cloud-v5").unwrap();
-        restore_portable_credentials(&dir).unwrap();
-        assert_eq!(fs::read(dir.join("Local State")).unwrap(), b"local-state");
+        create_cookie_db(&path, &[("example.com", cookie)]);
+        let original = fs::read(&path).unwrap();
+        let portable = make_portable_db_using_key(
+            &path,
+            "Default/Network/Cookies",
+            DbKind::Cookies,
+            Some(&source_key),
+            &dir,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        assert!(!portable
+            .windows(b"cookie-secret".len())
+            .any(|window| window == b"cookie-secret"));
+        let portable_blob = cookie_bytes(&portable);
+        assert_eq!(from_portable(&portable_blob).unwrap(), b"cookie-secret");
+        let restored = restore_portable_db_bytes(&portable, DbKind::Cookies, &target_key).unwrap();
+        let encrypted_blob = cookie_bytes(&restored);
+        assert_eq!(encrypted_blob.get(..3), Some(b"v11".as_slice()));
         assert_eq!(
-            fs::read(dir.join("Default/Network/Cookies")).unwrap(),
-            b"cloud-v5"
+            target_key.decrypt(&encrypted_blob).unwrap(),
+            b"cookie-secret"
         );
-        let _ = fs::remove_dir_all(&dir);
+        fs::remove_dir_all(dir).unwrap();
     }
 
-    #[cfg(not(target_os = "windows"))]
     #[test]
-    fn packs_a_real_cookie_database_into_portable_markers() {
-        let dir = temp_dir("pack");
-        let db = dir.join("Default/Network/Cookies");
-        fs::create_dir_all(db.parent().unwrap()).unwrap();
-        let key = SchemeKey::local(&dir).unwrap();
-        {
-            let conn = Connection::open(&db).unwrap();
-            conn.execute_batch(
-                "CREATE TABLE cookies (host_key TEXT, value TEXT, encrypted_value BLOB);",
+    fn migrates_legacy_linux_basic_cookie_to_secret_service_format_in_memory() {
+        let legacy_key = SchemeKey {
+            scheme: LocalScheme::Linux,
+            key: Vec::new(),
+        };
+        let target_key = linux_key();
+        let v10 = encrypt_cbc(b"v10", &derive_cbc_key(b"peanuts", 1), b"old-basic-cookie").unwrap();
+        let dir = temp_dir("legacy-linux");
+        let path = dir.join("Cookies");
+        create_cookie_db(&path, &[("legacy.test", v10)]);
+        let original = fs::read(&path).unwrap();
+        let portable = make_portable_db_using_key(
+            &path,
+            "Default/Network/Cookies",
+            DbKind::Cookies,
+            Some(&legacy_key),
+            &dir,
+        )
+        .unwrap()
+        .unwrap();
+        let reencrypted =
+            restore_portable_db_bytes(&portable, DbKind::Cookies, &target_key).unwrap();
+        let restored_cookie = cookie_bytes(&reencrypted);
+        assert_eq!(restored_cookie.get(..3), Some(b"v11".as_slice()));
+        assert_eq!(
+            target_key.decrypt(&restored_cookie).unwrap(),
+            b"old-basic-cookie"
+        );
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn legacy_detection_rejects_symlink_cookie_sidecars() {
+        use std::os::unix::fs::symlink;
+
+        let dir = temp_dir("symlink-sidecar");
+        let profile = dir.join("profile");
+        let path = profile.join("Default/Network/Cookies");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        create_cookie_db(&path, &[]);
+        let outside = dir.join("outside-wal");
+        fs::write(&outside, b"not a cookie sidecar").unwrap();
+        symlink(&outside, blob_path(&path, "-wal")).unwrap();
+
+        let error = has_legacy_linux_cookie_rows(&profile).expect_err("symlink sidecar rejected");
+        assert!(error.contains("旁路文件类型无效"));
+        assert_eq!(fs::read(&outside).unwrap(), b"not a cookie sidecar");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn conversion_rejects_mixed_unknown_and_corrupt_rows_without_mutating_source() {
+        let source_key = windows_key();
+        let valid = source_key.encrypt(b"valid-cookie").unwrap();
+        let mut corrupted = source_key.encrypt(b"corrupt-cookie").unwrap();
+        let last = corrupted.len() - 1;
+        corrupted[last] ^= 0x80;
+        let cases = [
+            (
+                "mixed",
+                vec![
+                    ("valid.test", valid),
+                    ("unknown.test", b"v99unknown".to_vec()),
+                ],
+            ),
+            ("corrupt", vec![("corrupt.test", corrupted)]),
+            (
+                "wrong-key",
+                vec![("wrong.test", windows_key().encrypt(b"secret").unwrap())],
+            ),
+        ];
+        for (tag, rows) in cases {
+            let dir = temp_dir(tag);
+            let path = dir.join("Cookies");
+            create_cookie_db(&path, &rows);
+            let original = fs::read(&path).unwrap();
+            let error = make_portable_db_using_key(
+                &path,
+                "Default/Network/Cookies",
+                DbKind::Cookies,
+                Some(&SchemeKey {
+                    scheme: LocalScheme::Windows,
+                    key: vec![8u8; 32],
+                }),
+                &dir,
             )
-            .unwrap();
-            let cookie = key.encrypt(b"secret").unwrap();
-            conn.execute(
-                "INSERT INTO cookies VALUES ('example.com', '', ?1)",
-                params![cookie],
-            )
-            .unwrap();
+            .expect_err("conversion must fail closed");
+            assert!(
+                error.contains("未知加密格式")
+                    || error.contains("无法解密")
+                    || error.contains("错误密钥"),
+                "unexpected error: {error}"
+            );
+            assert_eq!(fs::read(&path).unwrap(), original);
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+            fs::remove_dir_all(dir).unwrap();
         }
-        assert!(!database_has_marker(&db).unwrap());
-        let portable = make_portable_db(&dir, "Default/Network/Cookies", DbKind::Cookies).unwrap();
-        let copy = dir.join("portable.db");
-        fs::write(&copy, portable).unwrap();
-        let conn = Connection::open(&copy).unwrap();
-        let blob: Vec<u8> = conn
-            .query_row("SELECT encrypted_value FROM cookies", [], |row| row.get(0))
+    }
+
+    #[test]
+    fn malformed_database_and_invalid_portable_marker_are_rejected() {
+        let dir = temp_dir("malformed");
+        let path = dir.join("Cookies");
+        fs::write(&path, b"not a sqlite database").unwrap();
+        assert!(make_portable_db_using_key(
+            &path,
+            "Default/Network/Cookies",
+            DbKind::Cookies,
+            Some(&windows_key()),
+            &dir
+        )
+        .is_err());
+        fs::remove_file(&path).unwrap();
+        create_cookie_db(&path, &[("bad-marker", [PORTABLE_MARKER, b"%%%"].concat())]);
+        let portable = fs::read(&path).unwrap();
+        let error = restore_portable_db_bytes(&portable, DbKind::Cookies, &windows_key())
+            .expect_err("invalid marker must fail");
+        assert!(error.contains("损坏"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn restore_refuses_missing_linux_safe_storage_key_before_producing_database() {
+        let source_key = windows_key();
+        let encrypted = source_key.encrypt(b"secret").unwrap();
+        let dir = temp_dir("missing-target-key");
+        let path = dir.join("Cookies");
+        create_cookie_db(&path, &[("example.com", encrypted)]);
+        let portable = make_portable_db_using_key(
+            &path,
+            "Default/Network/Cookies",
+            DbKind::Cookies,
+            Some(&source_key),
+            &dir,
+        )
+        .unwrap()
+        .unwrap();
+        let missing_key = SchemeKey {
+            scheme: LocalScheme::Linux,
+            key: Vec::new(),
+        };
+        assert!(
+            restore_portable_db_bytes(&portable, DbKind::Cookies, &missing_key)
+                .unwrap_err()
+                .contains("本机密钥")
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn online_backup_includes_cookie_rows_still_in_wal() {
+        let dir = temp_dir("wal");
+        let path = dir.join("Cookies");
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+             CREATE TABLE cookies (host_key TEXT, value TEXT, encrypted_value BLOB);",
+            )
             .unwrap();
-        assert_eq!(from_portable(&blob).unwrap(), b"secret");
-        let _ = fs::remove_dir_all(&dir);
+        let blob = windows_key().encrypt(b"wal-cookie").unwrap();
+        writer
+            .execute(
+                "INSERT INTO cookies VALUES ('wal.test', '', ?1)",
+                params![blob],
+            )
+            .unwrap();
+        let original_wal = blob_path(&path, "-wal");
+        assert!(original_wal.is_file());
+        let portable = make_portable_db_using_key(
+            &path,
+            "Default/Network/Cookies",
+            DbKind::Cookies,
+            Some(&windows_key()),
+            &dir,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            from_portable(&cookie_bytes(&portable)).unwrap(),
+            b"wal-cookie"
+        );
+        drop(writer);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn database_paths_and_sidecars_are_exactly_classified() {
+        assert_eq!(
+            database_kind("Default/Network/Cookies"),
+            Some(DbKind::Cookies)
+        );
+        assert_eq!(database_kind("Default/Login Data"), None);
+        assert!(is_cookie_database_sidecar("Default/Network/Cookies-wal"));
+        assert!(!is_cookie_database_sidecar("Default/Network/Cookies-old"));
     }
 }

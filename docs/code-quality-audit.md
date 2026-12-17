@@ -5,12 +5,12 @@
 
 ## 1. 基线与门禁状态
 
-- 静态门禁：**通过**（0 个阻断项，12 个提示项）
-- 生产源码：**109** 个文件、**60,870** 行
-- 测试：**265** 个测试用例（Rust 254，Node 11），分布在 9 个独立测试文件（9,261 行）和 32 个含内联测试的 Rust 源文件
-- 大型文件：26 个超过建议关注阈值 800 行，其中 14 个登记参考行数；行数仅作治理提示，不阻断正常修复
-- 跨文件重复：101 个 8 行重复窗口，覆盖约 1.1% 的规范化生产源码行
-- 高风险模式：`.ok()?` 静默丢弃 28 处，`unsafe` 19 处，TODO/FIXME/XXX/HACK 0 处
+- 静态门禁：**通过**（0 个阻断项，15 个提示项）
+- 生产源码：**113** 个文件、**63,544** 行
+- 测试：**293** 个测试用例（Rust 282，Node 11），分布在 9 个独立测试文件（10,039 行）和 35 个含内联测试的 Rust 源文件
+- 大型文件：27 个超过建议关注阈值 800 行，其中 14 个登记参考行数；行数仅作治理提示，不阻断正常修复
+- 跨文件重复：103 个 8 行重复窗口，覆盖约 1.1% 的规范化生产源码行
+- 高风险模式：`.ok()?` 静默丢弃 28 处，`unsafe` 20 处，TODO/FIXME/XXX/HACK 0 处
 
 ## 2. 自动检查范围
 
@@ -29,9 +29,9 @@
 
 | 行数 | 文件 | 参考行数 | 提示 |
 |---:|---|---:|---|
-| 2645 | `apps/desktop/src-tauri/src/launcher.rs` | 2645 | 参考值 |
-| 2283 | `apps/desktop/src-tauri/src/lib.rs` | 2283 | 参考值 |
-| 2043 | `apps/desktop/src/components/TeamView.tsx` | 2043 | 参考值 |
+| 2721 | `apps/desktop/src-tauri/src/launcher.rs` | 2645 | 高于参考值（提示） |
+| 2294 | `apps/desktop/src-tauri/src/lib.rs` | 2283 | 高于参考值（提示） |
+| 1970 | `apps/desktop/src/components/TeamView.tsx` | 2043 | 参考值内 |
 | 1901 | `apps/desktop/src/components/ProfileDrawer.tsx` | 1901 | 参考值 |
 | 1794 | `apps/team-server/src/relay.rs` | 1794 | 参考值 |
 | 1635 | `apps/desktop/src/components/TeamHubView.tsx` | 1635 | 参考值 |
@@ -46,14 +46,14 @@
 | 1192 | `apps/desktop/src/components/ProxiesView.tsx` | — | 超软阈值（提示） |
 | 1185 | `apps/desktop/src/App.tsx` | — | 超软阈值（提示） |
 | 1155 | `tools/local-api/xiya-agent-sdk.mjs` | — | 超软阈值（提示） |
+| 1154 | `apps/desktop/src-tauri/src/team_sync/snapshot.rs` | — | 超软阈值（提示） |
+| 1099 | `apps/desktop/src-tauri/src/team_sync/session_pack/portable.rs` | — | 超软阈值（提示） |
 | 1094 | `apps/desktop/src-tauri/src/team_resources.rs` | — | 超软阈值（提示） |
-| 1028 | `apps/desktop/src/components/ProfilesView.tsx` | — | 超软阈值（提示） |
+| 1050 | `apps/desktop/src/components/ProfilesView.tsx` | — | 超软阈值（提示） |
 | 1004 | `apps/desktop/src-tauri/src/hygiene.rs` | — | 超软阈值（提示） |
+| 999 | `apps/desktop/src-tauri/src/session_lifecycle.rs` | — | 超软阈值（提示） |
 | 997 | `apps/desktop/src/api.ts` | — | 超软阈值（提示） |
-| 963 | `apps/desktop/src-tauri/src/session_lifecycle.rs` | — | 超软阈值（提示） |
-| 945 | `apps/desktop/src-tauri/src/team_sync/session_pack.rs` | — | 超软阈值（提示） |
 | 927 | `apps/desktop/src-tauri/src/remote_console/http_api.rs` | — | 超软阈值（提示） |
-| 879 | `apps/desktop/src/components/NewProfileModal.tsx` | — | 超软阈值（提示） |
 
 ## 4. 复杂度热点（Rust 分支代理指标）
 
@@ -67,12 +67,12 @@
 | 50 | 341 | `apps/desktop/src-tauri/src/local_api/rest.rs:368` `rest` |
 | 45 | 210 | `apps/desktop/src-tauri/src/proxy_bridge.rs:539` `handle_client_connection` |
 | 45 | 179 | `apps/desktop/src-tauri/src/consistency.rs:169` `validate_and_align_profile_with_host` |
+| 43 | 141 | `apps/desktop/src-tauri/src/team_sync/session_pack.rs:337` `unpack_session_with` |
 | 40 | 180 | `apps/desktop/src-tauri/src/hygiene.rs:613` `clean_state_hygiene` |
-| 39 | 222 | `apps/desktop/src-tauri/src/team_sync/share.rs:92` `team_share_profiles_in` |
+| 39 | 226 | `apps/desktop/src-tauri/src/team_sync/share.rs:92` `team_share_profiles_in` |
 | 39 | 161 | `apps/team-server/src/hub.rs:797` `create_post` |
-| 37 | 126 | `apps/desktop/src-tauri/src/team_sync/session_pack.rs:603` `unpack_session_with` |
-| 34 | 161 | `apps/desktop/src-tauri/src/team_hub.rs:696` `download_media_to_path` |
-| 34 | 143 | `apps/team-server/src/api.rs:1173` `upload_snapshot` |
+| 38 | 195 | `apps/desktop/src-tauri/src/team_sync/snapshot.rs:258` `push_profile_snapshot_outcome` |
+| 34 | 221 | `apps/desktop/src-tauri/src/launcher.rs:998` `launch_profile_session` |
 
 | 行数 | 分支代理 | 函数 |
 |---:|---:|---|
@@ -81,13 +81,13 @@
 | 341 | 50 | `apps/desktop/src-tauri/src/local_api/rest.rs:368` `rest` |
 | 339 | 53 | `apps/desktop/src-tauri/src/local_api/mcp.rs:207` `mcp_page_tools` |
 | 307 | 0 | `apps/desktop/src-tauri/src/local_api/tools.rs:45` `tools` |
-| 222 | 39 | `apps/desktop/src-tauri/src/team_sync/share.rs:92` `team_share_profiles_in` |
+| 226 | 39 | `apps/desktop/src-tauri/src/team_sync/share.rs:92` `team_share_profiles_in` |
+| 221 | 34 | `apps/desktop/src-tauri/src/launcher.rs:998` `launch_profile_session` |
 | 210 | 45 | `apps/desktop/src-tauri/src/proxy_bridge.rs:539` `handle_client_connection` |
-| 207 | 30 | `apps/desktop/src-tauri/src/launcher.rs:990` `launch_profile_session` |
+| 210 | 19 | `apps/desktop/src-tauri/src/team_sync/snapshot.rs:787` `finalize_close_with_report` |
 | 207 | 33 | `apps/desktop/src-tauri/src/local_api/mcp.rs:547` `mcp_hub_tools` |
 | 199 | 11 | `apps/desktop/src-tauri/src/cdp/human.rs:286` `human_type_in_session` |
-| 188 | 8 | `apps/desktop/src-tauri/src/lib.rs:1457` `run` |
-| 188 | 16 | `apps/team-server/src/relay.rs:335` `host_connection` |
+| 195 | 38 | `apps/desktop/src-tauri/src/team_sync/snapshot.rs:258` `push_profile_snapshot_outcome` |
 
 ## 5. 重复代码热点
 
@@ -129,6 +129,9 @@
 - `apps/desktop/src-tauri/src/launcher.rs`: 4
 - `apps/desktop/src-tauri/src/folder_picker.rs`: 3
 - `apps/desktop/src-tauri/src/storage_dpapi.rs`: 3
+- `apps/desktop/src-tauri/src/team_sync/session_pack/portable.rs`: 1
+
+`portable.rs` 的 1 个 `unsafe` 块仅用于将内存中的 SQLite 镜像交给 rusqlite 0.32 的反序列化 API：该 API 要求由 SQLite 分配器分配并转移所有权的缓冲区，没有安全的字节切片入口。代码限制在单一局部块中，检查分配失败，使用非重叠复制，并将唯一所有权一次性移交给 `OwnedData`；损坏镜像和 Cookie 转换失败由聚焦测试覆盖。仅登记此文件的 1 处基线，不放宽其他文件；在升级到提供安全反序列化入口的 rusqlite 版本时移除此基线，最迟于 v0.3.7 复核。
 
 ## 7. 死代码与测试缺口线索
 
@@ -162,12 +165,15 @@ CI 在 `.github/workflows/ci.yml` 的 `quality-gate` 任务中执行静态门禁
 - apps/desktop/src/api.ts: 997 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
 - apps/desktop/src/App.tsx: 1185 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
 - apps/desktop/src/components/NewProfileModal.tsx: 879 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
-- apps/desktop/src/components/ProfilesView.tsx: 1028 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
+- apps/desktop/src/components/ProfilesView.tsx: 1050 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
 - apps/desktop/src/components/ProxiesView.tsx: 1192 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
 - apps/desktop/src-tauri/src/hygiene.rs: 1004 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
+- apps/desktop/src-tauri/src/launcher.rs: 2721 lines is above advisory reference 2645 (non-blocking); review whether a focused extraction is warranted
+- apps/desktop/src-tauri/src/lib.rs: 2294 lines is above advisory reference 2283 (non-blocking); review whether a focused extraction is warranted
 - apps/desktop/src-tauri/src/local_api/mcp.rs: 855 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
 - apps/desktop/src-tauri/src/remote_console/http_api.rs: 927 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
-- apps/desktop/src-tauri/src/session_lifecycle.rs: 963 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
+- apps/desktop/src-tauri/src/session_lifecycle.rs: 999 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
 - apps/desktop/src-tauri/src/team_resources.rs: 1094 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
-- apps/desktop/src-tauri/src/team_sync/session_pack.rs: 945 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
+- apps/desktop/src-tauri/src/team_sync/session_pack/portable.rs: 1099 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
+- apps/desktop/src-tauri/src/team_sync/snapshot.rs: 1154 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
 - tools/local-api/xiya-agent-sdk.mjs: 1155 lines exceeds advisory soft limit 800; consider a focused module split when touching this file

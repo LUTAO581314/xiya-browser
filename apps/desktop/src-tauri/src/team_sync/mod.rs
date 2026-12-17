@@ -33,6 +33,16 @@ pub(crate) mod resources;
 pub(crate) mod devices;
 
 mod session_pack;
+#[cfg(target_os = "linux")]
+pub(crate) fn ensure_secure_store_available() -> Result<(), String> {
+    session_pack::ensure_secure_store_available()
+}
+#[cfg(target_os = "linux")]
+pub(crate) fn migrate_legacy_linux_cookie_store(
+    user_data_dir: &std::path::Path,
+) -> Result<(), String> {
+    session_pack::migrate_legacy_linux_cookie_store(user_data_dir)
+}
 #[cfg(test)]
 pub(crate) use session_pack::{allowed_session_path, pack_session, unpack_session};
 

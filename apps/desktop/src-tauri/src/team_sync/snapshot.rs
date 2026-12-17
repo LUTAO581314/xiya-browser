@@ -548,10 +548,8 @@ pub(crate) async fn prepare_launch(
     if cfg.role == "viewer" {
         return Err("当前团队角色为 viewer，仅可查看，禁止启动环境".to_string());
     }
-    if ctx.read(|state| Ok(resources::is_shared_configuration(state, &profile.id)))? {
-        // Team resource configurations keep an independent browser session on each device.
-        return Ok(None);
-    }
+    let shared_configuration =
+        ctx.read(|state| Ok(resources::is_shared_configuration(state, &profile.id)))?;
     let client = http_for_cfg(&cfg, DEFAULT_TIMEOUT_SECS)?;
     let profiles = match fetch_profiles(&client, &cfg).await {
         Ok(profiles) => {
@@ -561,7 +559,20 @@ pub(crate) async fn prepare_launch(
             profiles
         }
         Err(error) => {
-            ctx.team.push_event(format!("拉取团队环境目录失败：{error}"));
+            ctx.team
+                .push_event(format!("拉取团队环境目录失败：{error}"));
+            let cached_snapshot = ctx
+                .team
+                .snapshot()
+                .profiles
+                .iter()
+                .any(|meta| meta.profile_id == profile.id && meta.snapshot_revision > 0);
+            if shared_configuration && cached_snapshot {
+                return Err(format!(
+                    "环境「{}」同时存在配置模板与状态快照，但无法确认云端快照版本；已中止启动：{error}",
+                    profile.name
+                ));
+            }
             if has_pending_snapshot(&ctx.data_dir.join("profiles").join(&profile.id)) {
                 return Err(format!("本地有尚未上传的团队会话，无法确认云端版本，已中止启动并保留本地会话：{error}"));
             }
@@ -575,6 +586,16 @@ pub(crate) async fn prepare_launch(
         // 未登记到团队目录的环境按本机环境处理，不申请锁、不同步快照。
         return Ok(None);
     };
+    let session_dir = ctx.data_dir.join("profiles").join(&profile.id);
+    if !stateful_team_session_required(
+        shared_configuration,
+        true,
+        meta.snapshot_revision,
+        has_pending_snapshot(&session_dir),
+        false,
+    ) {
+        return Ok(None);
+    }
     let lease = acquire_lock(&client, &cfg, &profile.id, &cfg.device_name).await?;
     ctx.team.remember_lease(&profile.id, &lease.lease_id);
     ctx.team.push_event(format!(
@@ -582,7 +603,6 @@ pub(crate) async fn prepare_launch(
         profile.name, lease.device_name, lease.expires_at
     ));
 
-    let session_dir = ctx.data_dir.join("profiles").join(&profile.id);
     let cleared_decision = cleared_launch_decision(
         is_snapshot_cleared(&session_dir),
         meta.snapshot_revision,
@@ -698,6 +718,18 @@ pub(crate) async fn prepare_launch(
     Ok(Some(lease))
 }
 
+pub(super) fn stateful_team_session_required(
+    shared_configuration: bool,
+    registered: bool,
+    snapshot_revision: u64,
+    pending_snapshot: bool,
+    has_lease: bool,
+) -> bool {
+    pending_snapshot
+        || has_lease
+        || (registered && (!shared_configuration || snapshot_revision > 0))
+}
+
 pub(super) async fn download_and_apply_snapshot(
     ctx: &AppContext,
     client: &reqwest::Client,
@@ -791,18 +823,41 @@ pub(crate) async fn finalize_close_with_report(
         ctx.team.forget_lease(&profile.id);
         return SnapshotCloseReport::local_only();
     }
-    let shared = ctx
-        .read(|state| Ok(resources::is_shared_configuration(state, &profile.id)))
-        .unwrap_or(false);
+    let shared = match ctx.read(|state| Ok(resources::is_shared_configuration(state, &profile.id)))
+    {
+        Ok(shared) => shared,
+        Err(error) => {
+            let message = format!(
+                "无法确认环境「{}」是否仅为配置模板；为避免错误上传，本机会话已保留：{error}",
+                profile.name
+            );
+            ctx.team.note_error(message.clone());
+            report_session_closed(ctx, profile, mode, duration_secs, false);
+            return SnapshotCloseReport {
+                team_session: true,
+                uploaded: false,
+                lock_released: false,
+                error: Some(message),
+            };
+        }
+    };
     let has_lease = ctx.team.lease_for(&profile.id).is_some();
-    let registered = ctx
+    let profile_meta = ctx
         .team
         .snapshot()
         .profiles
-        .iter()
-        .any(|meta| meta.profile_id == profile.id);
-    let team_session = has_pending_snapshot(&session_dir)
-        || (!shared && (has_lease || registered));
+        .into_iter()
+        .find(|meta| meta.profile_id == profile.id);
+    let team_session = stateful_team_session_required(
+        shared,
+        profile_meta.is_some(),
+        profile_meta
+            .as_ref()
+            .map(|meta| meta.snapshot_revision)
+            .unwrap_or(0),
+        has_pending_snapshot(&session_dir),
+        has_lease,
+    );
     if !team_session {
         ctx.team.forget_lease(&profile.id);
         report_session_closed(ctx, profile, mode, duration_secs, false);

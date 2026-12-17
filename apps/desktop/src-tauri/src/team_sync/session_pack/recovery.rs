@@ -345,7 +345,7 @@ fn commit_stage(stage: &Path, user_data_dir: &Path) -> Result<Vec<String>, Strin
 pub(super) fn apply_staged_session<F>(
     user_data_dir: &Path,
     stage: &Path,
-    os_key: Option<&[u8]>,
+    local_os_key: Option<&[u8]>,
     finalize: F,
 ) -> Result<Vec<String>, String>
 where
@@ -358,7 +358,7 @@ where
         backup_local_state(user_data_dir, &backup)?;
         write_backup_ready_marker(&backup)?;
         let written = commit_stage(stage, user_data_dir)?;
-        finalize(user_data_dir, os_key)?;
+        finalize(user_data_dir, local_os_key)?;
         write_commit_marker(user_data_dir)?;
         Ok(written)
     })();
@@ -395,7 +395,16 @@ mod recovery_tests {
     fn packed_session(root: &Path, cookies: &[u8], history: Option<&[u8]>) -> Vec<u8> {
         let source = root.join("source");
         fs::create_dir_all(source.join("Default")).unwrap();
-        fs::write(source.join("Default/Cookies"), cookies).unwrap();
+        let conn = rusqlite::Connection::open(source.join("Default/Cookies")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE cookies (host_key TEXT, value TEXT, encrypted_value BLOB);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO cookies (host_key, value, encrypted_value) VALUES ('example.test', ?1, X'')",
+            [String::from_utf8_lossy(cookies).as_ref()],
+        )
+        .unwrap();
         if let Some(history) = history {
             fs::write(source.join("Default/History"), history).unwrap();
         }

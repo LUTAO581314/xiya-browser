@@ -603,6 +603,9 @@ async fn launch_profile_inner(
             .map_err(LaunchError::Other)?;
     }
 
+    #[cfg(target_os = "linux")]
+    team_sync::ensure_secure_store_available().map_err(LaunchError::Other)?;
+
     let mut proxy_check = None;
     // Switching a running profile stays within its existing team lease and local data.
     let team_lease = if switched { None } else { team_sync::prepare_launch(ctx, &profile).await? };
