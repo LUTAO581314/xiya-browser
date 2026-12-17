@@ -12,7 +12,7 @@ sudo apt install ./Xiya-Browser-0.3.5-linux-x64.deb
 
 ## macOS Apple Silicon
 
-只面向 ARM64。内置的 Chromium 148 不支持 Intel Mac。打开 DMG，将 Xiya Browser 拖进“应用程序”。当前打包使用本地临时签名，没有 Apple Developer ID 签名或公证，macOS 可能阻止启动。
+只面向 ARM64。内置的 Chromium 148 不支持 Intel Mac。打开 DMG，将 Xiya Browser 拖进“应用程序”。当前打包使用本地临时签名，没有 Apple Developer ID 签名或公证，macOS 可能阻止启动。首次打开被拦截时，在“应用程序”里右键 Xiya Browser → 打开；若仍不行，执行 `xattr -cr "/Applications/Xiya Browser.app"` 后再启动。每次重新下载安装包后都需要这样放行，直到换成 Developer ID 签名并公证的版本。
 
 ### 团队会话与登录态
 
