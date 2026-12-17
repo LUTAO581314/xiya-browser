@@ -100,6 +100,12 @@ fn pack_session_excludes_cache_and_lock_files() {
     fs::create_dir_all(source.join("Default/Network")).unwrap();
     fs::write(source.join("Default/Cookies"), b"cookie-db").unwrap();
     fs::write(source.join("Default/Network/Cookies"), b"network-cookie-db").unwrap();
+    fs::write(source.join("Default/Login Data"), b"login-data-db").unwrap();
+    fs::write(
+        source.join("Default/Login Data For Account"),
+        b"login-data-account-db",
+    )
+    .unwrap();
     fs::write(source.join("Default/Local Storage/leveldb/000001.ldb"), b"ldb").unwrap();
     fs::write(source.join("Default/Local Storage/leveldb/LOCK"), b"lock").unwrap();
     fs::write(source.join("Default/Cache/data_0"), b"cache").unwrap();
@@ -107,6 +113,10 @@ fn pack_session_excludes_cache_and_lock_files() {
 
     let (bytes, files) = pack_session(&source).expect("pack");
     assert!(files.iter().any(|file| file == "Default/Cookies"));
+    assert!(files.iter().any(|file| file == "Default/Login Data"));
+    assert!(files
+        .iter()
+        .any(|file| file == "Default/Login Data For Account"));
     assert!(files.iter().any(|file| file == "Default/Local Storage/leveldb/000001.ldb"));
     assert!(!files.iter().any(|file| file.contains("Cache")));
     assert!(!files.iter().any(|file| file.contains("LOCK")));
@@ -114,6 +124,15 @@ fn pack_session_excludes_cache_and_lock_files() {
     let target = temp_dir("pack-dst");
     let written = unpack_session(&target, &bytes).expect("unpack");
     assert!(target.join("Default/Cookies").is_file());
+    assert_eq!(
+        fs::read(target.join("Default/Login Data")).unwrap(),
+        b"login-data-db",
+        "saved-password database must round-trip through the snapshot"
+    );
+    assert_eq!(
+        fs::read(target.join("Default/Login Data For Account")).unwrap(),
+        b"login-data-account-db"
+    );
     assert!(target.join("Default/Local Storage/leveldb/000001.ldb").is_file());
     assert!(!target.join("Default/Cache/data_0").exists());
     assert_eq!(written.len(), files.len());
@@ -438,6 +457,12 @@ fn whitelist_includes_history_bookmarks_and_extension_settings() {
         "Default/Visited Links",
         "Default/Web Data",
         "Default/Web Data-journal",
+        "Default/Login Data",
+        "Default/Login Data-journal",
+        "Default/Login Data-wal",
+        "Default/Login Data For Account",
+        "Default/Login Data For Account-journal",
+        "Default/Login Data For Account-wal",
         "Default/Network/Cookies",
         "Default/Network/Cookies-wal",
         "Default/Extension State/000003.log",
@@ -593,6 +618,22 @@ async fn spawn_mock_http(
         }
     });
     (format!("http://{addr}"), handle)
+}
+
+fn encrypted_snapshot_revision_body(
+    key_base64: &str,
+    profile_id: &str,
+    revision: u64,
+    cookie: &[u8],
+) -> String {
+    let source = temp_dir("snapshot-source");
+    fs::create_dir_all(source.join("Default/Network")).unwrap();
+    fs::write(source.join("Default/Network/Cookies"), cookie).unwrap();
+    let (payload, _) = pack_session(&source).unwrap();
+    let key = decode_key(key_base64).unwrap();
+    let envelope = encrypt_payload(&key, &snapshot_aad(profile_id, revision), &payload).unwrap();
+    let _ = fs::remove_dir_all(source);
+    serde_json::to_string(&envelope).unwrap()
 }
 
 #[tokio::test]
@@ -1009,13 +1050,13 @@ fn heartbeat_failure_keeps_the_lease_classification() {
     );
     let conflict = TeamRequestError::from_http(
         409,
-        r#"{"error":{"code":"revision_conflict","message":"版本冲突"}}"#,
+        r#"{"error":{"code":"revision_conflict","message":"独占锁已失效 lock_lost"}}"#,
     );
     assert!(conflict.is_revision_conflict());
     assert!(!conflict.is_lease_lost());
     let lost = TeamRequestError::from_http(
         409,
-        r#"{"error":{"code":"lock_lost","message":"独占锁已失效"}}"#,
+        r#"{"error":{"code":"lock_lost","message":"版本冲突 revision_conflict"}}"#,
     );
     assert!(lost.is_lease_lost());
     assert!(!lost.is_revision_conflict());
@@ -1104,11 +1145,37 @@ async fn revision_conflict_preserves_local_snapshot_without_retry() {
 }
 
 #[test]
-fn applied_snapshot_revision_skips_same_revision_and_follows_newer_or_clear() {
+fn cleanup_keeps_cookie_and_applied_revision_when_cleared_marker_cannot_be_written() {
+    let dir = temp_dir("snapshot-clear-marker-failure");
+    let session = dir.join("profiles").join("p-blocked");
+    let cookie = session.join("Default/Network/Cookies");
+    fs::create_dir_all(cookie.parent().unwrap()).unwrap();
+    fs::write(&cookie, b"keep-cookie").unwrap();
+    record_applied_snapshot(&session, 4);
+
+    let cleared = snapshot::snapshot_cleared_path(&session);
+    fs::create_dir_all(&cleared).unwrap();
+    fs::write(cleared.join("blocker"), b"exists").unwrap();
+
+    let error = crate::launcher::cleanup_profile_on_close(&session)
+        .expect_err("a failed cleared marker must abort before deleting session files");
+    assert!(error.contains("标记本地会话已清除失败"));
+    assert!(error.contains("未删除任何会话文件"));
+    assert!(error.contains("写入会话清除标记失败"));
+    assert_eq!(fs::read(&cookie).unwrap(), b"keep-cookie");
+    assert_eq!(snapshot::applied_snapshot_revision(&session), Some(4));
+
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn applied_snapshot_revision_survives_cleanup_without_matching_cleared_session() {
     let dir = temp_dir("snapshot-revision");
     let session = dir.join("profiles").join("p1");
     fs::create_dir_all(session.join("Default")).unwrap();
     fs::write(session.join("Default").join("Cookies"), b"cookies").unwrap();
+    assert_eq!(snapshot::applied_snapshot_revision(&session), None);
+    assert!(!snapshot::local_snapshot_matches(&session, 4));
     record_applied_snapshot(&session, 4);
     assert!(snapshot::local_snapshot_matches(&session, 4));
     assert!(!snapshot::local_snapshot_matches(&session, 5));
@@ -1116,6 +1183,8 @@ fn applied_snapshot_revision_skips_same_revision_and_follows_newer_or_clear() {
     assert!(snapshot::has_pending_snapshot(&session));
     snapshot::clear_snapshot_pending(&session);
     crate::launcher::cleanup_profile_on_close(&session).unwrap();
+    assert_eq!(snapshot::applied_snapshot_revision(&session), Some(4));
+    assert!(snapshot::is_snapshot_cleared(&session));
     assert!(!snapshot::local_snapshot_matches(&session, 4));
     assert!(!session.join("Default").join("Cookies").exists());
     let _ = fs::remove_dir_all(dir);
@@ -1241,5 +1310,614 @@ fn reset_keeps_persisted_dirty_profile_ids() {
     assert!(ctx.team.is_metadata_dirty("prof-keep"));
     let loaded = crate::storage::load_state(&dir).expect("reload");
     assert!(loaded.team.dirty_profile_ids.iter().any(|id| id == "prof-keep"));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn release_failure_is_reported_and_stops_heartbeat() {
+    let (origin, server) = spawn_mock_http(|method, path| {
+        if method == "DELETE" && path == "/api/v1/profiles/p-held/lock" {
+            (
+                500,
+                r#"{"error":{"code":"server_error","message":"release failed"}}"#.to_string(),
+            )
+        } else {
+            (404, "{}".to_string())
+        }
+    })
+    .await;
+    let profile = test_profile("p-held");
+    let state = crate::models::PersistedState {
+        profiles: vec![profile.clone()],
+        team: TeamConfig {
+            enabled: true,
+            server_url: origin,
+            session_token: "tok".to_string(),
+            device_name: "pc".to_string(),
+            ..TeamConfig::default()
+        },
+        ..Default::default()
+    };
+    let (dir, ctx) = make_test_ctx("release-failure", state);
+    let cfg = config(&ctx).unwrap();
+    ctx.team.remember_lease("p-held", "lease-held");
+    assert!(ctx.team.try_begin_heartbeat("lease-held"));
+
+    let outcome = lease::release_held_lease(&ctx, &cfg, &profile).await;
+    assert!(matches!(outcome, lease::LeaseReleaseOutcome::Failed(_)));
+    assert_eq!(ctx.team.lease_for("p-held").as_deref(), Some("lease-held"));
+    assert!(!ctx.team.is_heartbeat_active("lease-held"));
+    let events = ctx.team.snapshot().events;
+    assert!(events.iter().any(|event| {
+        event.contains("释放独占锁失败")
+            && event.contains("本地租约记录已保留")
+            && event.contains("release failed")
+    }));
+
+    server.abort();
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn stale_release_reply_does_not_delete_newer_lease() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            let read = stream.read(&mut buf).await.unwrap();
+            request.extend_from_slice(&buf[..read]);
+            if read == 0 || request.windows(4).any(|window| window == b"\r\n\r\n") {
+                break;
+            }
+        }
+        assert!(String::from_utf8_lossy(&request).starts_with("DELETE "));
+        seen_tx.send(()).unwrap();
+        reply_rx.await.unwrap();
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+            .await
+            .unwrap();
+    });
+    let cfg = TeamConfig {
+        server_url: format!("http://{addr}"),
+        session_token: "tok".to_string(),
+        device_name: "pc".to_string(),
+        ..TeamConfig::default()
+    };
+    let (dir, ctx) = make_test_ctx("stale-release", Default::default());
+    ctx.team.remember_lease("p-release", "old-lease");
+    let client = http_for_cfg(&cfg, 5).unwrap();
+    let mut release = Box::pin(lease::release_lease_id(
+        &ctx,
+        &client,
+        &cfg,
+        "p-release",
+        "old-lease",
+    ));
+    tokio::select! {
+        seen = seen_rx => seen.unwrap(),
+        outcome = &mut release => panic!("release finished before reply: {outcome:?}"),
+    }
+    ctx.team.remember_lease("p-release", "new-lease");
+    reply_tx.send(()).unwrap();
+    assert_eq!(release.await, lease::LeaseReleaseOutcome::Released);
+    assert_eq!(ctx.team.lease_for("p-release").as_deref(), Some("new-lease"));
+    server.await.unwrap();
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn keep_local_conflict_returns_success_when_upload_warns_about_release() {
+    let (origin, server) = spawn_mock_http(|method, path| {
+        if method == "GET" && path == "/api/v1/sync/profiles" {
+            (
+                200,
+                r#"{"profiles":[{"profileId":"p-conflict","group":"default","revision":1,"snapshotRevision":3,"snapshotSize":0,"updatedAt":"t","updatedBy":"owner"}]}"#.to_string(),
+            )
+        } else if method == "POST" && path == "/api/v1/profiles/p-conflict/lock" {
+            (
+                200,
+                r#"{"leaseId":"lease-old","profileId":"p-conflict","holderUserId":"u1","holderUsername":"operator","deviceName":"pc","acquiredAt":"t","expiresAt":"t"}"#.to_string(),
+            )
+        } else if method == "PUT" && path.starts_with("/api/v1/sync/profiles/p-conflict/snapshot") {
+            (200, r#"{"ok":true}"#.to_string())
+        } else if method == "DELETE" && path == "/api/v1/profiles/p-conflict/lock" {
+            (
+                500,
+                r#"{"error":{"code":"server_error","message":"release failed"}}"#.to_string(),
+            )
+        } else {
+            (404, "{}".to_string())
+        }
+    })
+    .await;
+    let profile = test_profile("p-conflict");
+    let state = crate::models::PersistedState {
+        profiles: vec![profile],
+        team: TeamConfig {
+            enabled: true,
+            server_url: origin,
+            username: "operator".to_string(),
+            user_id: "u2".to_string(),
+            role: "operator".to_string(),
+            session_token: "tok".to_string(),
+            vault_key_base64: generate_vault_key(),
+            device_name: "pc".to_string(),
+            ..TeamConfig::default()
+        },
+        ..Default::default()
+    };
+    let (dir, ctx) = make_test_ctx("conflict-upload-warning", state);
+    let session_dir = dir.join("profiles/p-conflict");
+    fs::create_dir_all(session_dir.join("Default")).unwrap();
+    fs::write(session_dir.join("Default/Cookies"), b"cookie").unwrap();
+    record_applied_snapshot(&session_dir, 2);
+    snapshot::mark_snapshot_conflict(&session_dir);
+
+    let message = conflict::resolve_snapshot_conflict(&ctx, "p-conflict", "keep_local")
+        .await
+        .expect("uploaded snapshot with release warning must still be success");
+    assert!(message.contains("释放独占锁失败"));
+    assert!(message.contains("release failed"));
+    assert_eq!(snapshot::applied_snapshot_revision(&session_dir), Some(4));
+    assert!(!snapshot::has_pending_snapshot(&session_dir));
+    assert_eq!(ctx.team.lease_for("p-conflict").as_deref(), Some("lease-old"));
+
+    server.abort();
+    let _ = fs::remove_dir_all(dir);
+}
+
+
+#[tokio::test]
+async fn prepare_launch_pulls_cloud_snapshot_for_markerless_legacy_profile() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let key = generate_vault_key();
+    let body = encrypted_snapshot_revision_body(&key, "p-legacy", 3, b"cloud-legacy");
+    let downloads = Arc::new(AtomicUsize::new(0));
+    let seen = downloads.clone();
+    let (origin, server) = spawn_mock_http(move |method, path| {
+        if method == "GET" && path == "/api/v1/sync/profiles" {
+            (
+                200,
+                r#"{"profiles":[{"profileId":"p-legacy","group":"default","revision":1,"encryptedMetadata":"","snapshotRevision":3,"snapshotSize":8,"updatedAt":"t","updatedBy":"owner"}]}"#.to_string(),
+            )
+        } else if method == "POST" && path == "/api/v1/profiles/p-legacy/lock" {
+            (
+                200,
+                r#"{"leaseId":"lease-legacy","profileId":"p-legacy","holderUserId":"u1","holderUsername":"owner","deviceName":"pc","acquiredAt":"t","expiresAt":"t"}"#.to_string(),
+            )
+        } else if method == "GET" && path == "/api/v1/sync/profiles/p-legacy/snapshot" {
+            seen.fetch_add(1, Ordering::SeqCst);
+            (200, body.clone())
+        } else if method == "DELETE" && path.contains("/lock") {
+            (200, r#"{"ok":true}"#.to_string())
+        } else {
+            (404, "{}".to_string())
+        }
+    })
+    .await;
+    let profile = test_profile("p-legacy");
+    let state = crate::models::PersistedState {
+        profiles: vec![profile.clone()],
+        team: TeamConfig {
+            enabled: true,
+            server_url: origin,
+            username: "owner".to_string(),
+            user_id: "u1".to_string(),
+            role: "owner".to_string(),
+            session_token: "tok".to_string(),
+            vault_key_base64: key,
+            device_name: "pc".to_string(),
+            ..TeamConfig::default()
+        },
+        ..Default::default()
+    };
+    let (dir, ctx) = make_test_ctx("legacy-markerless", state);
+    let session = dir.join("profiles").join(&profile.id);
+    fs::create_dir_all(session.join("Default/Network")).unwrap();
+    fs::write(session.join("Default/Network/Cookies"), b"local-legacy").unwrap();
+    assert_eq!(snapshot::applied_snapshot_revision(&session), None);
+    assert!(!snapshot::local_snapshot_matches(&session, 3));
+
+    let lease = prepare_launch(&ctx, &profile)
+        .await
+        .expect("markerless legacy profile should pull the cloud snapshot");
+    assert!(lease.is_some());
+    assert_eq!(downloads.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        fs::read(session.join("Default/Network/Cookies")).unwrap(),
+        b"cloud-legacy"
+    );
+    assert_eq!(snapshot::applied_snapshot_revision(&session), Some(3));
+    assert!(!snapshot::has_pending_snapshot(&session));
+
+    server.abort();
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn prepare_launch_backs_up_pending_markerless_session_before_pulling_cloud() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let key = generate_vault_key();
+    let body = encrypted_snapshot_revision_body(&key, "p-legacy-pending", 5, b"cloud-v5");
+    let downloads = Arc::new(AtomicUsize::new(0));
+    let seen = downloads.clone();
+    let (origin, server) = spawn_mock_http(move |method, path| {
+        if method == "GET" && path == "/api/v1/sync/profiles" {
+            (
+                200,
+                r#"{"profiles":[{"profileId":"p-legacy-pending","group":"default","revision":1,"encryptedMetadata":"","snapshotRevision":5,"snapshotSize":8,"updatedAt":"t","updatedBy":"owner"}]}"#.to_string(),
+            )
+        } else if method == "POST" && path == "/api/v1/profiles/p-legacy-pending/lock" {
+            (
+                200,
+                r#"{"leaseId":"lease-pending","profileId":"p-legacy-pending","holderUserId":"u1","holderUsername":"owner","deviceName":"pc","acquiredAt":"t","expiresAt":"t"}"#.to_string(),
+            )
+        } else if method == "GET" && path == "/api/v1/sync/profiles/p-legacy-pending/snapshot" {
+            seen.fetch_add(1, Ordering::SeqCst);
+            (200, body.clone())
+        } else if method == "DELETE" && path.contains("/lock") {
+            (200, r#"{"ok":true}"#.to_string())
+        } else {
+            (404, "{}".to_string())
+        }
+    })
+    .await;
+    let profile = test_profile("p-legacy-pending");
+    let state = crate::models::PersistedState {
+        profiles: vec![profile.clone()],
+        team: TeamConfig {
+            enabled: true,
+            server_url: origin,
+            username: "owner".to_string(),
+            user_id: "u1".to_string(),
+            role: "owner".to_string(),
+            session_token: "tok".to_string(),
+            vault_key_base64: key,
+            device_name: "pc".to_string(),
+            ..TeamConfig::default()
+        },
+        ..Default::default()
+    };
+    let (dir, ctx) = make_test_ctx("legacy-pending", state);
+    let session = dir.join("profiles").join(&profile.id);
+    fs::create_dir_all(session.join("Default/Network")).unwrap();
+    fs::write(
+        session.join("Default/Network/Cookies"),
+        b"unsynced-legacy-cookie",
+    )
+    .unwrap();
+    // 非白名单文件：扩展本体与 Local State，拉取成功后必须原地保留。
+    fs::create_dir_all(session.join("Default/Extensions/ext-id/1.0")).unwrap();
+    fs::write(
+        session.join("Default/Extensions/ext-id/1.0/manifest.json"),
+        b"{\"name\":\"ext\"}",
+    )
+    .unwrap();
+    fs::write(session.join("Local State"), b"local-state").unwrap();
+    snapshot::mark_snapshot_pending(&session);
+
+    let lease = prepare_launch(&ctx, &profile)
+        .await
+        .expect("legacy pending profile must not remain permanently blocked");
+    assert!(lease.is_some());
+    assert_eq!(downloads.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        fs::read(session.join("Default/Network/Cookies")).unwrap(),
+        b"cloud-v5"
+    );
+    assert_eq!(snapshot::applied_snapshot_revision(&session), Some(5));
+    assert!(!snapshot::has_pending_snapshot(&session));
+    assert_eq!(
+        fs::read(session.join("Default/Extensions/ext-id/1.0/manifest.json")).unwrap(),
+        b"{\"name\":\"ext\"}",
+        "non-whitelist extension files must stay in place after pulling cloud snapshot"
+    );
+    assert_eq!(
+        fs::read(session.join("Local State")).unwrap(),
+        b"local-state",
+        "Local State must not be moved away by the legacy backup"
+    );
+
+    let backups: Vec<_> = fs::read_dir(dir.join("conflict-backups"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(backups.len(), 1);
+    assert_eq!(
+        fs::read(backups[0].join("Default/Network/Cookies")).unwrap(),
+        b"unsynced-legacy-cookie"
+    );
+    assert!(snapshot::has_pending_snapshot(&backups[0]));
+
+    server.abort();
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn prepare_launch_keeps_legacy_pending_session_when_cloud_download_fails() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let key = generate_vault_key();
+    let releases = Arc::new(AtomicUsize::new(0));
+    let seen_releases = releases.clone();
+    let (origin, server) = spawn_mock_http(move |method, path| {
+        if method == "GET" && path == "/api/v1/sync/profiles" {
+            (
+                200,
+                r#"{"profiles":[{"profileId":"p-legacy-fail","group":"default","revision":1,"encryptedMetadata":"","snapshotRevision":5,"snapshotSize":8,"updatedAt":"t","updatedBy":"owner"}]}"#.to_string(),
+            )
+        } else if method == "POST" && path == "/api/v1/profiles/p-legacy-fail/lock" {
+            (
+                200,
+                r#"{"leaseId":"lease-fail","profileId":"p-legacy-fail","holderUserId":"u1","holderUsername":"owner","deviceName":"pc","acquiredAt":"t","expiresAt":"t"}"#.to_string(),
+            )
+        } else if method == "GET" && path == "/api/v1/sync/profiles/p-legacy-fail/snapshot" {
+            (500, r#"{"error":{"code":"boom","message":"snapshot unavailable"}}"#.to_string())
+        } else if method == "DELETE" && path.contains("/lock") {
+            seen_releases.fetch_add(1, Ordering::SeqCst);
+            (200, r#"{"ok":true}"#.to_string())
+        } else {
+            (404, "{}".to_string())
+        }
+    })
+    .await;
+    let profile = test_profile("p-legacy-fail");
+    let state = crate::models::PersistedState {
+        profiles: vec![profile.clone()],
+        team: TeamConfig {
+            enabled: true,
+            server_url: origin,
+            username: "owner".to_string(),
+            user_id: "u1".to_string(),
+            role: "owner".to_string(),
+            session_token: "tok".to_string(),
+            vault_key_base64: key,
+            device_name: "pc".to_string(),
+            ..TeamConfig::default()
+        },
+        ..Default::default()
+    };
+    let (dir, ctx) = make_test_ctx("legacy-pending-fail", state);
+    let session = dir.join("profiles").join(&profile.id);
+    fs::create_dir_all(session.join("Default/Network")).unwrap();
+    fs::write(
+        session.join("Default/Network/Cookies"),
+        b"unsynced-legacy-cookie",
+    )
+    .unwrap();
+    fs::create_dir_all(session.join("Default/Extensions/ext-id/1.0")).unwrap();
+    fs::write(
+        session.join("Default/Extensions/ext-id/1.0/manifest.json"),
+        b"{\"name\":\"ext\"}",
+    )
+    .unwrap();
+    fs::write(session.join("Local State"), b"local-state").unwrap();
+    snapshot::mark_snapshot_pending(&session);
+
+    let error = prepare_launch(&ctx, &profile)
+        .await
+        .expect_err("failed cloud download must abort the launch");
+    assert!(error.contains("团队快照同步失败"), "unexpected error: {error}");
+    assert_eq!(releases.load(Ordering::SeqCst), 1, "lease must be released");
+    // 磁盘最终状态：原目录完整保留，可再次启动重试。
+    assert_eq!(
+        fs::read(session.join("Default/Network/Cookies")).unwrap(),
+        b"unsynced-legacy-cookie"
+    );
+    assert_eq!(
+        fs::read(session.join("Default/Extensions/ext-id/1.0/manifest.json")).unwrap(),
+        b"{\"name\":\"ext\"}"
+    );
+    assert_eq!(fs::read(session.join("Local State")).unwrap(), b"local-state");
+    assert!(snapshot::has_pending_snapshot(&session));
+    assert_eq!(snapshot::applied_snapshot_revision(&session), None);
+
+    server.abort();
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn restart_after_clear_on_close_repulls_same_revision_instead_of_conflicting() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let key = generate_vault_key();
+    let body = encrypted_snapshot_revision_body(&key, "p-clear-restart", 4, b"cloud-v4");
+    let downloads = Arc::new(AtomicUsize::new(0));
+    let seen = downloads.clone();
+    let (origin, server) = spawn_mock_http(move |method, path| {
+        if method == "GET" && path == "/api/v1/sync/profiles" {
+            (
+                200,
+                r#"{"profiles":[{"profileId":"p-clear-restart","group":"default","revision":1,"encryptedMetadata":"","snapshotRevision":4,"snapshotSize":8,"updatedAt":"t","updatedBy":"owner"}]}"#.to_string(),
+            )
+        } else if method == "POST" && path == "/api/v1/profiles/p-clear-restart/lock" {
+            (
+                200,
+                r#"{"leaseId":"lease-restart","profileId":"p-clear-restart","holderUserId":"u1","holderUsername":"owner","deviceName":"pc","acquiredAt":"t","expiresAt":"t"}"#.to_string(),
+            )
+        } else if method == "GET" && path == "/api/v1/sync/profiles/p-clear-restart/snapshot" {
+            seen.fetch_add(1, Ordering::SeqCst);
+            (200, body.clone())
+        } else if method == "DELETE" && path.contains("/lock") {
+            (200, r#"{"ok":true}"#.to_string())
+        } else {
+            (404, "{}".to_string())
+        }
+    })
+    .await;
+    let profile = test_profile("p-clear-restart");
+    let state = crate::models::PersistedState {
+        profiles: vec![profile.clone()],
+        team: TeamConfig {
+            enabled: true,
+            server_url: origin,
+            username: "owner".to_string(),
+            user_id: "u1".to_string(),
+            role: "owner".to_string(),
+            session_token: "tok".to_string(),
+            vault_key_base64: key,
+            device_name: "pc".to_string(),
+            ..TeamConfig::default()
+        },
+        ..Default::default()
+    };
+    let (dir, ctx) = make_test_ctx("clear-restart", state);
+    let session = dir.join("profiles").join(&profile.id);
+    fs::create_dir_all(session.join("Default/Network")).unwrap();
+    fs::write(session.join("Default/Network/Cookies"), b"before-clear").unwrap();
+    record_applied_snapshot(&session, 4);
+    crate::launcher::cleanup_profile_on_close(&session).unwrap();
+    assert_eq!(snapshot::applied_snapshot_revision(&session), Some(4));
+    assert!(snapshot::is_snapshot_cleared(&session));
+    assert!(!snapshot::local_snapshot_matches(&session, 4));
+
+    let lease = prepare_launch(&ctx, &profile)
+        .await
+        .expect("restart after clear must pull the same revision without a conflict");
+    assert!(lease.is_some());
+    assert_eq!(downloads.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        fs::read(session.join("Default/Network/Cookies")).unwrap(),
+        b"cloud-v4"
+    );
+    assert_eq!(snapshot::applied_snapshot_revision(&session), Some(4));
+    assert!(!snapshot::is_snapshot_cleared(&session));
+
+    server.abort();
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn cleared_launch_decision_is_fail_closed_without_vault_key() {
+    use snapshot::ClearedLaunchDecision::*;
+    assert_eq!(snapshot::cleared_launch_decision(false, 5, false), NotCleared);
+    assert_eq!(snapshot::cleared_launch_decision(false, 0, false), NotCleared);
+    assert_eq!(snapshot::cleared_launch_decision(true, 0, false), FreshSession);
+    assert_eq!(snapshot::cleared_launch_decision(true, 0, true), FreshSession);
+    assert_eq!(snapshot::cleared_launch_decision(true, 5, true), PullCloud);
+    assert_eq!(
+        snapshot::cleared_launch_decision(true, 5, false),
+        RefuseMissingVault
+    );
+}
+
+#[tokio::test]
+async fn prepare_launch_refuses_cleared_session_when_vault_key_missing() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let releases = Arc::new(AtomicUsize::new(0));
+    let seen_releases = releases.clone();
+    let (origin, server) = spawn_mock_http(move |method, path| {
+        if method == "GET" && path == "/api/v1/sync/profiles" {
+            (
+                200,
+                r#"{"profiles":[{"profileId":"p-cleared","group":"default","revision":1,"encryptedMetadata":"","snapshotRevision":4,"snapshotSize":8,"updatedAt":"t","updatedBy":"owner"}]}"#.to_string(),
+            )
+        } else if method == "POST" && path == "/api/v1/profiles/p-cleared/lock" {
+            (
+                200,
+                r#"{"leaseId":"lease-cleared","profileId":"p-cleared","holderUserId":"u1","holderUsername":"owner","deviceName":"pc","acquiredAt":"t","expiresAt":"t"}"#.to_string(),
+            )
+        } else if method == "DELETE" && path.contains("/lock") {
+            seen_releases.fetch_add(1, Ordering::SeqCst);
+            (200, r#"{"ok":true}"#.to_string())
+        } else {
+            (404, "{}".to_string())
+        }
+    })
+    .await;
+    let profile = test_profile("p-cleared");
+    let state = crate::models::PersistedState {
+        profiles: vec![profile.clone()],
+        team: TeamConfig {
+            enabled: true,
+            server_url: origin,
+            username: "owner".to_string(),
+            user_id: "u1".to_string(),
+            role: "owner".to_string(),
+            session_token: "tok".to_string(),
+            // 未配置 Vault Key
+            device_name: "pc".to_string(),
+            ..TeamConfig::default()
+        },
+        ..Default::default()
+    };
+    let (dir, ctx) = make_test_ctx("cleared-no-vault", state);
+    let session = dir.join("profiles").join(&profile.id);
+    fs::create_dir_all(session.join("Default/Network")).unwrap();
+    record_applied_snapshot(&session, 4);
+    snapshot::mark_snapshot_cleared(&session).unwrap();
+
+    let error = prepare_launch(&ctx, &profile)
+        .await
+        .expect_err("cleared session with cloud snapshot must not launch without vault key");
+    assert!(error.contains("Vault Key"), "unexpected error: {error}");
+    assert_eq!(releases.load(Ordering::SeqCst), 1, "lease must be released");
+    // 磁盘最终状态：标记与基线都保留，空会话没有被放行。
+    assert!(snapshot::is_snapshot_cleared(&session));
+    assert_eq!(snapshot::applied_snapshot_revision(&session), Some(4));
+    assert!(!session.join("Default/Network/Cookies").exists());
+
+    server.abort();
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn prepare_launch_allows_cleared_session_when_cloud_has_no_snapshot() {
+    let (origin, server) = spawn_mock_http(move |method, path| {
+        if method == "GET" && path == "/api/v1/sync/profiles" {
+            (
+                200,
+                r#"{"profiles":[{"profileId":"p-fresh","group":"default","revision":1,"encryptedMetadata":"","snapshotRevision":0,"snapshotSize":0,"updatedAt":"t","updatedBy":"owner"}]}"#.to_string(),
+            )
+        } else if method == "POST" && path == "/api/v1/profiles/p-fresh/lock" {
+            (
+                200,
+                r#"{"leaseId":"lease-fresh","profileId":"p-fresh","holderUserId":"u1","holderUsername":"owner","deviceName":"pc","acquiredAt":"t","expiresAt":"t"}"#.to_string(),
+            )
+        } else if method == "DELETE" && path.contains("/lock") {
+            (200, r#"{"ok":true}"#.to_string())
+        } else {
+            (404, "{}".to_string())
+        }
+    })
+    .await;
+    let profile = test_profile("p-fresh");
+    let state = crate::models::PersistedState {
+        profiles: vec![profile.clone()],
+        team: TeamConfig {
+            enabled: true,
+            server_url: origin,
+            username: "owner".to_string(),
+            user_id: "u1".to_string(),
+            role: "owner".to_string(),
+            session_token: "tok".to_string(),
+            device_name: "pc".to_string(),
+            ..TeamConfig::default()
+        },
+        ..Default::default()
+    };
+    let (dir, ctx) = make_test_ctx("cleared-fresh", state);
+    let session = dir.join("profiles").join(&profile.id);
+    fs::create_dir_all(&session).unwrap();
+    snapshot::mark_snapshot_cleared(&session).unwrap();
+
+    let lease = prepare_launch(&ctx, &profile)
+        .await
+        .expect("cloud revision 0 is a legitimate fresh session");
+    assert!(lease.is_some());
+    assert!(!snapshot::is_snapshot_cleared(&session));
+
+    server.abort();
     let _ = fs::remove_dir_all(dir);
 }

@@ -12,8 +12,13 @@ use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 
-/// 会话快照白名单：只同步登录态、历史、书签与扩展设置，绝不打包浏览器缓存。
-/// 不含 Chromium `Login Data`（浏览器保存的密码库）；是否纳入同步仍未决定。
+/// 会话快照白名单：只同步登录态、历史、书签、保存的密码与扩展设置，
+/// 绝不打包浏览器缓存。`Login Data` 是 Chromium 保存的密码库，与 Cookie
+/// 一样由 os_crypt 密钥加密。Windows 会把 DPAPI 保护的密钥放进快照；
+/// macOS 启动 Chromium 时固定使用 `--use-mock-keychain`，Linux 固定
+/// `--password-store=basic`，使各地都能派生确定性密钥。打包时还会把能解开
+/// 的 Cookie / Login Data 转成便携标记，解包时按目标系统重新加密，
+/// 因此 Windows / macOS / Linux 之间都可以迁移登录态。
 pub(crate) const SESSION_WHITELIST: &[&str] = &[
     "Default/Network/Cookies",
     "Default/Network/Cookies-journal",
@@ -29,6 +34,12 @@ pub(crate) const SESSION_WHITELIST: &[&str] = &[
     "Default/Visited Links",
     "Default/Web Data",
     "Default/Web Data-journal",
+    "Default/Login Data",
+    "Default/Login Data-journal",
+    "Default/Login Data-wal",
+    "Default/Login Data For Account",
+    "Default/Login Data For Account-journal",
+    "Default/Login Data For Account-wal",
     "Default/Local Storage/leveldb",
     "Default/Session Storage",
     "Default/IndexedDB",
@@ -41,19 +52,27 @@ pub(crate) const SESSION_WHITELIST: &[&str] = &[
 pub(crate) const UNPACK_STAGE_DIR: &str = ".xiya-unpack-stage";
 pub(crate) const UNPACK_BACKUP_DIR: &str = ".xiya-unpack-backup";
 pub(crate) const UNPACK_COMMITTED: &str = ".xiya-unpack-committed";
+const LOCAL_STATE_FILE: &str = "Local State";
+const LOCAL_STATE_TMP_FILE: &str = "Local State.xiya-tmp";
+
+mod portable;
+mod recovery;
 
 /// 快照中携带的 Chromium `os_crypt` 主密钥（仅 Windows）。
 /// Windows 版 Chromium 用 DPAPI 保护 Cookie 加密密钥，换一台电脑或另一个 Windows 账户就解不开，
 /// 成员打开环境会被要求重新登录。打包时在本机解开密钥放进（已端到端加密的）快照，
 /// 解包时再用接收方自己的 DPAPI 重新保护并写回 `Local State`。
+/// macOS 不写这个条目：启动参数固定 `--use-mock-keychain`，在每台 Mac 上得到同一把确定性密钥。
 pub(crate) const OS_KEY_ENTRY: &str = ".xiya-os-crypt-key";
 
 #[cfg(windows)]
 fn export_os_key(user_data_dir: &Path) -> Option<Vec<u8>> {
     use base64::{engine::general_purpose::STANDARD, Engine};
-    let text = fs::read_to_string(user_data_dir.join("Local State")).ok()?;
+    let text = fs::read_to_string(user_data_dir.join(LOCAL_STATE_FILE)).ok()?;
     let json: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let raw = STANDARD.decode(json["os_crypt"]["encrypted_key"].as_str()?).ok()?;
+    let raw = STANDARD
+        .decode(json["os_crypt"]["encrypted_key"].as_str()?)
+        .ok()?;
     let key = crate::storage::dpapi_unprotect(raw.strip_prefix(b"DPAPI")?).ok()?;
     (key.len() == 32).then_some(key)
 }
@@ -69,7 +88,7 @@ fn import_os_key(user_data_dir: &Path, key: &[u8]) -> Result<(), String> {
     if key.len() != 32 {
         return Err("快照中的浏览器加密密钥长度无效".to_string());
     }
-    let path = user_data_dir.join("Local State");
+    let path = user_data_dir.join(LOCAL_STATE_FILE);
     let mut json = fs::read_to_string(&path)
         .ok()
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
@@ -82,7 +101,7 @@ fn import_os_key(user_data_dir: &Path, key: &[u8]) -> Result<(), String> {
     blob.extend(crate::storage::dpapi_protect(key)?);
     json["os_crypt"]["encrypted_key"] = serde_json::Value::String(STANDARD.encode(blob));
     let bytes = serde_json::to_vec(&json).map_err(|e| format!("序列化 Local State 失败：{e}"))?;
-    let tmp = user_data_dir.join("Local State.xiya-tmp");
+    let tmp = user_data_dir.join(LOCAL_STATE_TMP_FILE);
     fs::write(&tmp, bytes).map_err(|e| format!("写入 Local State 失败：{e}"))?;
     if path.exists() {
         fs::remove_file(&path).map_err(|e| format!("替换 Local State 失败：{e}"))?;
@@ -183,23 +202,47 @@ pub(crate) fn pack_session(user_data_dir: &Path) -> Result<(Vec<u8>, Vec<String>
         files.extend(full_paths.into_iter().zip(relative_paths));
     }
     files.sort_by(|a, b| a.1.cmp(&b.1));
+
+    // Cookie / Login Data 先解密为便携标记（在临时副本上操作，失败则保留原文件）。
+    let mut overrides: std::collections::HashMap<String, Vec<u8>> =
+        std::collections::HashMap::new();
+    let mut skipped: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (relative, kind) in portable::DATABASES {
+        if !user_data_dir.join(relative).is_file() {
+            continue;
+        }
+        if let Some(bytes) = portable::make_portable_db(user_data_dir, relative, *kind) {
+            overrides.insert((*relative).to_string(), bytes);
+            skipped.insert(format!("{relative}-wal"));
+            skipped.insert(format!("{relative}-journal"));
+        }
+    }
+
     let encoder = GzEncoder::new(Vec::new(), Compression::default());
     let mut builder = tar::Builder::new(encoder);
+    let mut packed_paths: Vec<String> = Vec::new();
     for (full, relative) in &files {
-        let mut attempt = 0;
-        let (meta, data) = loop {
-            match fs::File::open(full).and_then(|mut file| {
-                let meta = file.metadata()?;
-                let mut buf = Vec::with_capacity(meta.len().min(4 * 1024 * 1024) as usize);
-                file.read_to_end(&mut buf)?;
-                Ok((meta, buf))
-            }) {
-                Ok(pair) => break pair,
-                Err(error) if error.raw_os_error() == Some(32) && attempt < 4 => {
-                    attempt += 1;
-                    std::thread::sleep(std::time::Duration::from_millis(120));
+        if skipped.contains(relative) {
+            continue;
+        }
+        let meta = fs::metadata(full).map_err(|error| format!("读取会话文件失败：{error}"))?;
+        let data = if let Some(portable) = overrides.get(relative) {
+            portable.clone()
+        } else {
+            let mut attempt = 0;
+            loop {
+                match fs::File::open(full).and_then(|mut file| {
+                    let mut buf = Vec::with_capacity(meta.len().min(4 * 1024 * 1024) as usize);
+                    file.read_to_end(&mut buf)?;
+                    Ok(buf)
+                }) {
+                    Ok(buf) => break buf,
+                    Err(error) if error.raw_os_error() == Some(32) && attempt < 4 => {
+                        attempt += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(120));
+                    }
+                    Err(error) => return Err(format!("读取会话文件失败：{error}")),
                 }
-                Err(error) => return Err(format!("读取会话文件失败：{error}")),
             }
         };
         let mut header = tar::Header::new_gnu();
@@ -209,8 +252,9 @@ pub(crate) fn pack_session(user_data_dir: &Path) -> Result<(Vec<u8>, Vec<String>
         builder
             .append_data(&mut header, relative, data.as_slice())
             .map_err(|error| format!("写入快照失败：{error}"))?;
+        packed_paths.push(relative.clone());
     }
-    if !files.is_empty() {
+    if !packed_paths.is_empty() {
         if let Some(key) = export_os_key(user_data_dir) {
             let mut header = tar::Header::new_gnu();
             header.set_size(key.len() as u64);
@@ -227,10 +271,7 @@ pub(crate) fn pack_session(user_data_dir: &Path) -> Result<(Vec<u8>, Vec<String>
     let bytes = encoder
         .finish()
         .map_err(|error| format!("压缩快照失败：{error}"))?;
-    Ok((
-        bytes,
-        files.into_iter().map(|(_, relative)| relative).collect(),
-    ))
+    Ok((bytes, packed_paths))
 }
 
 fn invalid_relative_path(relative: &str) -> bool {
@@ -252,149 +293,28 @@ fn invalid_relative_path(relative: &str) -> bool {
         .any(|part| part.is_empty() || part == "." || part == "..")
 }
 
-fn restore_backup_tree(backup: &Path, user_data_dir: &Path) -> Result<(), String> {
-    fn walk(backup: &Path, user_data_dir: &Path, relative: &Path) -> Result<(), String> {
-        let source = backup.join(relative);
-        let metadata =
-            fs::symlink_metadata(&source).map_err(|error| format!("读取解包备份失败：{error}"))?;
-        if metadata.is_dir() {
-            let mut entries: Vec<_> = fs::read_dir(&source)
-                .map_err(|error| format!("读取解包备份失败：{error}"))?
-                .filter_map(Result::ok)
-                .collect();
-            entries.sort_by_key(|entry| entry.file_name());
-            for entry in entries {
-                walk(backup, user_data_dir, &relative.join(entry.file_name()))?;
-            }
-            return Ok(());
-        }
-        if !metadata.is_file() {
-            return Ok(());
-        }
-        let dest = user_data_dir.join(relative);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent).map_err(|error| format!("恢复会话目录失败：{error}"))?;
-        }
-        if dest.exists() {
-            fs::remove_file(&dest).map_err(|error| format!("恢复会话文件失败：{error}"))?;
-        }
-        fs::rename(&source, &dest).map_err(|error| format!("恢复会话文件失败：{error}"))?;
-        Ok(())
-    }
-    walk(backup, user_data_dir, Path::new(""))
-}
-
-/// 若上次解包在替换过程中崩溃，把备份还原回用户目录，或在已提交标记存在时丢掉备份。
-pub(crate) fn recover_interrupted_unpack(user_data_dir: &Path) -> Result<(), String> {
-    let stage = user_data_dir.join(UNPACK_STAGE_DIR);
-    let backup = user_data_dir.join(UNPACK_BACKUP_DIR);
-    let committed = user_data_dir.join(UNPACK_COMMITTED);
-    if committed.is_file() {
-        let _ = fs::remove_dir_all(&backup);
-        let _ = fs::remove_dir_all(&stage);
-        let _ = fs::remove_file(&committed);
-        return Ok(());
-    }
-    if backup.is_dir() {
-        restore_backup_tree(&backup, user_data_dir)?;
-        fs::remove_dir_all(&backup).map_err(|error| format!("清理解包备份失败：{error}"))?;
-    }
-    if stage.exists() {
-        fs::remove_dir_all(&stage).map_err(|error| format!("清理解包暂存失败：{error}"))?;
-    }
-    Ok(())
-}
-
-fn move_whitelist_to_backup(user_data_dir: &Path, backup: &Path) -> Result<(), String> {
-    for prefix in SESSION_WHITELIST {
-        let existing = user_data_dir.join(prefix);
-        if !existing.exists() {
-            continue;
-        }
-        let dest = backup.join(prefix);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent).map_err(|error| format!("创建解包备份目录失败：{error}"))?;
-        }
-        if dest.exists() {
-            if dest.is_dir() {
-                fs::remove_dir_all(&dest)
-                    .map_err(|error| format!("清理旧解包备份失败：{error}"))?;
-            } else {
-                fs::remove_file(&dest).map_err(|error| format!("清理旧解包备份失败：{error}"))?;
-            }
-        }
-        fs::rename(&existing, &dest).map_err(|error| format!("备份旧会话文件失败：{error}"))?;
-    }
-    Ok(())
-}
-
-fn commit_stage(stage: &Path, user_data_dir: &Path) -> Result<Vec<String>, String> {
-    fn walk(
-        stage: &Path,
-        user_data_dir: &Path,
-        relative: &Path,
-        written: &mut Vec<String>,
-    ) -> Result<(), String> {
-        let source = stage.join(relative);
-        if relative.as_os_str().is_empty() {
-            let mut entries: Vec<_> = fs::read_dir(&source)
-                .map_err(|error| format!("读取解包暂存失败：{error}"))?
-                .filter_map(Result::ok)
-                .collect();
-            entries.sort_by_key(|entry| entry.file_name());
-            for entry in entries {
-                walk(stage, user_data_dir, Path::new(&entry.file_name()), written)?;
-            }
-            return Ok(());
-        }
-        let metadata =
-            fs::symlink_metadata(&source).map_err(|error| format!("读取解包暂存失败：{error}"))?;
-        if metadata.is_dir() {
-            fs::create_dir_all(user_data_dir.join(relative))
-                .map_err(|error| format!("创建快照目录失败：{error}"))?;
-            let mut entries: Vec<_> = fs::read_dir(&source)
-                .map_err(|error| format!("读取解包暂存失败：{error}"))?
-                .filter_map(Result::ok)
-                .collect();
-            entries.sort_by_key(|entry| entry.file_name());
-            for entry in entries {
-                walk(
-                    stage,
-                    user_data_dir,
-                    &relative.join(entry.file_name()),
-                    written,
-                )?;
-            }
-            return Ok(());
-        }
-        if !metadata.is_file() {
-            return Ok(());
-        }
-        let dest = user_data_dir.join(relative);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent).map_err(|error| format!("创建快照目录失败：{error}"))?;
-        }
-        if dest.exists() {
-            fs::remove_file(&dest).map_err(|error| format!("替换会话文件失败：{error}"))?;
-        }
-        fs::rename(&source, &dest).map_err(|error| format!("提交会话文件失败：{error}"))?;
-        let relative_name = relative.to_string_lossy().replace('\\', "/");
-        written.push(relative_name);
-        Ok(())
-    }
-
-    let mut written = Vec::new();
-    if stage.is_dir() {
-        walk(stage, user_data_dir, Path::new(""), &mut written)?;
-    }
-    Ok(written)
-}
-
 /// 严格校验并解压快照到用户数据目录，返回写入的文件列表。
 /// 防御：绝对路径、`..` 穿越、Windows 盘符、符号链接、非白名单路径、超大体积。
-/// 落盘使用暂存目录 + 备份改名，崩溃后可由 [`recover_interrupted_unpack`] 还原旧会话。
+/// 落盘使用暂存目录 + 备份改名，崩溃后可由 `recovery::recover_interrupted_unpack` 还原旧会话。
 pub(crate) fn unpack_session(user_data_dir: &Path, bytes: &[u8]) -> Result<Vec<String>, String> {
-    recover_interrupted_unpack(user_data_dir)?;
+    unpack_session_with(user_data_dir, bytes, |dir, os_key| {
+        if let Some(key) = os_key {
+            import_os_key(dir, key)?;
+        }
+        portable::restore_portable_credentials(dir)
+    })
+}
+
+fn unpack_session_with<F>(
+    user_data_dir: &Path,
+    bytes: &[u8],
+    finalize: F,
+) -> Result<Vec<String>, String>
+where
+    F: FnOnce(&Path, Option<&[u8]>) -> Result<(), String>,
+{
+    recovery::recover_interrupted_unpack(user_data_dir)
+        .map_err(|error| format!("恢复上次中断的解包失败：{error}"))?;
     let decoder = GzDecoder::new(bytes);
     let mut archive = tar::Archive::new(decoder);
     archive.set_ignore_zeros(true);
@@ -466,10 +386,11 @@ pub(crate) fn unpack_session(user_data_dir: &Path, bytes: &[u8]) -> Result<Vec<S
     }
 
     let stage = user_data_dir.join(UNPACK_STAGE_DIR);
-    let backup = user_data_dir.join(UNPACK_BACKUP_DIR);
-    let committed = user_data_dir.join(UNPACK_COMMITTED);
-    if stage.exists() {
-        fs::remove_dir_all(&stage).map_err(|error| format!("清理解包暂存失败：{error}"))?;
+    if recovery::metadata_if_exists(&stage)
+        .map_err(|error| format!("检查解包暂存失败：{error}"))?
+        .is_some()
+    {
+        recovery::remove_path(&stage).map_err(|error| format!("清理解包暂存失败：{error}"))?;
     }
     fs::create_dir_all(&stage).map_err(|error| format!("创建解包暂存失败：{error}"))?;
     for dir in &staged_dirs {
@@ -484,29 +405,7 @@ pub(crate) fn unpack_session(user_data_dir: &Path, bytes: &[u8]) -> Result<Vec<S
         fs::write(&target, buffer).map_err(|error| format!("写入会话文件失败：{error}"))?;
     }
 
-    let swapped = (|| {
-        fs::create_dir_all(&backup).map_err(|error| format!("创建解包备份失败：{error}"))?;
-        move_whitelist_to_backup(user_data_dir, &backup)?;
-        let written = commit_stage(&stage, user_data_dir)?;
-        fs::write(&committed, b"ok").map_err(|error| format!("标记解包完成失败：{error}"))?;
-        Ok(written)
-    })();
-
-    match swapped {
-        Ok(written) => {
-            let _ = fs::remove_dir_all(&backup);
-            let _ = fs::remove_dir_all(&stage);
-            let _ = fs::remove_file(&committed);
-            if let Some(key) = os_key {
-                import_os_key(user_data_dir, &key)?;
-            }
-            Ok(written)
-        }
-        Err(error) => {
-            let _ = recover_interrupted_unpack(user_data_dir);
-            Err(error)
-        }
-    }
+    recovery::apply_staged_session(user_data_dir, &stage, os_key.as_deref(), finalize)
 }
 
 #[cfg(all(test, windows))]
@@ -540,7 +439,10 @@ mod os_key_tests {
 
         assert_eq!(export_os_key(&dst).unwrap(), key_a.to_vec());
         assert!(!dst.join(OS_KEY_ENTRY).exists());
-        assert_eq!(fs::read(dst.join("Default/Network/Cookies")).unwrap(), b"cookie-db");
+        assert_eq!(
+            fs::read(dst.join("Default/Network/Cookies")).unwrap(),
+            b"cookie-db"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -1,0 +1,43 @@
+{
+  "schema_version": 1,
+  "source_file_soft_limit": 800,
+  "source_file_review_threshold": 1200,
+  "duplicate_window_lines": 8,
+  "file_line_references": {
+    "apps/desktop/src-tauri/src/launcher.rs": 2645,
+    "apps/desktop/src-tauri/src/lib.rs": 2283,
+    "apps/desktop/src/components/TeamView.tsx": 2043,
+    "apps/desktop/src/components/ProfileDrawer.tsx": 1901,
+    "apps/team-server/src/relay.rs": 1794,
+    "apps/desktop/src/components/TeamHubView.tsx": 1635,
+    "apps/team-server/src/hub.rs": 1627,
+    "apps/team-server/src/api.rs": 1529,
+    "apps/desktop/src/components/ApiView.tsx": 1498,
+    "apps/desktop/src-tauri/src/proxy_bridge.rs": 1471,
+    "apps/desktop/src-tauri/src/cookie_bot.rs": 1325,
+    "apps/desktop/src-tauri/src/team_hub.rs": 1288,
+    "apps/desktop/src-tauri/src/relay.rs": 1255,
+    "apps/desktop/src-tauri/src/remote_console/screencast.rs": 1242
+  },
+  "silent_discard_baselines": {
+    "apps/desktop/src-tauri/src/kernel.rs": 1,
+    "apps/desktop/src-tauri/src/relay.rs": 3,
+    "apps/desktop/src-tauri/src/session_tabs.rs": 2,
+    "apps/desktop/src-tauri/src/updates.rs": 3,
+    "apps/desktop/src-tauri/src/cdp/cookies.rs": 3,
+    "apps/desktop/src-tauri/src/local_api/rest.rs": 1,
+    "apps/desktop/src-tauri/src/remote_console/auth.rs": 2,
+    "apps/desktop/src-tauri/src/remote_console/controller.rs": 1,
+    "apps/desktop/src-tauri/src/remote_console/http_api.rs": 3,
+    "apps/desktop/src-tauri/src/team_sync/session_pack.rs": 4,
+    "apps/desktop/src-tauri/src/team_sync/snapshot.rs": 2,
+    "apps/team-server/src/hub.rs": 3
+  },
+  "unsafe_baselines": {
+    "apps/desktop/src-tauri/src/folder_picker.rs": 3,
+    "apps/desktop/src-tauri/src/launcher.rs": 4,
+    "apps/desktop/src-tauri/src/storage_dpapi.rs": 3,
+    "apps/desktop/src-tauri/src/remote_console/network.rs": 9
+  },
+  "todo_baselines": {}
+}

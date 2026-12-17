@@ -41,6 +41,7 @@ mod http;
 mod lease;
 mod metadata;
 mod share;
+mod conflict;
 pub(crate) mod commands;
 mod runtime;
 pub(crate) use runtime::TeamRuntime;
@@ -88,7 +89,7 @@ use metadata::{merge_profile_into, merge_remote_metadata};
 #[cfg(test)]
 use metadata::profile_metadata_envelope;
 pub(crate) use snapshot::{
-    clear_applied_snapshot, finalize_close_with_report, has_pending_snapshot, prepare_launch,
+    finalize_close_with_report, has_pending_snapshot, mark_snapshot_cleared, prepare_launch,
 };
 #[cfg(test)]
 pub(crate) use snapshot::record_applied_snapshot;

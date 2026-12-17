@@ -1,14 +1,14 @@
 # Xiya Browser（希雅浏览器）
 
 <p>
-  <img src="https://img.shields.io/badge/version-v0.3.5-4f8cff?style=flat-square" alt="Version v0.3.5" />
+  <img src="https://img.shields.io/badge/version-v0.3.6-4f8cff?style=flat-square" alt="Version v0.3.6" />
   <img src="https://img.shields.io/badge/license-AGPL--3.0-22c55e?style=flat-square" alt="License AGPL-3.0" />
   <img src="https://img.shields.io/badge/platform-Windows%20x64%20%2B%20Linux%20x64%20%2B%20macOS%20ARM64-0078d4?style=flat-square" alt="Windows x64, Linux x64, macOS ARM64" />
   <img src="https://img.shields.io/badge/stack-Tauri%202%20%2B%20Rust%20%2B%20React-f59e0b?style=flat-square" alt="Tech Stack" />
   <img src="https://img.shields.io/badge/kernel-FingerprintChromium%20148-38bdf8?style=flat-square" alt="Kernel FingerprintChromium 148" />
 </p>
 
-开源、免费、可商用的多账号指纹浏览器桌面客户端（基于 **Tauri 2 + Rust + React**，底层内核默认锁定经过 M0 全项实测通过的 **FingerprintChromium `148.0.7778.215`**）。支持单机全功能指纹环境、25 工具闭环 Local REST API / MCP + 物理级 AI 拟人化控号护栏、代理 IP 自动时区语言对齐、自托管 E2EE 团队协作与团队协同视频派单中心（桌面端 v0.3.5，Team Server v0.7.1），以及原生二进制零拷贝流移动端远程监工台 3.0。
+开源、免费、可商用的多账号指纹浏览器桌面客户端（基于 **Tauri 2 + Rust + React**，底层内核默认锁定经过 M0 全项实测通过的 **FingerprintChromium `148.0.7778.215`**）。支持单机全功能指纹环境、25 工具闭环 Local REST API / MCP + 物理级 AI 拟人化控号护栏、代理 IP 自动时区语言对齐、自托管 E2EE 团队协作与团队协同视频派单中心（桌面端 v0.3.6，Team Server v0.7.1），以及原生二进制零拷贝流移动端远程监工台 3.0。
 
 ## 核心能力总览
 
@@ -34,11 +34,11 @@ flowchart LR
 
 ## 快速下载与安装
 
-**Linux 和 macOS 桌面端**　[下载 Ubuntu 24.04 x64 的 DEB 和 Apple Silicon 的 DMG](https://github.com/LUTAO581314/xiya-browser/releases/tag/v0.3.5) · [安装、兼容性和备份说明](docs/unix-desktop.md)。macOS 包采用临时签名，尚未通过 Apple 公证。这两个平台的 Chromium 148 使用原生 Canvas 渲染以保证文字排版正常。
+**Linux 和 macOS 桌面端**　[下载 Ubuntu 24.04 x64 的 DEB 和 Apple Silicon 的 DMG](https://github.com/LUTAO581314/xiya-browser/releases/tag/v0.3.6) · [安装、兼容性和备份说明](docs/unix-desktop.md)。macOS 包采用临时签名，尚未通过 Apple 公证。内置的 Canvas 文本指标修复扩展会校准 Chromium 148 上被指纹噪声缩小的 `measureText` 文本宽度，保留 Canvas 指纹伪装的同时保证文字排版正常。
 
-前往 [GitHub Releases 最新版本](https://github.com/LUTAO581314/xiya-browser/releases/latest) 下载开箱即用安装包。当前版本为桌面端 **v0.3.5**（Team Server 为 **v0.7.1**）。
+前往 [GitHub Releases 最新版本](https://github.com/LUTAO581314/xiya-browser/releases/latest) 下载开箱即用安装包。当前版本为桌面端 **v0.3.6**（Team Server 为 **v0.7.1**）。
 
-- **`Xiya-Browser-0.3.5-windows-x64.msi`**：Windows x64 一体化桌面安装包，已内置 `FingerprintChromium 148.0.7778.215` 内核与许可证声明，安装后可从开始菜单直接启动。
+- **`Xiya-Browser-0.3.6-windows-x64.msi`**：Windows x64 一体化桌面安装包，已内置 `FingerprintChromium 148.0.7778.215` 内核与许可证声明，安装后可从开始菜单直接启动。
 - **`Xiya-Team-Server-0.7.1-linux-x86_64`** & **`install-linux-1c1g.sh`**：静态编译的 `x86_64-unknown-linux-musl` 服务端与 1 核 1G Linux VPS 一键部署脚本（支持 `ws_bin_v1` 原生二进制中继、全链路 `TCP_NODELAY`、自动 Swap、`systemd` 内存上限、异步流式零 OOM 快照、登录防爆破限流与 Nginx `128m` 大文件建议配置）。
 - **`Xiya-Team-Server-0.7.1-windows-x64.exe`**：Windows x64 独立服务端（桌面端「团队管理」亦内置免命令行一键开服）。
 - **`SHA256SUMS.txt`**：发行包 SHA-256 校验文件，安装前可用 `Get-FileHash -Algorithm SHA256` 或 `sha256sum -c` 核对完整性。
@@ -139,7 +139,7 @@ curl http://127.0.0.1:18900/health
 
 1. **管理员初始化与分享**：在「团队管理 → 连接与同步」启动本机 Team 服务或连接云端服务端，创建首个 `owner`；在「成员与权限」可视化勾选成员授权分组并创建成员，自动生成包含服务器地址、账号与 Vault Key 的 **微信一键接入码（`xiya-team://v1/...`）**。
 2. **成员一键加入**：成员在「团队管理 → 连接与同步」顶部「收到团队接入码？一键粘贴加入」直接粘贴整段微信消息，点击「一键连接并同步全部资源」，自动完成登录、导入密钥与全量拉取。
-3. **一键共享与关闭回传**：在「环境配置」或「团队资源」勾选环境点击「同步到团队 / 共享到团队」，加密上传环境配置（含档案里填写的账号）、Cookies、浏览历史、书签及关联代理与扩展。关闭浏览器（按钮、窗口关闭、删除环境或退出应用）会把最新会话快照回传到云端，另一台设备下次启动该环境时拉取。已登录并配置密钥后，每 30 秒后台同步的是环境配置、代理与扩展，**不包含**正在打开的 Cookie/历史快照。浏览器「保存的密码」（`Login Data`）不同步。
+3. **一键共享与关闭回传**：在「环境配置」或「团队资源」勾选环境点击「同步到团队 / 共享到团队」，加密上传环境配置（含档案里填写的账号）、Cookies、浏览历史、书签及关联代理与扩展。关闭浏览器（按钮、窗口关闭、删除环境或退出应用）会把最新会话快照回传到云端，另一台设备下次启动该环境时拉取。已登录并配置密钥后，每 30 秒后台同步的是环境配置、代理与扩展，**不包含**正在打开的 Cookie/历史快照。浏览器「保存的密码」（`Login Data`）随会话快照端到端加密同步；它与 Cookie 一样绑定 os_crypt 密钥：Windows 之间由快照携带 DPAPI 保护的密钥，macOS 使用 Chromium 的 mock keychain、Linux 使用 basic password store 派生固定密钥；快照打包时会把可解密的 Cookie / Login Data 转为便携格式，解包时按目标系统的密钥重新加密，因此 Windows、macOS、Linux 之间也可以跨系统迁移登录态（Linux 旧版 keyring 加密的旧 Cookie 需重新登录一次）。
 4. **全链路五维责任追踪**：「团队管理 → 责任追踪日志」按责任人、目标环境、29 类操作动作与条数检索（显示设备名与来源 IP），并支持一键导出 UTF-8 BOM CSV 报表。
 5. **团队协同中心与 AI 视频/作品派单（v0.2.3）**：登录 Team Server 后左侧栏自动出现 **「团队协同」**，支持分频道实时沟通、`choose_media_files` 流式上传待发视频、1H1G 媒体池 72h 自动清理与一键释放空间，并支持 AI 通过 `list_team_posts` → `download_team_media` → `page_upload_files` → `update_team_post_status` 全自动拉单发布并回填链接。
 

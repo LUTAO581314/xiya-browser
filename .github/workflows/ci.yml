@@ -7,8 +7,38 @@ on:
   pull_request:
     branches:
       - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
+  quality-gate:
+    name: Quality Gate (audit + self-test + Local API)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Quality gate unit tests
+        run: python -m unittest discover -s tools/quality -p "test_*.py" -v
+      - name: Static repository quality gate
+        run: python tools/quality/check_quality.py
+      - name: Check patch whitespace
+        if: github.event_name == 'pull_request'
+        run: git diff --check "origin/${{ github.base_ref }}...HEAD"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Local API SDK tests
+        run: node --test tools/local-api/xiya-client.test.mjs tools/local-api/xiya-agent-sdk.test.mjs
+
   team-server:
     name: Team Server (cargo test)
     runs-on: ubuntu-latest
