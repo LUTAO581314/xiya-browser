@@ -1,8 +1,15 @@
 # 更新记录
 
-## 未发布
+## 0.3.6（2026-12-17）
 
-- **保存的密码随快照同步**：Chromium `Login Data` / `Login Data For Account` 纳入会话快照白名单，端到端加密传输；与 Cookie 一样绑定 os_crypt 密钥，密钥携带目前仅 Windows 间有效，跨系统不保证免登录。
+- **macOS 团队登录态**：快照打包时把 Cookie / 保存的密码解密为可跨系统格式（v10 标记）随端到端加密快照传输，解包时按本机 Chromium 加密方案重新加密，Windows、macOS、Linux 之间共享环境不再需要重新登录。Launch 参数统一使用确定性密钥存储，旧本机登录态升级后首次需重新登录一次。
+- **macOS 自动更新**：关于页会识别官方 `Xiya-Browser-<版本>-macos-arm64.dmg`，校验 SHA-256 后通过 `hdiutil` 挂载并替换应用。
+- **Canvas 文本指标修复**：内置 `canvas-text-fix` 扩展随指纹内核加载，修正 Chromium 148/150 在 Canvas 指纹噪声下 `measureText` 宽度被缩小的问题；Linux/macOS 恢复 Canvas 指纹伪装。
+- **Linux / macOS 进程清理**：启动 Chromium 时创建独立进程组，关闭环境时整组终止；常规关闭优先发送 SIGTERM。
+- **macOS 最低系统版本**：应用与内核要求 macOS 12.0 及以上（Intel 不支持）。
+- **CI**：macOS 构建增加 runner 容量不足重试；Cookie 便携迁移与快照测试补齐。
+
+- **保存的密码随快照同步**：Chromium `Login Data` / `Login Data For Account` 纳入会话快照白名单，端到端加密传输，并随 Cookie 一起完成跨系统便携迁移。
 - **旧环境备份不再整目录搬走**：缺少版本标记的待上传会话只复制白名单文件到 `conflict-backups`，原目录保留；下载失败时本地会话完整保留，拉取成功后扩展本体等非白名单文件原地保留。
 - **空会话 fail-closed**：本地会话已清除、云端有快照但未配置 Vault Key 时拒绝启动并保留清除标记，避免空会话覆盖云端。
 
