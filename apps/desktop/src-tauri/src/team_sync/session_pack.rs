@@ -43,6 +43,99 @@ pub(crate) const UNPACK_COMMITTED: &str = ".xiya-unpack-committed";
 const LOCAL_STATE_FILE: &str = "Local State";
 const LOCAL_STATE_TMP_FILE: &str = "Local State.xiya-tmp";
 
+#[derive(Clone, Copy)]
+enum UnpackMode {
+    FullSession,
+    CookieDatabasesOnly,
+}
+
+impl UnpackMode {
+    fn allows_path(self, relative: &str) -> bool {
+        match self {
+            Self::FullSession => allowed_session_path(relative),
+            Self::CookieDatabasesOnly => {
+                portable::database_kind(relative).is_some()
+                    || portable::is_cookie_database_sidecar(relative)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum UnpackScope {
+    FullSession,
+    CookieDatabases(Vec<String>),
+}
+
+impl UnpackScope {
+    pub(super) fn paths(&self) -> Vec<String> {
+        match self {
+            Self::FullSession => SESSION_WHITELIST
+                .iter()
+                .map(|path| (*path).to_string())
+                .collect(),
+            Self::CookieDatabases(databases) => databases
+                .iter()
+                .flat_map(|database| {
+                    [
+                        database.clone(),
+                        format!("{database}-journal"),
+                        format!("{database}-wal"),
+                        format!("{database}-shm"),
+                    ]
+                })
+                .collect(),
+        }
+    }
+
+    fn from_staged_cookie_databases(staged_files: &[(String, Vec<u8>)]) -> Result<Self, String> {
+        let mut databases: Vec<String> = staged_files
+            .iter()
+            .filter_map(|(path, _)| portable::database_kind(path).map(|_| path.clone()))
+            .collect();
+        databases.sort();
+        databases.dedup();
+        if databases.is_empty() {
+            return Err("旧版 Linux Cookie 迁移快照不包含 Cookie 数据库".to_string());
+        }
+        for (path, _) in staged_files {
+            let belongs_to_database = databases.iter().any(|database| {
+                path == database
+                    || ["-journal", "-wal", "-shm"]
+                        .iter()
+                        .any(|suffix| path == &format!("{database}{suffix}"))
+            });
+            if !belongs_to_database {
+                return Err(format!("Cookie-only 快照包含无关路径：{path}"));
+            }
+        }
+        Ok(Self::CookieDatabases(databases))
+    }
+
+    pub(super) fn from_backup_marker(contents: &[u8]) -> Result<Self, String> {
+        let text = std::str::from_utf8(contents)
+            .map_err(|error| format!("解包备份范围标记无效：{error}"))?;
+        let mut lines = text.lines();
+        if lines.next() != Some("cookie-db-v1") {
+            return Err("解包备份范围标记版本无效".to_string());
+        }
+        let mut databases = Vec::new();
+        for database in lines {
+            if portable::database_kind(database).is_none()
+                || databases.iter().any(|existing| existing == database)
+            {
+                return Err("解包备份范围包含无效或重复的 Cookie 数据库".to_string());
+            }
+            databases.push(database.to_string());
+        }
+        if databases.is_empty() {
+            return Err("解包备份范围未指定 Cookie 数据库".to_string());
+        }
+        databases.sort();
+        Ok(Self::CookieDatabases(databases))
+    }
+}
+
 mod portable;
 mod recovery;
 
@@ -53,6 +146,17 @@ pub(crate) fn ensure_secure_store_available() -> Result<(), String> {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn migrate_legacy_linux_cookie_store(user_data_dir: &Path) -> Result<(), String> {
+    migrate_legacy_linux_cookie_store_with(user_data_dir, |_, _| Ok(()))
+}
+
+#[cfg(target_os = "linux")]
+fn migrate_legacy_linux_cookie_store_with<F>(
+    user_data_dir: &Path,
+    finalize: F,
+) -> Result<(), String>
+where
+    F: FnOnce(&Path, Option<&[u8]>) -> Result<(), String>,
+{
     if !portable::has_legacy_linux_cookie_rows(user_data_dir)? {
         return Ok(());
     }
@@ -76,7 +180,7 @@ pub(crate) fn migrate_legacy_linux_cookie_store(user_data_dir: &Path) -> Result<
     let bytes = encoder
         .finish()
         .map_err(|error| format!("压缩旧版 Linux Cookie 迁移快照失败：{error}"))?;
-    unpack_session(user_data_dir, &bytes)
+    unpack_cookie_databases_with(user_data_dir, &bytes, finalize)
         .map_err(|error| format!("迁移旧版 Linux Cookie 失败，本地原始数据已保留：{error}"))?;
     Ok(())
 }
@@ -352,6 +456,34 @@ fn unpack_session_with<F>(
 where
     F: FnOnce(&Path, Option<&[u8]>) -> Result<(), String>,
 {
+    unpack_session_with_mode(user_data_dir, bytes, UnpackMode::FullSession, finalize)
+}
+
+fn unpack_cookie_databases_with<F>(
+    user_data_dir: &Path,
+    bytes: &[u8],
+    finalize: F,
+) -> Result<Vec<String>, String>
+where
+    F: FnOnce(&Path, Option<&[u8]>) -> Result<(), String>,
+{
+    unpack_session_with_mode(
+        user_data_dir,
+        bytes,
+        UnpackMode::CookieDatabasesOnly,
+        finalize,
+    )
+}
+
+fn unpack_session_with_mode<F>(
+    user_data_dir: &Path,
+    bytes: &[u8],
+    mode: UnpackMode,
+    finalize: F,
+) -> Result<Vec<String>, String>
+where
+    F: FnOnce(&Path, Option<&[u8]>) -> Result<(), String>,
+{
     recovery::recover_interrupted_unpack(user_data_dir)
         .map_err(|error| format!("恢复上次中断的解包失败：{error}"))?;
     let decoder = GzDecoder::new(bytes);
@@ -382,6 +514,9 @@ where
             continue;
         }
         if path == LEGACY_OS_KEY_ENTRY {
+            if matches!(mode, UnpackMode::CookieDatabasesOnly) {
+                return Err("Cookie-only 快照不允许包含 Windows 密钥条目".to_string());
+            }
             if legacy_os_key.is_some() {
                 return Err("旧快照包含重复的 Windows 密钥条目，已拒绝解包".to_string());
             }
@@ -401,11 +536,14 @@ where
             legacy_os_key = Some(key);
             continue;
         }
-        if !allowed_session_path(&path) {
+        if !mode.allows_path(&path) {
             return Err(format!("快照包含白名单之外的路径，已拒绝解压：{path}"));
         }
         let entry_type = entry.header().entry_type();
         if entry_type.is_dir() {
+            if matches!(mode, UnpackMode::CookieDatabasesOnly) {
+                return Err(format!("Cookie-only 快照不允许包含目录条目：{path}"));
+            }
             staged_dirs.push(path);
             continue;
         }
@@ -437,6 +575,13 @@ where
         }
         staged_files.push((path, buffer));
     }
+
+    let scope = match mode {
+        UnpackMode::FullSession => UnpackScope::FullSession,
+        UnpackMode::CookieDatabasesOnly => {
+            UnpackScope::from_staged_cookie_databases(&staged_files)?
+        }
+    };
 
     if let Some(source_key) = legacy_os_key.as_deref() {
         for (path, bytes) in &mut staged_files {
@@ -486,7 +631,13 @@ where
         fs::write(&target, buffer).map_err(|error| format!("写入会话文件失败：{error}"))?;
     }
 
-    recovery::apply_staged_session(user_data_dir, &stage, local_os_key.as_deref(), finalize)
+    recovery::apply_staged_session(
+        user_data_dir,
+        &stage,
+        &scope,
+        local_os_key.as_deref(),
+        finalize,
+    )
 }
 
 #[cfg(all(test, windows))]

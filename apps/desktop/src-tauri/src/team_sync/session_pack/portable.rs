@@ -75,7 +75,15 @@ impl SchemeKey {
                 key: derive_cbc_key(b"mock_password", 1003).to_vec(),
             }))
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", test))]
+        {
+            let _ = user_data_dir;
+            Ok(Some(Self {
+                scheme: LocalScheme::Linux,
+                key: derive_cbc_key(b"test-safe-storage", 1).to_vec(),
+            }))
+        }
+        #[cfg(all(target_os = "linux", not(test)))]
         {
             let _ = user_data_dir;
             let Some(secret) = read_chromium_safe_storage_secret()? else {
@@ -887,6 +895,44 @@ mod tests {
         blob.unwrap()
     }
 
+    #[cfg(target_os = "linux")]
+    fn write_non_cookie_profile_data(root: &Path) -> Vec<(String, Vec<u8>)> {
+        let files: &[(&str, &[u8])] = &[
+            ("Local State", b"local-state-data"),
+            ("Default/History", b"history-data"),
+            ("Default/Bookmarks", b"bookmark-data"),
+            (
+                "Default/Local Storage/leveldb/000003.log",
+                b"local-storage-data",
+            ),
+            ("Default/Session Storage/Session_1", b"session-storage-data"),
+            (
+                "Default/IndexedDB/example.test/000003.ldb",
+                b"indexed-db-data",
+            ),
+            ("Default/Preferences", b"preferences-data"),
+            (
+                "Default/Extension State/000003.log",
+                b"extension-state-data",
+            ),
+        ];
+        let mut originals = Vec::new();
+        for (relative, bytes) in files {
+            let path = root.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, bytes).unwrap();
+            originals.push(((*relative).to_string(), bytes.to_vec()));
+        }
+        originals
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_profile_data_matches(root: &Path, originals: &[(String, Vec<u8>)]) {
+        for (relative, bytes) in originals {
+            assert_eq!(fs::read(root.join(relative)).unwrap(), *bytes, "{relative}");
+        }
+    }
+
     #[test]
     fn round_trips_supported_windows_mac_and_linux_cookie_formats() {
         let plaintext = b"cookie-value-\x00-\xff".to_vec();
@@ -984,6 +1030,80 @@ mod tests {
         );
         assert_eq!(fs::read(&path).unwrap(), original);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn legacy_linux_migration_preserves_non_cookie_whitelisted_files() {
+        let dir = temp_dir("legacy-migration-preserves-profile");
+        let cookie_path = dir.join("Default/Network/Cookies");
+        fs::create_dir_all(cookie_path.parent().unwrap()).unwrap();
+        let legacy_cookie =
+            encrypt_cbc(b"v10", &derive_cbc_key(b"peanuts", 1), b"legacy-cookie").unwrap();
+        create_cookie_db(&cookie_path, &[("legacy.test", legacy_cookie)]);
+        let originals = write_non_cookie_profile_data(&dir);
+
+        super::super::migrate_legacy_linux_cookie_store(&dir).unwrap();
+
+        assert_profile_data_matches(&dir, &originals);
+        let conn = Connection::open(&cookie_path).unwrap();
+        let encrypted: Vec<u8> = conn
+            .query_row(
+                "SELECT encrypted_value FROM cookies WHERE host_key='legacy.test'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(encrypted.get(..3), Some(b"v11".as_slice()));
+        assert_eq!(linux_key().decrypt(&encrypted).unwrap(), b"legacy-cookie");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_legacy_linux_migration_rolls_back_cookie_and_preserves_profile_files() {
+        let dir = temp_dir("legacy-migration-rollback");
+        let cookie_path = dir.join("Default/Network/Cookies");
+        fs::create_dir_all(cookie_path.parent().unwrap()).unwrap();
+        let legacy_cookie =
+            encrypt_cbc(b"v10", &derive_cbc_key(b"peanuts", 1), b"legacy-cookie").unwrap();
+        create_cookie_db(&cookie_path, &[("legacy.test", legacy_cookie)]);
+        let original_cookie = fs::read(&cookie_path).unwrap();
+        let originals = write_non_cookie_profile_data(&dir);
+
+        let error = super::super::migrate_legacy_linux_cookie_store_with(&dir, |_, _| {
+            Err("模拟迁移提交失败".to_string())
+        })
+        .expect_err("failed finalization must roll back migration");
+
+        assert!(error.contains("模拟迁移提交失败"));
+        assert_eq!(fs::read(&cookie_path).unwrap(), original_cookie);
+        assert_profile_data_matches(&dir, &originals);
+        assert!(!dir.join(super::super::UNPACK_BACKUP_DIR).exists());
+        assert!(!dir.join(super::super::UNPACK_STAGE_DIR).exists());
+        assert!(!dir.join(super::super::UNPACK_COMMITTED).exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn corrupt_legacy_linux_migration_leaves_profile_unchanged() {
+        let dir = temp_dir("legacy-migration-corrupt");
+        let cookie_path = dir.join("Default/Network/Cookies");
+        fs::create_dir_all(cookie_path.parent().unwrap()).unwrap();
+        create_cookie_db(&cookie_path, &[("corrupt.test", b"v10broken".to_vec())]);
+        let original_cookie = fs::read(&cookie_path).unwrap();
+        let originals = write_non_cookie_profile_data(&dir);
+
+        let error = super::super::migrate_legacy_linux_cookie_store(&dir)
+            .expect_err("corrupt legacy credentials must abort migration");
+
+        assert!(error.contains("无法解密"));
+        assert_eq!(fs::read(&cookie_path).unwrap(), original_cookie);
+        assert_profile_data_matches(&dir, &originals);
+        assert!(!dir.join(super::super::UNPACK_BACKUP_DIR).exists());
+        assert!(!dir.join(super::super::UNPACK_STAGE_DIR).exists());
         fs::remove_dir_all(dir).unwrap();
     }
 

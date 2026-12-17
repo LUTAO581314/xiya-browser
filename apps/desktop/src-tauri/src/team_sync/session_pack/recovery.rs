@@ -4,7 +4,7 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 use super::{
-    LOCAL_STATE_FILE, LOCAL_STATE_TMP_FILE, SESSION_WHITELIST, UNPACK_BACKUP_DIR, UNPACK_COMMITTED,
+    UnpackScope, LOCAL_STATE_FILE, LOCAL_STATE_TMP_FILE, UNPACK_BACKUP_DIR, UNPACK_COMMITTED,
     UNPACK_STAGE_DIR,
 };
 
@@ -102,10 +102,10 @@ fn restore_backup_tree(backup: &Path, user_data_dir: &Path) -> Result<(), String
     walk(backup, user_data_dir, Path::new(""))
 }
 
-fn remove_session_paths(user_data_dir: &Path) -> Result<(), String> {
-    for prefix in SESSION_WHITELIST {
-        let path = user_data_dir.join(prefix);
-        remove_path(&path).map_err(|error| format!("回滚会话文件失败（{prefix}）：{error}"))?;
+fn remove_session_paths(user_data_dir: &Path, scope: &UnpackScope) -> Result<(), String> {
+    for relative in scope.paths() {
+        let path = user_data_dir.join(&relative);
+        remove_path(&path).map_err(|error| format!("回滚会话文件失败（{relative}）：{error}"))?;
     }
     Ok(())
 }
@@ -135,6 +135,14 @@ fn cleanup_committed_unpack(user_data_dir: &Path) -> Result<(), String> {
     fs::remove_file(&committed).map_err(|error| format!("清理解包完成标记失败：{error}"))
 }
 
+fn read_backup_scope(ready: &Path) -> Result<UnpackScope, String> {
+    let contents = fs::read(ready).map_err(|error| format!("读取解包备份范围失败：{error}"))?;
+    if contents == b"ready" || contents == b"full-session-v1\n" {
+        return Ok(UnpackScope::FullSession);
+    }
+    UnpackScope::from_backup_marker(&contents)
+}
+
 /// 若上次解包在替换过程中崩溃，把备份还原回用户目录；若提交标记已落盘，只清理回滚数据。
 pub(super) fn recover_interrupted_unpack(user_data_dir: &Path) -> Result<(), String> {
     let stage = user_data_dir.join(UNPACK_STAGE_DIR);
@@ -155,7 +163,10 @@ pub(super) fn recover_interrupted_unpack(user_data_dir: &Path) -> Result<(), Str
             match metadata_if_exists(&ready)
                 .map_err(|error| format!("读取解包备份失败：{error}"))?
             {
-                Some(metadata) if metadata.is_file() => remove_session_paths(user_data_dir)?,
+                Some(metadata) if metadata.is_file() => {
+                    let scope = read_backup_scope(&ready)?;
+                    remove_session_paths(user_data_dir, &scope)?;
+                }
                 Some(_) => return Err("解包备份完成标记无效".to_string()),
                 None => {}
             }
@@ -191,16 +202,20 @@ pub(super) fn recover_interrupted_unpack(user_data_dir: &Path) -> Result<(), Str
     Ok(())
 }
 
-fn move_whitelist_to_backup(user_data_dir: &Path, backup: &Path) -> Result<(), String> {
-    for prefix in SESSION_WHITELIST {
-        let existing = user_data_dir.join(prefix);
+fn move_scope_to_backup(
+    user_data_dir: &Path,
+    backup: &Path,
+    scope: &UnpackScope,
+) -> Result<(), String> {
+    for relative in scope.paths() {
+        let existing = user_data_dir.join(&relative);
         if metadata_if_exists(&existing)
-            .map_err(|error| format!("读取旧会话文件失败（{prefix}）：{error}"))?
+            .map_err(|error| format!("读取旧会话文件失败（{relative}）：{error}"))?
             .is_none()
         {
             continue;
         }
-        let dest = backup.join(prefix);
+        let dest = backup.join(&relative);
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).map_err(|error| format!("创建解包备份目录失败：{error}"))?;
         }
@@ -252,11 +267,22 @@ fn backup_local_state(user_data_dir: &Path, backup: &Path) -> Result<(), String>
     Ok(())
 }
 
-fn write_backup_ready_marker(backup: &Path) -> Result<(), String> {
+fn write_backup_ready_marker(backup: &Path, scope: &UnpackScope) -> Result<(), String> {
     let temp = backup.join(".xiya-backup-ready.tmp");
     let ready = backup.join(UNPACK_BACKUP_READY);
     let _ = fs::remove_file(&temp);
-    if let Err(error) = fs::write(&temp, b"ready") {
+    let contents = match scope {
+        UnpackScope::FullSession => b"full-session-v1\n".to_vec(),
+        UnpackScope::CookieDatabases(databases) => {
+            let mut contents = b"cookie-db-v1\n".to_vec();
+            for database in databases {
+                contents.extend_from_slice(database.as_bytes());
+                contents.push(b'\n');
+            }
+            contents
+        }
+    };
+    if let Err(error) = fs::write(&temp, contents) {
         let _ = fs::remove_file(&temp);
         return Err(format!("标记解包备份完成失败：{error}"));
     }
@@ -345,6 +371,7 @@ fn commit_stage(stage: &Path, user_data_dir: &Path) -> Result<Vec<String>, Strin
 pub(super) fn apply_staged_session<F>(
     user_data_dir: &Path,
     stage: &Path,
+    scope: &UnpackScope,
     local_os_key: Option<&[u8]>,
     finalize: F,
 ) -> Result<Vec<String>, String>
@@ -354,9 +381,11 @@ where
     let backup = user_data_dir.join(UNPACK_BACKUP_DIR);
     let swapped = (|| {
         fs::create_dir_all(&backup).map_err(|error| format!("创建解包备份失败：{error}"))?;
-        move_whitelist_to_backup(user_data_dir, &backup)?;
-        backup_local_state(user_data_dir, &backup)?;
-        write_backup_ready_marker(&backup)?;
+        move_scope_to_backup(user_data_dir, &backup, scope)?;
+        if matches!(scope, UnpackScope::FullSession) {
+            backup_local_state(user_data_dir, &backup)?;
+        }
+        write_backup_ready_marker(&backup, scope)?;
         let written = commit_stage(stage, user_data_dir)?;
         finalize(user_data_dir, local_os_key)?;
         write_commit_marker(user_data_dir)?;
