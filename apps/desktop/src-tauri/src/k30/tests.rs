@@ -1394,8 +1394,9 @@ async fn proxy_replace_clears_both_bindings_before_set() {
 }
 
 #[tokio::test]
-async fn proxy_replace_reports_stop_failure_and_does_not_set() {
+async fn proxy_replace_tolerates_single_stop_failure() {
     use axum::routing::{get, post};
+    use serde_json::Value;
     let set_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let set_calls_for_handler = set_calls.clone();
     let router = Router::new()
@@ -1425,20 +1426,59 @@ async fn proxy_replace_reports_stop_failure_and_does_not_set() {
     let base_url = spawn_mock(router).await;
     let client = K30Client::new(&base_url).expect("构建 client");
 
+    let applied = client
+        .proxy_replace("EDGE_1", &simple_proxy())
+        .await
+        .expect("单侧 stop 失败（另一侧已清理）不应阻断绑定");
+    assert_eq!(applied.get("code").and_then(Value::as_i64), Some(200));
+    assert_eq!(
+        set_calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "单侧 stop 失败后仍应调用 cbs_proxy_set"
+    );
+}
+
+#[tokio::test]
+async fn proxy_replace_reports_error_when_both_stops_fail() {
+    use axum::routing::{get, post};
+    let set_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let set_calls_for_handler = set_calls.clone();
+    let fail = || async {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "code": 500, "msg": "stop failed" })),
+        )
+    };
+    let router = Router::new()
+        .route("/android_api/v1/proxy_stop/{db_id}", get(fail))
+        .route("/android_api/v1/cbs_proxy_stop/{db_id}", get(fail))
+        .route(
+            "/android_api/v1/cbs_proxy_set/{db_id}",
+            post(move || {
+                let calls = set_calls_for_handler.clone();
+                async move {
+                    calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Json(ok_envelope())
+                }
+            }),
+        );
+    let base_url = spawn_mock(router).await;
+    let client = K30Client::new(&base_url).expect("构建 client");
+
     let err = client
         .proxy_replace("EDGE_1", &simple_proxy())
         .await
-        .expect_err("停止旧绑定失败时不得继续设置并返回成功");
+        .expect_err("双侧 stop 都真实失败时不得继续设置并返回成功");
     assert_eq!(err.code, K30ErrorCode::HttpStatus);
     assert!(
-        err.message.contains("cbs_proxy_stop"),
-        "错误应指出失败步骤: {}",
+        err.message.contains("proxy_stop") && err.message.contains("cbs_proxy_stop"),
+        "错误应指出两侧失败步骤: {}",
         err.message
     );
     assert_eq!(
         set_calls.load(std::sync::atomic::Ordering::SeqCst),
         0,
-        "stops 失败时不应调用 cbs_proxy_set"
+        "双侧 stops 失败时不应调用 cbs_proxy_set"
     );
 }
 
@@ -1585,7 +1625,7 @@ async fn proxy_replace_set_failure_appends_fail_open_warning() {
         .proxy_replace("EDGE_1", &simple_proxy())
         .await
         .expect_err("设置新代理失败应返回结构化错误");
-    assert_eq!(err.code, K30ErrorCode::ApiBusinessError);
+    assert_eq!(err.code, K30ErrorCode::ProxyClearedRebindFailed);
     assert_eq!(err.api_code, Some(500));
     assert!(err.message.contains("set failed"));
     assert!(
@@ -1596,7 +1636,7 @@ async fn proxy_replace_set_failure_appends_fail_open_warning() {
     );
     assert_eq!(
         super::client::PROXY_REPLACE_FAIL_OPEN_WARNING,
-        "旧代理已清除，当前实例可能处于宿主机直连（fail-open）状态，请重新绑定后再操作业务"
+        "旧代理已清除，当前实例已回退宿主机直连（fail-open），请立即重绑或关机"
     );
 }
 
@@ -1681,13 +1721,21 @@ fn probe_output_evaluation_maps_exit_code_and_invalid_ip() {
     let curl_exit = parse_probe_output("XIYA_PROBE:28:").expect("解析非零退出码");
     assert_eq!(
         evaluate_probe_output(&curl_exit),
-        (false, None, Some("CURL_EXIT_28".to_string()))
+        (false, None, Some("EGRESS_TIMEOUT".to_string()))
     );
     let curl_exit_with_ip = parse_probe_output("XIYA_PROBE:7:203.0.113.9").expect("解析退出码");
     assert_eq!(
         evaluate_probe_output(&curl_exit_with_ip),
         (false, None, Some("CURL_EXIT_7".to_string()))
     );
+    for code in [35, 52, 56] {
+        let output = parse_probe_output(&format!("XIYA_PROBE:{code}:"))
+            .expect("解析 TLS/连接错误退出码");
+        assert_eq!(
+            evaluate_probe_output(&output),
+            (false, None, Some(format!("CURL_EXIT_{code}")))
+        );
+    }
 
     for invalid in ["not-an-ip", "", "0.0.0.0", "::"] {
         let message = format!("XIYA_PROBE:0:{invalid}");
@@ -1709,6 +1757,7 @@ fn build_probe_shell_command_uses_sync_marker_and_fallback_without_credentials()
     assert!(cmd.contains("https://api.ipify.org"));
     assert!(cmd.contains("https://icanhazip.com"));
     assert!(cmd.contains("--max-time 6"));
+    assert!(cmd.contains("--connect-timeout 3"));
     assert!(cmd.contains("if [ \"$C\" -ne 0 ] || [ -z \"$V\" ]"));
     assert!(cmd.contains("printf 'XIYA_PROBE:%d:%s\\n'"));
     assert!(cmd.contains("tr -d '\\r\\n '"));
@@ -1885,6 +1934,10 @@ async fn proxy_probe_egress_succeeds_with_sync_shell_message() {
     assert_eq!(result["egressOk"], true);
     assert_eq!(result["exitIp"], "198.51.100.42");
     assert_eq!(result["error"], serde_json::Value::Null);
+    assert_eq!(result["status"], "egress_verified");
+    assert_eq!(result["egressIp"], "198.51.100.42");
+    assert_eq!(result["errorCode"], serde_json::Value::Null);
+    assert_eq!(result["controlPlane"]["healthy"], true);
     assert_eq!(result["controlPlaneHealthy"], true);
     assert_eq!(result["engineType"], 1);
     assert_eq!(result["appliedRev"], 0);
@@ -1931,7 +1984,9 @@ async fn proxy_probe_egress_maps_curl_exit_and_invalid_exit_ip() {
     let result = client.proxy_probe_egress("EDGE_1").await.expect("探测结果");
     assert_eq!(result["egressOk"], false);
     assert_eq!(result["exitIp"], serde_json::Value::Null);
-    assert_eq!(result["error"], "CURL_EXIT_28");
+    assert_eq!(result["error"], "EGRESS_TIMEOUT");
+    assert_eq!(result["status"], "egress_failed");
+    assert_eq!(result["errorCode"], "EGRESS_TIMEOUT");
 
     let (base_url, _, _) =
         spawn_probe_mock(active_proxy_get_body(true), Some("XIYA_PROBE:0:not-an-ip")).await;
@@ -1954,6 +2009,8 @@ async fn proxy_probe_egress_maps_shell_output_unavailable() {
         assert_eq!(result["egressOk"], false);
         assert_eq!(result["exitIp"], serde_json::Value::Null);
         assert_eq!(result["error"], "SHELL_OUTPUT_UNAVAILABLE");
+        assert_eq!(result["status"], "control_plane_only");
+        assert_eq!(result["errorCode"], "SHELL_OUTPUT_UNAVAILABLE");
         assert_eq!(result["controlPlaneHealthy"], true);
     }
 }
@@ -2133,6 +2190,40 @@ async fn live_k30_proxy_replace_and_egress_probe() {
             .expect("proxy_replace must succeed");
         assert_eq!(applied.get("code").and_then(Value::as_i64), Some(200));
     }
+    // Invalid requests must be rejected before any old binding is cleared.
+    let binding_before = client
+        .proxy_get(&db_id)
+        .await
+        .expect("proxy_get before invalid request");
+    let config_before = binding_before
+        .pointer("/data/proxy_config")
+        .cloned()
+        .unwrap_or(Value::Null);
+    assert!(
+        !config_before.is_null(),
+        "live test requires an existing active binding before checking invalid-request safety"
+    );
+    let invalid = K30ProxyRequest {
+        name: Some("invalid-probe".to_string()),
+        proxy_type: Some("http".to_string()),
+        server: Some(String::new()),
+        port: Some(0),
+        ..Default::default()
+    };
+    let err = client
+        .proxy_replace(&db_id, &invalid)
+        .await
+        .expect_err("invalid proxy request must be rejected locally");
+    assert_eq!(err.code, K30ErrorCode::InvalidInput);
+    let binding_after = client
+        .proxy_get(&db_id)
+        .await
+        .expect("proxy_get after invalid request");
+    assert_eq!(
+        binding_after.pointer("/data/proxy_config"),
+        Some(&config_before),
+        "invalid request must not clear the existing binding"
+    );
     let probe = client
         .proxy_probe_egress(&db_id)
         .await
@@ -2146,10 +2237,20 @@ async fn live_k30_proxy_replace_and_egress_probe() {
         .get("error")
         .and_then(Value::as_str)
         .map(str::to_string);
+    let status = probe
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("-");
+    let egress_ip = probe
+        .get("egressIp")
+        .and_then(Value::as_str)
+        .unwrap_or("-");
     println!(
-        "k30 egress probe: egressOk={egress_ok} exitIp={} error={error:?}",
-        exit_ip.as_deref().unwrap_or("-")
+        "k30 egress probe: status={status} egressOk={egress_ok} egressIp={egress_ip} exitIp={} error={error:?}",
+        exit_ip.as_deref().unwrap_or("-"),
     );
+    assert_eq!(status, "egress_verified");
+    assert_eq!(egress_ip, exit_ip.as_deref().unwrap_or("-"));
     assert!(egress_ok, "real container egress must succeed: {error:?}");
     assert!(exit_ip
         .as_deref()

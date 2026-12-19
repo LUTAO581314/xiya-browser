@@ -10,7 +10,7 @@ use super::validation::*;
 
 /// 旧绑定已清除后设置新代理失败时的 fail-open 状态提示。
 pub(crate) const PROXY_REPLACE_FAIL_OPEN_WARNING: &str =
-    "旧代理已清除，当前实例可能处于宿主机直连（fail-open）状态，请重新绑定后再操作业务";
+    "旧代理已清除，当前实例已回退宿主机直连（fail-open），请立即重绑或关机";
 
 /// K30 设备客户端
 pub struct K30Client {
@@ -450,16 +450,18 @@ impl K30Client {
 
     /// 同时清除 legacy 与 shared-mihomo 两套代理绑定（`proxy_stop` + `cbs_proxy_stop`）。
     ///
-    /// 两个停止请求都会尝试发送（best-effort）；明确的“尚未绑定代理”业务响应按清理成功处理，
-    /// 其余失败会返回错误（保留首个失败的错误码），不静默吞掉失败或假装清理成功。
+    /// 两个停止请求都会尝试发送（best-effort）；明确的“尚未绑定代理”业务响应按清理成功处理。
+    /// 仅当两套停止接口都发生真实通信/服务端失败时才返回错误；单侧失败在旧/新固件混用
+    /// （某一侧接口未实现或本就没有该引擎绑定）时视为已尽力清理，不阻断后续绑定。
     pub async fn clear_proxy_bindings(&self, db_id: &str) -> Result<(), K30Error> {
         validate_db_id(db_id)?;
         let legacy_result = self.stop_binding_ignoring_no_binding(db_id, true).await;
         let modern_result = self.stop_binding_ignoring_no_binding(db_id, false).await;
         match (legacy_result, modern_result) {
             (Ok(_), Ok(_)) => Ok(()),
-            (Err(err), Ok(_)) => Err(with_binding_cleanup_context("proxy_stop", err)),
-            (Ok(_), Err(err)) => Err(with_binding_cleanup_context("cbs_proxy_stop", err)),
+            // Single-side failure is tolerated: legacy and shared engines are mutually
+            // exclusive on some firmware and one stop endpoint may not exist.
+            (Ok(_), Err(_)) | (Err(_), Ok(_)) => Ok(()),
             (Err(first), Err(second)) => {
                 let first_code = first.to_string_code();
                 let second_code = second.to_string_code();
@@ -488,10 +490,12 @@ impl K30Client {
         self.clear_proxy_bindings(db_id).await?;
         match self.proxy_set(db_id, req).await {
             Ok(value) => Ok(value),
-            Err(mut err) => {
-                err.message = format!("{}；{}", err.message, PROXY_REPLACE_FAIL_OPEN_WARNING);
-                Err(err)
-            }
+            Err(err) => Err(K30Error {
+                code: K30ErrorCode::ProxyClearedRebindFailed,
+                message: format!("{}；{}", err.message, PROXY_REPLACE_FAIL_OPEN_WARNING),
+                http_status: err.http_status,
+                api_code: err.api_code,
+            }),
         }
     }
 
@@ -571,10 +575,7 @@ impl K30Client {
 
     /// 向运行中的 Android 实例注入 GPS 定位。
     pub async fn gps_inject(&self, db_id: &str, payload: &Value) -> Result<Value, K30Error> {
-        let id = db_id.trim();
-        if id.is_empty() {
-            return Err(K30Error::invalid_input("db_id 不能为空"));
-        }
+        let id = validate_db_id(db_id)?;
         validate_gps_payload(payload)?;
         self.post_json(&format!("/android_api/v1/gps_inject/{id}"), payload)
             .await

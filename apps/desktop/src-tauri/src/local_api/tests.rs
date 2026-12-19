@@ -1514,9 +1514,8 @@
                 let jpeg_b64 = jpeg_b64.clone();
                 tokio::spawn(async move {
                     let mut peek = [0u8; 128];
-                    let mut n = 0usize;
                     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-                    loop {
+                    let n = loop {
                         let Ok(Ok(read)) = tokio::time::timeout_at(deadline, stream.peek(&mut peek)).await
                         else {
                             return;
@@ -1524,14 +1523,13 @@
                         if read == 0 {
                             return;
                         }
-                        n = read;
                         // A TCP read may return only part of the request line; wait
                         // until the CRLF delimiter is present before classifying it.
-                        if peek[..n].windows(2).any(|window| window == b"\r\n") {
-                            break;
+                        if peek[..read].windows(2).any(|window| window == b"\r\n") {
+                            break read;
                         }
                         tokio::time::sleep(Duration::from_millis(5)).await;
-                    }
+                    };
                     let head = String::from_utf8_lossy(&peek[..n]);
                     if head.starts_with("GET /json/list") {
                         let mut buf = [0u8; 2048];

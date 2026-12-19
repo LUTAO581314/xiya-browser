@@ -19,7 +19,8 @@ fn k30_http_error(err: K30Error) -> HttpResponse {
         K30ErrorCode::Network
         | K30ErrorCode::HttpStatus
         | K30ErrorCode::ApiBusinessError
-        | K30ErrorCode::InvalidResponse => StatusCode::BAD_GATEWAY,
+        | K30ErrorCode::InvalidResponse
+        | K30ErrorCode::ProxyClearedRebindFailed => StatusCode::BAD_GATEWAY,
         K30ErrorCode::Storage => StatusCode::INTERNAL_SERVER_ERROR,
     };
     respond(status, json!({ "ok": false, "error": err.to_value() }))

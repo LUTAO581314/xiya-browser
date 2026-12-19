@@ -34,6 +34,7 @@ use tools::{parse_arguments, args_optional_string};
 mod mcp;
 use mcp::mcp;
 mod mcp_media;
+mod mcp_support;
 mod rest;
 use rest::rest;
 mod k30_routes;
@@ -562,4 +563,3 @@ struct ApiStateChanged;
 
 #[cfg(test)]
 mod tests;
-

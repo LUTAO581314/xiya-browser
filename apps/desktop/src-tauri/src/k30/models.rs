@@ -39,6 +39,7 @@ pub enum K30ErrorCode {
     HttpStatus,
     ApiBusinessError,
     LegacyProxyConflict,
+    ProxyClearedRebindFailed,
     InvalidResponse,
     Storage,
 }
@@ -198,6 +199,31 @@ pub struct K30ProxyProbeResult {
     pub exit_ip: Option<String>,
     pub latency_ms: u64,
     pub error: Option<String>,
+    /// 三态语义：`egress_verified` / `control_plane_only` / `egress_failed`。
+    pub status: K30ProbeStatus,
+    /// 与 `exitIp` 同值，提供稳定的新契约字段名。
+    pub egress_ip: Option<String>,
+    /// 与 `error` 同值，提供稳定的结构化错误码字段名。
+    pub error_code: Option<String>,
+    /// 控制面诊断快照（不替代真实出网结果）。
+    pub control_plane: K30ProbeControlPlane,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum K30ProbeStatus {
+    EgressVerified,
+    ControlPlaneOnly,
+    EgressFailed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct K30ProbeControlPlane {
+    pub healthy: bool,
+    pub engine_type: i64,
+    pub applied_rev: i64,
+    pub has_active_proxy: bool,
 }
 
 // ============================================================

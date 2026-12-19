@@ -536,6 +536,15 @@ def evaluate(
     return errors, warnings, stats
 
 
+def project_version() -> str:
+    package_path = ROOT / "apps" / "desktop" / "package.json"
+    try:
+        value = json.loads(package_path.read_text(encoding="utf-8")).get("version")
+    except (OSError, ValueError):
+        return "unknown"
+    return value if isinstance(value, str) and value.strip() else "unknown"
+
+
 def render_report(stats: dict, errors: list[str], warnings: list[str], config: dict) -> str:
     functions: list[FunctionMetric] = stats["functions"]
     top_complex = sorted(functions, key=lambda item: (item.branches, item.lines), reverse=True)[:12]
@@ -548,7 +557,7 @@ def render_report(stats: dict, errors: list[str], warnings: list[str], config: d
     status = "通过" if not errors else "未通过"
 
     lines: list[str] = [
-        "# Xiya Browser 代码质量审计与门禁基线（v0.3.6）",
+        f"# Xiya Browser 代码质量审计与门禁基线（v{project_version()}）",
         "",
         "> 本报告由 `python tools/quality/check_quality.py --report docs/code-quality-audit.md` 生成。",
         "> 指标用于治理趋势与防回退，不等同于完整的安全审计或运行时验证。",

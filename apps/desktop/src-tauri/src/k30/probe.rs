@@ -6,12 +6,14 @@ use std::time::Instant;
 use serde_json::{Map, Value};
 
 use super::client::K30Client;
-use super::models::{validate_db_id, K30Error, K30ProxyProbeResult};
+use super::models::{
+    validate_db_id, K30Error, K30ProbeControlPlane, K30ProbeStatus, K30ProxyProbeResult,
+};
 
 /// 同步 shell 探测命令：优先 api.ipify.org，失败或空结果时回退 icanhazip.com，
 /// 最终以 `XIYA_PROBE:<code>:<ip>` 单行输出（固件在 `data.message` 中同步回传 stdout）。
 /// 命令不含任何代理凭据，也不依赖本机回调地址。
-pub(crate) const PROBE_SHELL_COMMAND: &str = "V=$(curl -sS --max-time 6 https://api.ipify.org 2>/dev/null); C=$?; if [ \"$C\" -ne 0 ] || [ -z \"$V\" ]; then V=$(curl -sS --max-time 6 https://icanhazip.com 2>/dev/null); C=$?; fi; printf 'XIYA_PROBE:%d:%s\\n' \"$C\" \"$(printf '%s' \"$V\" | tr -d '\\r\\n ')\"";
+pub(crate) const PROBE_SHELL_COMMAND: &str = "V=$(curl -sS --connect-timeout 3 --max-time 6 https://api.ipify.org 2>/dev/null); C=$?; if [ \"$C\" -ne 0 ] || [ -z \"$V\" ]; then V=$(curl -sS --connect-timeout 3 --max-time 6 https://icanhazip.com 2>/dev/null); C=$?; fi; printf 'XIYA_PROBE:%d:%s\\n' \"$C\" \"$(printf '%s' \"$V\" | tr -d '\\r\\n ')\"";
 
 const PROBE_MARKER: &str = "XIYA_PROBE:";
 
@@ -59,6 +61,9 @@ pub(crate) fn evaluate_probe_output(
     output: &ProbeOutput,
 ) -> (bool, Option<String>, Option<String>) {
     if output.exit_code != 0 {
+        if output.exit_code == 28 {
+            return (false, None, Some("EGRESS_TIMEOUT".to_string()));
+        }
         return (
             false,
             None,
@@ -221,14 +226,33 @@ fn serialize_probe_result(
     error: Option<&str>,
     started: Instant,
 ) -> Result<Value, K30Error> {
+    let status = if egress_ok {
+        K30ProbeStatus::EgressVerified
+    } else if matches!(
+        error,
+        Some(SHELL_OUTPUT_UNAVAILABLE) | Some(SHELL_SUBMIT_FAILED)
+    ) {
+        K30ProbeStatus::ControlPlaneOnly
+    } else {
+        K30ProbeStatus::EgressFailed
+    };
     let result = K30ProxyProbeResult {
         control_plane_healthy: state.healthy,
         engine_type: state.engine_type,
         applied_rev: state.applied_rev,
         egress_ok,
-        exit_ip,
+        exit_ip: exit_ip.clone(),
         latency_ms: elapsed_ms(started),
         error: error.map(ToString::to_string),
+        status,
+        egress_ip: exit_ip,
+        error_code: error.map(ToString::to_string),
+        control_plane: K30ProbeControlPlane {
+            healthy: state.healthy,
+            engine_type: state.engine_type,
+            applied_rev: state.applied_rev,
+            has_active_proxy: state.has_active_proxy,
+        },
     };
     serde_json::to_value(&result)
         .map_err(|e| K30Error::invalid_response(format!("序列化出口探测结果失败: {e}")))

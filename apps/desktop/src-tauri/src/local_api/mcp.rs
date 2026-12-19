@@ -9,27 +9,11 @@ use super::{
     respond, error, ApiStateChanged, HttpResponse, MCP_VERSIONS, SERVICE_NAME, VERSION,
     COOKIE_REQUEST_LIMIT,
 };
-pub(super) use super::mcp_media::mcp_screenshot_image_result;
 #[cfg(test)]
-pub(super) use super::mcp_media::normalize_image_mime;
+pub(super) use super::mcp_media::{mcp_screenshot_image_result, normalize_image_mime};
 use super::tools::{TOOL_NAMES, args_allow, args_optional_profile_id, args_optional_string, args_profile_id, parse_arguments, tools};
 use super::rest::{ensure_inject_cookies_source, export_storage_state_action, human_click_action, human_scroll_action, human_type_action, import_storage_state_action, launch_options, manage_guardrails_action, page_navigate_action, page_screenshot_action, page_snapshot_action, page_upload_files_action, profile_summary, profiles, proxies_list, session_summary, sessions};
-
-pub(super) fn rpc_error(id: Value, code: i32, message: &str) -> HttpResponse {
-    respond(
-        StatusCode::OK,
-        json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}}),
-    )
-}
-
-/// MCP 版 export_cookies 移除与 `cookies` 数组内容重复的 `cookiesJson` 字符串，
-/// 避免响应体积约 2.4x 膨胀；REST 响应保持原样以兼容桌面端与既有调用。
-pub(super) fn mcp_export_cookies_payload(mut value: Value) -> Value {
-    if let Some(object) = value.as_object_mut() {
-        object.remove("cookiesJson");
-    }
-    value
-}
+pub(super) use super::mcp_support::{mcp_export_cookies_payload, rpc_error};
 
 
 async fn mcp_profile_tools(
@@ -373,28 +357,12 @@ async fn mcp_page_tools(
                     page_snapshot_action(app_opt, ctx, &profile_id, max_nodes).await
                 }
                 "page_screenshot" => {
-                    if let Err(reason) = args_allow(&args, &["profileId", "format", "quality"]) {
-                        return Err(rpc_error(id.clone(), -32602, reason));
-                    }
-                    let profile_id = match args_profile_id(&args) {
-                        Ok(profile_id) => profile_id,
-                        Err(reason) => return Err(rpc_error(id.clone(), -32602, reason)),
-                    };
-                    let format = match args_optional_string(&args, "format", 16) {
-                        Ok(Some(f)) if matches!(f.as_str(), "png" | "jpeg") => f,
-                        Ok(None) => "png".to_string(),
-                        _ => return Err(rpc_error(id.clone(), -32602, "format 仅支持 png 或 jpeg")),
-                    };
-                    let quality = match args.get("quality") {
-                        None | Some(Value::Null) => 85,
-                        Some(Value::Number(n))
-                            if n.as_u64().is_some_and(|q| (10..=100).contains(&q)) =>
-                        {
-                            n.as_u64().unwrap() as u8
+                    match super::mcp_media::parse_page_screenshot_args(&args) {
+                        Ok((profile_id, format, quality)) => {
+                            page_screenshot_action(ctx, &profile_id, &format, quality).await
                         }
-                        Some(_) => return Err(rpc_error(id.clone(), -32602, "quality 必须是 10-100 整数")),
-                    };
-                    page_screenshot_action(ctx, &profile_id, &format, quality).await
+                        Err(reason) => return Err(rpc_error(id.clone(), -32602, &reason)),
+                    }
                 }
                 "human_click" => {
                     if let Err(reason) = args_allow(
@@ -863,16 +831,7 @@ pub(super) async fn mcp(
                 },
                 _ => return rpc_error(id, -32602, "Unknown tool"),
             };
-            match result {
-                Ok(data) => {
-                    if let Some(image_result) = mcp_screenshot_image_result(name, &data) {
-                        image_result
-                    } else {
-                        json!({"content":[{"type":"text","text":data.to_string()}],"isError":false})
-                    }
-                }
-                Err(message) => json!({"content":[{"type":"text","text":message}],"isError":true}),
-            }
+            super::mcp_support::mcp_tool_result_value(name, result)
         }
         _ => return rpc_error(id, -32601, "Method not found"),
     };

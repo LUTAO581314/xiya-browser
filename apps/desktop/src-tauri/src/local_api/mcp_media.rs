@@ -2,6 +2,29 @@
 use base64::Engine as _;
 use serde_json::{json, Map, Value};
 
+use super::tools::{args_allow, args_optional_string, args_profile_id};
+
+/// 解析 page_screenshot 参数（校验逻辑与 MCP 分支保持一致）。
+pub(super) fn parse_page_screenshot_args(
+    args: &Map<String, Value>,
+) -> Result<(String, String, u8), String> {
+    args_allow(args, &["profileId", "format", "quality"])?;
+    let profile_id = args_profile_id(args)?;
+    let format = match args_optional_string(args, "format", 16)? {
+        Some(f) if matches!(f.as_str(), "png" | "jpeg") => f,
+        None => "png".to_string(),
+        Some(_) => return Err("format 仅支持 png 或 jpeg".to_string()),
+    };
+    let quality = match args.get("quality") {
+        None | Some(Value::Null) => 85,
+        Some(Value::Number(n)) if n.as_u64().is_some_and(|q| (10..=100).contains(&q)) => {
+            n.as_u64().unwrap_or(85) as u8
+        }
+        Some(_) => return Err("quality 必须是 10-100 整数".to_string()),
+    };
+    Ok((profile_id, format, quality))
+}
+
 /// 归一化 MCP image content block 的 MIME：`image/jpg`、`image/pjpeg` 统一为 `image/jpeg`。
 pub(super) fn normalize_image_mime(raw: &str) -> String {
     let base = raw

@@ -537,6 +537,18 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
       const parsed = parseK30Error(err);
       if (parsed.code === 'LEGACY_PROXY_CONFLICT') {
         notify('检测到旧版代理，请点击「更多/绑代理」一键切换', 'error');
+      } else if (parsed.code === 'PROXY_CLEARED_REBIND_FAILED') {
+        if (isProbeCurrent(hostId, dbId, bindSeq)) {
+          setProxyProbes((prev) => ({
+            ...prev,
+            [dbId]: k30ProbeResultFromError(
+              JSON.stringify({ code: parsed.code, message: parsed.message })
+            ),
+          }));
+          setProbingIds((prev) => prev.filter((id) => id !== dbId));
+        }
+        notify(`严重：${parsed.message}`, 'error');
+        await loadOverview(hostId);
       } else {
         notify(`绑定失败：${parsed.message}`, 'error');
       }

@@ -46,6 +46,7 @@ const LOCAL_STATE_TMP_FILE: &str = "Local State.xiya-tmp";
 #[derive(Clone, Copy)]
 enum UnpackMode {
     FullSession,
+    #[cfg(target_os = "linux")]
     CookieDatabasesOnly,
 }
 
@@ -53,10 +54,22 @@ impl UnpackMode {
     fn allows_path(self, relative: &str) -> bool {
         match self {
             Self::FullSession => allowed_session_path(relative),
+            #[cfg(target_os = "linux")]
             Self::CookieDatabasesOnly => {
                 portable::database_kind(relative).is_some()
                     || portable::is_cookie_database_sidecar(relative)
             }
+        }
+    }
+
+    fn is_cookie_only(self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            matches!(self, Self::CookieDatabasesOnly)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
         }
     }
 }
@@ -88,6 +101,7 @@ impl UnpackScope {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn from_staged_cookie_databases(staged_files: &[(String, Vec<u8>)]) -> Result<Self, String> {
         let mut databases: Vec<String> = staged_files
             .iter()
@@ -485,6 +499,7 @@ where
     unpack_session_with_mode(user_data_dir, bytes, UnpackMode::FullSession, finalize)
 }
 
+#[cfg(target_os = "linux")]
 fn unpack_cookie_databases_with<F>(
     user_data_dir: &Path,
     bytes: &[u8],
@@ -540,7 +555,7 @@ where
             continue;
         }
         if path == LEGACY_OS_KEY_ENTRY {
-            if matches!(mode, UnpackMode::CookieDatabasesOnly) {
+            if mode.is_cookie_only() {
                 return Err("Cookie-only 快照不允许包含 Windows 密钥条目".to_string());
             }
             if legacy_os_key.is_some() {
@@ -567,7 +582,7 @@ where
         }
         let entry_type = entry.header().entry_type();
         if entry_type.is_dir() {
-            if matches!(mode, UnpackMode::CookieDatabasesOnly) {
+            if mode.is_cookie_only() {
                 return Err(format!("Cookie-only 快照不允许包含目录条目：{path}"));
             }
             staged_dirs.push(path);
@@ -604,6 +619,7 @@ where
 
     let scope = match mode {
         UnpackMode::FullSession => UnpackScope::FullSession,
+        #[cfg(target_os = "linux")]
         UnpackMode::CookieDatabasesOnly => {
             UnpackScope::from_staged_cookie_databases(&staged_files)?
         }
