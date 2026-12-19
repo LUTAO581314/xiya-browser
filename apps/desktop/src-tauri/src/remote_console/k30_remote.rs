@@ -737,15 +737,10 @@ async fn api_edge_proxy_set(
         Ok(r) => r,
         Err(err) => return k30_error_response(err),
     };
-    let switch_legacy = payload
-        .get("switchFromLegacy")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let out = if switch_legacy {
-        client.switch_from_legacy_proxy(&db_id, &req).await
-    } else {
-        client.proxy_set(&db_id, &req).await
-    };
+    // Both legacy and shared-mihomo bindings must be cleared before a rebind:
+    // K30 CBS 1.1.9.3.1 acknowledges hot rebinding but leaves traffic on the
+    // direct path. `switchFromLegacy` is retained as a compatibility flag.
+    let out = client.proxy_replace(&db_id, &req).await;
     match out {
         Ok(data) => {
             audit_edge_op("proxy_set", &host_id, &db_id, holder_opt, true);

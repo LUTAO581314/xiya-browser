@@ -34,6 +34,7 @@ import {
 import { api } from '../../api';
 import type { ProxyView } from '../../types';
 import {
+  k30ProtocolWarning,
   isInfoNode,
   isK30SupportedProtocol,
   type K30GlobalDefaultProxy,
@@ -47,18 +48,26 @@ import EdgeProxyModal from './EdgeProxyModal';
 import {
   buildK30ProxyRequestFromVpnNode,
   buildVmosMcpConfigSnippet,
+  computeK30ProxyStatus,
+  defaultBypassIpsForHost,
   enrichInstanceWithProxy,
   extractHostIp,
   formatMb,
+  k30ProbeResultFromError,
   matchInstanceToNode,
   normalizeInstanceRow,
+  normalizeProxyProbeResult,
   parseK30Error,
+  readK30SwapStatus,
   statusTone,
   unwrapEnvelope,
+  unwrapK30SystemInfo,
   type K30HostConfig,
   type K30HostOverview,
   type K30InstanceAction,
-  type K30InstanceView
+  type K30InstanceView,
+  type K30ProxyProbeResult,
+  type K30ProxyStatusView
 } from './edgeUtils';
 
 interface EdgeDevicesViewProps {
@@ -107,6 +116,8 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
   const [rowMenuId, setRowMenuId] = useState<string | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [busyProxyIds, setBusyProxyIds] = useState<string[]>([]);
+  const [proxyProbes, setProxyProbes] = useState<Record<string, K30ProxyProbeResult>>({});
+  const [probingIds, setProbingIds] = useState<string[]>([]);
 
   const [hostModalOpen, setHostModalOpen] = useState(false);
   const [editingHost, setEditingHost] = useState<K30HostConfig | null>(null);
@@ -130,6 +141,10 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
   const activeHost = useMemo(
     () => hosts.find((h) => h.id === activeHostId) ?? hosts[0] ?? null,
     [hosts, activeHostId]
+  );
+  const defaultBypassIps = useMemo(
+    () => defaultBypassIpsForHost(activeHost?.baseUrl ?? ''),
+    [activeHost?.baseUrl]
   );
 
   const loadMeta = useCallback(async () => {
@@ -186,9 +201,17 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
           })
         );
         setInstances(enriched);
+        setProxyProbes((prev) => {
+          const next: Record<string, K30ProxyProbeResult> = {};
+          for (const inst of enriched) {
+            if (inst.proxyLabel && prev[inst.dbId]) next[inst.dbId] = prev[inst.dbId];
+          }
+          return next;
+        });
       } catch (err) {
         setOverview(null);
         setInstances([]);
+        setProxyProbes({});
         setHostError(parseK30Error(err).message);
       } finally {
         setLoadingOverview(false);
@@ -207,6 +230,12 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
       void loadOverview(activeHostId);
     }
   }, [activeHostId, loadOverview]);
+
+  useEffect(() => {
+    // 切换宿主机时清空拨测结果，避免把上一台宿主机的状态显示到新宿主机
+    setProxyProbes({});
+    setProbingIds([]);
+  }, [activeHostId]);
 
   useEffect(() => {
     const onClickOutside = (e: MouseEvent) => {
@@ -281,8 +310,21 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
     [instances, selectedIds]
   );
 
+  const proxyStatusByDbId = useMemo(() => {
+    const map: Record<string, K30ProxyStatusView> = {};
+    for (const inst of instances) {
+      if (!inst.proxyLabel) continue;
+      map[inst.dbId] = computeK30ProxyStatus(proxyProbes[inst.dbId], {
+        engineType: inst.proxyEngineType,
+        appliedRev: inst.proxyAppliedRev
+      });
+    }
+    return map;
+  }, [instances, proxyProbes]);
+
   // 解包 { code, data } —— 修复此前 KPI 全显示 `-` 的 Bug
-  const sysInfo = unwrapEnvelope(overview?.systemInfo);
+  const sysInfo = unwrapK30SystemInfo(overview?.systemInfo);
+  const swapStatus = readK30SwapStatus(overview?.systemInfo);
   const hbData = unwrapEnvelope(overview?.heartbeat);
   const storageStatus = unwrapEnvelope(overview?.storageStatus);
   const hostIp = activeHost ? extractHostIp(activeHost.baseUrl) : '';
@@ -344,13 +386,70 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
     }
   };
 
+  const clearProbe = useCallback((dbId: string) => {
+    setProxyProbes((prev) => {
+      if (!(dbId in prev)) return prev;
+      const next = { ...prev };
+      delete next[dbId];
+      return next;
+    });
+  }, []);
+
+  /** 调用 Tauri k30_proxy_probe_egress 执行真实出网拨测，并更新三态代理状态。 */
+  const probeProxyEgress = useCallback(
+    async (hostId: string, dbId: string, announce: boolean): Promise<K30ProxyProbeResult> => {
+      if (!hostId || !dbId) {
+        const invalid = k30ProbeResultFromError(
+          JSON.stringify({ code: 'INVALID_INPUT', message: '宿主机或云机 ID 为空' })
+        );
+        if (dbId) setProxyProbes((prev) => ({ ...prev, [dbId]: invalid }));
+        if (announce) notify('出网拨测失败：宿主机或云机 ID 为空', 'error');
+        return invalid;
+      }
+      setProbingIds((prev) => (prev.includes(dbId) ? prev : [...prev, dbId]));
+      let result: K30ProxyProbeResult;
+      let failureMessage: string | null = null;
+      try {
+        const raw = await api.k30ProxyProbeEgress(hostId, dbId);
+        const parsed = normalizeProxyProbeResult(raw);
+        if (!parsed) {
+          failureMessage = 'k30_proxy_probe_egress 返回格式无法识别';
+          result = k30ProbeResultFromError(
+            JSON.stringify({ code: 'INVALID_RESPONSE', message: failureMessage })
+          );
+        } else {
+          result = parsed;
+        }
+      } catch (err) {
+        const parsedErr = parseK30Error(err);
+        failureMessage = parsedErr.message;
+        result = k30ProbeResultFromError(err);
+      }
+      setProxyProbes((prev) => ({ ...prev, [dbId]: result }));
+      setProbingIds((prev) => prev.filter((id) => id !== dbId));
+      if (announce) {
+        if (result.egressOk) {
+          notify(`出网已通${result.exitIp ? ` · ${result.exitIp}` : ''}`, 'success');
+        } else {
+          notify(`出网拨测失败：${failureMessage || result.error || 'EGRESS_FAILED'}`, 'error');
+        }
+      }
+      return result;
+    },
+    [notify]
+  );
+
   const bindProxyToPhone = async (dbId: string, proxy: ProxyView) => {
     if (!activeHost) return;
+    const hostId = activeHost.id;
+    const bypass = defaultBypassIps;
     setBusyProxyIds((prev) => [...prev, dbId]);
     try {
-      await api.k30ProxySetFromXiya(activeHost.id, dbId, proxy.id, null, [], []);
-      notify(`已绑定「${proxy.label}」`, 'success');
-      await loadOverview(activeHost.id);
+      await api.k30ProxySetFromXiya(hostId, dbId, proxy.id, null, bypass, []);
+      clearProbe(dbId);
+      notify(`已绑定「${proxy.label}」，正在拨测出网…`, 'success');
+      await loadOverview(hostId);
+      void probeProxyEgress(hostId, dbId, false);
     } catch (err) {
       const parsed = parseK30Error(err);
       if (parsed.code === 'LEGACY_PROXY_CONFLICT') {
@@ -367,27 +466,28 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
     if (!activeHost) return;
     if (!isK30SupportedProtocol(node.protocol)) {
       notify(
-        `K30 CBS 暂不支持 ${node.protocol.toUpperCase()}，请选择 ss/vmess/vless/socks5/http`,
+        `K30 CBS 暂不支持 ${node.protocol.toUpperCase()}，请选择 shadowsocks/vmess/vless/hysteria2/socks5/http`,
         'error'
       );
       return;
     }
+    const protocolWarning = k30ProtocolWarning(node.protocol);
+    if (protocolWarning?.level === 'unsupported') {
+      notify(protocolWarning.message, 'error');
+      return;
+    }
+    if (protocolWarning) {
+      notify(protocolWarning.message, 'info');
+    }
+    const hostId = activeHost.id;
+    const bypass = defaultBypassIps;
     setBusyProxyIds((prev) => [...prev, dbId]);
     try {
-      await api.k30ProxySet(activeHost.id, dbId, buildK30ProxyRequestFromVpnNode(node));
-      notify(`已绑定「${node.name}」，正在校验节点连通性…`, 'success');
-      await loadOverview(activeHost.id);
-      const hid = activeHost.id;
-      window.setTimeout(() => {
-        void api
-          .k30ProxyGet(hid, dbId)
-          .then((res) => {
-            setInstances((prev) =>
-              prev.map((item) => (item.dbId === dbId ? enrichInstanceWithProxy(item, res) : item))
-            );
-          })
-          .catch(() => {});
-      }, 1600);
+      await api.k30ProxySet(hostId, dbId, buildK30ProxyRequestFromVpnNode(node, null, bypass));
+      clearProbe(dbId);
+      notify(`已绑定「${node.name}」，正在拨测出网…`, 'success');
+      await loadOverview(hostId);
+      void probeProxyEgress(hostId, dbId, false);
     } catch (err) {
       notify(`绑定失败：${parseK30Error(err).message}`, 'error');
     } finally {
@@ -403,6 +503,7 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
       try {
         await api.k30ProxyStop(activeHost.id, dbId, false);
         ok++;
+        clearProbe(dbId);
       } catch (err) {
         notify(`${dbId} 停止代理失败：${parseK30Error(err).message}`, 'error');
       }
@@ -413,27 +514,39 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
 
   const handleApplyGlobal = async (targetIds: string[]) => {
     if (!activeHost || !globalDefault || targetIds.length === 0) return;
+    const hostId = activeHost.id;
+    const bypass = defaultBypassIps;
     let ok = 0;
     let fail = 0;
+    const boundIds: string[] = [];
     for (const dbId of targetIds) {
       try {
         if (globalDefault.source === 'vpn') {
           const v = vpnNodes.find((n) => n.id === globalDefault.id);
           if (!v) throw new Error('全局 VPN 节点已不存在');
-          await api.k30ProxySet(activeHost.id, dbId, buildK30ProxyRequestFromVpnNode(v));
+          if (!isK30SupportedProtocol(v.protocol)) {
+            throw new Error(`K30 不支持 ${v.protocol.toUpperCase()} 协议`);
+          }
+          const protocolWarning = k30ProtocolWarning(v.protocol);
+          if (protocolWarning?.level === 'unsupported') {
+            throw new Error(protocolWarning.message);
+          }
+          await api.k30ProxySet(hostId, dbId, buildK30ProxyRequestFromVpnNode(v, null, bypass));
         } else {
           const p = proxies.find((x) => x.id === globalDefault.id);
           if (!p) throw new Error('全局代理节点已不存在');
           await api.k30ProxySetFromXiya(
-            activeHost.id,
+            hostId,
             dbId,
             p.id,
             globalDefault.transitProxyId || null,
-            [],
+            bypass,
             []
           );
         }
         ok++;
+        boundIds.push(dbId);
+        clearProbe(dbId);
       } catch {
         fail++;
       }
@@ -442,39 +555,53 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
       `全局节点「${globalDefault.label}」应用完成：成功 ${ok} 台${fail > 0 ? `，失败 ${fail} 台` : ''}`,
       fail > 0 ? 'error' : 'success'
     );
-    await loadOverview(activeHost.id);
+    await loadOverview(hostId);
+    for (const dbId of boundIds) void probeProxyEgress(hostId, dbId, false);
   };
 
   const handleRoundRobinAssign = async (targets: K30InstanceView[]) => {
     if (!activeHost || targets.length === 0) return;
+    const hostId = activeHost.id;
+    const bypass = defaultBypassIps;
     const compatPool: Array<{ kind: 'proxy'; p: ProxyView } | { kind: 'vpn'; v: K30VpnNode }> = [
       ...proxies.map((p) => ({ kind: 'proxy' as const, p })),
       ...vpnNodes
-        .filter((v) => !(v.isInfo || isInfoNode(v.name)) && isK30SupportedProtocol(v.protocol))
+        .filter(
+          (v) =>
+            !(v.isInfo || isInfoNode(v.name)) &&
+            isK30SupportedProtocol(v.protocol) &&
+            k30ProtocolWarning(v.protocol) === undefined
+        )
         .sort((a, b) => (a.latencyMs ?? 999999) - (b.latencyMs ?? 999999))
         .map((v) => ({ kind: 'vpn' as const, v }))
     ];
     if (compatPool.length === 0) {
-      notify('没有可用于分配的 K30 兼容代理或 VPN 节点', 'error');
+      notify(
+        '没有可用于分配的 K30 兼容代理或 VPN 节点（anytls 已确认不可用、trojan 为实验性未验证，均自动跳过）',
+        'error'
+      );
       return;
     }
     setAssignAllOpen(false);
     let ok = 0;
     let fail = 0;
+    const boundIds: string[] = [];
     for (let i = 0; i < targets.length; i++) {
       const inst = targets[i];
       const item = assignMode === 'single' ? compatPool[0] : compatPool[i % compatPool.length];
       try {
         if (item.kind === 'proxy') {
-          await api.k30ProxySetFromXiya(activeHost.id, inst.dbId, item.p.id, null, [], []);
+          await api.k30ProxySetFromXiya(hostId, inst.dbId, item.p.id, null, bypass, []);
         } else {
           await api.k30ProxySet(
-            activeHost.id,
+            hostId,
             inst.dbId,
-            buildK30ProxyRequestFromVpnNode(item.v)
+            buildK30ProxyRequestFromVpnNode(item.v, null, bypass)
           );
         }
         ok++;
+        boundIds.push(inst.dbId);
+        clearProbe(inst.dbId);
       } catch {
         fail++;
       }
@@ -483,7 +610,8 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
       `批量分配完成：成功 ${ok} 台${fail > 0 ? `，失败 ${fail} 台` : ''}`,
       fail > 0 ? 'error' : 'success'
     );
-    await loadOverview(activeHost.id);
+    await loadOverview(hostId);
+    for (const dbId of boundIds) void probeProxyEgress(hostId, dbId, false);
   };
 
   const copyText = async (text: string, label: string) => {
@@ -681,6 +809,18 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
             value={`${instances.length} / ${instances.filter((i) => Boolean(i.proxyLabel)).length}`}
           />
         </div>
+
+        {swapStatus.warning && (
+          <div className="rounded-lg border border-[var(--danger)]/50 bg-[var(--danger-soft)] px-3 py-2 text-xs text-[var(--danger)] flex flex-wrap items-center gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span className="font-semibold">{swapStatus.warning}</span>
+            {swapStatus.totalMb !== null && (
+              <span className="text-[10px] font-mono opacity-80">
+                Swap 总量 {formatMb(swapStatus.totalMb)}
+              </span>
+            )}
+          </div>
+        )}
 
         {/* 全局默认节点条 */}
         {globalDefault && (
@@ -1047,33 +1187,33 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
                           <div className="text-[10px] text-[var(--muted)]">Android {inst.aospVersion}</div>
                         </td>
                         <td className="py-2 px-2">
-                          <div className="flex items-center gap-1.5">
-                            <EdgeNodePicker
-                              currentLabel={inst.proxyLabel}
-                              hasTransit={inst.hasTransit}
-                              matchedKey={matchedKey}
-                              proxies={proxies}
-                              vpnNodes={vpnNodes}
-                              globalDefault={globalDefault}
-                              busy={busyProxyIds.includes(inst.dbId)}
-                              compact
-                              onSelectProxy={(p) => void bindProxyToPhone(inst.dbId, p)}
-                              onSelectVpn={(v) => void bindVpnToPhone(inst.dbId, v)}
-                              onClear={() => setConfirmStopProxyIds([inst.dbId])}
-                            />
-                            {inst.proxyLabel && inst.proxyHealthy !== null && (
-                              <span
-                                title={
-                                  inst.proxyHealthy
-                                    ? 'mihomo 代理健康检查通过'
-                                    : 'mihomo 已加载但节点健康检查未通过，请切换可用节点'
+                          <div className="flex flex-col gap-1">
+                            <div className="flex items-center gap-1.5">
+                              <EdgeNodePicker
+                                currentLabel={inst.proxyLabel}
+                                hasTransit={inst.hasTransit}
+                                matchedKey={matchedKey}
+                                proxies={proxies}
+                                vpnNodes={vpnNodes}
+                                globalDefault={globalDefault}
+                                busy={busyProxyIds.includes(inst.dbId)}
+                                compact
+                                onSelectProxy={(p) => void bindProxyToPhone(inst.dbId, p)}
+                                onSelectVpn={(v) => void bindVpnToPhone(inst.dbId, v)}
+                                onClear={() => setConfirmStopProxyIds([inst.dbId])}
+                              />
+                            </div>
+                            {inst.proxyLabel && (
+                              <ProxyEgressBadge
+                                status={computeK30ProxyStatus(proxyProbes[inst.dbId], {
+                                  engineType: inst.proxyEngineType,
+                                  appliedRev: inst.proxyAppliedRev
+                                })}
+                                probing={probingIds.includes(inst.dbId)}
+                                busy={busyProxyIds.includes(inst.dbId)}
+                                onProbe={() =>
+                                  void probeProxyEgress(activeHost?.id ?? '', inst.dbId, true)
                                 }
-                                className="inline-block w-2 h-2 rounded-full shrink-0"
-                                style={{
-                                  background: inst.proxyHealthy
-                                    ? 'var(--success)'
-                                    : 'var(--warning)'
-                                }}
                               />
                             )}
                           </div>
@@ -1210,6 +1350,17 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
                     onSelectVpn={(v) => void bindVpnToPhone(inst.dbId, v)}
                     onClear={() => setConfirmStopProxyIds([inst.dbId])}
                   />
+                  {inst.proxyLabel && (
+                    <ProxyEgressBadge
+                      status={computeK30ProxyStatus(proxyProbes[inst.dbId], {
+                        engineType: inst.proxyEngineType,
+                        appliedRev: inst.proxyAppliedRev
+                      })}
+                      probing={probingIds.includes(inst.dbId)}
+                      busy={busyProxyIds.includes(inst.dbId)}
+                      onProbe={() => void probeProxyEgress(activeHost?.id ?? '', inst.dbId, true)}
+                    />
+                  )}
                   <div className="flex items-center justify-between gap-1 pt-0.5">
                     <button
                       type="button"
@@ -1278,11 +1429,15 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
       <EdgeProxyModal
         open={proxyModalTarget !== null}
         hostId={activeHost?.id ?? ''}
+        hostBaseUrl={activeHost?.baseUrl ?? ''}
         instance={proxyModalTarget}
         proxies={proxies}
         onClose={() => setProxyModalTarget(null)}
         onUpdated={() => {
           if (activeHost) void loadOverview(activeHost.id);
+        }}
+        onProbeResult={(targetDbId, result) => {
+          setProxyProbes((prev) => ({ ...prev, [targetDbId]: result }));
         }}
         onNotify={notify}
       />
@@ -1291,6 +1446,7 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
         open={workbenchOpen}
         hostId={activeHost?.id ?? ''}
         instances={instances}
+        proxyStatusByDbId={proxyStatusByDbId}
         initialDbIds={workbenchDbIds}
         initialGroupControl={workbenchGroupControl}
         onClose={() => setWorkbenchOpen(false)}
@@ -1319,7 +1475,8 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
           <div className="xiya-card-elevated max-w-md w-full p-5 space-y-4 text-xs">
             <h3 className="text-sm font-semibold text-[var(--text)]">一键分配代理节点到云手机</h3>
             <p className="text-[var(--muted)]">
-              目标：{selectedIds.length > 0 ? `已选 ${selectedIds.length} 台` : `全部 ${instances.length} 台`}。自动跳过不支持的协议（如 anytls/hysteria2/trojan）并优先选择低延迟节点。
+              目标：{selectedIds.length > 0 ? `已选 ${selectedIds.length} 台` : `全部 ${instances.length} 台`}。
+              K30 1.1.9.3.1 真机验证 SOCKS5 / Shadowsocks / VLESS / Hysteria2 可用；anytls 已确认不可用（返回 healthy 但容器无法出网），trojan 为实验性未验证，均自动跳过。优先选择低延迟节点。
             </p>
             <div className="space-y-2">
               <label className="flex items-start gap-2 cursor-pointer xiya-subtle p-2.5 rounded-lg">
@@ -1416,6 +1573,57 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
           </div>
         </div>
       )}
+    </div>
+  );
+}
+
+function ProxyEgressBadge({
+  status,
+  probing,
+  busy,
+  onProbe
+}: {
+  status: K30ProxyStatusView;
+  probing: boolean;
+  busy?: boolean;
+  onProbe: () => void;
+}) {
+  const colorVar =
+    status.tone === 'success'
+      ? 'var(--success)'
+      : status.tone === 'danger'
+        ? 'var(--danger)'
+        : 'var(--warning)';
+  return (
+    <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+      <span
+        className="inline-flex items-center gap-1 min-w-0"
+        style={{ color: colorVar }}
+        title={status.title}
+      >
+        <span
+          className={`xiya-status-dot shrink-0 ${status.state === 'egress_ok' ? 'xiya-status-dot-live' : ''}`}
+          style={{ background: colorVar }}
+        />
+        <span className="truncate">{status.label}</span>
+      </span>
+      {status.warning && (
+        <span
+          className="text-[10px] text-[var(--warning)]"
+          title={`${status.warning}（firmware 字段，不代表出网结果）`}
+        >
+          ⚠ {status.warning}
+        </span>
+      )}
+      <button
+        type="button"
+        className="xiya-btn xiya-btn-secondary py-0.5 px-1.5 text-[10px] cursor-pointer"
+        disabled={probing || busy}
+        onClick={onProbe}
+        title="调用 k30_proxy_probe_egress 向云机容器发起真实出网拨测（cbs_proxy_get.healthy 不代表外网已通）"
+      >
+        {probing ? '拨测中…' : '测出网'}
+      </button>
     </div>
   );
 }

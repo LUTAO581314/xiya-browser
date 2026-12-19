@@ -27,7 +27,7 @@ export interface K30HostConfig {
 
 export interface K30ProxyTransit {
   name?: string;
-  proxyType: string;
+  type: string;
   server: string;
   port: number;
   extra?: Record<string, unknown>;
@@ -45,6 +45,7 @@ export interface K30ProxyRequest {
   bypassDomainList?: string[];
   rules?: string[];
   udpDisabled?: boolean;
+  udp?: boolean;
 }
 
 export type K30InstanceAction =
@@ -88,6 +89,32 @@ export interface K30HostOverview {
   warnings: string[];
 }
 
+export interface K30ProxyProbeResult {
+  controlPlaneHealthy: boolean;
+  engineType: number;
+  appliedRev: number;
+  egressOk: boolean;
+  exitIp?: string | null;
+  latencyMs: number;
+  error?: string | null;
+}
+
+export type K30ProxyStatusState = 'egress_ok' | 'unprobed' | 'egress_failed';
+
+export interface K30ProxyStatusView {
+  state: K30ProxyStatusState;
+  tone: 'success' | 'warning' | 'danger';
+  label: string;
+  warning: string | null;
+  title: string;
+}
+
+export interface K30SwapStatus {
+  percent: number | null;
+  totalMb: number | null;
+  warning: string | null;
+}
+
 export interface K30StreamSessionInfo {
   sessionId: string;
   hostId: string;
@@ -127,6 +154,8 @@ export interface K30InstanceView {
   proxyPort: number;
   proxyType: string;
   proxyRaw: Record<string, unknown> | null;
+  proxyEngineType?: number | null;
+  proxyAppliedRev?: number | null;
   raw: Record<string, unknown>;
 }
 
@@ -205,6 +234,27 @@ export function extractHostIp(baseUrl: string): string {
   }
 }
 
+/**
+ * 基于宿主机 baseUrl 推断默认直连白名单：
+ * 仅对私有 IPv4 局域网（10/8、172.16-31/12、192.168/16）返回所在 /24，
+ * localhost、公网/保留地址、IPv6、域名或非法输入统一安全返回 []。
+ */
+export function defaultBypassIpsForHost(baseUrl: string): string[] {
+  const host = extractHostIp(baseUrl);
+  if (!host) return [];
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
+  if (!match) return [];
+  const octets = [match[1], match[2], match[3], match[4]].map((part) => Number(part));
+  if (octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return [];
+  const [a, b, c] = octets;
+  const isLan =
+    a === 10 ||
+    (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168);
+  if (!isLan) return [];
+  return [`${a}.${b}.${c}.0/24`];
+}
+
 function pickString(obj: Record<string, unknown>, keys: string[]): string {
   for (const key of keys) {
     const val = obj[key];
@@ -228,6 +278,15 @@ function pickNumber(obj: Record<string, unknown>, keys: string[]): number {
     }
   }
   return 0;
+}
+
+function parseOptionalNumber(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string' && value.trim()) {
+    const n = Number(value.trim().replace(/%$/, ''));
+    if (Number.isFinite(n)) return n;
+  }
+  return null;
 }
 
 function pickBool(obj: Record<string, unknown>, keys: string[]): boolean {
@@ -301,6 +360,12 @@ export function normalizeInstanceRow(raw: Record<string, unknown>): K30InstanceV
     proxyPort,
     proxyType,
     proxyRaw: proxyObj,
+    proxyEngineType: parseOptionalNumber(
+      raw.engineType ?? raw.engine_type ?? proxyObj?.engineType ?? proxyObj?.engine_type
+    ),
+    proxyAppliedRev: parseOptionalNumber(
+      raw.appliedRev ?? raw.applied_rev ?? proxyObj?.appliedRev ?? proxyObj?.applied_rev
+    ),
     raw
   };
 }
@@ -313,7 +378,7 @@ export function enrichInstanceWithProxy(
   const outer = asRecord(proxyResp);
   const data = outer ? unwrapEnvelope(outer) : null;
   if (!data) {
-    return { ...inst, proxyLabel: '' };
+    return { ...inst, proxyLabel: '', proxyEngineType: null, proxyAppliedRev: null };
   }
 
   const proxyCfg = asRecord(data.proxy_config) ?? asRecord(data.proxyConfig);
@@ -330,6 +395,8 @@ export function enrichInstanceWithProxy(
       proxyPort: 0,
       proxyType: '',
       proxyRaw: null,
+      proxyEngineType: null,
+      proxyAppliedRev: null,
       hasTransit: false
     };
   }
@@ -385,11 +452,19 @@ export function enrichInstanceWithProxy(
       proxyPort: 0,
       proxyType: '',
       proxyRaw: null,
+      proxyEngineType: null,
+      proxyAppliedRev: null,
       hasTransit: false
     };
   }
 
   const proxyLabel = name || (server && port ? `${server}:${port}` : '') || proxyUrl;
+  const engineTypeVal = parseOptionalNumber(
+    data.engineType ?? data.engine_type ?? activeObj?.engineType ?? activeObj?.engine_type
+  );
+  const appliedRevVal = parseOptionalNumber(
+    data.appliedRev ?? data.applied_rev ?? activeObj?.appliedRev ?? activeObj?.applied_rev
+  );
 
   return {
     ...inst,
@@ -399,6 +474,8 @@ export function enrichInstanceWithProxy(
     proxyPort: port,
     proxyType,
     proxyRaw: src,
+    proxyEngineType: engineTypeVal,
+    proxyAppliedRev: appliedRevVal,
     hasTransit: Boolean(transit || nodesArr.length > 1 || inst.hasTransit)
   };
 }
@@ -449,7 +526,108 @@ export function matchInstanceToNode(
   return null;
 }
 
-function buildTransit(node?: {
+const K30_NULLISH_STRINGS = new Set(['null', 'undefined', 'none']);
+
+/** 判断 K30 代理 extra 字段是否为空值 / 占位字符串。 */
+export function isK30EmptyValue(value: unknown): boolean {
+  if (value === null || value === undefined) return true;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return true;
+    return K30_NULLISH_STRINGS.has(trimmed.toLowerCase());
+  }
+  return false;
+}
+
+function sanitizeK30ExtraList(list: unknown[]): unknown[] {
+  const out: unknown[] = [];
+  for (const item of list) {
+    if (isK30EmptyValue(item)) continue;
+    if (Array.isArray(item)) {
+      const nested = sanitizeK30ExtraList(item);
+      if (nested.length > 0) out.push(nested);
+    } else if (item && typeof item === 'object') {
+      const nested = sanitizeK30Extra(item as Record<string, unknown>);
+      if (Object.keys(nested).length > 0) out.push(nested);
+    } else {
+      out.push(item);
+    }
+  }
+  return out;
+}
+
+/** 递归清洗 K30 代理 extra：丢弃 null/undefined/空串/"null"/"undefined"/"None"，保留 false 与 0。 */
+export function sanitizeK30Extra(
+  extra: Record<string, unknown> | null | undefined
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  if (!extra || typeof extra !== 'object' || Array.isArray(extra)) return out;
+  for (const [key, value] of Object.entries(extra)) {
+    if (!key || isK30EmptyValue(value)) continue;
+    if (Array.isArray(value)) {
+      const arr = sanitizeK30ExtraList(value);
+      if (arr.length > 0) out[key] = arr;
+    } else if (value && typeof value === 'object') {
+      const nested = sanitizeK30Extra(value as Record<string, unknown>);
+      if (Object.keys(nested).length > 0) out[key] = nested;
+    } else {
+      out[key] = value;
+    }
+  }
+  return out;
+}
+
+/**
+ * 校验 K30 sni/servername：合法返回 undefined，异常返回错误说明。
+ * 拒绝空值、占位串（null/undefined/None）、空白/控制字符、localhost 及 *.localhost、
+ * 通配符、首尾点、URL 片段、IP 字面量；非法值由调用方直接省略，避免下发异常 SNI。
+ */
+export function validateK30Sni(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return 'SNI 必须是字符串';
+  const trimmed = raw.trim();
+  if (!trimmed) return 'SNI 为空';
+  const lower = trimmed.toLowerCase();
+  if (K30_NULLISH_STRINGS.has(lower)) return 'SNI 为占位空值';
+  if (/[\s\u0000-\u001f\u007f]/.test(trimmed)) return 'SNI 包含空白或控制字符';
+  if (lower === 'localhost' || lower.endsWith('.localhost')) return 'SNI 不能指向 localhost';
+  if (lower.startsWith('*.')) return 'SNI 不能使用通配符';
+  if (lower.startsWith('.') || lower.endsWith('.')) return 'SNI 不能以点开头或结尾';
+  if (lower.includes('://') || lower.includes('/')) return 'SNI 不能包含路径或协议';
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(trimmed) || trimmed.includes(':')) {
+    return 'SNI 不能是 IP 地址';
+  }
+  return undefined;
+}
+
+function stripInvalidK30SniFields(extra: Record<string, unknown>): Record<string, unknown> {
+  for (const key of ['sni', 'servername']) {
+    if (!(key in extra)) continue;
+    const value = extra[key];
+    if (typeof value === 'string' && validateK30Sni(value) === undefined) {
+      extra[key] = value.trim();
+    } else {
+      delete extra[key];
+    }
+  }
+  return extra;
+}
+
+function parseK30UdpFlag(value: unknown): boolean | undefined {
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'number') {
+    if (value === 1) return true;
+    if (value === 0) return false;
+    return undefined;
+  }
+  if (typeof value === 'string') {
+    const lower = value.trim().toLowerCase();
+    if (lower === 'true' || lower === '1') return true;
+    if (lower === 'false' || lower === '0') return false;
+  }
+  return undefined;
+}
+
+export function buildTransit(node?: {
   label: string;
   protocol: string;
   host: string;
@@ -459,12 +637,10 @@ function buildTransit(node?: {
 } | null): K30ProxyTransit | undefined {
   if (!node) return undefined;
   const proxyType = normalizeProxyType(node.protocol);
-  const extra: Record<string, unknown> = {};
-  if (node.username) extra.username = node.username;
-  if (node.password) extra.password = node.password;
+  const extra = sanitizeK30Extra({ username: node.username, password: node.password });
   return {
     name: node.label,
-    proxyType,
+    type: proxyType,
     server: node.host,
     port: node.port,
     ...(Object.keys(extra).length ? { extra } : {})
@@ -508,17 +684,27 @@ function parseStructuredFromUri(uri: string, fallbackName: string): K30ProxyRequ
   const q = url.searchParams;
   const extra: Record<string, unknown> = {};
 
-  const sni = q.get('sni') || q.get('peer') || q.get('servername');
-  const insecure = q.get('insecure') || q.get('allowInsecure');
+  const sni = (q.get('sni') || q.get('peer') || q.get('servername') || '').trim();
+  const insecure = (q.get('insecure') || q.get('allowInsecure') || '').trim().toLowerCase();
   const alpn = q.get('alpn');
-  const fp = q.get('fp');
+  const fp = (q.get('fp') || '').trim();
+  const sniOk = sni.length > 0 && validateK30Sni(sni) === undefined;
+  const insecureOk = insecure === '1' || insecure === 'true';
+  const parseAlpnList = (raw: string | null): string[] =>
+    (raw || '')
+      .split(',')
+      .map((item) => item.trim())
+      .filter((item) => item.length > 0);
 
   if (proxyType === 'anytls' || proxyType === 'hysteria2' || proxyType === 'trojan') {
     const secret = pass ? `${user}:${pass}` : user;
     if (secret) extra.password = secret;
-    if (sni) extra.sni = sni;
-    if (insecure === '1' || insecure === 'true') extra['skip-cert-verify'] = true;
-    if (alpn) extra.alpn = alpn.split(',').map((s) => s.trim()).filter(Boolean);
+    if (sniOk) extra.sni = sni;
+    if (insecureOk) extra['skip-cert-verify'] = true;
+    if (alpn) {
+      const alpnList = parseAlpnList(alpn);
+      if (alpnList.length > 0) extra.alpn = alpnList;
+    }
     if (fp) extra['client-fingerprint'] = fp;
     if (proxyType === 'hysteria2') {
       const obfs = q.get('obfs');
@@ -526,7 +712,14 @@ function parseStructuredFromUri(uri: string, fallbackName: string): K30ProxyRequ
       if (obfs) extra.obfs = obfs;
       if (obfsPwd) extra['obfs-password'] = obfsPwd;
     }
-    return { name: fallbackName, proxyType, server, port, extra };
+    const cleaned = stripInvalidK30SniFields(sanitizeK30Extra(extra));
+    return {
+      name: fallbackName,
+      proxyType,
+      server,
+      port,
+      ...(Object.keys(cleaned).length > 0 ? { extra: cleaned } : {})
+    };
   }
 
   if (proxyType === 'vless') {
@@ -541,8 +734,13 @@ function parseStructuredFromUri(uri: string, fallbackName: string): K30ProxyRequ
     const host = q.get('host');
     if (net) extra.network = net;
     if (sec === 'tls' || sec === 'reality') extra.tls = true;
-    if (sni) extra.servername = sni;
+    if (sniOk) extra.servername = sni;
     if (flow) extra.flow = flow;
+    if (insecureOk) extra['skip-cert-verify'] = true;
+    if (alpn) {
+      const alpnList = parseAlpnList(alpn);
+      if (alpnList.length > 0) extra.alpn = alpnList;
+    }
     if (fp) extra['client-fingerprint'] = fp;
     if (pbk) {
       extra['reality-opts'] = { 'public-key': pbk, ...(sid ? { 'short-id': sid } : {}) };
@@ -553,13 +751,20 @@ function parseStructuredFromUri(uri: string, fallbackName: string): K30ProxyRequ
         ...(host ? { headers: { Host: host } } : {})
       };
     }
-    return { name: fallbackName, proxyType, server, port, extra };
+    const cleaned = stripInvalidK30SniFields(sanitizeK30Extra(extra));
+    return {
+      name: fallbackName,
+      proxyType,
+      server,
+      port,
+      ...(Object.keys(cleaned).length > 0 ? { extra: cleaned } : {})
+    };
   }
 
   return null;
 }
 
-/** 从 VPN 节点构造 K30 cbs_proxy_set 请求（优先结构化字段，完整支持 ss/vmess/vless/trojan/hysteria2/anytls/socks5/http）。 */
+/** 从 VPN 节点构造 K30 cbs_proxy_set 请求（优先结构化字段；协议可用性以 vpnParser.k30ProtocolWarning 为准）。 */
 export function buildK30ProxyRequestFromVpnNode(
   node: {
     name: string;
@@ -586,19 +791,20 @@ export function buildK30ProxyRequestFromVpnNode(
     const proxyType = normalizeK30ProxyType(String(rc.type ?? node.protocol ?? ''));
     const server = String(rc.server ?? node.server ?? '').trim();
     const port = Number(rc.port ?? node.port ?? 0);
-    const extra: Record<string, unknown> = {};
+    const rawExtra: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(rc)) {
       if (k === 'name' || k === 'type' || k === 'server' || k === 'port' || k === 'udp') continue;
-      if (v !== undefined && v !== null && v !== '') {
-        extra[k] = v;
-      }
+      rawExtra[k] = v;
     }
+    const extra = stripInvalidK30SniFields(sanitizeK30Extra(rawExtra));
+    const udp = parseK30UdpFlag(rc.udp);
     req = {
       name: node.name,
       proxyType,
       server,
       port,
-      ...(Object.keys(extra).length > 0 ? { extra } : {})
+      ...(Object.keys(extra).length > 0 ? { extra } : {}),
+      ...(udp !== undefined ? { udp } : {})
     };
   } else {
     req = parseStructuredFromUri(node.uri, node.name) ?? {
@@ -642,12 +848,8 @@ export function buildK30ProxyRequestFromXiyaProxy(
     server: proxy.host,
     port: proxy.port
   };
-  if (proxy.username || proxy.password) {
-    req.extra = {
-      ...(proxy.username ? { username: proxy.username } : {}),
-      ...(proxy.password ? { password: proxy.password } : {})
-    };
-  }
+  const extra = sanitizeK30Extra({ username: proxy.username, password: proxy.password });
+  if (Object.keys(extra).length > 0) req.extra = extra;
   const transitReq = buildTransit(transit);
   if (transitReq) req.transit = transitReq;
   if (bypassIpList && bypassIpList.length > 0) {
@@ -744,4 +946,183 @@ export function parseCommaLines(text: string): string[] {
     .split(/[\n,;]+/)
     .map((item) => item.trim())
     .filter(Boolean);
+}
+
+function pickLooseBoolean(value: unknown): boolean | null {
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'number') {
+    if (value === 1) return true;
+    if (value === 0) return false;
+  }
+  if (typeof value === 'string') {
+    const lower = value.trim().toLowerCase();
+    if (lower === 'true' || lower === '1') return true;
+    if (lower === 'false' || lower === '0') return false;
+  }
+  return null;
+}
+
+/**
+ * 归一化 k30_proxy_probe_egress 返回值（期望 camelCase，兼容 snake_case 与 {code, data} 信封）。
+ * 无法识别 egressOk 时返回 null，由调用方按结构化错误处理。
+ */
+export function normalizeProxyProbeResult(raw: unknown): K30ProxyProbeResult | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  let obj = raw as Record<string, unknown>;
+  if (
+    !('egressOk' in obj) &&
+    !('egress_ok' in obj) &&
+    obj.data &&
+    typeof obj.data === 'object' &&
+    !Array.isArray(obj.data)
+  ) {
+    obj = obj.data as Record<string, unknown>;
+  }
+  const egressOk = pickLooseBoolean(obj.egressOk ?? obj.egress_ok);
+  if (egressOk === null) return null;
+  const controlPlaneHealthy =
+    pickLooseBoolean(
+      obj.controlPlaneHealthy ?? obj.control_plane_healthy ?? obj.healthy
+    ) === true;
+  const exitRaw = obj.exitIp ?? obj.exit_ip;
+  const exitIp =
+    typeof exitRaw === 'string' && exitRaw.trim() ? exitRaw.trim() : null;
+  const errorRaw = obj.error ?? obj.errorCode ?? obj.error_code;
+  const error =
+    typeof errorRaw === 'string' && errorRaw.trim()
+      ? errorRaw.trim()
+      : errorRaw === null || errorRaw === undefined
+        ? null
+        : String(errorRaw);
+  return {
+    controlPlaneHealthy,
+    engineType: parseOptionalNumber(obj.engineType ?? obj.engine_type) ?? -1,
+    appliedRev: parseOptionalNumber(obj.appliedRev ?? obj.applied_rev) ?? -1,
+    egressOk,
+    exitIp,
+    latencyMs: parseOptionalNumber(obj.latencyMs ?? obj.latency_ms) ?? 0,
+    error
+  };
+}
+
+/** 将 invoke / 结构化错误转换为出网拨测失败结果（保留错误码用于 UI 展示）。 */
+export function k30ProbeResultFromError(err: unknown): K30ProxyProbeResult {
+  const parsed = parseK30Error(err);
+  const code =
+    parsed.code !== 'UNKNOWN'
+      ? parsed.code
+      : parsed.apiCode !== undefined
+        ? `API_${parsed.apiCode}`
+        : (parsed.message || 'PROBE_FAILED').trim().slice(0, 48) || 'PROBE_FAILED';
+  return {
+    controlPlaneHealthy: false,
+    engineType: -1,
+    appliedRev: -1,
+    egressOk: false,
+    exitIp: null,
+    latencyMs: 0,
+    error: code
+  };
+}
+
+/**
+ * 三态代理状态：
+ * - 有拨测结果且 egressOk=true -> 绿：已通 · <exitIp>
+ * - 无拨测结果 -> 黄：已下发(未拨测)
+ * - 有拨测结果但 egressOk=false -> 红：出网不通 (<error code>)
+ * firmware 上报 engineType=1 / appliedRev=0 只作为附加 warning，不再直接判红/判黄；
+ * 即使 egressOk=true（绿色）仍可附带该小警告，但绿色标签优先。
+ */
+export function computeK30ProxyStatus(
+  probe: K30ProxyProbeResult | null | undefined,
+  meta?: { engineType?: number | null; appliedRev?: number | null }
+): K30ProxyStatusView {
+  const engineType =
+    probe && probe.engineType >= 0 ? probe.engineType : (meta?.engineType ?? null);
+  const appliedRev =
+    probe && probe.appliedRev >= 0 ? probe.appliedRev : (meta?.appliedRev ?? null);
+  const firmwareParts: string[] = [];
+  if (engineType === 1) firmwareParts.push('engineType=1');
+  if (appliedRev === 0) firmwareParts.push('appliedRev=0');
+  const warning = firmwareParts.length > 0 ? `固件上报 ${firmwareParts.join(' / ')}` : null;
+
+  if (probe && probe.egressOk === true) {
+    const exitIp = typeof probe.exitIp === 'string' ? probe.exitIp.trim() : '';
+    const latency =
+      Number.isFinite(probe.latencyMs) && probe.latencyMs > 0
+        ? ` · ${Math.round(probe.latencyMs)}ms`
+        : '';
+    return {
+      state: 'egress_ok',
+      tone: 'success',
+      label: exitIp ? `已通 · ${exitIp}` : '已通',
+      warning,
+      title: `真实出网拨测通过${exitIp ? `，出口 IP ${exitIp}` : ''}${latency}${warning ? `；${warning}（不影响出网）` : ''}`
+    };
+  }
+  if (probe) {
+    const code =
+      typeof probe.error === 'string' && probe.error.trim()
+        ? probe.error.trim()
+        : 'EGRESS_FAILED';
+    return {
+      state: 'egress_failed',
+      tone: 'danger',
+      label: `出网不通 (${code})`,
+      warning,
+      title: `真实出网拨测失败：${code}${warning ? `；${warning}` : ''}`
+    };
+  }
+  return {
+    state: 'unprobed',
+    tone: 'warning',
+    label: '已下发(未拨测)',
+    warning,
+    title: `cbs_proxy_set 已返回成功，但尚未执行真实出网拨测；cbs_proxy_get.healthy=true 不能证明外网已通${warning ? `；${warning}` : ''}`
+  };
+}
+
+/** 兼容 systemInfo 直接对象 / {code,data} / 多层 data 信封，返回实际指标对象。 */
+export function unwrapK30SystemInfo(raw: unknown): Record<string, unknown> | null {
+  let current: unknown = raw;
+  for (let depth = 0; depth < 4; depth++) {
+    if (!current || typeof current !== 'object' || Array.isArray(current)) return null;
+    const obj = current as Record<string, unknown>;
+    const hasMetrics = [
+      'swap_percent',
+      'swap_total',
+      'swapPercent',
+      'swapTotal',
+      'cpu',
+      'mem_percent',
+      'mem_total',
+      'mmc_percent',
+      'mmc_total',
+      'kernel_version',
+      'cbs_version'
+    ].some((key) => key in obj);
+    if (hasMetrics) return obj;
+    const nested = obj.data;
+    if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+      current = nested;
+      continue;
+    }
+    return obj;
+  }
+  return current && typeof current === 'object' && !Array.isArray(current)
+    ? (current as Record<string, unknown>)
+    : null;
+}
+
+/** 读取 /v1/systeminfo 的 swap 指标；swap_percent >= 85 时给出醒目警告文案。 */
+export function readK30SwapStatus(systemInfo: unknown): K30SwapStatus {
+  const info = unwrapK30SystemInfo(systemInfo);
+  const percent = parseOptionalNumber(info?.swap_percent ?? info?.swapPercent);
+  const totalMb = parseOptionalNumber(info?.swap_total ?? info?.swapTotal);
+  let warning: string | null = null;
+  if (percent !== null && percent >= 85) {
+    const percentText = Number.isInteger(percent) ? String(percent) : percent.toFixed(1);
+    warning = `Swap ${percentText}% · 建议停掉闲置云机或扩容`;
+  }
+  return { percent, totalMb, warning };
 }

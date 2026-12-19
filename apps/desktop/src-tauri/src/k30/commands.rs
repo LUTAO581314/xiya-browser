@@ -314,7 +314,7 @@ pub async fn k30_proxy_set(
     request: K30ProxyRequest,
 ) -> Result<Value, String> {
     let client = client_for(&ctx, host_id.as_deref()).map_err(ipc_err)?;
-    client.proxy_set(&db_id, &request).await.map_err(ipc_err)
+    client.proxy_replace(&db_id, &request).await.map_err(ipc_err)
 }
 
 #[tauri::command]
@@ -336,7 +336,17 @@ pub async fn k30_proxy_set_from_xiya(
         bypass_domain_list.unwrap_or_default(),
     )
     .map_err(ipc_err)?;
-    client.proxy_set(&db_id, &req).await.map_err(ipc_err)
+    client.proxy_replace(&db_id, &req).await.map_err(ipc_err)
+}
+
+#[tauri::command]
+pub async fn k30_proxy_probe_egress(
+    ctx: State<'_, AppContext>,
+    host_id: Option<String>,
+    db_id: String,
+) -> Result<Value, String> {
+    let client = client_for(&ctx, host_id.as_deref()).map_err(ipc_err)?;
+    client.proxy_probe_egress(&db_id).await.map_err(ipc_err)
 }
 
 #[tauri::command]

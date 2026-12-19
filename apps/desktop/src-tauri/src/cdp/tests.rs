@@ -324,6 +324,7 @@
         let mut child = tokio::process::Command::new(raw_kernel)
             .args([
                 "--headless=new",
+                "--no-sandbox",
                 "--disable-background-networking",
                 "--disable-gpu",
                 "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost",
@@ -521,6 +522,7 @@
         let mut cmd = tokio::process::Command::new(&kernel_path);
         cmd.args([
             "--headless=new",
+            "--no-sandbox",
             "--window-size=1280,800",
             "--disable-gpu",
             "--no-proxy-server",
@@ -688,6 +690,7 @@
         let mut cmd = tokio::process::Command::new(&kernel_path);
         cmd.args([
             "--headless=new",
+            "--no-sandbox",
             "--window-size=1280,800",
             "--disable-gpu",
             "--no-proxy-server",
@@ -828,4 +831,206 @@
         }
         let _ = std::fs::remove_dir_all(&dir);
         outcome.expect("隔离标签页创建与关闭不应影响原有标签页");
+    }
+
+    /// 真实 Chromium 回归：后台标签页与最小化窗口下的 `page_screenshot` 恢复。
+    ///
+    /// 需要交互式桌面与本地内核，默认忽略；运行：
+    /// `cargo test --lib e2e_screenshot_recovers -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore = "opens a visible Chromium window; requires an interactive desktop"]
+    async fn e2e_screenshot_recovers_hidden_tab_and_minimized_window() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let Ok(kernel_path) = crate::kernel::resolve_kernel_executable("148.0.7778.215") else {
+            eprintln!("未找到本地 Chromium 内核，跳过截图回归验证");
+            return;
+        };
+        let http_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let http_port = http_listener.local_addr().unwrap().port();
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = http_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut req = [0u8; 4096];
+                    let _ = socket.read(&mut req).await;
+                    let body = "<!doctype html><html><head><title>Xiya screenshot e2e</title></head><body><h1>screenshot fixture</h1></body></html>";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        let dir = unique_temp_dir("screenshot-recovery-e2e");
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let cdp_port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let mut cmd = tokio::process::Command::new(&kernel_path);
+        cmd.args([
+            "--no-sandbox",
+            "--window-size=1280,800",
+            "--no-proxy-server",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-background-timer-throttling",
+            "--disable-backgrounding-occluded-windows",
+            "--disable-renderer-backgrounding",
+            &format!("--remote-debugging-port={cdp_port}"),
+            &format!("--user-data-dir={}", dir.display()),
+            "about:blank",
+        ])
+        .kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = cmd.spawn().expect("启动测试 Chromium 失败");
+
+        let outcome: Result<(), String> = async {
+            let browser_ws = wait_cdp_ready(cdp_port, DEFAULT_CDP_TIMEOUT).await?;
+            let page_ws = wait_page_ws(cdp_port, DEFAULT_CDP_TIMEOUT).await?;
+            let mut page = CdpClient::connect(&page_ws).await?;
+            let _ = page.call("Page.enable", json!({})).await;
+            page.call(
+                "Page.navigate",
+                json!({ "url": format!("http://127.0.0.1:{http_port}/") }),
+            )
+            .await?;
+            let mut ready = false;
+            for _ in 0..60 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if let Ok(val) = eval_in_isolated_world_client(
+                    &mut page,
+                    "(() => ({ href: location.href, ready: document.readyState }))()",
+                    false,
+                )
+                .await
+                {
+                    if val["href"].as_str().unwrap_or_default().contains("127.0.0.1")
+                        && val["ready"] == "complete"
+                    {
+                        ready = true;
+                        break;
+                    }
+                }
+            }
+            if !ready {
+                return Err("截图测试页未能加载完成".to_string());
+            }
+
+            // 1) 前台正常截图（jpeg 与 png）。
+            let jpeg = capture_screenshot(cdp_port, "jpeg", 80).await?;
+            if !jpeg.starts_with("/9j/") {
+                return Err("jpeg 截图数据无效".to_string());
+            }
+            let png = capture_screenshot(cdp_port, "png", 85).await?;
+            if !png.starts_with("iVBORw0KGgo") {
+                return Err("png 截图数据无效".to_string());
+            }
+
+            // 2) 打开 chrome://settings 作为活动标签页；原页面变成后台隐藏标签页。
+            //    wait_page_ws 会跳过 chrome:// 页面并选中隐藏页面，首次截图必须靠激活重试恢复。
+            let client = no_proxy_client()?;
+            let new_tab = client
+                .request(
+                    reqwest::Method::PUT,
+                    format!("http://127.0.0.1:{cdp_port}/json/new?chrome://settings/"),
+                )
+                .send()
+                .await
+                .map_err(|e| format!("创建 settings 标签页失败: {e}"))?;
+            if !new_tab.status().is_success() {
+                return Err(format!("创建 settings 标签页返回 HTTP {}", new_tab.status()));
+            }
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            let started = std::time::Instant::now();
+            let hidden_jpeg = capture_screenshot(cdp_port, "jpeg", 85).await?;
+            let hidden_elapsed = started.elapsed();
+            if !hidden_jpeg.starts_with("/9j/") {
+                return Err("后台标签页截图数据无效".to_string());
+            }
+            if hidden_elapsed >= Duration::from_secs(12) {
+                return Err(format!("后台标签页截图恢复耗时过长: {hidden_elapsed:?}"));
+            }
+            println!("hidden-tab screenshot recovered in {hidden_elapsed:?}");
+
+            // 3) 最小化窗口后再次截图，同样必须在 12 秒内恢复。
+            let mut browser = CdpClient::connect(&browser_ws).await?;
+            let listing: Value = client
+                .get(format!("http://127.0.0.1:{cdp_port}/json/list"))
+                .send()
+                .await
+                .map_err(|e| format!("读取 /json/list 失败: {e}"))?
+                .json()
+                .await
+                .map_err(|e| format!("解析 /json/list 失败: {e}"))?;
+            let Some(target_id) = listing.as_array().and_then(|arr| {
+                arr.iter().find_map(|target| {
+                    let url = target["url"].as_str().unwrap_or_default();
+                    if url.contains("127.0.0.1") {
+                        target["id"].as_str().map(str::to_string)
+                    } else {
+                        None
+                    }
+                })
+            }) else {
+                return Err("未找到测试页面 targetId".to_string());
+            };
+            let window = browser
+                .call(
+                    "Browser.getWindowForTarget",
+                    json!({ "targetId": target_id }),
+                )
+                .await?;
+            let Some(window_id) = window.get("windowId").and_then(Value::as_i64) else {
+                return Err(format!("未返回 windowId: {window}"));
+            };
+            browser
+                .call(
+                    "Browser.setWindowBounds",
+                    json!({ "windowId": window_id, "bounds": { "windowState": "minimized" } }),
+                )
+                .await?;
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            let started = std::time::Instant::now();
+            let min_jpeg = capture_screenshot(cdp_port, "jpeg", 85).await?;
+            let min_elapsed = started.elapsed();
+            if !min_jpeg.starts_with("/9j/") {
+                return Err("最小化窗口截图数据无效".to_string());
+            }
+            if min_elapsed >= Duration::from_secs(12) {
+                return Err(format!("最小化窗口截图恢复耗时过长: {min_elapsed:?}"));
+            }
+            println!("minimized-window screenshot recovered in {min_elapsed:?}");
+            let _ = browser
+                .call(
+                    "Browser.setWindowBounds",
+                    json!({ "windowId": window_id, "bounds": { "windowState": "normal" } }),
+                )
+                .await;
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                browser.call("Browser.close", json!({})),
+            )
+            .await;
+            Ok(())
+        }
+        .await;
+
+        server_task.abort();
+        if tokio::time::timeout(Duration::from_secs(4), child.wait())
+            .await
+            .is_err()
+        {
+            let _ = child.kill().await;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        outcome.expect("真实 Chromium 后台标签页/最小化窗口截图应通过激活重试恢复");
     }

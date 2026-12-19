@@ -19,8 +19,8 @@ import {
   extractTrafficSummaryFromNodes,
   formatCleanNodeSubtitle,
   formatLatencyTone,
+  getK30ProtocolSupport,
   isInfoNode,
-  isK30SupportedProtocol
 } from '../../utils/vpnParser';
 
 interface VpnNodesPanelProps {
@@ -92,7 +92,7 @@ export function VpnNodesPanel({
   const compatCount = useMemo(
     () =>
       tabNodes.filter(
-        (n) => !(n.isInfo || isInfoNode(n.name)) && isK30SupportedProtocol(n.protocol)
+        (n) => !(n.isInfo || isInfoNode(n.name)) && getK30ProtocolSupport(n.protocol).usable
       ).length,
     [tabNodes]
   );
@@ -102,7 +102,7 @@ export function VpnNodesPanel({
     const filtered = tabNodes.filter((n) => {
       const info = Boolean(n.isInfo || isInfoNode(n.name));
       if (hideInfo && info) return false;
-      if (onlyK30Compat && !isK30SupportedProtocol(n.protocol)) return false;
+      if (onlyK30Compat && !getK30ProtocolSupport(n.protocol).usable) return false;
       if (onlyAvailable && (n.latencyMs === null || n.latencyMs === undefined)) return false;
       if (kw) {
         const hay = `${n.name} ${n.protocol} ${n.server ?? ''} ${n.subscriptionName ?? ''}`.toLowerCase();
@@ -160,12 +160,13 @@ export function VpnNodesPanel({
   };
 
   const handleSetGlobal = async (node: K30VpnNode) => {
-    if (!isK30SupportedProtocol(node.protocol)) {
-      onNotify(
-        `K30 CBS 暂不支持 ${node.protocol.toUpperCase()} 协议，请选择 ss / vmess / vless / trojan / hy2 / anytls / socks5 / http 节点`,
-        'error'
-      );
+    const support = getK30ProtocolSupport(node.protocol);
+    if (!support.usable) {
+      onNotify(support.reason || `K30 CBS 暂不支持 ${node.protocol.toUpperCase()} 协议`, 'error');
       return;
+    }
+    if (support.warning?.level === 'experimental') {
+      onNotify(support.warning.message, 'info');
     }
     try {
       const next = await api.k30SetGlobalDefaultProxy({
@@ -232,7 +233,7 @@ export function VpnNodesPanel({
             VPN / 机场订阅节点（{realCount}）
           </span>
           <span className="text-[11px] text-[var(--muted)]">
-            K30 兼容 {compatCount} 个 · 加密保存在本机
+            K30 可用 {compatCount} 个 · 加密保存在本机
           </span>
         </div>
         <div className="flex items-center gap-1.5">
@@ -342,7 +343,7 @@ export function VpnNodesPanel({
         return (
           <div className="rounded-lg border border-[var(--warning)]/40 bg-[var(--warning)]/10 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
             <span className="text-[var(--text)]">
-              检测到 {legacyNodes.length} 个旧版导入的 VLESS/AnyTLS/Hy2/Trojan 节点缺少完整结构化参数，刷新订阅后可一键补齐以确保 K30 绑定成功。
+              检测到 {legacyNodes.length} 个旧版导入的 VLESS/AnyTLS/Hy2/Trojan 节点缺少完整结构化参数，刷新订阅后可一键补齐；其中 anytls 在当前 K30 固件已确认不可用（仅保留节点数据）。
             </span>
             {refreshableSubs.length > 0 && (
               <button
@@ -444,7 +445,7 @@ export function VpnNodesPanel({
             className={chipClass(onlyK30Compat)}
             onClick={() => setOnlyK30Compat((v) => !v)}
           >
-            仅看 K30 兼容
+            仅看 K30 可用
           </button>
           <button
             type="button"
@@ -474,7 +475,22 @@ export function VpnNodesPanel({
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2">
           {visibleNodes.map((node) => {
-            const k30Ok = isK30SupportedProtocol(node.protocol);
+            const support = getK30ProtocolSupport(node.protocol);
+            const k30Usable = support.usable;
+            const k30Blocked = !support.supported || support.warning?.level === 'unsupported';
+            const k30Experimental = support.warning?.level === 'experimental';
+            const k30Tone = k30Usable && !k30Experimental
+              ? { color: 'var(--success)', background: 'rgba(34,197,94,0.12)' }
+              : k30Blocked
+                ? { color: 'var(--danger)', background: 'rgba(239,68,68,0.12)' }
+                : { color: 'var(--warning)', background: 'rgba(245,158,11,0.12)' };
+            const k30Label = !support.supported
+              ? 'K30 不支持'
+              : support.warning?.level === 'unsupported'
+                ? 'K30 已停用'
+                : k30Experimental
+                  ? 'K30 实验性'
+                  : 'K30 可用';
             const latency = formatLatencyTone(node);
             const phones = boundPhonesByVpnId[node.id] ?? [];
             const isTesting = testingIds.includes(node.id);
@@ -513,17 +529,14 @@ export function VpnNodesPanel({
                   <div className="flex flex-wrap items-center gap-1 min-w-0">
                     <span
                       className="text-[10px] px-1.5 py-0.5 rounded"
-                      style={{
-                        color: k30Ok ? 'var(--success)' : 'var(--warning)',
-                        background: k30Ok ? 'rgba(34,197,94,0.12)' : 'rgba(245,158,11,0.12)'
-                      }}
+                      style={k30Tone}
                       title={
-                        k30Ok
-                          ? 'K30 shared-mihomo TPROXY 支持该协议'
-                          : 'K30 CBS shared-mihomo 支持 ss / vmess / vless / trojan / hysteria2 / anytls / socks5 / http，暂不支持此协议'
+                        support.warning?.message ||
+                        support.reason ||
+                        '真机验证可用：SOCKS5 / Shadowsocks / VLESS / Hysteria2 / HTTP'
                       }
                     >
-                      {k30Ok ? 'K30 兼容' : 'K30 不支持'}
+                      {k30Label}
                     </span>
                     {phones.map((phoneName) => (
                       <span
@@ -567,6 +580,8 @@ export function VpnNodesPanel({
                     <button
                       type="button"
                       className="xiya-btn xiya-btn-secondary py-0.5 px-2 text-[11px] cursor-pointer"
+                      disabled={!k30Usable}
+                      title={k30Usable ? '绑定到云手机' : support.reason || '当前 K30 固件不可用'}
                       onClick={() => onBindNodeToPhones(node)}
                     >
                       <Smartphone className="w-3 h-3" />

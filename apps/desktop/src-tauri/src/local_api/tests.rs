@@ -1,4 +1,6 @@
     use super::*;
+    use base64::Engine as _;
+    use super::rest::{page_navigate_action, page_screenshot_action};
 
     fn context() -> AppContext {
         let mut state = crate::storage::default_state();
@@ -362,6 +364,7 @@
                 "edge_proxy_get",
                 "edge_proxy_set",
                 "edge_proxy_stop",
+                "edge_proxy_probe_egress",
                 "edge_screenshot",
                 "edge_adb_info",
                 "edge_exec_shell",
@@ -371,7 +374,7 @@
                 "edge_update_user_prop",
             ]
         );
-        assert_eq!(names.len(), 40);
+        assert_eq!(names.len(), 41);
         let definitions = result["result"]["tools"].as_array().unwrap().clone();
         for schema in &definitions {
             assert_eq!(schema["inputSchema"]["additionalProperties"], false);
@@ -1183,4 +1186,617 @@
             .as_str()
             .unwrap()
             .contains("找不到环境"));
+    }
+
+    /// Minimal PNG header + IHDR (1280x720) used to exercise image dimensions parsing.
+    const TEST_PNG_BYTES: [u8; 28] = [
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D,
+        b'I', b'H', b'D', b'R',
+        0x00, 0x00, 0x05, 0x00,
+        0x00, 0x00, 0x02, 0xD0,
+        0x08, 0x06, 0x00, 0x00,
+    ];
+
+    /// Minimal JPEG with APP0 + SOF0 (1280x720) + EOI.
+    fn test_jpeg_bytes() -> Vec<u8> {
+        vec![
+            0xFF, 0xD8,
+            0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+            0xFF, 0xC0, 0x00, 0x11, 0x08, 0x02, 0xD0, 0x05, 0x00, 0x03,
+            0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01,
+            0xFF, 0xD9,
+        ]
+    }
+
+    #[test]
+    fn mcp_screenshot_image_blocks_normalize_mime_and_strip_data_url_prefix() {
+        let png_b64 = base64::engine::general_purpose::STANDARD.encode(TEST_PNG_BYTES);
+        let page_png = super::mcp::mcp_screenshot_image_result(
+            "page_screenshot",
+            &json!({
+                "profileId": "prof-demo",
+                "format": "png",
+                "data": png_b64,
+            }),
+        )
+        .expect("page_screenshot png 应转换为 image content block");
+        assert_eq!(page_png["isError"], false);
+        let content = page_png["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[0]["type"], "image");
+        assert_eq!(content[0]["mimeType"], "image/png");
+        assert_eq!(
+            content[0]["data"].as_str(),
+            Some(png_b64.as_str()),
+            "image data 必须是原始 base64，不带 data URL 前缀"
+        );
+        assert_eq!(content[1]["type"], "text");
+        let text = content[1]["text"].as_str().unwrap();
+        assert!(
+            !text.contains(png_b64.as_str()),
+            "metadata text 不应重复塞入 base64 载荷"
+        );
+        let meta: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(meta["mimeType"], "image/png");
+        assert_eq!(meta["bytes"].as_u64(), Some(TEST_PNG_BYTES.len() as u64));
+        assert_eq!(meta["width"].as_u64(), Some(1280));
+        assert_eq!(meta["height"].as_u64(), Some(720));
+        assert_eq!(meta["profileId"], "prof-demo");
+        assert_eq!(meta["format"], "png");
+
+        let jpeg_bytes = test_jpeg_bytes();
+        let jpeg_b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg_bytes);
+        // page_screenshot 即使 data 字段带 data URL 前缀，也必须剥离并输出 image/jpeg。
+        let prefixed = format!("data:image/jpeg;base64,{jpeg_b64}");
+        let page_jpeg = super::mcp::mcp_screenshot_image_result(
+            "page_screenshot",
+            &json!({ "profileId": "prof-demo", "format": "jpeg", "data": prefixed }),
+        )
+        .expect("page_screenshot jpeg 应转换为 image content block");
+        assert_eq!(page_jpeg["content"][0]["type"], "image");
+        assert_eq!(page_jpeg["content"][0]["mimeType"], "image/jpeg");
+        assert_eq!(page_jpeg["content"][0]["data"].as_str(), Some(jpeg_b64.as_str()));
+        let meta: Value =
+            serde_json::from_str(page_jpeg["content"][1]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(meta["bytes"].as_u64(), Some(jpeg_bytes.len() as u64));
+        assert_eq!(meta["width"].as_u64(), Some(1280));
+        assert_eq!(meta["height"].as_u64(), Some(720));
+
+        // edge_screenshot: data:image/jpg;base64,... 的 MIME 必须归一化为 image/jpeg。
+        let data_url = format!("data:image/jpg;base64,{jpeg_b64}");
+        let edge = super::mcp::mcp_screenshot_image_result(
+            "edge_screenshot",
+            &json!({ "dataUrl": data_url, "contentType": "image/jpg" }),
+        )
+        .expect("edge_screenshot 应转换为 image content block");
+        assert_eq!(edge["isError"], false);
+        assert_eq!(edge["content"][0]["type"], "image");
+        assert_eq!(edge["content"][0]["mimeType"], "image/jpeg");
+        assert_eq!(edge["content"][0]["data"].as_str(), Some(jpeg_b64.as_str()));
+        let meta: Value =
+            serde_json::from_str(edge["content"][1]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(meta["mimeType"], "image/jpeg");
+        assert_eq!(meta["bytes"].as_u64(), Some(jpeg_bytes.len() as u64));
+        assert_eq!(meta["width"].as_u64(), Some(1280));
+        assert_eq!(meta["height"].as_u64(), Some(720));
+
+        // 非图片结果 / 非法 base64 回退到普通文本 JSON（返回 None）。
+        assert!(super::mcp::mcp_screenshot_image_result(
+            "edge_screenshot",
+            &json!({ "code": 500, "msg": "boom" })
+        )
+        .is_none());
+        assert!(super::mcp::mcp_screenshot_image_result(
+            "page_screenshot",
+            &json!({ "profileId": "prof-demo" })
+        )
+        .is_none());
+        assert!(super::mcp::mcp_screenshot_image_result(
+            "page_screenshot",
+            &json!({ "data": "not-base64!!", "format": "png" })
+        )
+        .is_none());
+
+        for (raw, expected) in [
+            ("image/jpg", "image/jpeg"),
+            ("IMAGE/JPG; charset=utf-8", "image/jpeg"),
+            ("image/pjpeg", "image/jpeg"),
+            ("image/jpeg", "image/jpeg"),
+            ("image/png", "image/png"),
+            ("image/webp", "image/webp"),
+        ] {
+            assert_eq!(super::mcp::normalize_image_mime(raw), expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn mcp_export_cookies_drops_duplicate_cookies_json() {
+        let payload = json!({
+            "profileId": "prof-demo",
+            "count": 2,
+            "cookiesJson": "[{\"name\":\"sid\"}]",
+            "cookies": [{"name": "sid", "value": "v"}],
+            "saved": true,
+        });
+        let trimmed = super::mcp::mcp_export_cookies_payload(payload);
+        assert!(trimmed.get("cookiesJson").is_none());
+        assert_eq!(trimmed["profileId"], "prof-demo");
+        assert_eq!(trimmed["count"], 2);
+        assert_eq!(trimmed["saved"], true);
+        assert_eq!(trimmed["cookies"][0]["name"], "sid");
+    }
+
+    #[tokio::test]
+    async fn inject_cookies_empty_archive_error_distinguishes_live_cookies() {
+        let ctx = context();
+        let token = settings(&ctx).unwrap().api_token;
+        let profile = crate::create_profile_in(
+            &ctx,
+            serde_json::from_value(json!({ "name": "cookie-archive-test" })).unwrap(),
+        )
+        .unwrap();
+        let archive_empty = rest::INJECT_COOKIES_ARCHIVE_EMPTY_ERROR;
+        assert!(archive_empty.contains(
+            "环境存档中无已保存 Cookie（可先用 export_cookies(save:true) 保存或直接传入 cookies 数组）"
+        ));
+        assert!(archive_empty.contains("不代表运行中的浏览器没有实时 Cookie"));
+
+        // MCP: 未传 cookies 且环境存档为空 -> 在会话/配额检查前返回清晰的存档为空错误。
+        let call = request(
+            Method::POST,
+            "/mcp",
+            Some(&token),
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "inject_cookies", "arguments": { "profileId": profile.id } }
+            }),
+        );
+        let result = json_body(handle(&ctx, call, 18801).await).await;
+        assert_eq!(result["result"]["isError"], true, "{result}");
+        let text = result["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains(
+                "环境存档中无已保存 Cookie（可先用 export_cookies(save:true) 保存或直接传入 cookies 数组）"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("不代表运行中的浏览器没有实时 Cookie"), "{text}");
+
+        // REST: 相同清晰错误文案与 400 状态码。
+        let rest_response = handle(
+            &ctx,
+            request(
+                Method::POST,
+                &format!("/api/v1/profiles/{}/cookies/inject", profile.id),
+                Some(&token),
+                json!({}),
+            ),
+            18801,
+        )
+        .await;
+        assert_eq!(rest_response.status(), StatusCode::BAD_REQUEST);
+        let body = json_body(rest_response).await;
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap()
+                .contains("环境存档中无已保存 Cookie"),
+            "{body}"
+        );
+
+        // 显式传入 cookies 时绕过存档检查，继续走到“运行中会话”检查。
+        let call = request(
+            Method::POST,
+            "/mcp",
+            Some(&token),
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "inject_cookies", "arguments": { "profileId": profile.id, "cookies": "a=b" } }
+            }),
+        );
+        let result = json_body(handle(&ctx, call, 18801).await).await;
+        assert_eq!(result["result"]["isError"], true);
+        let text = result["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("当前环境未在运行"), "{text}");
+        assert!(!text.contains("环境存档中无已保存 Cookie"), "{text}");
+
+        // 存档已有 Cookie 时通过来源检查，进入实时会话检查。
+        ctx.change(|state| {
+            state
+                .profiles
+                .iter_mut()
+                .find(|p| p.id == profile.id)
+                .unwrap()
+                .cookies = r#"[{"name":"sid","value":"1","domain":"example.com"}]"#.to_string();
+            Ok(())
+        })
+        .unwrap();
+        let call = request(
+            Method::POST,
+            "/mcp",
+            Some(&token),
+            json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "inject_cookies", "arguments": { "profileId": profile.id } }
+            }),
+        );
+        let result = json_body(handle(&ctx, call, 18801).await).await;
+        assert_eq!(result["result"]["isError"], true);
+        let text = result["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("当前环境未在运行"), "{text}");
+        assert!(!text.contains("环境存档中无已保存 Cookie"), "{text}");
+        let _ = fs::remove_dir_all(&ctx.data_dir);
+    }
+
+    async fn spawn_image_http_fixture(content_type: &'static str, bytes: Vec<u8>) -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let bytes = bytes.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = socket.read(&mut buf).await;
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        bytes.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(&bytes).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn mcp_edge_screenshot_returns_standard_image_content_block() {
+        let ctx = context();
+        let token = settings(&ctx).unwrap().api_token;
+        let jpeg_bytes = test_jpeg_bytes();
+        let jpeg_b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg_bytes);
+        let port = spawn_image_http_fixture("image/jpg", jpeg_bytes.clone()).await;
+        ctx.change(|state| {
+            state.k30_hosts.push(crate::k30::models::K30HostConfig {
+                id: "k30-test".into(),
+                name: "K30 Test".into(),
+                base_url: format!("http://127.0.0.1:{port}"),
+                note: String::new(),
+                is_default: true,
+            });
+            Ok(())
+        })
+        .unwrap();
+        let call = request(
+            Method::POST,
+            "/mcp",
+            Some(&token),
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "edge_screenshot", "arguments": { "dbId": "valid_id" } }
+            }),
+        );
+        let result = json_body(handle(&ctx, call, 18801).await).await;
+        assert_eq!(result["result"]["isError"], false, "{result}");
+        let content = result["result"]["content"].as_array().expect("content 数组");
+        assert_eq!(content.len(), 2, "{result}");
+        assert_eq!(content[0]["type"], "image");
+        assert_eq!(content[0]["mimeType"], "image/jpeg");
+        assert_eq!(content[0]["data"].as_str(), Some(jpeg_b64.as_str()));
+        let meta: Value = serde_json::from_str(content[1]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(meta["mimeType"], "image/jpeg");
+        assert_eq!(meta["bytes"].as_u64(), Some(jpeg_bytes.len() as u64));
+        assert_eq!(meta["width"].as_u64(), Some(1280));
+        assert_eq!(meta["height"].as_u64(), Some(720));
+    }
+
+    async fn spawn_fake_cdp_server(
+        png_b64: String,
+        jpeg_b64: String,
+    ) -> (u16, tokio::task::JoinHandle<()>) {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let png_b64 = png_b64.clone();
+                let jpeg_b64 = jpeg_b64.clone();
+                tokio::spawn(async move {
+                    let mut peek = [0u8; 128];
+                    let mut n = 0usize;
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                    loop {
+                        let Ok(Ok(read)) = tokio::time::timeout_at(deadline, stream.peek(&mut peek)).await
+                        else {
+                            return;
+                        };
+                        if read == 0 {
+                            return;
+                        }
+                        n = read;
+                        // A TCP read may return only part of the request line; wait
+                        // until the CRLF delimiter is present before classifying it.
+                        if peek[..n].windows(2).any(|window| window == b"\r\n") {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    let head = String::from_utf8_lossy(&peek[..n]);
+                    if head.starts_with("GET /json/list") {
+                        let mut buf = [0u8; 2048];
+                        let _ = stream.read(&mut buf).await;
+                        let body = json!([{
+                            "id": "fake-1",
+                            "type": "page",
+                            "title": "Fake Page",
+                            "url": "https://example.com/",
+                            "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/fake-1"),
+                        }])
+                        .to_string();
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(response.as_bytes()).await;
+                        let _ = stream.shutdown().await;
+                    } else {
+                        let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                            return;
+                        };
+                        while let Some(Ok(message)) = ws.next().await {
+                            let Message::Text(text) = message else {
+                                continue;
+                            };
+                            let Ok(value) = serde_json::from_str::<Value>(&text) else {
+                                continue;
+                            };
+                            let id = value["id"].as_u64().unwrap_or(0);
+                            let method = value["method"].as_str().unwrap_or_default();
+                            let reply = if method == "Page.captureScreenshot" {
+                                let data = if value["params"]["format"].as_str() == Some("jpeg") {
+                                    jpeg_b64.clone()
+                                } else {
+                                    png_b64.clone()
+                                };
+                                json!({"id": id, "result": {"data": data}})
+                            } else {
+                                json!({"id": id, "result": {}})
+                            };
+                            let _ = ws.send(Message::Text(reply.to_string())).await;
+                        }
+                    }
+                });
+            }
+        });
+        (port, task)
+    }
+
+    #[tokio::test]
+    async fn mcp_page_screenshot_returns_standard_image_content_block() {
+        let ctx = context();
+        let token = settings(&ctx).unwrap().api_token;
+        let profile = crate::create_profile_in(
+            &ctx,
+            serde_json::from_value(json!({ "name": "mcp-screenshot-test" })).unwrap(),
+        )
+        .unwrap();
+        let png_b64 = base64::engine::general_purpose::STANDARD.encode(TEST_PNG_BYTES);
+        let jpeg_bytes = test_jpeg_bytes();
+        let jpeg_b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg_bytes);
+        let (cdp_port, server_task) =
+            spawn_fake_cdp_server(png_b64.clone(), jpeg_b64.clone()).await;
+
+        #[cfg(windows)]
+        let child = std::process::Command::new("cmd")
+            .args(["/C", "timeout", "/T", "60", "/NOBREAK"])
+            .spawn()
+            .unwrap();
+        #[cfg(not(windows))]
+        let child = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        {
+            let mut sessions = ctx.sessions.sessions.lock().await;
+            sessions.insert(
+                profile.id.clone(),
+                crate::launcher::RunningSession {
+                    profile_id: profile.id.clone(),
+                    mode: "agent".into(),
+                    pid: child.id(),
+                    cdp_port: Some(cdp_port),
+                    ws_endpoint: None,
+                    bridge_port: None,
+                    started_at: "2026-12-19T00:00:00Z".into(),
+                    started_instant: std::time::Instant::now(),
+                    needs_human: false,
+                    clear_on_close: false,
+                    user_data_dir: ctx.data_dir.join("profiles").join(&profile.id),
+                    child,
+                    bridge: None,
+                    resolved_geo: None,
+                    emulation_guard: None,
+                    cursor_pos: (240.0, 180.0),
+                    spoof_focus: true,
+                },
+            );
+        }
+
+        for (id, format, expected_mime, expected_b64, expected_len) in [
+            (1u64, "png", "image/png", png_b64.clone(), TEST_PNG_BYTES.len()),
+            (2u64, "jpeg", "image/jpeg", jpeg_b64.clone(), jpeg_bytes.len()),
+        ] {
+            let call = request(
+                Method::POST,
+                "/mcp",
+                Some(&token),
+                json!({
+                    "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                    "params": { "name": "page_screenshot", "arguments": { "profileId": profile.id, "format": format } }
+                }),
+            );
+            let result = json_body(handle(&ctx, call, 18801).await).await;
+            assert_eq!(result["result"]["isError"], false, "{format}: {result}");
+            let content = result["result"]["content"].as_array().expect("content 数组");
+            assert_eq!(content.len(), 2, "{format}: {result}");
+            assert_eq!(content[0]["type"], "image");
+            assert_eq!(content[0]["mimeType"], expected_mime);
+            assert_eq!(content[0]["data"].as_str(), Some(expected_b64.as_str()));
+            let meta: Value =
+                serde_json::from_str(content[1]["text"].as_str().unwrap()).unwrap();
+            assert_eq!(meta["mimeType"], expected_mime);
+            assert_eq!(meta["bytes"].as_u64(), Some(expected_len as u64));
+            assert_eq!(meta["width"].as_u64(), Some(1280));
+            assert_eq!(meta["height"].as_u64(), Some(720));
+            assert_eq!(meta["profileId"], profile.id.as_str());
+            assert_eq!(meta["format"], format);
+        }
+
+        // REST 截图响应保持原样（data 字段仍是 base64，不改为 content 数组）。
+        let rest_response = handle(
+            &ctx,
+            request(
+                Method::GET,
+                &format!("/api/v1/profiles/{}/page/screenshot?format=jpeg", profile.id),
+                Some(&token),
+                Value::Null,
+            ),
+            18801,
+        )
+        .await;
+        assert_eq!(rest_response.status(), StatusCode::OK);
+        let body = json_body(rest_response).await;
+        assert_eq!(body["data"]["format"], "jpeg");
+        assert_eq!(body["data"]["data"].as_str(), Some(jpeg_b64.as_str()));
+
+        let _ = crate::launcher::close_profile_session(&ctx.sessions, &profile.id).await;
+        server_task.abort();
+        let _ = fs::remove_dir_all(&ctx.data_dir);
+    }
+
+    /// 真实浏览器端到端验证：launch_profile -> page_navigate(example.com) -> page_screenshot(jpeg/png)
+    /// -> 最小化窗口后再次截图 -> close_profile。
+    ///
+    /// 默认忽略；运行：
+    /// `cargo test --lib e2e_launch_profile_navigate_example_screenshot -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore = "launches a real headed Chromium window against https://example.com"]
+    async fn e2e_launch_profile_navigate_example_screenshot_and_close() {
+        let ctx = context();
+        let profile = crate::create_profile_in(
+            &ctx,
+            serde_json::from_value(json!({
+                "name": "e2e-screenshot-example",
+                "startUrl": "https://example.com/",
+                "customArgs": "--no-sandbox",
+                "clearOnClose": true,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let outcome: Result<(), String> = async {
+            let session = crate::launch_profile_with_options(
+                &ctx,
+                profile.id.clone(),
+                Some("agent".into()),
+                false,
+            )
+            .await
+            .map_err(String::from)?;
+            assert_eq!(session.mode, "agent", "{session:?}");
+            let cdp_port = session.cdp_port.ok_or("agent 会话缺少 cdpPort")?;
+            let ws_endpoint = session.ws_endpoint.clone().ok_or("agent 会话缺少 wsEndpoint")?;
+
+            let meta = page_navigate_action(
+                None,
+                &ctx,
+                &profile.id,
+                "https://example.com/",
+                20_000,
+            )
+            .await?;
+            let url = meta["url"].as_str().unwrap_or_default();
+            assert!(url.contains("example.com"), "page_navigate 未到 example.com: {meta}");
+
+            // 1) 正常前台截图：jpeg 与 png 都必须返回有效 base64 数据。
+            let jpeg = page_screenshot_action(&ctx, &profile.id, "jpeg", 85).await?;
+            assert_eq!(jpeg["format"], "jpeg");
+            let jpeg_data = jpeg["data"].as_str().unwrap_or_default();
+            assert!(jpeg_data.starts_with("/9j/"), "jpeg base64 前缀异常: len={}", jpeg_data.len());
+            let png = page_screenshot_action(&ctx, &profile.id, "png", 85).await?;
+            assert_eq!(png["format"], "png");
+            let png_data = png["data"].as_str().unwrap_or_default();
+            assert!(png_data.starts_with("iVBORw0KGgo"), "png base64 前缀异常: len={}", png_data.len());
+
+            // 2) 最小化窗口后再次通过产品路径截图，应在 12 秒内通过激活标签页重试恢复。
+            let client = reqwest::Client::builder().no_proxy().build().map_err(|e| e.to_string())?;
+            let listing: Value = client
+                .get(format!("http://127.0.0.1:{cdp_port}/json/list"))
+                .send()
+                .await
+                .map_err(|e| format!("读取 /json/list 失败: {e}"))?
+                .json()
+                .await
+                .map_err(|e| format!("解析 /json/list 失败: {e}"))?;
+            let target_id = listing
+                .as_array()
+                .and_then(|arr| {
+                    arr.iter().find_map(|target| {
+                        let url = target["url"].as_str().unwrap_or_default();
+                        (url.contains("example.com"))
+                            .then(|| target["id"].as_str().map(str::to_string))
+                            .flatten()
+                    })
+                })
+                .ok_or("未找到 example.com 页面 targetId")?;
+            let mut browser = crate::cdp::CdpClient::connect(&ws_endpoint)
+                .await
+                .map_err(|e| format!("连接浏览器级 CDP 失败: {e}"))?;
+            let window = browser
+                .call("Browser.getWindowForTarget", json!({ "targetId": target_id }))
+                .await?;
+            let window_id = window
+                .get("windowId")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| format!("未返回 windowId: {window}"))?;
+            browser
+                .call(
+                    "Browser.setWindowBounds",
+                    json!({ "windowId": window_id, "bounds": { "windowState": "minimized" } }),
+                )
+                .await?;
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            let started = std::time::Instant::now();
+            let minimized = page_screenshot_action(&ctx, &profile.id, "jpeg", 80).await?;
+            let elapsed = started.elapsed();
+            let minimized_data = minimized["data"].as_str().unwrap_or_default();
+            assert!(minimized_data.starts_with("/9j/"), "最小化窗口 jpeg 数据异常");
+            assert!(
+                elapsed < Duration::from_secs(12),
+                "最小化窗口截图恢复耗时过长: {elapsed:?}"
+            );
+            println!("e2e minimized-window screenshot recovered in {elapsed:?}");
+            let _ = browser
+                .call(
+                    "Browser.setWindowBounds",
+                    json!({ "windowId": window_id, "bounds": { "windowState": "normal" } }),
+                )
+                .await;
+            Ok(())
+        }
+        .await;
+
+        let close = crate::close_profile_in(&ctx, profile.id.clone()).await;
+        let _ = fs::remove_dir_all(&ctx.data_dir);
+        outcome.expect("真实浏览器截图端到端验证应成功");
+        assert!(close.is_ok(), "close_profile 失败: {close:?}");
     }

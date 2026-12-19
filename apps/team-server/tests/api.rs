@@ -2969,3 +2969,78 @@ async fn hub_rbac_group_isolation_and_retention_sweep() {
         StatusCode::GONE
     );
 }
+
+#[tokio::test]
+async fn hub_not_found_errors_use_unified_codes_and_messages() {
+    let server = TestServer::start().await;
+    let (owner_token, _) = bootstrap_owner(&server).await;
+    create_member(&server, &owner_token, "hub-error-op", "operator", vec!["*"]).await;
+    let op_token = login_token(&server, "hub-error-op", MEMBER_PASSWORD).await;
+
+    let (status, body) = split_json(
+        server
+            .patch_json(
+                "/api/v1/hub/posts/post-missing/status",
+                Some(&op_token),
+                json!({ "status": "claimed" }),
+            )
+            .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(error_code(&body), "post_not_found");
+    assert_eq!(body["error"]["message"], "作品不存在");
+
+    let (status, body) = split_json(
+        server
+            .delete("/api/v1/hub/posts/post-missing", Some(&op_token))
+            .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(error_code(&body), "post_not_found");
+    assert_eq!(body["error"]["message"], "作品不存在");
+
+    let (status, body) = split_json(
+        server
+            .post_json(
+                "/api/v1/hub/messages",
+                Some(&op_token),
+                json!({ "channelGroup": "*", "body": "hello", "postId": "post-missing" }),
+            )
+            .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(error_code(&body), "post_not_found");
+    assert_eq!(body["error"]["message"], "作品不存在");
+
+    let (status, body) = split_json(
+        server
+            .get("/api/v1/hub/media/med-missing", Some(&op_token))
+            .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(error_code(&body), "media_not_found");
+    assert_eq!(body["error"]["message"], "媒体文件不存在");
+
+    let (status, body) = split_json(
+        server
+            .post_json(
+                "/api/v1/hub/posts",
+                Some(&op_token),
+                json!({
+                    "group": "*",
+                    "platform": "TikTok",
+                    "title": "missing media",
+                    "mediaIds": ["med-missing"],
+                }),
+            )
+            .await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(error_code(&body), "media_not_found");
+    assert_eq!(body["error"]["message"], "媒体文件不存在");
+}

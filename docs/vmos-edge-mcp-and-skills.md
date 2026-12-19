@@ -1,7 +1,7 @@
 # VMOS Edge 原生 MCP SSE 与官方 Skills 轻量复用指南
 
-> Xiya Browser `v0.4.1` 采用**轻量双 MCP 协同架构**：不向桌面端打包重型 LangChain / `better-sqlite3` 依赖，而是让任意 AI Agent / `ai-huoke` 同时连接：
-> 1. **Xiya 40 工具 MCP**：负责宿主机管理、建机/克隆/一键新机、透明代理（`shared-mihomo TPROXY` + `transit` 链式）、PC 指纹浏览器与团队派单。
+> Xiya Browser `v0.4.2` 采用**轻量双 MCP 协同架构**：不向桌面端打包重型 LangChain / `better-sqlite3` 依赖，而是让任意 AI Agent / `ai-huoke` 同时连接：
+> 1. **Xiya 41 工具 MCP**：负责宿主机管理、建机/克隆/一键新机、透明代理（`shared-mihomo TPROXY` + `transit` 链式 + 真实出网拨测）、PC 指纹浏览器与团队派单。
 > 2. **VMOS Edge 每台云机原生 Control MCP SSE**：直接暴露 Android 官方 UI 节点树检查、控件点击/输入、页面观察与自动化原语。
 
 ---
@@ -54,3 +54,9 @@ npx skills add https://github.com/vmos-dev/vmos-edge-skills --skill vmos-edge-fl
 ```
 
 若需要内置 LangGraph 任务规划与工作流生成，可在独立编排项目（如 `ai-huoke`）中按需安装官方 `@vmosedge/workflow-agent-sdk`（MIT），无需增大 Xiya 桌面端安装包体积。
+
+---
+
+## 四、代理是否可用：以真实出网拨测为准
+
+`edge_proxy_get` 返回的 `healthy` 只是 K30 控制面记录（实测 K30 CBS `1.1.9.3.1` 在 SOCKS5/VLESS/Hysteria2 正常出网时仍可能返回 `engineType: 1`、`applied_rev: 0`、`healthy: true`）。判断代理可用**必须**调用 `edge_proxy_probe_egress`，由容器内以 root 身份执行 `curl -sS --max-time 8 https://api.ipify.org` 并通过本地回调取回真实出口 IP 与退出码；只有 `egressOk: true` 且 `exitIp` 合法才算「已通」。`edge_exec_shell` 以 `uid=0(root)` 运行，`adb shell` 为 `uid=2000(shell)`，权限口径不同。

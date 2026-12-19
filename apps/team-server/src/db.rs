@@ -4,6 +4,9 @@ use rusqlite::Connection;
 
 use crate::config::Config;
 
+/// SQLite `PRAGMA auto_vacuum` 取值：2 = INCREMENTAL（增量回收空闲页）。
+const AUTO_VACUUM_INCREMENTAL: i64 = 2;
+
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS users (
     id TEXT PRIMARY KEY,
@@ -148,6 +151,9 @@ pub fn open(config: &Config) -> Result<Connection, Box<dyn std::error::Error + S
     std::fs::create_dir_all(config.media_dir())?;
 
     let conn = Connection::open(config.db_path())?;
+    // 先设置 busy_timeout，保证后续 VACUUM / PRAGMA 在短时锁竞争下等待而非直接失败。
+    conn.busy_timeout(Duration::from_millis(5000))?;
+    ensure_incremental_auto_vacuum(&conn)?;
     let _journal_mode: String = conn.query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))?;
     conn.execute_batch(
         "PRAGMA synchronous = NORMAL;
@@ -156,10 +162,80 @@ pub fn open(config: &Config) -> Result<Connection, Box<dyn std::error::Error + S
          PRAGMA journal_size_limit = 16777216;
          PRAGMA mmap_size = 0;",
     )?;
-    conn.busy_timeout(Duration::from_millis(5000))?;
     conn.execute_batch(SCHEMA)?;
     migrate_audit_logs(&conn)?;
+    // 启动时做一次 best-effort 清理：截断 WAL 并回收空闲页；被占用时仅告警，不阻止启动。
+    best_effort_maintenance(&conn);
     Ok(conn)
+}
+
+/// 将数据库配置为 `auto_vacuum = INCREMENTAL`。
+///
+/// - 新库：必须在建表前设置 PRAGMA，随后创建的页即按增量回收模式分配。
+/// - 旧库（已存在用户表且仍为 NONE/FULL）：必须执行
+///   `PRAGMA auto_vacuum = INCREMENTAL; VACUUM;` 重写数据库文件才会生效；
+///   VACUUM 会短暂占用写锁并临时占用额外磁盘空间。
+///
+/// 旧库迁移失败（例如被其他进程占用或磁盘空间不足）时保留原模式与全部数据并输出告警，
+/// 不阻止 Team Server 启动；下次启动会再次尝试迁移。
+fn ensure_incremental_auto_vacuum(conn: &Connection) -> Result<(), rusqlite::Error> {
+    let mode: i64 = conn.query_row("PRAGMA auto_vacuum", [], |row| row.get(0))?;
+    if mode == AUTO_VACUUM_INCREMENTAL {
+        return Ok(());
+    }
+    let has_user_tables: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%')",
+        [],
+        |row| row.get(0),
+    )?;
+    if has_user_tables {
+        if let Err(error) = conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;") {
+            eprintln!(
+                "[team-server] auto_vacuum migration to INCREMENTAL skipped (existing database): {error}"
+            );
+        }
+    } else {
+        conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")?;
+    }
+    let updated: i64 = conn.query_row("PRAGMA auto_vacuum", [], |row| row.get(0))?;
+    if updated != AUTO_VACUUM_INCREMENTAL {
+        eprintln!(
+            "[team-server] SQLite auto_vacuum is {updated}, expected INCREMENTAL ({AUTO_VACUUM_INCREMENTAL})"
+        );
+    }
+    Ok(())
+}
+
+/// 启动与周期清理共用的 SQLite 维护：截断 WAL 文件并按增量模式回收空闲页。
+///
+/// 这是 best-effort 清理：数据库被占用、处于只读状态或 SQLITE_BUSY 时只记录告警并跳过，
+/// 不返回错误、不影响业务事务与数据一致性。仅在所有步骤都未被阻塞时返回 `true`。
+pub fn best_effort_maintenance(conn: &Connection) -> bool {
+    let mut clean = true;
+    match conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, i64>(2)?,
+        ))
+    }) {
+        Ok((0, _log, _checkpointed)) => {}
+        Ok((busy, log, checkpointed)) => {
+            clean = false;
+            eprintln!(
+                "[team-server] wal_checkpoint(TRUNCATE) skipped: busy={busy} log={log} checkpointed={checkpointed}"
+            );
+        }
+        Err(error) => {
+            clean = false;
+            eprintln!("[team-server] wal_checkpoint(TRUNCATE) skipped: {error}");
+        }
+    }
+    if let Err(error) = conn.execute_batch("PRAGMA incremental_vacuum;") {
+        clean = false;
+        eprintln!("[team-server] incremental_vacuum skipped: {error}");
+    }
+    clean
 }
 
 fn migrate_audit_logs(conn: &Connection) -> Result<(), rusqlite::Error> {

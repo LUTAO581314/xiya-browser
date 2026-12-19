@@ -1630,6 +1630,7 @@ pub fn run() {
             k30::commands::k30_proxy_get,
             k30::commands::k30_proxy_set,
             k30::commands::k30_proxy_set_from_xiya,
+            k30::commands::k30_proxy_probe_egress,
             k30::commands::k30_proxy_stop,
             k30::commands::k30_proxy_switch_from_legacy,
             k30::commands::k30_control_forward,

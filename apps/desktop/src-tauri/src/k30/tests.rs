@@ -38,6 +38,7 @@ fn simple_proxy() -> K30ProxyRequest {
         server: Some("1.2.3.4".to_string()),
         port: Some(1080),
         proxy_url: None,
+        udp: None,
         extra: None,
         transit: None,
         bypass_ip_list: vec![],
@@ -200,6 +201,7 @@ fn redact_proxy_request_masks_password() {
         server: Some("1.2.3.4".to_string()),
         port: Some(1080),
         proxy_url: None,
+        udp: None,
         extra: Some(extra),
         transit: None,
         bypass_ip_list: vec![],
@@ -305,16 +307,21 @@ async fn switch_from_legacy_proxy_hits_proxy_stop_then_cbs_proxy_set() {
         .expect("切换代理应成功");
 
     let recorded = order.lock().expect("order mutex").clone();
-    assert_eq!(recorded.len(), 2, "应恰好 2 次调用, 实际: {:?}", recorded);
+    assert_eq!(recorded.len(), 3, "应恰好 3 次调用, 实际: {:?}", recorded);
     assert!(
-        recorded[0].contains("proxy_stop"),
+        recorded[0].ends_with("/proxy_stop/EDGE_1"),
         "首次调用应为 proxy_stop, 实际: {}",
         recorded[0]
     );
     assert!(
-        recorded[1].contains("cbs_proxy_set"),
-        "第二次调用应为 cbs_proxy_set, 实际: {}",
+        recorded[1].ends_with("/cbs_proxy_stop/EDGE_1"),
+        "第二次调用应为 cbs_proxy_stop, 实际: {}",
         recorded[1]
+    );
+    assert!(
+        recorded[2].contains("cbs_proxy_set"),
+        "第三次调用应为 cbs_proxy_set, 实际: {}",
+        recorded[2]
     );
 }
 
@@ -508,4 +515,1405 @@ async fn control_forward_rejects_encoded_traversal() {
         .control_forward("EDGE1", "GET", "base/%5c/secret", None)
         .await
         .is_err());
+}
+
+// ------------------------- 13. K30 代理请求体：双形态 + transit type -------------------------
+
+#[test]
+fn transit_serializes_type_field_and_accepts_legacy_proxy_type() {
+    let transit = K30ProxyTransit {
+        name: Some("relay".to_string()),
+        proxy_type: "socks5".to_string(),
+        server: "5.6.7.8".to_string(),
+        port: 1080,
+        extra: None,
+    };
+    let value = serde_json::to_value(&transit).expect("序列化 transit");
+    let obj = value.as_object().expect("transit 应为 JSON 对象");
+    assert_eq!(obj.get("type").and_then(|v| v.as_str()), Some("socks5"));
+    assert!(obj.get("proxyType").is_none(), "transit 不得输出 proxyType: {value}");
+    let serialized = serde_json::to_string(&transit).expect("序列化 transit 字符串");
+    assert!(serialized.contains("\"type\":\"socks5\""));
+    assert!(!serialized.contains("proxyType"));
+
+    let from_type: K30ProxyTransit = serde_json::from_value(serde_json::json!({
+        "name": "relay", "type": "socks5", "server": "5.6.7.8", "port": 1080
+    }))
+    .expect("反序列化 type");
+    assert_eq!(from_type.proxy_type, "socks5");
+    let from_legacy: K30ProxyTransit = serde_json::from_value(serde_json::json!({
+        "name": "relay", "proxyType": "socks5", "server": "5.6.7.8", "port": 1080
+    }))
+    .expect("反序列化旧字段 proxyType");
+    assert_eq!(from_legacy.proxy_type, "socks5");
+}
+
+#[test]
+fn proxy_set_body_contains_modern_and_legacy_dual_shape() {
+    let mut extra = serde_json::Map::new();
+    extra.insert("uuid".to_string(), serde_json::json!("11111111-2222-3333-4444-555555555555"));
+    extra.insert("flow".to_string(), serde_json::json!("xtls-rprx-vision"));
+    extra.insert("tls".to_string(), serde_json::json!(true));
+    extra.insert("servername".to_string(), serde_json::json!("example.com"));
+    extra.insert("network".to_string(), serde_json::json!("tcp"));
+    // 受保护字段即便出现在 extra 中也不得覆盖顶层现代/兼容字段
+    extra.insert("server".to_string(), serde_json::json!("should-not-overwrite"));
+    extra.insert("port".to_string(), serde_json::json!(1));
+    extra.insert("proxyType".to_string(), serde_json::json!("trojan"));
+    extra.insert("name".to_string(), serde_json::json!("evil"));
+    extra.insert("type".to_string(), serde_json::json!("trojan"));
+    extra.insert("proxyName".to_string(), serde_json::json!("trojan"));
+    extra.insert("ip".to_string(), serde_json::json!("198.51.100.99"));
+    extra.insert("nodes".to_string(), serde_json::json!(["bad"]));
+
+    let req = K30ProxyRequest {
+        name: Some("node-1".to_string()),
+        proxy_type: Some("vless".to_string()),
+        server: Some("203.0.113.10".to_string()),
+        port: Some(443),
+        proxy_url: None,
+        udp: None,
+        extra: Some(extra),
+        transit: Some(K30ProxyTransit {
+            name: Some("relay".to_string()),
+            proxy_type: "socks5".to_string(),
+            server: "198.51.100.5".to_string(),
+            port: 1080,
+            extra: None,
+        }),
+        bypass_ip_list: vec!["192.168.1.0/24".to_string()],
+        bypass_domain_list: vec![],
+        rules: vec![],
+        udp_disabled: None,
+    };
+
+    let body = build_k30_proxy_set_body(&req).expect("构造代理请求体");
+    // 现代字段保留且不被 extra 覆盖
+    assert_eq!(body["name"], "node-1");
+    assert_eq!(body["proxyType"], "vless");
+    assert_eq!(body["server"], "203.0.113.10");
+    assert_eq!(body["port"], 443);
+    // 兼容顶层字段
+    assert_eq!(body["proxyName"], "vless");
+    assert_eq!(body["type"], "vless");
+    assert_eq!(body["ip"], "203.0.113.10");
+    assert_eq!(body["udp"], true);
+    assert_eq!(body["udpDisabled"], false);
+    // extra 保留 + 展平到顶层
+    assert_eq!(body["extra"]["uuid"], "11111111-2222-3333-4444-555555555555");
+    assert_eq!(body["uuid"], "11111111-2222-3333-4444-555555555555");
+    assert_eq!(body["flow"], "xtls-rprx-vision");
+    assert_eq!(body["tls"], true);
+    assert_eq!(body["servername"], "example.com");
+    assert_eq!(body["network"], "tcp");
+    // transit 保持 type 字段
+    assert_eq!(body["transit"]["type"], "socks5");
+    assert_eq!(body["transit"]["server"], "198.51.100.5");
+    assert!(body["transit"].get("proxyType").is_none());
+    assert_eq!(body["bypassIpList"][0], "192.168.1.0/24");
+    // 与顶层保留字段冲突的 extra 键被剔除，不会污染嵌套 extra
+    assert!(body["extra"].get("server").is_none());
+    assert!(body["extra"].get("port").is_none());
+    assert!(body["extra"].get("proxyType").is_none());
+    assert!(body["extra"].get("name").is_none());
+    assert!(body["extra"].get("type").is_none());
+    assert!(body["extra"].get("proxyName").is_none());
+    assert!(body["extra"].get("ip").is_none());
+    assert!(body["extra"].get("nodes").is_none());
+    // nodes[0] 兼容节点
+    let node = &body["nodes"][0];
+    assert_eq!(node["name"], "node-1");
+    assert_eq!(node["ip"], "203.0.113.10");
+    assert_eq!(node["server"], "203.0.113.10");
+    assert_eq!(node["port"], 443);
+    assert_eq!(node["proxyName"], "vless");
+    assert_eq!(node["type"], "vless");
+    assert_eq!(node["uuid"], "11111111-2222-3333-4444-555555555555");
+    assert_eq!(node["flow"], "xtls-rprx-vision");
+    assert_eq!(node["tls"], true);
+    assert_eq!(node["servername"], "example.com");
+    assert_eq!(node["network"], "tcp");
+
+    // 仅 proxyUrl 模式不伪造 nodes / legacy 字段
+    let url_req =
+        parse_proxy_uri_to_request("socks5://user:pass@1.2.3.4:1080", Some("p".to_string()))
+            .expect("解析 proxyUrl");
+    let url_body = build_k30_proxy_set_body(&url_req).expect("构造 proxyUrl 请求体");
+    assert_eq!(url_body["proxyUrl"], "socks5://user:pass@1.2.3.4:1080");
+    assert!(url_body.get("nodes").is_none());
+    assert!(url_body.get("type").is_none());
+    assert!(url_body.get("proxyName").is_none());
+}
+
+#[test]
+fn proxy_set_body_shadowsocks_legacy_compat_and_extra_sanitization() {
+    use serde_json::Value;
+
+    let mut extra = serde_json::Map::new();
+    extra.insert("method".to_string(), serde_json::json!("aes-256-gcm"));
+    extra.insert("password".to_string(), serde_json::json!("secret"));
+    extra.insert("udp".to_string(), serde_json::json!(true));
+    extra.insert("flow".to_string(), serde_json::json!("null"));
+    extra.insert("sni".to_string(), serde_json::json!(""));
+    extra.insert("tls".to_string(), serde_json::Value::Null);
+    extra.insert("plugin".to_string(), serde_json::json!(" undefined "));
+    extra.insert("only-spaces".to_string(), serde_json::json!("   "));
+    extra.insert("server".to_string(), serde_json::json!("should-not-overwrite"));
+    extra.insert(
+        "reality-opts".to_string(),
+        serde_json::json!({
+            "public-key": "pubkey-value",
+            "short-id": null,
+            "empty": "undefined",
+            "blank": "  ",
+            "nested": { "keep": "yes", "drop": "null" }
+        }),
+    );
+    extra.insert(
+        "alpn".to_string(),
+        serde_json::json!(["h2", null, "", "undefined", "http/1.1"]),
+    );
+
+    let req = K30ProxyRequest {
+        name: Some("ss-node".to_string()),
+        proxy_type: Some("ss".to_string()),
+        server: Some("203.0.113.20".to_string()),
+        port: Some(8388),
+        proxy_url: None,
+        udp: None,
+        extra: Some(extra),
+        transit: None,
+        bypass_ip_list: vec![],
+        bypass_domain_list: vec![],
+        rules: vec![],
+        udp_disabled: None,
+    };
+    let body = build_k30_proxy_set_body(&req).expect("构造 SS 代理请求体");
+
+    // 现代 proxyType 保持请求原值；旧版兼容字段镜像实机已验证的 SS 形态
+    assert_eq!(body["proxyType"], "ss");
+    assert_eq!(body["type"], "ss");
+    assert_eq!(body["proxyName"], "shadowsocks");
+    assert_eq!(body["name"], "ss-node");
+    assert_eq!(body["server"], "203.0.113.20");
+    assert_eq!(body["ip"], "203.0.113.20");
+    assert_eq!(body["port"], 8388);
+    assert_eq!(body["udp"], true);
+    assert_eq!(body["udpDisabled"], false);
+
+    let node = &body["nodes"][0];
+    assert_eq!(node["name"], "ss-node");
+    assert_eq!(node["ip"], "203.0.113.20");
+    assert_eq!(node["server"], "203.0.113.20");
+    assert_eq!(node["port"], 8388);
+    assert_eq!(node["type"], "ss");
+    assert_eq!(node["proxyName"], "shadowsocks");
+
+    // extra：空值（null/空串/空白/"null"/"undefined"）在顶层与嵌套结构中被递归剔除
+    let extra_out = body["extra"].as_object().expect("extra 对象");
+    assert_eq!(extra_out.get("method").and_then(Value::as_str), Some("aes-256-gcm"));
+    assert_eq!(extra_out.get("password").and_then(Value::as_str), Some("secret"));
+    for dropped in ["udp", "flow", "sni", "tls", "plugin", "only-spaces", "server"] {
+        assert!(!extra_out.contains_key(dropped), "extra 应剔除键 {dropped}: {extra_out:?}");
+    }
+    let reality = extra_out
+        .get("reality-opts")
+        .and_then(Value::as_object)
+        .expect("嵌套 reality-opts");
+    assert_eq!(reality.get("public-key").and_then(Value::as_str), Some("pubkey-value"));
+    assert!(!reality.contains_key("short-id"));
+    assert!(!reality.contains_key("empty"));
+    assert!(!reality.contains_key("blank"));
+    let nested = reality.get("nested").and_then(Value::as_object).expect("嵌套对象");
+    assert_eq!(nested.get("keep").and_then(Value::as_str), Some("yes"));
+    assert!(!nested.contains_key("drop"));
+    assert_eq!(
+        extra_out.get("alpn"),
+        Some(&serde_json::json!(["h2", "http/1.1"]))
+    );
+
+    // 清理后的 extra 展平到顶层与 nodes[0]
+    assert_eq!(body["method"], "aes-256-gcm");
+    assert_eq!(body["password"], "secret");
+    assert_eq!(body["reality-opts"]["public-key"], "pubkey-value");
+    assert_eq!(body["alpn"], serde_json::json!(["h2", "http/1.1"]));
+    assert!(body.get("flow").is_none());
+    assert!(body.get("sni").is_none());
+    assert!(body.get("tls").is_none());
+    assert!(body.get("plugin").is_none());
+    assert_eq!(body["server"], "203.0.113.20", "顶层 server 不得被 extra 覆盖");
+    assert_eq!(node["method"], "aes-256-gcm");
+    assert_eq!(node["password"], "secret");
+    assert_eq!(node["reality-opts"]["public-key"], "pubkey-value");
+    assert!(node.get("flow").is_none());
+    assert!(node.get("sni").is_none());
+    assert!(node.get("server").and_then(Value::as_str) == Some("203.0.113.20"));
+
+    // 请求使用 "shadowsocks" 时：现代 proxyType 保持 "shadowsocks"，旧版兼容字段仍为 type=ss / proxyName=shadowsocks
+    let req_shadowsocks = K30ProxyRequest {
+        proxy_type: Some("shadowsocks".to_string()),
+        ..req
+    };
+    let body_shadowsocks =
+        build_k30_proxy_set_body(&req_shadowsocks).expect("构造 shadowsocks 请求体");
+    assert_eq!(body_shadowsocks["proxyType"], "shadowsocks");
+    assert_eq!(body_shadowsocks["type"], "ss");
+    assert_eq!(body_shadowsocks["proxyName"], "shadowsocks");
+    assert_eq!(body_shadowsocks["nodes"][0]["type"], "ss");
+    assert_eq!(body_shadowsocks["nodes"][0]["proxyName"], "shadowsocks");
+}
+
+#[test]
+fn proxy_set_body_drops_extra_when_all_values_blank() {
+    let mut extra = serde_json::Map::new();
+    extra.insert("uuid".to_string(), serde_json::json!("null"));
+    extra.insert("flow".to_string(), serde_json::json!("null"));
+    extra.insert("tls".to_string(), serde_json::Value::Null);
+    let req = K30ProxyRequest {
+        name: Some("vless-node".to_string()),
+        proxy_type: Some("vless".to_string()),
+        server: Some("203.0.113.30".to_string()),
+        port: Some(443),
+        extra: Some(extra),
+        ..Default::default()
+    };
+    let body = build_k30_proxy_set_body(&req).expect("构造请求体");
+    assert!(body.get("extra").is_none(), "extra 全空时应省略: {body}");
+    assert!(body.get("uuid").is_none());
+    assert!(body.get("flow").is_none());
+    assert!(body.get("tls").is_none());
+    assert_eq!(body["nodes"][0]["type"], "vless");
+    assert_eq!(body["nodes"][0]["proxyName"], "vless");
+}
+
+#[test]
+fn proxy_request_udp_serialization_skips_none_and_emits_some() {
+    let mut req = simple_proxy();
+    let none_value = serde_json::to_value(&req).expect("序列化默认请求");
+    assert!(none_value.get("udp").is_none(), "udp=None 不应输出");
+    req.udp = Some(true);
+    let some_value = serde_json::to_value(&req).expect("序列化 udp 请求");
+    assert_eq!(some_value["udp"], true);
+}
+
+// ------------------------- 14. 代理请求校验 -------------------------
+
+#[test]
+fn validate_k30_proxy_request_covers_modes_and_whitelist() {
+    let valid_types = ["socks5", "http", "ss", "shadowsocks", "vmess", "vless", "hysteria2", "SOCKS5"];
+    for proxy_type in valid_types {
+        let req = K30ProxyRequest {
+            proxy_type: Some(proxy_type.to_string()),
+            server: Some("203.0.113.10".to_string()),
+            port: Some(1080),
+            ..Default::default()
+        };
+        assert!(
+            validate_k30_proxy_request(&req).is_ok(),
+            "应接受代理类型 {proxy_type}"
+        );
+    }
+
+    for unsupported in ["trojan", "anytls", "", "ftp"] {
+        let req = K30ProxyRequest {
+            proxy_type: Some(unsupported.to_string()),
+            server: Some("203.0.113.10".to_string()),
+            port: Some(1080),
+            ..Default::default()
+        };
+        let err = validate_k30_proxy_request(&req).expect_err("应拒绝不支持的代理类型");
+        assert_eq!(err.code, K30ErrorCode::InvalidInput);
+    }
+
+    // 缺 proxyUrl 且缺结构化字段
+    let err = validate_k30_proxy_request(&K30ProxyRequest::default())
+        .expect_err("空请求应被拒绝");
+    assert_eq!(err.code, K30ErrorCode::InvalidInput);
+    assert!(err.message.contains("proxyUrl"));
+
+    // server 为空 / port 为 0 / 缺 port
+    let empty_server = K30ProxyRequest {
+        proxy_type: Some("socks5".to_string()),
+        server: Some("  ".to_string()),
+        port: Some(1080),
+        ..Default::default()
+    };
+    assert_eq!(
+        validate_k30_proxy_request(&empty_server)
+            .expect_err("空 server 应被拒绝")
+            .code,
+        K30ErrorCode::InvalidInput
+    );
+    let zero_port = K30ProxyRequest {
+        proxy_type: Some("socks5".to_string()),
+        server: Some("203.0.113.10".to_string()),
+        port: Some(0),
+        ..Default::default()
+    };
+    assert_eq!(
+        validate_k30_proxy_request(&zero_port)
+            .expect_err("port=0 应被拒绝")
+            .code,
+        K30ErrorCode::InvalidInput
+    );
+    let no_port = K30ProxyRequest {
+        proxy_type: Some("socks5".to_string()),
+        server: Some("203.0.113.10".to_string()),
+        port: None,
+        ..Default::default()
+    };
+    assert_eq!(
+        validate_k30_proxy_request(&no_port)
+            .expect_err("缺 port 应被拒绝")
+            .code,
+        K30ErrorCode::InvalidInput
+    );
+
+    // proxyUrl 模式
+    for uri in [
+        "socks5://user:pass@1.2.3.4:1080",
+        "http://user:pass@1.2.3.4:8080",
+        "https://1.2.3.4:443",
+        "ss://BASE64",
+        "vmess://BASE64",
+        "vless://uuid@1.2.3.4:443",
+    ] {
+        let req = parse_proxy_uri_to_request(uri, Some("p".to_string())).expect("解析 URI");
+        assert!(validate_k30_proxy_request(&req).is_ok(), "应接受 {uri}");
+    }
+    let bad_scheme = parse_proxy_uri_to_request("socks5://u:secretpw@1.2.3.4:1080", None)
+        .expect("解析 URI");
+    let mut bad_scheme = bad_scheme;
+    bad_scheme.proxy_url = Some("ftp://u:secretpw@1.2.3.4:21".to_string());
+    let err = validate_k30_proxy_request(&bad_scheme).expect_err("非法 scheme 应被拒绝");
+    assert_eq!(err.code, K30ErrorCode::InvalidInput);
+    assert!(
+        !err.message.contains("secretpw") && !err.message.contains("ftp://"),
+        "错误信息不得回显完整 proxyUrl: {}",
+        err.message
+    );
+    let no_host = K30ProxyRequest {
+        proxy_url: Some("socks5://".to_string()),
+        ..Default::default()
+    };
+    assert_eq!(
+        validate_k30_proxy_request(&no_host)
+            .expect_err("缺主机应被拒绝")
+            .code,
+        K30ErrorCode::InvalidInput
+    );
+
+    // transit 校验
+    let mut with_bad_transit = simple_proxy();
+    with_bad_transit.transit = Some(K30ProxyTransit {
+        name: None,
+        proxy_type: "anytls".to_string(),
+        server: "198.51.100.5".to_string(),
+        port: 443,
+        extra: None,
+    });
+    assert_eq!(
+        validate_k30_proxy_request(&with_bad_transit)
+            .expect_err("不支持的 transit 类型应被拒绝")
+            .code,
+        K30ErrorCode::InvalidInput
+    );
+    with_bad_transit.transit = Some(K30ProxyTransit {
+        name: None,
+        proxy_type: "socks5".to_string(),
+        server: "198.51.100.5".to_string(),
+        port: 0,
+        extra: None,
+    });
+    assert_eq!(
+        validate_k30_proxy_request(&with_bad_transit)
+            .expect_err("transit port=0 应被拒绝")
+            .code,
+        K30ErrorCode::InvalidInput
+    );
+    with_bad_transit.transit = Some(K30ProxyTransit {
+        name: None,
+        proxy_type: "socks5".to_string(),
+        server: "198.51.100.5".to_string(),
+        port: 1080,
+        extra: None,
+    });
+    assert!(validate_k30_proxy_request(&with_bad_transit).is_ok());
+}
+
+// ------------------------- 15. userProp 归一化 -------------------------
+
+#[test]
+fn normalize_user_prop_value_accepts_object_or_object_string() {
+    let object = serde_json::json!({ "persist.sys.timezone": "Asia/Singapore", "ro.product.model": "K30" });
+    let from_object = normalize_user_prop_value(&object).expect("JSON 对象应被接受");
+    let parsed_object: serde_json::Value =
+        serde_json::from_str(&from_object).expect("归一化结果应为合法 JSON");
+    assert_eq!(parsed_object, object);
+
+    let from_string = normalize_user_prop_value(&serde_json::json!(
+        "  {\"persist.sys.timezone\": \"Asia/Singapore\", \"ro.product.model\": \"K30\"}  "
+    ))
+    .expect("JSON 对象字符串应被接受");
+    assert_eq!(from_string, from_object, "两种形式应归一化为同一字符串");
+
+    let rejected_values = [
+        serde_json::json!("not-json"),
+        serde_json::json!("[1,2,3]"),
+        serde_json::json!(""),
+        serde_json::json!("   "),
+        serde_json::json!([1, 2, 3]),
+        serde_json::json!(42),
+        serde_json::json!(true),
+        serde_json::json!(null),
+    ];
+    for value in rejected_values {
+        let err = normalize_user_prop_value(&value).expect_err("非法 userProp 应被拒绝");
+        assert_eq!(err.code, K30ErrorCode::InvalidInput);
+        assert_eq!(err.message, USER_PROP_INVALID_MESSAGE, "错误消息应保持一致");
+    }
+}
+
+#[tokio::test]
+async fn update_user_prop_sends_same_payload_for_object_and_string() {
+    use axum::routing::post;
+    let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_for_handler = captured.clone();
+    let router = Router::new().route(
+        "/container_api/v1/update_user_prop",
+        post(move |Json(body): Json<serde_json::Value>| {
+            let captured = captured_for_handler.clone();
+            async move {
+                captured.lock().expect("captured mutex").push(
+                    body.get("user_prop")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                );
+                Json(ok_envelope())
+            }
+        }),
+    );
+    let base_url = spawn_mock(router).await;
+    let client = K30Client::new(&base_url).expect("构建 client");
+    let ids = vec!["ID1".to_string()];
+
+    client
+        .update_user_prop(
+            &ids,
+            &serde_json::json!({ "persist.sys.timezone": "Asia/Singapore" }),
+            false,
+        )
+        .await
+        .expect("对象形式应成功");
+    client
+        .update_user_prop(
+            &ids,
+            &serde_json::json!(" {\"persist.sys.timezone\": \"Asia/Singapore\"} "),
+            false,
+        )
+        .await
+        .expect("字符串形式应成功");
+
+    let sent = captured.lock().expect("captured mutex").clone();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0], sent[1], "两种形式应发送相同 user_prop");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&sent[0]).expect("user_prop JSON"),
+        serde_json::json!({ "persist.sys.timezone": "Asia/Singapore" })
+    );
+
+    let err = client
+        .update_user_prop(&ids, &serde_json::json!("not-json"), false)
+        .await
+        .expect_err("非法字符串应被拒绝");
+    assert_eq!(err.code, K30ErrorCode::InvalidInput);
+    assert_eq!(err.message, USER_PROP_INVALID_MESSAGE);
+    let err = client
+        .update_user_prop(&ids, &serde_json::json!([1, 2]), false)
+        .await
+        .expect_err("数组应被拒绝");
+    assert_eq!(err.code, K30ErrorCode::InvalidInput);
+    assert_eq!(err.message, USER_PROP_INVALID_MESSAGE);
+}
+
+// ------------------------- 16. GPS 校验 -------------------------
+
+#[test]
+fn gps_validation_accepts_boundaries_and_rejects_invalid_payloads() {
+    use super::client::validate_gps_payload;
+
+    for payload in [
+        serde_json::json!({ "latitude": 90.0, "longitude": 180.0 }),
+        serde_json::json!({ "latitude": -90.0, "longitude": -180.0 }),
+        serde_json::json!({ "latitude": 0, "longitude": 0 }),
+        serde_json::json!({
+            "latitude": 1.35,
+            "longitude": 103.82,
+            "altitude": 12.5,
+            "speed": 0,
+            "bearing": 90.0,
+            "horizontalAccuracyMeters": 5
+        }),
+    ] {
+        assert!(
+            validate_gps_payload(&payload).is_ok(),
+            "应接受合法 GPS: {payload}"
+        );
+    }
+
+    let invalid_payloads = [
+        serde_json::json!({ "latitude": 999, "longitude": 999 }),
+        serde_json::json!({ "latitude": 90.0001, "longitude": 0 }),
+        serde_json::json!({ "latitude": -90.0001, "longitude": 0 }),
+        serde_json::json!({ "latitude": 0, "longitude": 180.0001 }),
+        serde_json::json!({ "latitude": 0, "longitude": -180.0001 }),
+        serde_json::json!({ "latitude": "1.35", "longitude": 103.82 }),
+        serde_json::json!({ "latitude": true, "longitude": 0 }),
+        serde_json::json!({ "latitude": null, "longitude": 0 }),
+        serde_json::json!({ "longitude": 0 }),
+        serde_json::json!({ "latitude": 0 }),
+        serde_json::json!({ "latitude": 1.35, "longitude": 103.82, "altitude": "100" }),
+        serde_json::json!({ "latitude": 1.35, "longitude": 103.82, "speed": true }),
+        serde_json::json!({ "latitude": 1.35, "longitude": 103.82, "bearing": null }),
+        serde_json::json!({ "latitude": 1.35, "longitude": 103.82, "horizontalAccuracyMeters": [5] }),
+        serde_json::json!([1, 2]),
+    ];
+    for payload in invalid_payloads {
+        let err = validate_gps_payload(&payload).expect_err("应拒绝非法 GPS");
+        assert_eq!(err.code, K30ErrorCode::InvalidInput, "payload: {payload}");
+    }
+
+    // JSON 传输层不接受 NaN / Infinity；serde_json 将非有限浮点转为 Null，同样应被拒绝。
+    assert!(serde_json::from_str::<serde_json::Value>(
+        "{\"latitude\":NaN,\"longitude\":0}"
+    )
+    .is_err());
+    assert!(serde_json::from_str::<serde_json::Value>(
+        "{\"latitude\":0,\"longitude\":Infinity}"
+    )
+    .is_err());
+    let nan_payload = serde_json::json!({ "latitude": f64::NAN, "longitude": 0.0 });
+    assert_eq!(nan_payload["latitude"], serde_json::Value::Null);
+    assert_eq!(
+        validate_gps_payload(&nan_payload)
+            .expect_err("NaN 应被拒绝")
+            .code,
+        K30ErrorCode::InvalidInput
+    );
+    let inf_payload = serde_json::json!({ "latitude": 0.0, "longitude": f64::INFINITY });
+    assert_eq!(
+        validate_gps_payload(&inf_payload)
+            .expect_err("Infinity 应被拒绝")
+            .code,
+        K30ErrorCode::InvalidInput
+    );
+}
+
+#[tokio::test]
+async fn gps_and_upload_validation_reject_before_network() {
+    let client = K30Client::new("http://127.0.0.1:1").expect("构建 client");
+    let ids = vec!["ID1".to_string()];
+
+    let err = client
+        .gps_inject("EDGE_1", &serde_json::json!({ "latitude": 999, "longitude": 0 }))
+        .await
+        .expect_err("越界 GPS 应本地拒绝");
+    assert_eq!(err.code, K30ErrorCode::InvalidInput);
+
+    let err = client
+        .upload_file_from_url_batch(&ids, "https://example.com/a.zip", Some("../../etc"))
+        .await
+        .expect_err("路径穿越应本地拒绝");
+    assert_eq!(err.code, K30ErrorCode::InvalidInput);
+}
+
+// ------------------------- 17. 上传路径校验 -------------------------
+
+#[test]
+fn upload_path_validation_enforces_safe_prefixes_and_rejects_traversal() {
+    use super::client::validate_upload_target_path;
+
+    assert_eq!(
+        validate_upload_target_path(None).expect("默认路径应合法"),
+        "/storage/emulated/0/Download"
+    );
+    assert_eq!(
+        validate_upload_target_path(Some("")).expect("空串应回退默认路径"),
+        "/storage/emulated/0/Download"
+    );
+    assert_eq!(
+        validate_upload_target_path(Some("   ")).expect("空白应回退默认路径"),
+        "/storage/emulated/0/Download"
+    );
+
+    for allowed in [
+        "/storage/emulated/0/Download",
+        "/storage/emulated/0/Pictures/a.zip",
+        "/sdcard/Download/file.apk",
+        "/data/local/tmp/test.bin",
+        "  /sdcard/Download/x  ",
+    ] {
+        assert!(
+            validate_upload_target_path(Some(allowed)).is_ok(),
+            "应接受安全路径: {allowed}"
+        );
+    }
+
+    let rejected = [
+        "../../etc",
+        "/sdcard/../../etc/passwd",
+        "/sdcard/../secret",
+        "/data/local/tmp/../x",
+        "/storage/emulated/0/../../etc",
+        "/etc/passwd",
+        "/sdcard",
+        "/storage/emulated/0",
+        "/data/local/tmp",
+        "/sdcardx/y",
+        "/storage/emulated/0evil/y",
+        "relative/path",
+        "/sdcard/a\\b",
+        "/sdcard/a\0b",
+        "/sdcard/a\nb",
+        "/sdcard/a\tb",
+        "/sdcard/a\u{7f}b",
+        "/sdcard/a..b",
+    ];
+    for path in rejected {
+        let err = validate_upload_target_path(Some(path)).expect_err("应拒绝不安全路径");
+        assert_eq!(err.code, K30ErrorCode::InvalidInput, "path: {path:?}");
+    }
+}
+
+// ------------------------- 18. 截图 MIME 归一化 -------------------------
+
+#[test]
+fn screenshot_mime_normalizes_jpg_variants() {
+    use super::client::normalize_screenshot_mime;
+
+    assert_eq!(normalize_screenshot_mime("image/jpg"), "image/jpeg");
+    assert_eq!(normalize_screenshot_mime("image/x-jpg"), "image/jpeg");
+    assert_eq!(
+        normalize_screenshot_mime("image/pjpeg; charset=binary"),
+        "image/jpeg"
+    );
+    assert_eq!(
+        normalize_screenshot_mime(" IMAGE/JPG ; foo=bar"),
+        "image/jpeg"
+    );
+    assert_eq!(normalize_screenshot_mime("image/jpeg"), "image/jpeg");
+    assert_eq!(normalize_screenshot_mime("image/png"), "image/png");
+    assert_eq!(normalize_screenshot_mime("image/webp; q=1"), "image/webp");
+    assert_eq!(normalize_screenshot_mime(""), "image/png");
+}
+
+#[tokio::test]
+async fn screenshot_data_url_normalizes_image_jpg_content_type() {
+    let bytes: Vec<u8> = vec![0xFF, 0xD8, 0xFF, 0xE0];
+    let router = Router::new().fallback(move || {
+        let bytes = bytes.clone();
+        async move {
+            (
+                StatusCode::OK,
+                [("content-type", "image/jpg; charset=binary")],
+                bytes,
+            )
+        }
+    });
+    let base_url = spawn_mock(router).await;
+    let client = K30Client::new(&base_url).expect("构建 client");
+    let resp = client
+        .screenshot_data_url("valid_id")
+        .await
+        .expect("截图应成功");
+    assert_eq!(resp["contentType"], "image/jpeg");
+    let data_url = resp["dataUrl"].as_str().unwrap_or("");
+    assert!(
+        data_url.starts_with("data:image/jpeg;base64,"),
+        "应归一化为 image/jpeg, 实际: {data_url}"
+    );
+}
+
+// ------------------------- 19. 代理绑定清理 / 替换 -------------------------
+
+#[tokio::test]
+async fn proxy_replace_clears_both_bindings_before_set() {
+    let order: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let order_for_state = order.clone();
+    let captured_body: Arc<Mutex<Option<serde_json::Value>>> = Arc::new(Mutex::new(None));
+    let captured_for_state = captured_body.clone();
+
+    async fn handle_all(
+        State((order, captured)): State<(
+            Arc<Mutex<Vec<String>>>,
+            Arc<Mutex<Option<serde_json::Value>>>,
+        )>,
+        req: Request,
+    ) -> impl IntoResponse {
+        let path = req.uri().path().to_string();
+        order.lock().expect("order mutex").push(path.clone());
+        if path.contains("cbs_proxy_set") {
+            let bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024)
+                .await
+                .unwrap_or_default();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+            *captured.lock().expect("captured mutex") = Some(body);
+        }
+        Json(ok_envelope())
+    }
+
+    let router = Router::new()
+        .fallback(handle_all)
+        .with_state((order_for_state, captured_for_state));
+    let base_url = spawn_mock(router).await;
+    let client = K30Client::new(&base_url).expect("构建 client");
+
+    client
+        .proxy_replace("EDGE_1", &simple_proxy())
+        .await
+        .expect("替换代理应成功");
+
+    let recorded = order.lock().expect("order mutex").clone();
+    assert_eq!(
+        recorded,
+        vec![
+            "/android_api/v1/proxy_stop/EDGE_1".to_string(),
+            "/android_api/v1/cbs_proxy_stop/EDGE_1".to_string(),
+            "/android_api/v1/cbs_proxy_set/EDGE_1".to_string(),
+        ],
+        "必须先清理两套旧绑定再设置新代理"
+    );
+    let body = captured_body
+        .lock()
+        .expect("captured mutex")
+        .clone()
+        .expect("应捕获 cbs_proxy_set 请求体");
+    assert_eq!(body["proxyType"], "socks5");
+    assert_eq!(body["type"], "socks5");
+    assert_eq!(body["proxyName"], "socks5");
+    assert_eq!(body["server"], "1.2.3.4");
+    assert_eq!(body["ip"], "1.2.3.4");
+    assert_eq!(body["port"], 1080);
+    assert_eq!(body["udp"], true);
+    assert_eq!(body["udpDisabled"], false);
+    assert_eq!(body["nodes"][0]["server"], "1.2.3.4");
+    assert_eq!(body["nodes"][0]["type"], "socks5");
+}
+
+#[tokio::test]
+async fn proxy_replace_reports_stop_failure_and_does_not_set() {
+    use axum::routing::{get, post};
+    let set_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let set_calls_for_handler = set_calls.clone();
+    let router = Router::new()
+        .route(
+            "/android_api/v1/proxy_stop/{db_id}",
+            get(|| async { Json(ok_envelope()) }),
+        )
+        .route(
+            "/android_api/v1/cbs_proxy_stop/{db_id}",
+            get(|| async {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "code": 500, "msg": "stop failed" })),
+                )
+            }),
+        )
+        .route(
+            "/android_api/v1/cbs_proxy_set/{db_id}",
+            post(move || {
+                let calls = set_calls_for_handler.clone();
+                async move {
+                    calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Json(ok_envelope())
+                }
+            }),
+        );
+    let base_url = spawn_mock(router).await;
+    let client = K30Client::new(&base_url).expect("构建 client");
+
+    let err = client
+        .proxy_replace("EDGE_1", &simple_proxy())
+        .await
+        .expect_err("停止旧绑定失败时不得继续设置并返回成功");
+    assert_eq!(err.code, K30ErrorCode::HttpStatus);
+    assert!(
+        err.message.contains("cbs_proxy_stop"),
+        "错误应指出失败步骤: {}",
+        err.message
+    );
+    assert_eq!(
+        set_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "stops 失败时不应调用 cbs_proxy_set"
+    );
+}
+
+// ------------------------- 20. 出口探测：纯函数 -------------------------
+
+#[test]
+fn probe_callback_parser_and_evaluation() {
+    use super::client::{
+        evaluate_probe_callback, parse_probe_callback_request, ProbeCallback,
+    };
+
+    let head = b"GET /probe?token=abc123&code=0&ip=203.0.113.9 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+    let callback = parse_probe_callback_request(head).expect("解析回调请求");
+    assert_eq!(callback.token, "abc123");
+    assert_eq!(callback.code, "0");
+    assert_eq!(callback.ip, "203.0.113.9");
+    let (ok, exit_ip, error) = evaluate_probe_callback(&callback);
+    assert!(ok);
+    assert_eq!(exit_ip.as_deref(), Some("203.0.113.9"));
+    assert!(error.is_none());
+
+    let v6_head = b"GET /probe?token=t&code=0&ip=2001%3Adb8%3A%3A1 HTTP/1.1\r\n\r\n";
+    let v6_callback = parse_probe_callback_request(v6_head).expect("解析 IPv6 回调");
+    assert_eq!(v6_callback.ip, "2001:db8::1");
+    let (ok6, ip6, error6) = evaluate_probe_callback(&v6_callback);
+    assert!(ok6);
+    assert_eq!(ip6.as_deref(), Some("2001:db8::1"));
+    assert!(error6.is_none());
+
+    assert!(parse_probe_callback_request(
+        b"POST /probe?token=t&code=0&ip=203.0.113.9 HTTP/1.1\r\n\r\n"
+    )
+    .is_none());
+    assert!(parse_probe_callback_request(
+        b"GET /other?token=t&code=0&ip=203.0.113.9 HTTP/1.1\r\n\r\n"
+    )
+    .is_none());
+
+    let curl_exit = ProbeCallback {
+        token: "t".to_string(),
+        code: "28".to_string(),
+        ip: String::new(),
+    };
+    assert_eq!(
+        evaluate_probe_callback(&curl_exit),
+        (false, None, Some("CURL_EXIT_28".to_string()))
+    );
+    let bad_code = ProbeCallback {
+        token: "t".to_string(),
+        code: "oops".to_string(),
+        ip: "203.0.113.9".to_string(),
+    };
+    assert_eq!(
+        evaluate_probe_callback(&bad_code).2.as_deref(),
+        Some("INVALID_CALLBACK")
+    );
+    let empty_ip = ProbeCallback {
+        token: "t".to_string(),
+        code: "0".to_string(),
+        ip: String::new(),
+    };
+    assert_eq!(
+        evaluate_probe_callback(&empty_ip).2.as_deref(),
+        Some("INVALID_EXIT_IP")
+    );
+    let bad_ip = ProbeCallback {
+        token: "t".to_string(),
+        code: "0".to_string(),
+        ip: "not-an-ip".to_string(),
+    };
+    assert_eq!(
+        evaluate_probe_callback(&bad_ip).2.as_deref(),
+        Some("INVALID_EXIT_IP")
+    );
+    let unspecified = ProbeCallback {
+        token: "t".to_string(),
+        code: "0".to_string(),
+        ip: "0.0.0.0".to_string(),
+    };
+    assert_eq!(
+        evaluate_probe_callback(&unspecified).2.as_deref(),
+        Some("INVALID_EXIT_IP")
+    );
+}
+
+#[test]
+fn build_probe_shell_command_contains_token_and_callback_without_proxy_credentials() {
+    use super::client::build_probe_shell_command;
+    let cmd = build_probe_shell_command("http://192.168.1.50:8765/probe", "deadbeef");
+    assert!(cmd.contains("token=deadbeef"));
+    assert!(cmd.contains("https://api.ipify.org"));
+    assert!(cmd.contains("http://192.168.1.50:8765/probe"));
+    assert!(cmd.contains("--data-urlencode \"code=$C\""));
+    assert!(cmd.contains("--data-urlencode \"ip=$V\""));
+}
+
+#[test]
+fn parse_probe_control_plane_supports_snake_and_camel_case() {
+    use super::client::{has_active_proxy_binding, parse_probe_control_plane};
+
+    let data = serde_json::json!({
+        "engineType": 1,
+        "applied_rev": 0,
+        "healthy": true,
+        "host_ip": "192.168.1.106",
+        "proxy_config": {
+            "name": "us-exit",
+            "proxyType": "socks5",
+            "server": "203.0.113.1",
+            "port": 1080,
+            "enabled": true
+        }
+    });
+    let state = parse_probe_control_plane(data.as_object().expect("data 对象"));
+    assert!(state.healthy);
+    assert_eq!(state.engine_type, 1);
+    assert_eq!(state.applied_rev, 0);
+    assert!(state.has_active_proxy);
+
+    let snake = serde_json::json!({
+        "engine_type": "2",
+        "appliedRev": 3,
+        "healthy": false,
+        "proxyConfig": { "server": "203.0.113.2", "port": 1080 }
+    });
+    let state2 = parse_probe_control_plane(snake.as_object().expect("data 对象"));
+    assert!(!state2.healthy);
+    assert_eq!(state2.engine_type, 2);
+    assert_eq!(state2.applied_rev, 3);
+    assert!(state2.has_active_proxy);
+
+    // 缺失字段：healthy=false, engineType/appliedRev 默认 0
+    let missing = serde_json::json!({});
+    let state3 = parse_probe_control_plane(missing.as_object().expect("data 对象"));
+    assert!(!state3.healthy);
+    assert_eq!(state3.engine_type, 0);
+    assert_eq!(state3.applied_rev, 0);
+    assert!(!state3.has_active_proxy);
+
+    // 不依赖响应包级 healthy（仅 data.healthy 生效）
+    let response = serde_json::json!({
+        "code": 200,
+        "healthy": true,
+        "data": { "healthy": false, "proxy_config": { "server": "203.0.113.1" } }
+    });
+    let data_only = response["data"].as_object().expect("data 对象");
+    assert!(!parse_probe_control_plane(data_only).healthy);
+
+    assert!(!has_active_proxy_binding(serde_json::json!({}).as_object().expect("obj")));
+    assert!(!has_active_proxy_binding(
+        serde_json::json!({ "proxy_config": null, "enabled": false })
+            .as_object()
+            .expect("obj")
+    ));
+    assert!(!has_active_proxy_binding(
+        serde_json::json!({ "proxy_config": { "enabled": false, "name": "x" } })
+            .as_object()
+            .expect("obj")
+    ));
+    assert!(!has_active_proxy_binding(
+        serde_json::json!({ "proxy_config": {} }).as_object().expect("obj")
+    ));
+    assert!(has_active_proxy_binding(
+        serde_json::json!({ "spec": { "nodes": [{ "name": "n" }] } })
+            .as_object()
+            .expect("obj")
+    ));
+    assert!(has_active_proxy_binding(
+        serde_json::json!({ "proxy_config": { "proxyUrl": "socks5://u:p@1.2.3.4:1080" } })
+            .as_object()
+            .expect("obj")
+    ));
+    assert!(has_active_proxy_binding(
+        serde_json::json!({ "proxy_config": { "transit": { "server": "203.0.113.3" } } })
+            .as_object()
+            .expect("obj")
+    ));
+}
+
+// ------------------------- 21. 出口探测：端到端 mock -------------------------
+
+fn extract_callback_target(cmd: &str) -> Option<(String, String)> {
+    let token_marker = "token=";
+    let token_start = cmd.find(token_marker)? + token_marker.len();
+    let token_end = cmd[token_start..].find('"')? + token_start;
+    let token = cmd[token_start..token_end].to_string();
+    let url_start = cmd.rfind("\"http://")? + 1;
+    let url_end = cmd[url_start..].find('"')? + url_start;
+    let url = cmd[url_start..url_end].to_string();
+    Some((url, token))
+}
+
+async fn send_probe_callback(
+    url: &str,
+    token: &str,
+    code: &str,
+    ip: &str,
+) -> reqwest::StatusCode {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("构建回调客户端");
+    let response = client
+        .get(url)
+        .query(&[("token", token), ("code", code), ("ip", ip)])
+        .send()
+        .await
+        .expect("发送回调请求");
+    response.status()
+}
+
+async fn spawn_probe_mock(
+    proxy_get_body: serde_json::Value,
+    callback: Option<(&'static str, &'static str)>,
+) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    use axum::routing::{get, post};
+    let shell_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let shell_calls_for_handler = shell_calls.clone();
+    let callback = callback.map(|(code, ip)| (code.to_string(), ip.to_string()));
+    let router = Router::new()
+        .route(
+            "/android_api/v1/cbs_proxy_get/{db_id}",
+            get(move || {
+                let body = proxy_get_body.clone();
+                async move { Json(body) }
+            }),
+        )
+        .route(
+            "/android_api/v1/shell/{db_id}",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let calls = shell_calls_for_handler.clone();
+                let callback = callback.clone();
+                async move {
+                    calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if let Some((code, ip)) = callback {
+                        let cmd = body
+                            .get("cmd")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let (url, token) =
+                            extract_callback_target(&cmd).expect("从 shell 命令提取回调地址");
+                        let status = send_probe_callback(&url, &token, &code, &ip).await;
+                        assert_eq!(status, reqwest::StatusCode::OK);
+                    }
+                    Json(serde_json::json!({ "code": 200, "msg": "ok", "data": {} }))
+                }
+            }),
+        );
+    let base_url = spawn_mock(router).await;
+    (base_url, shell_calls)
+}
+
+fn active_proxy_get_body(healthy: bool) -> serde_json::Value {
+    serde_json::json!({
+        "code": 200,
+        "msg": "ok",
+        "data": {
+            "healthy": healthy,
+            "engineType": 1,
+            "applied_rev": 0,
+            "proxy_config": {
+                "name": "us-exit",
+                "proxyType": "socks5",
+                "server": "203.0.113.1",
+                "port": 1080,
+                "enabled": true
+            }
+        }
+    })
+}
+
+#[tokio::test]
+async fn proxy_probe_egress_succeeds_via_callback() {
+    let (base_url, shell_calls) =
+        spawn_probe_mock(active_proxy_get_body(true), Some(("0", "198.51.100.42"))).await;
+    let client = K30Client::new(&base_url).expect("构建 client");
+
+    let result = client.proxy_probe_egress("EDGE_1").await.expect("探测结果");
+    assert_eq!(shell_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(result["egressOk"], true);
+    assert_eq!(result["exitIp"], "198.51.100.42");
+    assert_eq!(result["error"], serde_json::Value::Null);
+    assert_eq!(result["controlPlaneHealthy"], true);
+    assert_eq!(result["engineType"], 1);
+    assert_eq!(result["appliedRev"], 0);
+    assert!(
+        result["latencyMs"].is_u64() || result["latencyMs"].is_i64(),
+        "latencyMs 应为数字: {result}"
+    );
+}
+
+#[tokio::test]
+async fn proxy_probe_egress_rejects_wrong_token_then_accepts_valid_callback() {
+    use axum::routing::{get, post};
+    let router = Router::new()
+        .route(
+            "/android_api/v1/cbs_proxy_get/{db_id}",
+            get(|| async { Json(active_proxy_get_body(true)) }),
+        )
+        .route(
+            "/android_api/v1/shell/{db_id}",
+            post(|Json(body): Json<serde_json::Value>| async move {
+                let cmd = body
+                    .get("cmd")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let (url, token) =
+                    extract_callback_target(&cmd).expect("从 shell 命令提取回调地址");
+                // 错误 token 必须被 403 拒绝，且不能结束一次性等待
+                let wrong = send_probe_callback(&url, "wrong-token", "0", "198.51.100.1").await;
+                assert_eq!(wrong, reqwest::StatusCode::FORBIDDEN);
+                // 非法路径同样被拒绝
+                let bad_path = reqwest::Client::builder()
+                    .no_proxy()
+                    .build()
+                    .expect("回调客户端")
+                    .get(format!("{}/other?token={token}&code=0&ip=198.51.100.1", url.replace("/probe", "")))
+                    .send()
+                    .await
+                    .expect("发送非法路径请求");
+                assert_eq!(bad_path.status(), reqwest::StatusCode::BAD_REQUEST);
+                let ok = send_probe_callback(&url, &token, "0", "198.51.100.42").await;
+                assert_eq!(ok, reqwest::StatusCode::OK);
+                Json(serde_json::json!({ "code": 200, "msg": "ok", "data": {} }))
+            }),
+        );
+    let base_url = spawn_mock(router).await;
+    let client = K30Client::new(&base_url).expect("构建 client");
+
+    let result = client.proxy_probe_egress("EDGE_1").await.expect("探测结果");
+    assert_eq!(result["egressOk"], true);
+    assert_eq!(result["exitIp"], "198.51.100.42");
+    assert_eq!(result["error"], serde_json::Value::Null);
+}
+
+#[tokio::test]
+async fn proxy_probe_egress_egress_wins_when_control_plane_healthy_false() {
+    let (base_url, _shell_calls) =
+        spawn_probe_mock(active_proxy_get_body(false), Some(("0", "198.51.100.42"))).await;
+    let client = K30Client::new(&base_url).expect("构建 client");
+
+    let result = client.proxy_probe_egress("EDGE_1").await.expect("探测结果");
+    assert_eq!(result["controlPlaneHealthy"], false);
+    assert_eq!(result["egressOk"], true, "真实出口成功时 egressOk 必须为 true");
+    assert_eq!(result["exitIp"], "198.51.100.42");
+    assert_eq!(result["error"], serde_json::Value::Null);
+    // 固件上报的 engineType=1 / applied_rev=0 原样返回
+    assert_eq!(result["engineType"], 1);
+    assert_eq!(result["appliedRev"], 0);
+}
+
+#[tokio::test]
+async fn proxy_probe_egress_maps_curl_exit_and_invalid_exit_ip() {
+    let (base_url, _) =
+        spawn_probe_mock(active_proxy_get_body(true), Some(("28", ""))).await;
+    let client = K30Client::new(&base_url).expect("构建 client");
+    let result = client.proxy_probe_egress("EDGE_1").await.expect("探测结果");
+    assert_eq!(result["egressOk"], false);
+    assert_eq!(result["exitIp"], serde_json::Value::Null);
+    assert_eq!(result["error"], "CURL_EXIT_28");
+
+    let (base_url, _) =
+        spawn_probe_mock(active_proxy_get_body(true), Some(("0", "not-an-ip"))).await;
+    let client = K30Client::new(&base_url).expect("构建 client");
+    let result = client.proxy_probe_egress("EDGE_1").await.expect("探测结果");
+    assert_eq!(result["egressOk"], false);
+    assert_eq!(result["exitIp"], serde_json::Value::Null);
+    assert_eq!(result["error"], "INVALID_EXIT_IP");
+}
+
+#[tokio::test]
+async fn proxy_probe_egress_returns_timeout_when_callback_never_arrives() {
+    let (base_url, shell_calls) = spawn_probe_mock(active_proxy_get_body(true), None).await;
+    let client = K30Client::new(&base_url).expect("构建 client");
+
+    let result = client
+        .proxy_probe_egress_with_timeout("EDGE_1", std::time::Duration::from_millis(250))
+        .await
+        .expect("探测结果");
+    assert_eq!(shell_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(result["egressOk"], false);
+    assert_eq!(result["exitIp"], serde_json::Value::Null);
+    assert_eq!(result["error"], "EGRESS_TIMEOUT");
+    let latency = result["latencyMs"].as_u64().unwrap_or(0);
+    assert!(latency >= 100, "超时探测 latencyMs 应反映等待时长: {latency}");
+}
+
+#[tokio::test]
+async fn proxy_probe_egress_without_active_binding_skips_shell() {
+    let (base_url, shell_calls) = spawn_probe_mock(
+        serde_json::json!({
+            "code": 200,
+            "msg": "ok",
+            "data": {
+                "healthy": true,
+                "engineType": 1,
+                "applied_rev": 0,
+                "proxy_config": null
+            }
+        }),
+        Some(("0", "198.51.100.42")),
+    )
+    .await;
+    let client = K30Client::new(&base_url).expect("构建 client");
+
+    let result = client.proxy_probe_egress("EDGE_1").await.expect("探测结果");
+    assert_eq!(result["egressOk"], false);
+    assert_eq!(result["error"], "NO_ACTIVE_PROXY");
+    assert_eq!(result["exitIp"], serde_json::Value::Null);
+    assert_eq!(result["controlPlaneHealthy"], true);
+    assert_eq!(result["engineType"], 1);
+    assert_eq!(result["appliedRev"], 0);
+    assert_eq!(
+        shell_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "无绑定不应执行 curl 探测"
+    );
+}
+
+#[tokio::test]
+async fn proxy_probe_egress_control_plane_failure_is_structured() {
+    let router = Router::new().fallback(|| async {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "code": 500, "msg": "boom" })),
+        )
+    });
+    let base_url = spawn_mock(router).await;
+    let client = K30Client::new(&base_url).expect("构建 client");
+
+    let result = client.proxy_probe_egress("EDGE_1").await.expect("结构化结果");
+    assert_eq!(result["egressOk"], false);
+    assert_eq!(result["error"], "CONTROL_PLANE_UNAVAILABLE");
+    assert_eq!(result["controlPlaneHealthy"], false);
+    assert_eq!(result["engineType"], 0);
+    assert_eq!(result["appliedRev"], 0);
+    assert_eq!(result["exitIp"], serde_json::Value::Null);
+
+    // 业务 code=0（配置测试失败等）同样视为控制面不可用
+    let router = Router::new().fallback(|| async {
+        Json(serde_json::json!({ "code": 0, "msg": "config test failed" }))
+    });
+    let base_url = spawn_mock(router).await;
+    let client = K30Client::new(&base_url).expect("构建 client");
+    let result = client.proxy_probe_egress("EDGE_1").await.expect("结构化结果");
+    assert_eq!(result["egressOk"], false);
+    assert_eq!(result["error"], "CONTROL_PLANE_UNAVAILABLE");
+}
+
+#[tokio::test]
+async fn proxy_probe_egress_rejects_invalid_db_id() {
+    let client = K30Client::new("http://127.0.0.1:1").expect("构建 client");
+    let err = client
+        .proxy_probe_egress("../bad")
+        .await
+        .expect_err("非法 db_id 应返回错误");
+    assert_eq!(err.code, K30ErrorCode::InvalidInput);
+}
+
+#[tokio::test]
+async fn create_instance_rejects_out_of_range_count_before_network() {
+    let client = K30Client::new("http://127.0.0.1:1").expect("构建 client");
+    let base = K30CreateInstanceInput {
+        user_name: "user".to_string(),
+        image_repository: "repo".to_string(),
+        adi_id: None,
+        count: 0,
+        bool_start: false,
+        bool_macvlan: false,
+        country: None,
+        locale: None,
+        timezone: None,
+        resolution: None,
+        user_prop: None,
+    };
+    let err = client.create_instance(&base).await.expect_err("count=0 应被拒绝");
+    assert_eq!(err.code, K30ErrorCode::InvalidInput);
+
+    let too_many = K30CreateInstanceInput {
+        count: 13,
+        ..base.clone()
+    };
+    let err = client
+        .create_instance(&too_many)
+        .await
+        .expect_err("count=13 应被拒绝");
+    assert_eq!(err.code, K30ErrorCode::InvalidInput);
+
+    // count=12 通过本地校验，进入网络层后因不可达返回 Network
+    let boundary = K30CreateInstanceInput {
+        count: 12,
+        ..base
+    };
+    let err = client
+        .create_instance(&boundary)
+        .await
+        .expect_err("不可达主机应返回 Network");
+    assert_eq!(err.code, K30ErrorCode::Network);
+}
+
+/// 真机端到端验证（不随普通单测运行）：
+/// `XIYA_K30_E2E_BASE_URL=http://192.168.1.106:18182`
+/// `XIYA_K30_E2E_DB_ID=<实例 db_id>`
+/// `XIYA_K30_E2E_PROXY_JSON=<K30ProxyRequest JSON>`
+/// 用修改后的 `proxy_replace` + `proxy_probe_egress` 逻辑绑定代理并等待容器真实出口 IP。
+/// 环境变量仅在本机进程内传递，测试不打印代理凭据。
+#[tokio::test]
+#[ignore = "requires a live K30 host and XIYA_K30_E2E_* environment variables"]
+async fn live_k30_proxy_replace_and_egress_probe() {
+    use serde_json::Value;
+    use super::models::validate_k30_proxy_request;
+
+    let required = |name: &str| {
+        std::env::var(name).unwrap_or_else(|_| panic!("missing required environment variable {name}"))
+    };
+    let base_url = required("XIYA_K30_E2E_BASE_URL");
+    let db_id = required("XIYA_K30_E2E_DB_ID");
+    let request: K30ProxyRequest = serde_json::from_str(&required("XIYA_K30_E2E_PROXY_JSON"))
+        .expect("XIYA_K30_E2E_PROXY_JSON must be a valid K30ProxyRequest JSON object");
+    validate_k30_proxy_request(&request).expect("the E2E proxy request must pass local validation");
+    let client = K30Client::new(&base_url).expect("build K30 client");
+    let applied = client
+        .proxy_replace(&db_id, &request)
+        .await
+        .expect("proxy_replace must succeed");
+    assert_eq!(applied.get("code").and_then(Value::as_i64), Some(200));
+    // On Windows workstations the cargo test executable is not covered by the
+    // inbound firewall rule granted to the installed Xiya Browser. When an ADB
+    // binary is supplied, verify the container egress directly over ADB instead
+    // of requiring the embedded callback listener to be reachable.
+    if let Ok(adb) = std::env::var("XIYA_K30_E2E_ADB") {
+        let serial = required("XIYA_K30_E2E_ADB_SERIAL");
+        let output = std::process::Command::new(adb)
+            .args([
+                "-s",
+                &serial,
+                "shell",
+                "curl -sS -m 10 https://api.ipify.org",
+            ])
+            .output()
+            .expect("run adb shell egress probe");
+        let exit_ip = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        println!("k30 adb egress probe: exitIp={exit_ip} stderr={stderr}");
+        assert!(output.status.success(), "adb shell failed: {stderr}");
+        assert!(exit_ip.parse::<std::net::IpAddr>().is_ok(), "invalid exit IP: {exit_ip}");
+        return;
+    }
+    let probe = client
+        .proxy_probe_egress(&db_id)
+        .await
+        .expect("proxy_probe_egress must return a structured result");
+    let egress_ok = probe.get("egressOk").and_then(Value::as_bool).unwrap_or(false);
+    let exit_ip = probe
+        .get("exitIp")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let error = probe
+        .get("error")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    println!(
+        "k30 egress probe: egressOk={egress_ok} exitIp={} error={error:?}",
+        exit_ip.as_deref().unwrap_or("-")
+    );
+    assert!(egress_ok, "real container egress must succeed: {error:?}");
+    assert!(exit_ip.as_deref().is_some_and(|ip| ip.parse::<std::net::IpAddr>().is_ok()));
 }

@@ -3,12 +3,14 @@ import { AlertTriangle, Check, Loader2, Shield, Smartphone, X } from 'lucide-rea
 import { api } from '../../api';
 import type { ProxyView } from '../../types';
 import type { K30GlobalDefaultProxy, K30VpnNode } from '../../utils/vpnParser';
-import { isK30SupportedProtocol } from '../../utils/vpnParser';
+import { isK30SupportedProtocol, k30ProtocolWarning } from '../../utils/vpnParser';
 import {
   type K30HostConfig,
   type K30InstanceView,
   buildK30ProxyRequestFromVpnNode,
+  defaultBypassIpsForHost,
   normalizeInstanceRow,
+  normalizeProxyProbeResult,
   parseCommaLines,
   parseK30Error,
   statusTone
@@ -38,7 +40,7 @@ export function BindProxyToEdgeModal({
   const [instances, setInstances] = useState<K30InstanceView[]>([]);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [transitProxyId, setTransitProxyId] = useState('');
-  const [bypassIps, setBypassIps] = useState('192.168.1.0/24');
+  const [bypassIps, setBypassIps] = useState('');
   const [loading, setLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -72,6 +74,7 @@ export function BindProxyToEdgeModal({
     setConflictIds([]);
     setError(null);
     setSetAsGlobal(false);
+    setBypassIps('');
     let cancelled = false;
     (async () => {
       setLoading(true);
@@ -81,6 +84,8 @@ export function BindProxyToEdgeModal({
         setHosts(hostList);
         const picked = hostList.find((h) => h.isDefault)?.id ?? hostList[0]?.id ?? '';
         setHostId(picked);
+        const pickedHost = hostList.find((h) => h.id === picked);
+        setBypassIps(defaultBypassIpsForHost(pickedHost?.baseUrl ?? '').join(', '));
         if (picked) {
           await loadInstances(picked);
         } else {
@@ -113,6 +118,27 @@ export function BindProxyToEdgeModal({
   const activeLabel = proxy ? proxy.label : vpnNode ? vpnNode.name : '';
   const activeType = proxy ? proxy.proxyType : vpnNode ? vpnNode.protocol : '';
   const k30Compat = isK30SupportedProtocol(activeType);
+  const protocolWarning = k30ProtocolWarning(activeType);
+  const protocolBlocked = protocolWarning?.level === 'unsupported';
+
+  const triggerEgressProbe = (targetHostId: string, dbId: string, label: string) => {
+    // 绑定 invoke 已 resolve（Rust 侧会先 stop legacy/cbs 再 set），随后触发真实出网拨测
+    void api
+      .k30ProxyProbeEgress(targetHostId, dbId)
+      .then((raw) => {
+        const result = normalizeProxyProbeResult(raw);
+        if (!result) {
+          onNotify(`「${label}」出网拨测返回格式无法识别`, 'error');
+          return;
+        }
+        if (!result.egressOk) {
+          onNotify(`「${label}」出网不通 (${result.error || 'EGRESS_FAILED'})`, 'error');
+        }
+      })
+      .catch((err) => {
+        onNotify(`「${label}」出网拨测失败：${parseK30Error(err).message}`, 'error');
+      });
+  };
 
   const toggleId = (dbId: string) => {
     setSelectedIds((prev) =>
@@ -129,11 +155,12 @@ export function BindProxyToEdgeModal({
   };
 
   const applyBind = async (targetIds: string[], switchLegacyFirst = false) => {
-    if (!hostId || targetIds.length === 0) return;
+    if (!hostId || targetIds.length === 0 || protocolBlocked) return;
     setSubmitting(true);
     setError(null);
     const bypassIpList = parseCommaLines(bypassIps);
     let okCount = 0;
+    const boundIds: string[] = [];
     const newConflicts: string[] = [];
     const failed: string[] = [];
 
@@ -159,6 +186,7 @@ export function BindProxyToEdgeModal({
           );
         }
         okCount++;
+        boundIds.push(dbId);
       } catch (err) {
         const parsed = parseK30Error(err);
         if (parsed.code === 'LEGACY_PROXY_CONFLICT') {
@@ -187,6 +215,7 @@ export function BindProxyToEdgeModal({
         }
       }
       onNotify(`已将节点「${activeLabel}」绑定至 ${okCount} 台云手机`, 'success');
+      for (const dbId of boundIds) triggerEgressProbe(hostId, dbId, activeLabel);
       void loadInstances(hostId);
     }
     if (newConflicts.length > 0) {
@@ -218,11 +247,27 @@ export function BindProxyToEdgeModal({
         </div>
 
         {!k30Compat && (
-          <div className="rounded-lg border border-[var(--warning)]/40 bg-[var(--warning-soft)] px-3 py-2 text-xs text-[var(--warning)] flex items-start gap-2">
+          <div className="rounded-lg border border-[var(--danger)]/40 bg-[var(--danger-soft)] px-3 py-2 text-xs text-[var(--danger)] flex items-start gap-2">
             <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
             <span>
-              K30 CBS shared-mihomo 支持 <code>ss / vmess / vless / trojan / hysteria2 / anytls / socks5 / http</code>，暂不支持{' '}
-              <b>{activeType.toUpperCase()}</b>，绑定将会被宿主机拒绝。建议切换至兼容节点或 SOCKS5/HTTP 代理。
+              K30 CBS 不支持 <b>{activeType.toUpperCase()}</b>，绑定将会被宿主机拒绝；请选择
+              shadowsocks / vmess / vless / hysteria2 / socks5 / http。
+            </span>
+          </div>
+        )}
+        {k30Compat && protocolWarning && (
+          <div
+            className={`rounded-lg border px-3 py-2 text-xs flex items-start gap-2 ${
+              protocolBlocked
+                ? 'border-[var(--danger)]/40 bg-[var(--danger-soft)] text-[var(--danger)]'
+                : 'border-[var(--warning)]/40 bg-[var(--warning-soft)] text-[var(--warning)]'
+            }`}
+          >
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>
+              {protocolBlocked ? '已确认不可用：' : '实验性协议：'}
+              {protocolWarning.message}
+              {protocolBlocked ? '（绑定按钮已禁用；节点数据仍保留在节点库）' : ''}
             </span>
           </div>
         )}
@@ -242,6 +287,8 @@ export function BindProxyToEdgeModal({
                   onChange={(e) => {
                     const next = e.target.value;
                     setHostId(next);
+                    const nextHost = hosts.find((h) => h.id === next);
+                    setBypassIps(defaultBypassIpsForHost(nextHost?.baseUrl ?? '').join(', '));
                     void loadInstances(next);
                   }}
                   className="w-full rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-[var(--text)]"
@@ -292,7 +339,7 @@ export function BindProxyToEdgeModal({
                 type="text"
                 value={bypassIps}
                 onChange={(e) => setBypassIps(e.target.value)}
-                placeholder="192.168.1.0/24"
+                placeholder="例如 192.168.1.0/24（按宿主机网段自动填入）"
                 className="w-full rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] px-2.5 py-1.5 font-mono text-[var(--text)]"
               />
             </label>
@@ -381,7 +428,7 @@ export function BindProxyToEdgeModal({
               <button
                 type="button"
                 className="xiya-btn xiya-btn-secondary text-xs"
-                disabled={submitting}
+                disabled={submitting || protocolBlocked}
                 onClick={() => void applyBind(conflictIds, true)}
               >
                 一键清理旧版代理并切换（{conflictIds.length} 台）
@@ -397,7 +444,7 @@ export function BindProxyToEdgeModal({
           <button
             type="button"
             className="xiya-btn xiya-btn-primary"
-            disabled={submitting || selectedIds.length === 0 || !hostId || !k30Compat}
+            disabled={submitting || selectedIds.length === 0 || !hostId || !k30Compat || protocolBlocked}
             onClick={() => void applyBind(selectedIds, false)}
           >
             {submitting ? '绑定中…' : `绑定到所选云手机（${selectedIds.length}）`}

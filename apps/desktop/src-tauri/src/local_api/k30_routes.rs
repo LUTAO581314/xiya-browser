@@ -177,17 +177,11 @@ pub(super) async fn handle_edge_rest(
                 Ok(r) => r,
                 Err(err) => return Some(k30_http_error(err)),
             };
-            let switch_legacy = body
-                .get("switchFromLegacy")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
             match client_for(ctx, host_id.as_deref()) {
                 Ok(client) => {
-                    let out = if switch_legacy {
-                        client.switch_from_legacy_proxy(db_id, &req).await
-                    } else {
-                        client.proxy_set(db_id, &req).await
-                    };
+                    // K30 CBS 1.1.9.3.1 requires clearing both bindings before
+                    // a rebind; `switchFromLegacy` remains accepted for compat.
+                    let out = client.proxy_replace(db_id, &req).await;
                     match out {
                         Ok(data) => success(data),
                         Err(err) => k30_http_error(err),

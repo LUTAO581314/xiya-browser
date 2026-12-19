@@ -1,5 +1,21 @@
 # 更新记录
 
+## 0.4.2（2026-12-19）
+
+- **K30 云手机代理断网根治（基于 K30 CBS 1.1.9.3.1 真机实测）**：
+  - 真机定位：该固件的 `cbs_proxy_set` 对 VLESS / Hysteria2 仅传现代结构化字段时不会真正转发；同时 `cbs_proxy_get` / `proxy_get` 即使 SOCKS5 已真实出网仍返回 `engineType: 1`、`applied_rev: 0`、`healthy: true`。现改为「现代 + 旧版兼容」双形态请求体（顶层 `proxyName` / `type` / `ip` + 展平 `extra` + `nodes[0]`），并在重绑前自动清理 legacy 与 shared-mihomo 旧绑定（该固件热重绑会返回 200 但不生效）。
+  - 新增 `proxy_probe_egress` / Tauri Command `k30_proxy_probe_egress` / MCP 工具 `edge_proxy_probe_egress`：容器内以 root 执行 `curl https://api.ipify.org`，通过一次性局域网回调取回真实 `exitIp`、退出码与耗时；控制面 `healthy` 仅作诊断字段，`egressOk` + 合法 `exitIp` 才是唯一完成标准。云手机行内改为三态徽章（已通 / 已下发未拨测 / 出网不通）并提供「测出网」按钮与绑定后自动拨测。
+  - Clash YAML 解析重写：`null` / `Null` / `NULL` / `~` 正确解析为 null（根治 `flow: "null"`），支持多行缩进块级 YAML 与 `ws-opts` / `headers` / `reality-opts` / `grpc-opts` / `alpn` / `skip-cert-verify` 等嵌套字段；`extra` 递归清洗 null / undefined / 空串 / 字面量 `"null"` / `"undefined"`，拦截异常 SNI；VLESS 保留 `skip-cert-verify` / `alpn` / `ws-opts`；链式 `transit` 按契约序列化为 `type`（反序列化兼容旧 `proxyType`）；Shadowsocks 兼容旧版节点类型。
+  - 所有云手机绑定入口默认附带宿主所在网段的 `bypassIpList`（如 `192.168.1.0/24`）；宿主机 KPI 增加 Swap ≥ 85% 醒目告警（实测 K30 Swap 100%）；真机协议矩阵实测 `socks5` / `vless` / `hysteria2` / `shadowsocks` 可用，`anytls` 返回 `healthy: true` 但容器流量超时，已在 UI/筛选与协议校验中停用并明确提示。
+- **修复浏览器 `page_screenshot` 15s 超时**：首次截图改为 `fromSurface + optimizeForSpeed` 的 4s 短超时；超时或失败后在同一 CDP 连接发送 `Page.bringToFront` 与 `Emulation.setFocusEmulationEnabled(true)` 再重试一次。真实 Chromium 148 实测后台标签页与最小化窗口均可恢复并返回非空 JPEG/PNG。
+- **MCP 规范与安全加固**：
+  - `page_screenshot` / `edge_screenshot` 的 MCP `tools/call` 返回标准 `image` 内容块（raw base64 + 标准 `mimeType`）与精简 `text` 元信息块；`image/jpg` 归一化为 `image/jpeg`；REST 截图响应保持兼容。
+  - `edge_gps_inject` 本地校验经纬度范围与可选数值字段；`edge_upload_file_batch` 校验目标路径，拒绝 `..`、反斜杠、控制字符与白名单外目录；`edge_create_instance` 校验 `count` 1..=12；`edge_proxy_set` 本地预校验协议与必填字段；`edge_update_user_prop` / `edge_create_instance` 统一 `userProp` 接受 JSON 对象或合法 JSON 对象字符串。
+  - `export_cookies` 的 MCP 响应移除冗余 `cookiesJson`；`inject_cookies` 空存档错误明确区分「环境存档无 Cookie」与运行态实时 Cookie；团队作品不存在/媒体清理错误统一为 `文案（code）` 格式。
+  - **41 工具 MCP**：新增 `edge_proxy_probe_egress`（25 个浏览器/团队工具 + 16 个 `edge_*` 工具），同步更新 Skill 与 README。
+  - Team Server SQLite 启用 `auto_vacuum=INCREMENTAL`（旧库安全迁移）、启动与周期清理执行 `wal_checkpoint(TRUNCATE)` / `incremental_vacuum`，避免空库长期占用十余 MB。
+- 自动化：新增 K30 解析/双形态请求/探测回调、YAML 多行、MCP image 块、GPS/路径校验、团队 DB 维护等单元与集成测试。Team Server 协议与版本仍为 **v0.7.1**，本版桌面端无需升级服务端。
+
 ## 0.4.1（2026-12-19）
 
 - **轻量接入 VMOS Edge 原生云机 MCP SSE**：

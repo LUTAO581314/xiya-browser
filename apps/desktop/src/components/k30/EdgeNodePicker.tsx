@@ -4,8 +4,8 @@ import type { ProxyView } from '../../types';
 import {
   type K30VpnNode,
   type K30GlobalDefaultProxy,
+  getK30ProtocolSupport,
   isInfoNode,
-  isK30SupportedProtocol,
   formatLatencyTone
 } from '../../utils/vpnParser';
 
@@ -106,7 +106,7 @@ export function EdgeNodePicker({
     const map = new Map<string, K30VpnNode[]>();
     for (const n of vpnNodes) {
       if (n.isInfo || isInfoNode(n.name)) continue;
-      if (k30Only && !isK30SupportedProtocol(n.protocol)) continue;
+      if (k30Only && !getK30ProtocolSupport(n.protocol).usable) continue;
       if (kw) {
         const hay = `${n.name} ${n.protocol} ${n.server ?? ''} ${n.subscriptionName ?? ''}`.toLowerCase();
         if (!hay.includes(kw)) continue;
@@ -135,7 +135,7 @@ export function EdgeNodePicker({
   };
 
   const pickVpn = (n: K30VpnNode) => {
-    if (!isK30SupportedProtocol(n.protocol)) return;
+    if (!getK30ProtocolSupport(n.protocol).usable) return;
     setOpen(false);
     onSelectVpn(n);
   };
@@ -258,7 +258,7 @@ export function EdgeNodePicker({
                 checked={k30Only}
                 onChange={(e) => setK30Only(e.target.checked)}
               />
-              仅看 K30 兼容协议（ss / vmess / vless / trojan / hy2 / anytls / socks5 / http）
+              仅看 K30 可用协议（SOCKS5 / Shadowsocks / VLESS / Hysteria2 / HTTP；anytls 已停用、trojan 实验性）
             </label>
           </div>
 
@@ -313,15 +313,19 @@ export function EdgeNodePicker({
                   {groupName}（{list.length}）
                 </div>
                 {list.map((n) => {
-                  const supported = isK30SupportedProtocol(n.protocol);
+                  const support = getK30ProtocolSupport(n.protocol);
+                  const usable = support.usable;
+                  const blocked = support.warning?.level === 'unsupported';
+                  const experimental = support.warning?.level === 'experimental';
                   const active = matchedKey === `vpn:${n.id}`;
                   const lat = formatLatencyTone(n);
                   return (
                     <button
                       key={`vn-${n.id}`}
                       type="button"
-                      disabled={!supported}
-                      style={rowStyle(active, false, !supported)}
+                      disabled={!usable}
+                      title={support.warning?.message || support.reason || n.name}
+                      style={rowStyle(active, false, !usable)}
                       onClick={() => pickVpn(n)}
                     >
                       <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
@@ -331,11 +335,20 @@ export function EdgeNodePicker({
                         <span style={{ fontSize: 10, color: lat.colorVar, fontFamily: 'monospace' }}>
                           {lat.text}
                         </span>
-                        {!supported ? (
+                        {!support.supported ? (
                           <span style={{ fontSize: 10, color: 'var(--warning)' }}>不支持</span>
-                        ) : active ? (
-                          <span style={{ fontSize: 10, color: 'var(--accent)' }}>✓</span>
-                        ) : null}
+                        ) : blocked ? (
+                          <span style={{ fontSize: 10, color: 'var(--danger)' }}>已停用</span>
+                        ) : (
+                          <>
+                            {experimental && (
+                              <span style={{ fontSize: 10, color: 'var(--warning)' }}>实验性</span>
+                            )}
+                            {active && (
+                              <span style={{ fontSize: 10, color: 'var(--accent)' }}>✓</span>
+                            )}
+                          </>
+                        )}
                       </span>
                     </button>
                   );
@@ -345,7 +358,7 @@ export function EdgeNodePicker({
 
             {filteredProxies.length === 0 && groupedVpn.length === 0 && !globalTarget && (
               <div style={{ padding: '16px 10px', fontSize: 12, color: 'var(--muted)', textAlign: 'center' }}>
-                没有匹配的 K30 兼容节点
+                没有匹配的 K30 可用节点
               </div>
             )}
           </div>
