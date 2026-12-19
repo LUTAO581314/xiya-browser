@@ -27,11 +27,8 @@ const CITIES: Array<[string, number, number]> = [
   ['上海', 31.2304, 121.4737],
 ];
 
-const dbIdOf = (t: K30InstanceView) => (t as any).dbId;
-const nameOf = (t: K30InstanceView) => {
-  const a = t as any;
-  return String(a.phoneName ?? a.name ?? a.remark ?? a.dbId ?? '未命名');
-};
+const dbIdOf = (t: K30InstanceView) => t.dbId;
+const nameOf = (t: K30InstanceView) => t.userName || t.dbId || '未命名';
 const isHttp = (u: string) => /^https?:\/\/\S+$/i.test(u.trim());
 
 const inputCls =

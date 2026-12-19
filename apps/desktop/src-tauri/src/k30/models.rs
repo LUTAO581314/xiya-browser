@@ -490,6 +490,9 @@ fn map_proxy_type(raw: &str) -> Result<String, K30Error> {
         "ss" | "shadowsocks" => "ss",
         "vmess" => "vmess",
         "vless" => "vless",
+        "trojan" => "trojan",
+        "hysteria2" | "hy2" => "hysteria2",
+        "anytls" => "anytls",
         _ => {
             return Err(K30Error::invalid_input(format!(
                 "不支持的代理类型：{}",

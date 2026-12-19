@@ -7,6 +7,7 @@ import { isK30SupportedProtocol } from '../../utils/vpnParser';
 import {
   type K30HostConfig,
   type K30InstanceView,
+  buildK30ProxyRequestFromVpnNode,
   normalizeInstanceRow,
   parseCommaLines,
   parseK30Error,
@@ -142,12 +143,11 @@ export function BindProxyToEdgeModal({
           await api.k30ProxyStop(hostId, dbId, true);
         }
         if (vpnNode) {
-          await api.k30ProxySet(hostId, dbId, {
-            name: vpnNode.name,
-            proxyUrl: vpnNode.uri,
-            bypassIpList,
-            bypassDomainList: []
-          });
+          await api.k30ProxySet(
+            hostId,
+            dbId,
+            buildK30ProxyRequestFromVpnNode(vpnNode, null, bypassIpList)
+          );
         } else if (proxy) {
           await api.k30ProxySetFromXiya(
             hostId,
@@ -221,7 +221,7 @@ export function BindProxyToEdgeModal({
           <div className="rounded-lg border border-[var(--warning)]/40 bg-[var(--warning-soft)] px-3 py-2 text-xs text-[var(--warning)] flex items-start gap-2">
             <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
             <span>
-              K30 CBS shared-mihomo 目前仅支持 <code>ss / vmess / vless / socks5 / http</code>，暂不支持{' '}
+              K30 CBS shared-mihomo 支持 <code>ss / vmess / vless / trojan / hysteria2 / anytls / socks5 / http</code>，暂不支持{' '}
               <b>{activeType.toUpperCase()}</b>，绑定将会被宿主机拒绝。建议切换至兼容节点或 SOCKS5/HTTP 代理。
             </span>
           </div>

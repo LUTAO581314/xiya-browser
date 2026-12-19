@@ -6,8 +6,8 @@
 ## 1. 基线与门禁状态
 
 - 静态门禁：**通过**（0 个阻断项，19 个提示项）
-- 生产源码：**132** 个文件、**74,975** 行
-- 测试：**327** 个测试用例（Rust 316，Node 11），分布在 10 个独立测试文件（10,564 行）和 38 个含内联测试的 Rust 源文件
+- 生产源码：**132** 个文件、**75,198** 行
+- 测试：**327** 个测试用例（Rust 316，Node 11），分布在 10 个独立测试文件（10,569 行）和 38 个含内联测试的 Rust 源文件
 - 大型文件：30 个超过建议关注阈值 800 行，其中 14 个登记参考行数；行数仅作治理提示，不阻断正常修复
 - 跨文件重复：108 个 8 行重复窗口，覆盖约 1.0% 的规范化生产源码行
 - 高风险模式：`.ok()?` 静默丢弃 15 处，`unsafe` 20 处，TODO/FIXME/XXX/HACK 0 处
@@ -131,14 +131,15 @@
 
 - 生产源码 TODO/FIXME/HACK/XXX：**0** 处。
 - 启发式单引用私有 Rust 函数：**3** 个。
-- 启发式单引用导出 TypeScript/JavaScript 符号：**2** 个。
+- 启发式单引用导出 TypeScript/JavaScript 符号：**3** 个。
 - 该启发式会跳过 `#[cfg(test)]` 模块，但仍可能漏报宏生成或跨平台条件编译符号；最终以 CI 的 Rust 编译告警与人工复核为准。
 
 - Rust: `apps/desktop/src-tauri/src/team_sync/session_pack/portable.rs:364 `secure_store_rejects_unavailable_service``
 - Rust: `apps/desktop/src-tauri/src/team_sync/session_pack/portable.rs:375 `secure_store_rejects_failed_key_persistence``
 - Rust: `apps/desktop/src-tauri/src/team_sync/session_pack/portable.rs:384 `secure_store_verifies_created_key``
-- TS/JS: `apps/desktop/src/components/k30/edgeUtils.ts:464 `buildK30ProxyRequestFromXiyaProxy``
-- TS/JS: `apps/desktop/src/utils/vpnParser.ts:394 `maskVpnUri``
+- TS/JS: `apps/desktop/src/components/k30/edgeUtils.ts:576 `buildK30ProxyRequestFromXiyaProxy``
+- TS/JS: `apps/desktop/src/components/k30/edgeUtils.ts:617 `redactProxyDisplay``
+- TS/JS: `apps/desktop/src/utils/vpnParser.ts:445 `maskVpnUri``
 
 ## 8. 优先整改清单
 
@@ -164,7 +165,7 @@ CI 在 `.github/workflows/ci.yml` 的 `quality-gate` 任务中执行静态门禁
 - apps/desktop/src/api.ts: 1281 lines is above advisory review threshold 1200 (non-blocking)
 - apps/desktop/src/App.tsx: 1200 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
 - apps/desktop/src/components/k30/EdgeDevicesView.tsx: 1455 lines is above advisory review threshold 1200 (non-blocking)
-- apps/desktop/src/components/k30/EdgeProxyModal.tsx: 819 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
+- apps/desktop/src/components/k30/EdgeProxyModal.tsx: 821 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
 - apps/desktop/src/components/NewProfileModal.tsx: 879 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
 - apps/desktop/src/components/ProfilesView.tsx: 1050 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
 - apps/desktop/src/components/ProxiesView.tsx: 1469 lines is above advisory review threshold 1200 (non-blocking)

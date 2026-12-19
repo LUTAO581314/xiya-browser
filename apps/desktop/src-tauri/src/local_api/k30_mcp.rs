@@ -118,7 +118,7 @@ pub(super) fn edge_tools() -> Vec<Value> {
                 "transitProxyId": { "type": "string", "description": "可选，引用 Xiya 已保存的中转节点 ID。" },
                 "proxyUrl": { "type": "string" },
                 "name": { "type": "string" },
-                "proxyType": { "type": "string", "enum": ["socks5", "http", "shadowsocks", "vmess", "vless"] },
+                "proxyType": { "type": "string", "enum": ["socks5", "http", "ss", "shadowsocks", "vmess", "vless", "trojan", "hysteria2", "anytls"] },
                 "server": { "type": "string" },
                 "port": { "type": "integer" },
                 "extra": { "type": "object" },
