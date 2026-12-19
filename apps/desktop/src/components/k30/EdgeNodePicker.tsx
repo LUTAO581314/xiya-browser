@@ -258,7 +258,7 @@ export function EdgeNodePicker({
                 checked={k30Only}
                 onChange={(e) => setK30Only(e.target.checked)}
               />
-              仅看 K30 兼容协议（ss / vmess / vless / socks5 / http）
+              仅看 K30 兼容协议（ss / vmess / vless / trojan / hy2 / anytls / socks5 / http）
             </label>
           </div>
 

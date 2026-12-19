@@ -162,7 +162,7 @@ export function VpnNodesPanel({
   const handleSetGlobal = async (node: K30VpnNode) => {
     if (!isK30SupportedProtocol(node.protocol)) {
       onNotify(
-        `K30 CBS 暂不支持 ${node.protocol.toUpperCase()} 协议，请选择 SS / VMess / VLESS / SOCKS5 / HTTP 节点`,
+        `K30 CBS 暂不支持 ${node.protocol.toUpperCase()} 协议，请选择 ss / vmess / vless / trojan / hy2 / anytls / socks5 / http 节点`,
         'error'
       );
       return;
@@ -479,7 +479,7 @@ export function VpnNodesPanel({
                       title={
                         k30Ok
                           ? 'K30 shared-mihomo TPROXY 支持该协议'
-                          : 'K30 CBS shared-mihomo 仅支持 ss / vmess / vless / socks5 / http，不支持此协议'
+                          : 'K30 CBS shared-mihomo 支持 ss / vmess / vless / trojan / hysteria2 / anytls / socks5 / http，暂不支持此协议'
                       }
                     >
                       {k30Ok ? 'K30 兼容' : 'K30 不支持'}

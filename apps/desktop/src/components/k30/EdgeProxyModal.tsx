@@ -17,11 +17,11 @@ import {
 import { api } from '../../api';
 import type { ProxyView } from '../../types';
 import {
+  buildK30ProxyRequestFromVpnNode,
   type K30InstanceView,
   type K30ProxyRequest,
   parseCommaLines,
   parseK30Error,
-  redactProxyDisplay,
 } from './edgeUtils';
 
 type Tab = 'xiya' | 'uri' | 'advanced';
@@ -53,8 +53,8 @@ function errInfo(e: unknown): { code?: string; message: string } {
 }
 
 function proxyLabel(p: any): string {
-  const name = p?.name || p?.label || p?.id || '未命名节点';
-  const proto = p?.protocol || p?.type || '';
+  const name = p?.label || p?.name || p?.id || '未命名节点';
+  const proto = p?.proxyType || p?.protocol || p?.type || '';
   const host = p?.host || p?.server || '';
   const port = p?.port;
   const addr = host && port ? `${host}:${port}` : host;
@@ -71,7 +71,7 @@ export default function EdgeProxyModal({
   onNotify,
 }: EdgeProxyModalProps) {
   const dbId = instance?.dbId ?? '';
-  const instName = (instance as any)?.name || '未命名实例';
+  const instName = instance?.userName || instance?.dbId || '未命名实例';
 
   const [tab, setTab] = useState<Tab>('xiya');
   const [current, setCurrent] = useState<unknown>(null);
@@ -127,15 +127,9 @@ export default function EdgeProxyModal({
   const redactedSummary = useMemo(() => {
     if (!current) return '';
     try {
-      const r = (redactProxyDisplay as any)(current);
-      if (typeof r === 'string') return r;
-      return JSON.stringify(r ?? current, null, 2);
+      return JSON.stringify(current, null, 2);
     } catch {
-      try {
-        return JSON.stringify(current, null, 2);
-      } catch {
-        return String(current);
-      }
+      return String(current);
     }
   }, [current]);
 
@@ -144,10 +138,15 @@ export default function EdgeProxyModal({
     return p ? proxyLabel(p) : '未选择';
   };
 
-  const buildUriPayload = (): K30ProxyRequest => ({
-    proxyUrl: uriText.trim(),
-    name: uriName.trim() || undefined,
-  });
+  const buildUriPayload = (): K30ProxyRequest => {
+    const trimmed = uriText.trim();
+    const scheme = trimmed.split('://')[0]?.toLowerCase() ?? '';
+    return buildK30ProxyRequestFromVpnNode({
+      name: uriName.trim() || scheme || 'proxy',
+      protocol: scheme,
+      uri: trimmed
+    });
+  };
 
   const buildAdvancedRequest = (): K30ProxyRequest => {
     const extra: Record<string, unknown> = {};
@@ -178,8 +177,8 @@ export default function EdgeProxyModal({
         return;
       }
       const scheme = trimmedUri.split('://')[0]?.toLowerCase() ?? '';
-      if (scheme && !['ss', 'shadowsocks', 'vmess', 'vless', 'socks5', 'http', 'https'].includes(scheme)) {
-        setError(`K30 CBS shared-mihomo 暂不支持 ${scheme.toUpperCase()} 协议，仅支持 ss / vmess / vless / socks5 / http`);
+      if (scheme && !['ss', 'shadowsocks', 'vmess', 'vless', 'trojan', 'hysteria2', 'hy2', 'anytls', 'socks5', 'http', 'https'].includes(scheme)) {
+        setError(`不支持的协议：${scheme.toUpperCase()}`);
         return;
       }
     }
@@ -614,9 +613,12 @@ export default function EdgeProxyModal({
                   >
                     <option value="socks5">socks5</option>
                     <option value="http">http</option>
-                    <option value="shadowsocks">shadowsocks</option>
+                    <option value="ss">shadowsocks (ss)</option>
                     <option value="vmess">vmess</option>
                     <option value="vless">vless</option>
+                    <option value="trojan">trojan</option>
+                    <option value="hysteria2">hysteria2</option>
+                    <option value="anytls">anytls</option>
                   </select>
                 </div>
                 <div className="sm:col-span-2">

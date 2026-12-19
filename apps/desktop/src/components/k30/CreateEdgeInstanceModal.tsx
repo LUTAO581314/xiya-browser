@@ -162,20 +162,23 @@ export default function CreateEdgeInstanceModal({
     }
     setSubmitting(true);
     try {
-      const input = {
+      const m = /^(\d+)x(\d+)@(\d+)$/.exec(resolution);
+      const resObj = m
+        ? { width: Number(m[1]), height: Number(m[2]), dpi: Number(m[3]), fps: 30 }
+        : undefined;
+      await api.k30CreateInstance(hostId, {
         userName: trimmed,
-        image,
-        adiID,
+        imageRepository: image,
+        adiId: adiID ? Number(adiID) || undefined : undefined,
         count,
-        networkMode,
+        boolStart: autoStart,
+        boolMacvlan: networkMode === 'macvlan',
         country,
-        language,
+        locale: language,
         timezone,
-        resolution,
-        autoStart,
-      };
-      await api.k30CreateInstance(hostId, input as any);
-      onNotify('实例创建成功', 'success');
+        resolution: resObj
+      });
+      onNotify('实例创建已提交', 'success');
       onCreated();
       onClose();
     } catch (e) {

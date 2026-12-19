@@ -7,8 +7,12 @@
   - 升级 `vpnParser.ts` `parseInlineYamlObject`，完整解析嵌套对象与数组（`ws-opts`、`reality-opts`、`grpc-opts`、`headers`）。
   - 升级 `edgeUtils.ts` `buildK30ProxyRequestFromVpnNode` 与 `BindProxyToEdgeModal.tsx`：存在 `rawConfig` 时改为下发结构化 `{ name, proxyType, server, port, extra }`（包含 `uuid` / `tls` / `network` / `ws-opts` / `reality-opts` 等完整字段，自动映射 `ss` → `shadowsocks`），避免再把无 UUID 的占位 URI 发给 K30。
 - **云手机预览抽屉升级为可交互控制窗（`EdgePreviewDrawer.tsx`）**：
-  - 接入 K30 真实 `android_api/v2/{db_id}` 控制接口：直接**点击屏幕**（`input/click`）、**拖拽滑动**（`input/swipe`）、**文字输入**（`input/text`）及底部 **返回 / 主页 / 多任务 / 音量± / 电源**（`input/keyevent`），并实时读取 `display/info` 获取真实渲染分辨率（例如 `phone-01` 实际为 `720×1184`）精确映射触控坐标。
+  - 接入 K30 真实控制接口：经 `k30ExecShell` 下发 Android `input tap` / `input swipe` / `input text` / `input keyevent`（规避实测 K30 `android_api/v2` 偶发 Go HTTP `malformed MIME header` 故障），并实时读取 `display/info` 获取真实渲染分辨率（例如 `phone-01` 实际为 `720×1184`）精确映射触控坐标。
   - 修复 `EdgePreviewDrawer` 底部重启按钮错传 `'restart'`（真实动作名 `'reboot'`），打开窗口默认开启 2s 自动刷新且每次操作后 350ms 自动刷帧。
+- **解锁全部实测 K30 mihomo 协议并修复「创建云机」/「高级代理」隐藏 Bug**：
+  - 实测 K30 `1.1.9.3.1` 底层 mihomo 支持 `ss` / `vmess` / `vless` / `trojan` / `hysteria2` / `anytls` / `socks5` / `http` 全协议（`HEALTHY=True`），但拒绝 `proxyType: "shadowsocks"`（须传 `"ss"`）与旧版 `proxyUrl` 中的 `anytls://`；已统一改走结构化对象并在 `edgeUtils.ts` 增加 URI → 结构化转换（`parseStructuredFromUri`）。
+  - 修复 `CreateEdgeInstanceModal.tsx` 错误字段名（`imageRepository` / `adiId` / `boolStart` / `boolMacvlan` / `locale` / `resolution` 对象，移除 `as any`）。
+  - 修复 `EdgeProxyModal.tsx`（`instance.userName`、`proxyLabel`、`JSON.stringify`、`ss` / `trojan` / `hysteria2` / `anytls` 下拉选项）及 `EdgeBatchOpsModal.tsx` 实例名称读取。
 - Team Server 仍为 **v0.7.1**，无需升级服务端。
 
 ## 0.3.9（2026-12-19）

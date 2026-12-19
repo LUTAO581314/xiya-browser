@@ -437,13 +437,86 @@ function normalizeProxyType(raw: string): string {
 
 function normalizeK30ProxyType(raw: string): string {
   const p = (raw || '').toLowerCase().trim();
-  if (p === 'ss' || p === 'shadowsocks') return 'shadowsocks';
+  if (p === 'ss' || p === 'shadowsocks') return 'ss';
+  if (p === 'hy2' || p === 'hysteria2') return 'hysteria2';
   if (p === 'socks5' || p === 'socks' || p === 'socks5h') return 'socks5';
   if (p === 'http' || p === 'https') return 'http';
   return p;
 }
 
-/** 从 VPN 节点构造 K30 cbs_proxy_set 请求（优先使用 Clash rawConfig 结构化字段，修复无 uuid 报错）。 */
+/** 将常见 URI（anytls / hysteria2 / hy2 / trojan / vless）解析为 K30 结构化 proxy 对象，绕过 K30 旧版 proxyUrl 解析器限制。 */
+function parseStructuredFromUri(uri: string, fallbackName: string): K30ProxyRequest | null {
+  const trimmed = (uri || '').trim();
+  if (!trimmed) return null;
+  let url: URL;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  const scheme = url.protocol.replace(/:$/, '').toLowerCase();
+  const proxyType = normalizeK30ProxyType(scheme);
+  const server = url.hostname.replace(/^\[|\]$/g, '').trim();
+  const port = Number(url.port || (scheme === 'https' ? 443 : 0));
+  if (!server || !port) return null;
+
+  const user = decodeURIComponent(url.username || '');
+  const pass = decodeURIComponent(url.password || '');
+  const q = url.searchParams;
+  const extra: Record<string, unknown> = {};
+
+  const sni = q.get('sni') || q.get('peer') || q.get('servername');
+  const insecure = q.get('insecure') || q.get('allowInsecure');
+  const alpn = q.get('alpn');
+  const fp = q.get('fp');
+
+  if (proxyType === 'anytls' || proxyType === 'hysteria2' || proxyType === 'trojan') {
+    const secret = pass ? `${user}:${pass}` : user;
+    if (secret) extra.password = secret;
+    if (sni) extra.sni = sni;
+    if (insecure === '1' || insecure === 'true') extra['skip-cert-verify'] = true;
+    if (alpn) extra.alpn = alpn.split(',').map((s) => s.trim()).filter(Boolean);
+    if (fp) extra['client-fingerprint'] = fp;
+    if (proxyType === 'hysteria2') {
+      const obfs = q.get('obfs');
+      const obfsPwd = q.get('obfs-password');
+      if (obfs) extra.obfs = obfs;
+      if (obfsPwd) extra['obfs-password'] = obfsPwd;
+    }
+    return { name: fallbackName, proxyType, server, port, extra };
+  }
+
+  if (proxyType === 'vless') {
+    if (!user) return null;
+    extra.uuid = user;
+    const net = q.get('type') || q.get('network');
+    const sec = q.get('security');
+    const flow = q.get('flow');
+    const pbk = q.get('pbk');
+    const sid = q.get('sid');
+    const path = q.get('path');
+    const host = q.get('host');
+    if (net) extra.network = net;
+    if (sec === 'tls' || sec === 'reality') extra.tls = true;
+    if (sni) extra.servername = sni;
+    if (flow) extra.flow = flow;
+    if (fp) extra['client-fingerprint'] = fp;
+    if (pbk) {
+      extra['reality-opts'] = { 'public-key': pbk, ...(sid ? { 'short-id': sid } : {}) };
+    }
+    if (net === 'ws' && (path || host)) {
+      extra['ws-opts'] = {
+        ...(path ? { path } : {}),
+        ...(host ? { headers: { Host: host } } : {})
+      };
+    }
+    return { name: fallbackName, proxyType, server, port, extra };
+  }
+
+  return null;
+}
+
+/** 从 VPN 节点构造 K30 cbs_proxy_set 请求（优先结构化字段，完整支持 ss/vmess/vless/trojan/hysteria2/anytls/socks5/http）。 */
 export function buildK30ProxyRequestFromVpnNode(
   node: {
     name: string;
@@ -464,7 +537,7 @@ export function buildK30ProxyRequestFromVpnNode(
   bypassIpList?: string[]
 ): K30ProxyRequest {
   const rc = node.rawConfig && typeof node.rawConfig === 'object' ? node.rawConfig : null;
-  let req: K30ProxyRequest;
+  let req: K30ProxyRequest | null = null;
 
   if (rc && (rc.server || node.server) && Number(rc.port ?? node.port ?? 0) > 0) {
     const proxyType = normalizeK30ProxyType(String(rc.type ?? node.protocol ?? ''));
@@ -485,7 +558,7 @@ export function buildK30ProxyRequestFromVpnNode(
       ...(Object.keys(extra).length > 0 ? { extra } : {})
     };
   } else {
-    req = {
+    req = parseStructuredFromUri(node.uri, node.name) ?? {
       name: node.name,
       proxyUrl: node.uri
     };

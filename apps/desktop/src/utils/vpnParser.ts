@@ -58,6 +58,10 @@ const K30_SUPPORTED_PROTOCOLS = new Set([
   'ss',
   'vmess',
   'vless',
+  'trojan',
+  'hysteria2',
+  'hy2',
+  'anytls',
   'socks5',
   'http',
   'https'

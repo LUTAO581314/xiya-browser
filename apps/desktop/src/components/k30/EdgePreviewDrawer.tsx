@@ -220,19 +220,15 @@ export function EdgePreviewDrawer({
 
     setSendingTouch(true);
     try {
+      // 优先走 /android_api/v1/shell 的 Android input 命令，规避 K30 v2 代理偶发 HTTP malformed MIME header 故障
       if (dx > 12 || dy > 12) {
-        await api.k30ControlForward(hostId, dbId, 'POST', 'input/swipe', {
-          start_x: start.x,
-          start_y: start.y,
-          end_x: end.x,
-          end_y: end.y,
-          duration: 320
-        });
+        await api.k30ExecShell(
+          hostId,
+          dbId,
+          `input swipe ${start.x} ${start.y} ${end.x} ${end.y} 300`
+        );
       } else {
-        await api.k30ControlForward(hostId, dbId, 'POST', 'input/click', {
-          x: end.x,
-          y: end.y
-        });
+        await api.k30ExecShell(hostId, dbId, `input tap ${end.x} ${end.y}`);
       }
       scheduleRefresh();
     } catch (err) {
@@ -246,9 +242,7 @@ export function EdgePreviewDrawer({
     if (!hostId || !dbId) return;
     setSendingTouch(true);
     try {
-      await api.k30ControlForward(hostId, dbId, 'POST', 'input/keyevent', {
-        key_code: keyCode
-      });
+      await api.k30ExecShell(hostId, dbId, `input keyevent ${Math.round(keyCode)}`);
       scheduleRefresh();
     } catch (err) {
       onNotify(`${label}失败：${parseK30Error(err).message}`, 'error');
@@ -260,9 +254,11 @@ export function EdgePreviewDrawer({
   const sendText = async () => {
     const txt = textInput;
     if (!txt || !hostId || !dbId) return;
+    // Android `input text` 中空格需转义为 `%s`，单引号按 POSIX sh 方式转义
+    const safeSh = txt.replace(/ /g, '%s').replace(/'/g, `'\\''`);
     setSendingTouch(true);
     try {
-      await api.k30ControlForward(hostId, dbId, 'POST', 'input/text', { text: txt });
+      await api.k30ExecShell(hostId, dbId, `input text '${safeSh}'`);
       setTextInput('');
       scheduleRefresh();
     } catch (err) {
