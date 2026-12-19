@@ -37,6 +37,8 @@ use crate::AppContext;
 
 mod http_api;
 use http_api::serve;
+mod k30_remote;
+use k30_remote::K30LeaseStore;
 #[cfg(test)]
 use http_api::fetch_targets_json;
 mod screencast;
@@ -260,6 +262,7 @@ struct ServerState {
     limiter: LoginLimiter,
     online: Arc<AtomicUsize>,
     shutdown: watch::Receiver<bool>,
+    k30_leases: Arc<K30LeaseStore>,
 }
 
 fn config_of(ctx: &AppContext) -> Result<RemoteConsoleConfig, String> {
@@ -481,6 +484,7 @@ fn restart(app: &AppHandle) {
         limiter: LoginLimiter::new(),
         online: ctx.remote_console.online.clone(),
         shutdown: shutdown_rx,
+        k30_leases: Arc::new(K30LeaseStore::new()),
     });
     runtime.port = Some(port);
     runtime.address = bound;

@@ -968,6 +968,27 @@
       <span id="filter-summary" class="filter-summary"></span>
     </div>
     <div id="profile-grid" class="profile-grid"></div>
+
+    <section id="k30-section" style="margin-top:20px;border:1px solid rgba(148,163,184,.22);border-radius:14px;padding:14px;background:rgba(15,23,42,.42);" hidden>
+      <div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <strong style="font-size:14px;">K30 云机（边缘实机）</strong>
+          <select id="k30-host-select" class="input-select" aria-label="选择 K30 宿主机" style="min-width:160px;"></select>
+          <span id="k30-host-meta" style="font-size:12px;opacity:.78;"></span>
+        </div>
+        <button id="k30-refresh-btn" type="button" class="btn btn-sm">刷新 K30</button>
+      </div>
+      <div id="k30-grid" class="profile-grid"></div>
+      <div id="k30-modal" style="position:fixed;inset:0;z-index:999;background:rgba(0,0,0,.68);display:none;align-items:center;justify-content:center;padding:16px;">
+        <div style="max-width:460px;width:100%;max-height:90vh;overflow:auto;background:#0f172a;border:1px solid rgba(148,163,184,.3);border-radius:14px;padding:14px;color:#e2e8f0;">
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">
+            <strong id="k30-modal-title" style="font-size:14px;">K30 预览</strong>
+            <button id="k30-modal-close" type="button" class="btn btn-sm">关闭</button>
+          </div>
+          <div id="k30-modal-body" style="font-size:12px;"></div>
+        </div>
+      </div>
+    </section>
   </main>
 
   <footer class="footer">
@@ -1556,6 +1577,7 @@
       state.overviewError = '';
       ui.overviewError.hidden = true;
       renderOverview();
+      if (typeof loadK30Remote === 'function') loadK30Remote();
       hideBoot();
       if (state.screen !== 'viewer') showScreen('overview');
       if (opts.manual) showToast('总览已刷新', 'ok');
@@ -4465,10 +4487,206 @@
     window.addEventListener('paste', handleGlobalPaste);
   }
 
+  /* ------------------------------------------------------------------ *
+   * K30 边缘实机团队远程操控（经 /remote/api/edge/* 或反向中继）
+   * ------------------------------------------------------------------ */
+  var k30State = { hosts: [], hostId: '', proxies: [], instances: [], holder: '' };
+  try {
+    k30State.holder = sessionStorage.getItem('xiya_k30_holder') || ('remote-' + Math.random().toString(36).slice(2, 7));
+    sessionStorage.setItem('xiya_k30_holder', k30State.holder);
+  } catch (err) {
+    k30State.holder = 'remote-web';
+  }
+
+  function k30El(id) { return document.getElementById(id); }
+
+  function k30Esc(str) {
+    return String(str == null ? '' : str).replace(/[&<>"']/g, function (c) {
+      return ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c];
+    });
+  }
+
+  function k30ErrMsg(err) {
+    if (err && err.data && err.data.error && err.data.error.message) return err.data.error.message;
+    return (err && err.message) || '操作失败';
+  }
+
+  function k30OpenModal(title, html) {
+    var m = k30El('k30-modal');
+    if (!m) return;
+    k30El('k30-modal-title').textContent = title;
+    k30El('k30-modal-body').innerHTML = html;
+    m.style.display = 'flex';
+  }
+
+  function k30CloseModal() {
+    var m = k30El('k30-modal');
+    if (m) m.style.display = 'none';
+  }
+
+  function loadK30Remote() {
+    var sec = k30El('k30-section');
+    if (!sec) return;
+    apiFetch(REMOTE_BASE + '/api/edge/hosts').then(function (res) {
+      var hosts = Array.isArray(res.data) ? res.data : [];
+      k30State.hosts = hosts;
+      if (!hosts.length) { sec.hidden = true; return; }
+      sec.hidden = false;
+      if (!k30State.hostId || !hosts.some(function (h) { return h.id === k30State.hostId; })) {
+        var def = hosts.find(function (h) { return h.isDefault; }) || hosts[0];
+        k30State.hostId = def.id;
+      }
+      var sel = k30El('k30-host-select');
+      sel.innerHTML = hosts.map(function (h) {
+        return '<option value="' + k30Esc(h.id) + '"' + (h.id === k30State.hostId ? ' selected' : '') + '>' + k30Esc(h.name) + '</option>';
+      }).join('');
+      return Promise.all([
+        apiFetch(REMOTE_BASE + '/api/edge/host/status?hostId=' + encodeURIComponent(k30State.hostId)),
+        apiFetch(REMOTE_BASE + '/api/edge/proxies').catch(function () { return { data: [] }; })
+      ]).then(function (pair) {
+        var ov = (pair[0] && pair[0].data) || {};
+        k30State.proxies = Array.isArray(pair[1] && pair[1].data) ? pair[1].data : [];
+        k30State.instances = Array.isArray(ov.instances) ? ov.instances : [];
+        var sys = ov.systemInfo || {};
+        var meta = (ov.online ? '在线' : '离线') +
+          (sys.cpu !== undefined ? ' · CPU ' + sys.cpu + '%' : '') +
+          (sys.mem_percent !== undefined ? ' · 内存 ' + sys.mem_percent + '%' : '') +
+          (sys.temperatures !== undefined ? ' · ' + sys.temperatures + '°C' : '') +
+          ' · ' + k30State.instances.length + ' 台实例';
+        k30El('k30-host-meta').textContent = meta;
+        renderK30Grid();
+      });
+    }).catch(function (err) {
+      if (!handle401(err) && k30El('k30-host-meta')) {
+        k30El('k30-host-meta').textContent = '读取失败：' + k30ErrMsg(err);
+      }
+    });
+  }
+
+  function renderK30Grid() {
+    var grid = k30El('k30-grid');
+    if (!grid) return;
+    if (!k30State.instances.length) {
+      grid.innerHTML = '<div style="font-size:12px;opacity:.7;padding:8px;">暂无 K30 实例</div>';
+      return;
+    }
+    grid.innerHTML = k30State.instances.map(function (raw) {
+      var dbId = raw.db_id || raw.dbId || raw.name || '';
+      var name = raw.user_name || raw.userName || dbId;
+      var status = String(raw.status || raw.state || 'unknown').toLowerCase();
+      var ip = (raw.is_macvlan || raw.bool_macvlan) ? (raw.macvlan_ip || raw.ip || '-') : 'NAT';
+      var lockBadge = raw.lockHolder ? '<span style="font-size:11px;color:#fbbf24;">🔒 ' + k30Esc(raw.lockHolder) + '</span>' : '';
+      var isRun = status === 'running';
+      return '<article style="border:1px solid rgba(148,163,184,.25);border-radius:12px;padding:12px;background:rgba(30,41,59,.55);display:flex;flex-direction:column;gap:8px;">' +
+        '<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:6px;">' +
+          '<div><div style="font-weight:600;font-size:13px;">' + k30Esc(name) + '</div>' +
+          '<div style="font-size:11px;opacity:.65;font-family:monospace;">' + k30Esc(dbId) + ' · ' + k30Esc(ip) + '</div></div>' +
+          '<div style="text-align:right;"><span style="font-size:11px;color:' + (isRun ? '#4ade80' : '#94a3b8') + ';">● ' + k30Esc(status) + '</span><br>' + lockBadge + '</div>' +
+        '</div>' +
+        '<div style="display:flex;flex-wrap:wrap;gap:6px;">' +
+          '<button type="button" class="btn btn-sm" data-k30-shot="' + k30Esc(dbId) + '" data-k30-name="' + k30Esc(name) + '">截图</button>' +
+          '<button type="button" class="btn btn-sm" data-k30-act="' + (isRun ? 'stop' : 'run') + '" data-k30-id="' + k30Esc(dbId) + '">' + (isRun ? '停止' : '启动') + '</button>' +
+          '<button type="button" class="btn btn-sm" data-k30-act="reboot" data-k30-id="' + k30Esc(dbId) + '">重启</button>' +
+          '<button type="button" class="btn btn-sm" data-k30-proxy="' + k30Esc(dbId) + '" data-k30-name="' + k30Esc(name) + '">代理</button>' +
+          '<button type="button" class="btn btn-sm" data-k30-adb="' + k30Esc(dbId) + '">ADB</button>' +
+        '</div>' +
+      '</article>';
+    }).join('');
+  }
+
+  function bindK30Events() {
+    var sel = k30El('k30-host-select');
+    if (sel) sel.addEventListener('change', function () { k30State.hostId = sel.value; loadK30Remote(); });
+    var rf = k30El('k30-refresh-btn');
+    if (rf) rf.addEventListener('click', loadK30Remote);
+    var mc = k30El('k30-modal-close');
+    if (mc) mc.addEventListener('click', k30CloseModal);
+    var grid = k30El('k30-grid');
+    if (!grid) return;
+    grid.addEventListener('click', function (ev) {
+      var btn = ev.target.closest('button');
+      if (!btn) return;
+      var shotId = btn.getAttribute('data-k30-shot');
+      if (shotId) {
+        k30OpenModal(btn.getAttribute('data-k30-name') + ' 实时截图', '<div>加载中…</div>');
+        apiFetch(REMOTE_BASE + '/api/edge/instances/' + encodeURIComponent(shotId) + '/screenshot?hostId=' + encodeURIComponent(k30State.hostId))
+          .then(function (r) {
+            var u = r.data && r.data.dataUrl;
+            k30OpenModal(btn.getAttribute('data-k30-name') + ' 实时截图', u ? '<img src="' + k30Esc(u) + '" style="width:100%;border-radius:8px;" alt="K30 screenshot">' : '暂无截图数据');
+          })
+          .catch(function (e) { k30OpenModal('截图失败', k30Esc(k30ErrMsg(e))); });
+        return;
+      }
+      var act = btn.getAttribute('data-k30-act');
+      if (act) {
+        var id = btn.getAttribute('data-k30-id');
+        apiFetch(REMOTE_BASE + '/api/edge/instances/' + encodeURIComponent(id) + '/action', {
+          method: 'POST',
+          body: { hostId: k30State.hostId, action: act, holder: k30State.holder }
+        }).then(function () {
+          showToast('已下发 K30 指令：' + act, 'ok');
+          setTimeout(loadK30Remote, 1200);
+        }).catch(function (e) {
+          if (!handle401(e)) showToast(k30ErrMsg(e), 'error');
+        });
+        return;
+      }
+      var adbId = btn.getAttribute('data-k30-adb');
+      if (adbId) {
+        apiFetch(REMOTE_BASE + '/api/edge/instances/' + encodeURIComponent(adbId) + '/adb?hostId=' + encodeURIComponent(k30State.hostId))
+          .then(function (r) {
+            var d = r.data || {};
+            var cmd = (d.data && d.data.adb_command) || d.msg || JSON.stringify(d);
+            k30OpenModal('ADB 连接命令', '<code style="word-break:break-all;">' + k30Esc(cmd) + '</code>');
+          }).catch(function (e) { showToast(k30ErrMsg(e), 'error'); });
+        return;
+      }
+      var proxyId = btn.getAttribute('data-k30-proxy');
+      if (proxyId) {
+        var opts = '<option value="">— 选择出口代理 —</option>' + k30State.proxies.map(function (p) {
+          return '<option value="' + k30Esc(p.id) + '">' + k30Esc(p.label) + ' (' + k30Esc(p.proxyType) + ')</option>';
+        }).join('');
+        var tOpts = '<option value="">无（单跳直连出口）</option>' + k30State.proxies.map(function (p) {
+          return '<option value="' + k30Esc(p.id) + '">' + k30Esc(p.label) + '</option>';
+        }).join('');
+        k30OpenModal(btn.getAttribute('data-k30-name') + ' 代理绑定 (TPROXY)',
+          '<div style="display:flex;flex-direction:column;gap:10px;">' +
+          '<label>出口节点：<select id="k30-p-exit" class="input-select" style="width:100%;margin-top:4px;">' + opts + '</select></label>' +
+          '<label>中转节点（可选 transit）：<select id="k30-p-transit" class="input-select" style="width:100%;margin-top:4px;">' + tOpts + '</select></label>' +
+          '<div style="display:flex;gap:8px;justify-content:flex-end;">' +
+          '<button type="button" class="btn btn-sm" id="k30-p-stop" style="color:#f87171;">停止代理 (fail-open)</button>' +
+          '<button type="button" class="btn btn-sm" id="k30-p-bind">绑定/覆盖代理</button>' +
+          '</div></div>'
+        );
+        k30El('k30-p-bind').onclick = function () {
+          var eid = k30El('k30-p-exit').value;
+          if (!eid) { showToast('请先选择出口代理节点', 'error'); return; }
+          var tid = k30El('k30-p-transit').value || null;
+          apiFetch(REMOTE_BASE + '/api/edge/instances/' + encodeURIComponent(proxyId) + '/proxy', {
+            method: 'POST',
+            body: { hostId: k30State.hostId, proxyId: eid, transitProxyId: tid, holder: k30State.holder }
+          }).then(function () {
+            showToast('K30 代理绑定已下发', 'ok'); k30CloseModal(); loadK30Remote();
+          }).catch(function (e) { showToast(k30ErrMsg(e), 'error'); });
+        };
+        k30El('k30-p-stop').onclick = function () {
+          if (!window.confirm('注意：停止代理为 fail-open，实例将恢复宿主机直连！确认停止？')) return;
+          apiFetch(REMOTE_BASE + '/api/edge/instances/' + encodeURIComponent(proxyId) + '/proxy/stop', {
+            method: 'POST',
+            body: { hostId: k30State.hostId, holder: k30State.holder }
+          }).then(function () {
+            showToast('已停止 K30 代理', 'ok'); k30CloseModal(); loadK30Remote();
+          }).catch(function (e) { showToast(k30ErrMsg(e), 'error'); });
+        };
+      }
+    });
+  }
+
   function init() {
     initUI();
     applyDeviceFormFactor();
     bindEvents();
+    bindK30Events();
     updatePinUI();
     updateCredentialVisibility();
     renderLoginButton();

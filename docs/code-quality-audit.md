@@ -6,10 +6,10 @@
 ## 1. 基线与门禁状态
 
 - 静态门禁：**通过**（0 个阻断项，19 个提示项）
-- 生产源码：**124** 个文件、**69,093** 行
-- 测试：**319** 个测试用例（Rust 308，Node 11），分布在 10 个独立测试文件（10,425 行）和 36 个含内联测试的 Rust 源文件
+- 生产源码：**125** 个文件、**69,862** 行
+- 测试：**321** 个测试用例（Rust 310，Node 11），分布在 10 个独立测试文件（10,435 行）和 37 个含内联测试的 Rust 源文件
 - 大型文件：30 个超过建议关注阈值 800 行，其中 14 个登记参考行数；行数仅作治理提示，不阻断正常修复
-- 跨文件重复：106 个 8 行重复窗口，覆盖约 1.0% 的规范化生产源码行
+- 跨文件重复：111 个 8 行重复窗口，覆盖约 1.1% 的规范化生产源码行
 - 高风险模式：`.ok()?` 静默丢弃 15 处，`unsafe` 20 处，TODO/FIXME/XXX/HACK 0 处
 
 ## 2. 自动检查范围
@@ -53,7 +53,7 @@
 | 1050 | `apps/desktop/src/components/ProfilesView.tsx` | — | 超软阈值（提示） |
 | 1004 | `apps/desktop/src-tauri/src/hygiene.rs` | — | 超软阈值（提示） |
 | 999 | `apps/desktop/src-tauri/src/session_lifecycle.rs` | — | 超软阈值（提示） |
-| 945 | `apps/desktop/src-tauri/src/remote_console/http_api.rs` | — | 超软阈值（提示） |
+| 947 | `apps/desktop/src-tauri/src/remote_console/http_api.rs` | — | 超软阈值（提示） |
 
 ## 4. 复杂度热点（Rust 分支代理指标）
 
@@ -161,7 +161,7 @@ CI 在 `.github/workflows/ci.yml` 的 `quality-gate` 任务中执行静态门禁
 
 - apps/desktop/src/api.ts: 1145 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
 - apps/desktop/src/App.tsx: 1199 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
-- apps/desktop/src/components/k30/EdgeDevicesView.tsx: 875 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
+- apps/desktop/src/components/k30/EdgeDevicesView.tsx: 876 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
 - apps/desktop/src/components/k30/EdgeProxyModal.tsx: 801 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
 - apps/desktop/src/components/NewProfileModal.tsx: 879 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
 - apps/desktop/src/components/ProfilesView.tsx: 1050 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
@@ -171,7 +171,7 @@ CI 在 `.github/workflows/ci.yml` 的 `quality-gate` 任务中执行静态门禁
 - apps/desktop/src-tauri/src/lib.rs: 2313 lines is above advisory reference 2283 (non-blocking); review whether a focused extraction is warranted
 - apps/desktop/src-tauri/src/local_api/mcp.rs: 864 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
 - apps/desktop/src-tauri/src/relay.rs: 1269 lines is above advisory reference 1255 (non-blocking); review whether a focused extraction is warranted
-- apps/desktop/src-tauri/src/remote_console/http_api.rs: 945 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
+- apps/desktop/src-tauri/src/remote_console/http_api.rs: 947 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
 - apps/desktop/src-tauri/src/session_lifecycle.rs: 999 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
 - apps/desktop/src-tauri/src/team_resources.rs: 1094 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
 - apps/desktop/src-tauri/src/team_sync/session_pack/portable.rs: 1276 lines is above advisory review threshold 1200 (non-blocking)

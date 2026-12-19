@@ -1,6 +1,16 @@
 # 更新记录
 
-## 0.3.7（2026-12-19，待发版）
+## 0.3.8（2026-12-19）
+
+- **K30 边缘实机团队远程调用（经既有远程监工台 + Team Server 反向中继）**：
+  - 新增独立模块 `apps/desktop/src-tauri/src/remote_console/k30_remote.rs`，挂载 `/remote/api/edge/*`（自动支持局域网/Tailscale 直连与 `/relay/<hostId>/remote/api/edge/*` 二进制反向中继，**无需暴露 `18182`/`18185` 到公网**）。
+  - 复用 `check_auth` 会话鉴权与写操作 CSRF 校验；启用团队协作且角色为 `viewer` 时拒绝写操作（`403`）；写操作记录非敏感审计日志。
+  - 新增内存级 K30 设备独占锁（`lock`/`unlock`，TTL 90s，防止多成员同时操作同一实例撞车）。
+  - 远程 `/instances` 自动剔除 `adi_pass` 并脱敏代理凭据；`/proxies` 仅返回不含账密的节点摘要，支持远程通过 `proxyId` + 可选 `transitProxyId` 绑定代理。
+  - `remote_ui.html`（零外部依赖单文件 UI）新增「**K30 云机（边缘实机）**」面板（宿主机 KPI、截图预览、启停/重启、代理绑定与 fail-open 停止确认、ADB 命令）。
+- Team Server 仍为 **v0.7.1**，无需升级服务端。
+
+## 0.3.7（2026-12-19）
 
 - **跨平台会话与 Cookie 安全加固**（合入 `v0.3.6` 之后 4 个修复提交 `74dc4f6`、`85bb573`、`c1c27c8`、`cac7766`）：
   - **Linux Cookie 迁移保数据**：修复旧 basic-store `v10` Cookie 迁移到 Secret Service（`v11`）时的原子暂存与回滚逻辑，确保迁移异常时保留原始配置与数据目录。
