@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react';
 import { AlertTriangle, Cpu, HardDrive, Server, Smartphone, Thermometer } from 'lucide-react';
-import { formatMb, type K30InstanceView } from './edgeUtils';
+import { formatMb, type K30InstanceView } from '../edgeUtils';
 
 function KpiChip({
   icon,
