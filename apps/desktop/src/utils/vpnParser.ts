@@ -312,19 +312,66 @@ function parseUriLines(text: string, group: string): K30VpnNode[] {
   return out;
 }
 
+function splitTopLevelCommas(input: string): string[] {
+  const parts: string[] = [];
+  let current = '';
+  let depth = 0;
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (quote) {
+      current += ch;
+      if (ch === quote && input[i - 1] !== '\\') quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === '{' || ch === '[') depth++;
+    else if (ch === '}' || ch === ']') depth = Math.max(0, depth - 1);
+    if (ch === ',' && depth === 0) {
+      if (current.trim()) parts.push(current.trim());
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  if (current.trim()) parts.push(current.trim());
+  return parts;
+}
+
+function parseInlineYamlValue(rawVal: string): unknown {
+  const trimmed = rawVal.trim();
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    return parseInlineYamlObject(trimmed) ?? {};
+  }
+  if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+    const inner = trimmed.slice(1, -1).trim();
+    if (!inner) return [];
+    return splitTopLevelCommas(inner).map((item) => parseInlineYamlValue(item));
+  }
+  const unquoted = trimmed.replace(/^['"]|['"]$/g, '');
+  if (unquoted === 'true') return true;
+  if (unquoted === 'false') return false;
+  if (/^-?\d+$/.test(unquoted)) return Number(unquoted);
+  return unquoted;
+}
+
 function parseInlineYamlObject(raw: string): Record<string, unknown> | null {
-  const inner = raw.trim().replace(/^\{|\}$/g, '').trim();
+  const trimmed = raw.trim();
+  const start = trimmed.indexOf('{');
+  const end = trimmed.lastIndexOf('}');
+  if (start === -1 || end <= start) return null;
+  const inner = trimmed.slice(start + 1, end).trim();
   if (!inner) return null;
   const obj: Record<string, unknown> = {};
-  const pairs = inner.match(/(?:[^,"']+|"[^"]*"|'[^']*')+/g) ?? [];
-  for (const pair of pairs) {
+  for (const pair of splitTopLevelCommas(inner)) {
     const colon = pair.indexOf(':');
     if (colon === -1) continue;
     const k = pair.slice(0, colon).trim().replace(/^['"]|['"]$/g, '');
-    let v: string | number | boolean = pair.slice(colon + 1).trim().replace(/^['"]|['"]$/g, '');
-    if (v === 'true') v = true;
-    else if (v === 'false') v = false;
-    else if (/^\d+$/.test(v)) v = Number(v);
+    const v = parseInlineYamlValue(pair.slice(colon + 1));
     if (k) obj[k] = v;
   }
   return Object.keys(obj).length > 0 ? obj : null;

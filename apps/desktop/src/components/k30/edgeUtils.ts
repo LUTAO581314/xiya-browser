@@ -435,9 +435,24 @@ function normalizeProxyType(raw: string): string {
   return p || 'socks5';
 }
 
-/** 从 VPN 节点构造 K30 代理创建请求。 */
+function normalizeK30ProxyType(raw: string): string {
+  const p = (raw || '').toLowerCase().trim();
+  if (p === 'ss' || p === 'shadowsocks') return 'shadowsocks';
+  if (p === 'socks5' || p === 'socks' || p === 'socks5h') return 'socks5';
+  if (p === 'http' || p === 'https') return 'http';
+  return p;
+}
+
+/** 从 VPN 节点构造 K30 cbs_proxy_set 请求（优先使用 Clash rawConfig 结构化字段，修复无 uuid 报错）。 */
 export function buildK30ProxyRequestFromVpnNode(
-  node: { name: string; protocol: string; uri: string; server?: string; port?: number },
+  node: {
+    name: string;
+    protocol: string;
+    uri: string;
+    server?: string;
+    port?: number;
+    rawConfig?: Record<string, unknown> | null;
+  },
   transit?: {
     label: string;
     protocol: string;
@@ -448,10 +463,34 @@ export function buildK30ProxyRequestFromVpnNode(
   } | null,
   bypassIpList?: string[]
 ): K30ProxyRequest {
-  const req: K30ProxyRequest = {
-    name: node.name,
-    proxyUrl: node.uri
-  };
+  const rc = node.rawConfig && typeof node.rawConfig === 'object' ? node.rawConfig : null;
+  let req: K30ProxyRequest;
+
+  if (rc && (rc.server || node.server) && Number(rc.port ?? node.port ?? 0) > 0) {
+    const proxyType = normalizeK30ProxyType(String(rc.type ?? node.protocol ?? ''));
+    const server = String(rc.server ?? node.server ?? '').trim();
+    const port = Number(rc.port ?? node.port ?? 0);
+    const extra: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(rc)) {
+      if (k === 'name' || k === 'type' || k === 'server' || k === 'port' || k === 'udp') continue;
+      if (v !== undefined && v !== null && v !== '') {
+        extra[k] = v;
+      }
+    }
+    req = {
+      name: node.name,
+      proxyType,
+      server,
+      port,
+      ...(Object.keys(extra).length > 0 ? { extra } : {})
+    };
+  } else {
+    req = {
+      name: node.name,
+      proxyUrl: node.uri
+    };
+  }
+
   const transitReq = buildTransit(transit);
   if (transitReq) req.transit = transitReq;
   if (bypassIpList && bypassIpList.length > 0) {

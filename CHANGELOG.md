@@ -1,5 +1,16 @@
 # 更新记录
 
+## 0.3.10（2026-12-19）
+
+- **修复「云手机」页面崩溃（`页面加载失败`）**：重写 `EdgeNodePicker.tsx`，修复 `formatLatencyTone` 错传 `latencyMs` 数值导致 `TypeError` 崩溃、代理名错读 `p.name`（应为 `p.label`）以及点击「全局默认」误触发 `onClear()` 的 3 个问题。
+- **修复 Clash YAML 节点绑定报 `invalid vless uri: missing uuid`**：
+  - 升级 `vpnParser.ts` `parseInlineYamlObject`，完整解析嵌套对象与数组（`ws-opts`、`reality-opts`、`grpc-opts`、`headers`）。
+  - 升级 `edgeUtils.ts` `buildK30ProxyRequestFromVpnNode` 与 `BindProxyToEdgeModal.tsx`：存在 `rawConfig` 时改为下发结构化 `{ name, proxyType, server, port, extra }`（包含 `uuid` / `tls` / `network` / `ws-opts` / `reality-opts` 等完整字段，自动映射 `ss` → `shadowsocks`），避免再把无 UUID 的占位 URI 发给 K30。
+- **云手机预览抽屉升级为可交互控制窗（`EdgePreviewDrawer.tsx`）**：
+  - 接入 K30 真实 `android_api/v2/{db_id}` 控制接口：直接**点击屏幕**（`input/click`）、**拖拽滑动**（`input/swipe`）、**文字输入**（`input/text`）及底部 **返回 / 主页 / 多任务 / 音量± / 电源**（`input/keyevent`），并实时读取 `display/info` 获取真实渲染分辨率（例如 `phone-01` 实际为 `720×1184`）精确映射触控坐标。
+  - 修复 `EdgePreviewDrawer` 底部重启按钮错传 `'restart'`（真实动作名 `'reboot'`），打开窗口默认开启 2s 自动刷新且每次操作后 350ms 自动刷帧。
+- Team Server 仍为 **v0.7.1**，无需升级服务端。
+
 ## 0.3.9（2026-12-19）
 
 - **多订阅 VPN、TCP 并发测速与全局默认节点**：

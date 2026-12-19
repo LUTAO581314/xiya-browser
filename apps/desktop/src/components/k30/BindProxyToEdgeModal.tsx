@@ -7,6 +7,7 @@ import { isK30SupportedProtocol } from '../../utils/vpnParser';
 import {
   type K30HostConfig,
   type K30InstanceView,
+  buildK30ProxyRequestFromVpnNode,
   normalizeInstanceRow,
   parseCommaLines,
   parseK30Error,
@@ -142,12 +143,11 @@ export function BindProxyToEdgeModal({
           await api.k30ProxyStop(hostId, dbId, true);
         }
         if (vpnNode) {
-          await api.k30ProxySet(hostId, dbId, {
-            name: vpnNode.name,
-            proxyUrl: vpnNode.uri,
-            bypassIpList,
-            bypassDomainList: []
-          });
+          await api.k30ProxySet(
+            hostId,
+            dbId,
+            buildK30ProxyRequestFromVpnNode(vpnNode, null, bypassIpList)
+          );
         } else if (proxy) {
           await api.k30ProxySetFromXiya(
             hostId,

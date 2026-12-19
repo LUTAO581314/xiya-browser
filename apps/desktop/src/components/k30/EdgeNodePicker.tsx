@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { CSSProperties, ReactNode } from 'react';
+import type { CSSProperties } from 'react';
 import type { ProxyView } from '../../types';
 import {
   type K30VpnNode,
   type K30GlobalDefaultProxy,
+  isInfoNode,
   isK30SupportedProtocol,
-  formatLatencyTone,
+  formatLatencyTone
 } from '../../utils/vpnParser';
 
 type Props = {
@@ -22,265 +23,178 @@ type Props = {
   onClear: () => void;
 };
 
-const nodeName = (n: K30VpnNode): string =>
-  (n as any).name ?? (n as any).tag ?? (n as any).server ?? '未命名节点';
-
-const proxyName = (p: ProxyView): string => (p as any).name ?? '未命名代理';
-
-const isInfoNode = (n: K30VpnNode): boolean =>
-  (n as any).type === 'info' || (n as any).isInfo === true;
-
-const latencyOf = (n: K30VpnNode): string =>
-  String(
-    formatLatencyTone(
-      (n as any).latencyMs ?? (n as any).latency ?? (n as any).ping ?? (null as any),
-    ) ?? '',
-  );
-
-function PickerRow({
-  primary,
-  secondary,
-  accent,
-  disabled,
-  active,
-  onClick,
-}: {
-  primary: string;
-  secondary?: ReactNode;
-  accent?: boolean;
-  disabled?: boolean;
-  active?: boolean;
-  onClick?: () => void;
-}) {
-  return (
-    <button
-      type="button"
-      disabled={disabled}
-      onClick={onClick}
-      style={{
-        display: 'flex',
-        width: '100%',
-        gap: 8,
-        alignItems: 'center',
-        justifyContent: 'space-between',
-        padding: '7px 10px',
-        background: active ? 'var(--bg-subtle)' : 'transparent',
-        border: 0,
-        borderRadius: 6,
-        textAlign: 'left',
-        cursor: disabled ? 'not-allowed' : 'pointer',
-        color: disabled ? 'var(--muted)' : accent ? 'var(--accent)' : 'var(--text)',
-        fontSize: 12,
-        opacity: disabled ? 0.55 : 1,
-        transition: 'background 120ms ease',
-      }}
-      onMouseEnter={(e) => {
-        if (!disabled) e.currentTarget.style.background = 'var(--bg-subtle)';
-      }}
-      onMouseLeave={(e) => {
-        if (!active) e.currentTarget.style.background = 'transparent';
-      }}
-    >
-      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-        {primary}
-      </span>
-      {secondary ? (
-        <span style={{ display: 'inline-flex', gap: 6, alignItems: 'center', flexShrink: 0 }}>
-          {secondary}
-        </span>
-      ) : null}
-    </button>
-  );
-}
-
-function SectionLabel({ children }: { children: ReactNode }) {
-  return (
-    <div
-      style={{
-        padding: '8px 10px 4px',
-        fontSize: 10,
-        fontWeight: 700,
-        letterSpacing: 0.6,
-        textTransform: 'uppercase',
-        color: 'var(--muted)',
-      }}
-    >
-      {children}
-    </div>
-  );
+interface PopPos {
+  left: number;
+  width: number;
+  maxHeight: number;
+  top?: number;
+  bottom?: number;
 }
 
 export function EdgeNodePicker({
   currentLabel,
-  hasTransit,
-  matchedKey,
+  hasTransit = false,
+  matchedKey = null,
   proxies,
   vpnNodes,
   globalDefault,
-  busy,
-  compact,
+  busy = false,
+  compact = false,
   onSelectProxy,
   onSelectVpn,
-  onClear,
+  onClear
 }: Props) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [k30Only, setK30Only] = useState(true);
-  const [pos, setPos] = useState<{
-    left: number;
-    width: number;
-    maxHeight: number;
-    top?: number;
-    bottom?: number;
-  } | null>(null);
+  const [pos, setPos] = useState<PopPos | null>(null);
+
   const btnRef = useRef<HTMLButtonElement>(null);
   const popRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    if (!open) {
-      setPos(null);
-      return;
-    }
-    const r = btnRef.current?.getBoundingClientRect();
-    if (!r) return;
-    const margin = 8;
-    const gap = 6;
-    const width = Math.max(r.width, 320);
-    const below = window.innerHeight - r.bottom - gap - margin;
-    const above = r.top - gap - margin;
-    const flip = below < 260 && above > below;
-    const maxHeight = Math.min(440, Math.max(180, flip ? above : below));
-    const left = Math.min(Math.max(margin, r.left), window.innerWidth - width - margin);
-    setPos({
-      left,
-      width,
-      maxHeight,
-      ...(flip ? { bottom: window.innerHeight - r.top + gap } : { top: r.bottom + gap }),
-    });
-  }, [open]);
+  const updatePos = () => {
+    const rect = btnRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const width = 300;
+    const spaceBelow = window.innerHeight - rect.bottom - 12;
+    const spaceAbove = rect.top - 12;
+    const flipUp = spaceBelow < 240 && spaceAbove > spaceBelow;
+    const maxHeight = Math.max(180, Math.min(360, flipUp ? spaceAbove : spaceBelow));
+    const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8));
+    setPos(
+      flipUp
+        ? { left, width, maxHeight, bottom: window.innerHeight - rect.top + 6 }
+        : { left, width, maxHeight, top: rect.bottom + 6 }
+    );
+  };
 
   useEffect(() => {
     if (!open) return;
-    const onDown = (e: MouseEvent) => {
-      const t = e.target as Node;
-      if (popRef.current?.contains(t) || btnRef.current?.contains(t)) return;
-      setOpen(false);
-    };
+    updatePos();
+    const onResize = () => updatePos();
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setOpen(false);
     };
-    document.addEventListener('mousedown', onDown);
-    document.addEventListener('keydown', onKey);
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (!btnRef.current?.contains(target) && !popRef.current?.contains(target)) {
+        setOpen(false);
+      }
+    };
+    window.addEventListener('resize', onResize);
+    window.addEventListener('scroll', onResize, true);
+    window.addEventListener('keydown', onKey);
+    window.addEventListener('mousedown', onDown);
     return () => {
-      document.removeEventListener('mousedown', onDown);
-      document.removeEventListener('keydown', onKey);
+      window.removeEventListener('resize', onResize);
+      window.removeEventListener('scroll', onResize, true);
+      window.removeEventListener('keydown', onKey);
+      window.removeEventListener('mousedown', onDown);
     };
   }, [open]);
 
-  const q = query.trim().toLowerCase();
+  const kw = query.trim().toLowerCase();
 
-  const filteredProxies = useMemo(
-    () => proxies.filter((p) => !q || proxyName(p).toLowerCase().includes(q)),
-    [proxies, q],
-  );
+  const filteredProxies = useMemo(() => {
+    return proxies.filter((p) => {
+      if (!kw) return true;
+      return `${p.label} ${p.proxyType} ${p.host}:${p.port}`.toLowerCase().includes(kw);
+    });
+  }, [proxies, kw]);
 
-  const groups = useMemo(() => {
+  const groupedVpn = useMemo(() => {
     const map = new Map<string, K30VpnNode[]>();
     for (const n of vpnNodes) {
-      if (isInfoNode(n)) continue;
-      if (q && !nodeName(n).toLowerCase().includes(q)) continue;
-      const supported = isK30SupportedProtocol(n.protocol);
-      if (k30Only && !supported) continue;
-      const key = (n as any).subscriptionName || '未分组';
-      const list = map.get(key);
-      if (list) list.push(n);
-      else map.set(key, [n]);
+      if (n.isInfo || isInfoNode(n.name)) continue;
+      if (k30Only && !isK30SupportedProtocol(n.protocol)) continue;
+      if (kw) {
+        const hay = `${n.name} ${n.protocol} ${n.server ?? ''} ${n.subscriptionName ?? ''}`.toLowerCase();
+        if (!hay.includes(kw)) continue;
+      }
+      const groupName = n.subscriptionName?.trim() || '未分组';
+      const list = map.get(groupName) ?? [];
+      list.push(n);
+      map.set(groupName, list);
     }
     return Array.from(map.entries());
-  }, [vpnNodes, q, k30Only]);
+  }, [vpnNodes, k30Only, kw]);
+
+  const globalTarget = useMemo(() => {
+    if (!globalDefault) return null;
+    if (globalDefault.source === 'proxy') {
+      const p = proxies.find((x) => x.id === globalDefault.id);
+      return p ? { kind: 'proxy' as const, item: p } : null;
+    }
+    const v = vpnNodes.find((x) => x.id === globalDefault.id);
+    return v ? { kind: 'vpn' as const, item: v } : null;
+  }, [globalDefault, proxies, vpnNodes]);
 
   const pickProxy = (p: ProxyView) => {
+    setOpen(false);
     onSelectProxy(p);
-    setOpen(false);
-  };
-  const pickVpn = (n: K30VpnNode) => {
-    onSelectVpn(n);
-    setOpen(false);
-  };
-  const clear = () => {
-    onClear();
-    setOpen(false);
   };
 
-  const pillStyle: CSSProperties = {
+  const pickVpn = (n: K30VpnNode) => {
+    if (!isK30SupportedProtocol(n.protocol)) return;
+    setOpen(false);
+    onSelectVpn(n);
+  };
+
+  const triggerStyle: CSSProperties = {
     display: 'inline-flex',
     alignItems: 'center',
     gap: 6,
-    maxWidth: '100%',
-    padding: compact ? '2px 8px' : '4px 10px',
-    fontSize: compact ? 11 : 12,
-    lineHeight: 1.4,
-    borderRadius: 999,
-    border: '1px solid var(--border)',
-    background: 'var(--bg-elevated)',
-    color: currentLabel ? 'var(--text)' : 'var(--muted)',
-    cursor: 'pointer',
-    whiteSpace: 'nowrap',
+    maxWidth: compact ? 200 : 260,
+    minWidth: compact ? 130 : 160,
+    padding: compact ? '4px 8px' : '6px 10px',
+    borderRadius: 8,
+    fontSize: 11,
+    border: `1px solid ${currentLabel ? 'var(--accent)' : 'var(--border)'}`,
+    background: currentLabel ? 'rgba(79,140,255,0.1)' : 'var(--bg-subtle)',
+    color: currentLabel ? 'var(--text)' : 'var(--warning)',
+    cursor: busy ? 'wait' : 'pointer',
+    whiteSpace: 'nowrap'
   };
-
-  const rowActive = (key: string) => !!matchedKey && matchedKey === key;
 
   return (
     <>
-      <style>{'@keyframes edgeNodeSpin{to{transform:rotate(360deg)}}'}</style>
       <button
         ref={btnRef}
         type="button"
-        onClick={() => setOpen((o) => !o)}
-        style={pillStyle}
-        title={currentLabel || '选择出口节点'}
+        disabled={busy}
+        style={triggerStyle}
+        title={currentLabel ? `当前代理：${currentLabel}（点击切换）` : '点击选择代理或 VPN 节点'}
+        onClick={() => setOpen((v) => !v)}
       >
-        {hasTransit ? (
+        {hasTransit && (
           <span
             style={{
               width: 6,
               height: 6,
               borderRadius: 999,
-              background: 'var(--success)',
-              boxShadow: '0 0 0 2px rgba(0,0,0,0.15)',
-              flexShrink: 0,
+              background: 'var(--accent)',
+              flexShrink: 0
             }}
+            title="链式代理"
           />
-        ) : null}
-        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
-          {currentLabel || '未绑定 · 选节点'}
+        )}
+        <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', textAlign: 'left' }}>
+          {busy ? '绑定中…' : currentLabel || '未绑定 · 选节点'}
         </span>
-        {busy ? (
-          <span
-            style={{
-              width: 10,
-              height: 10,
-              borderRadius: 999,
-              border: '2px solid var(--border)',
-              borderTopColor: 'var(--accent)',
-              animation: 'edgeNodeSpin 0.8s linear infinite',
-              flexShrink: 0,
-            }}
-          />
-        ) : null}
         <span
           style={{
             fontSize: 9,
             color: 'var(--muted)',
             transform: open ? 'rotate(180deg)' : 'none',
             transition: 'transform 140ms ease',
+            flexShrink: 0
           }}
         >
           ▼
         </span>
       </button>
 
-      {open && pos ? (
+      {open && pos && (
         <div
           ref={popRef}
           style={{
@@ -297,8 +211,8 @@ export function EdgeNodePicker({
             color: 'var(--text)',
             border: '1px solid var(--border)',
             borderRadius: 10,
-            boxShadow: '0 12px 32px rgba(0,0,0,0.35)',
-            overflow: 'hidden',
+            boxShadow: '0 14px 36px rgba(0,0,0,0.45)',
+            overflow: 'hidden'
           }}
         >
           <div
@@ -308,24 +222,24 @@ export function EdgeNodePicker({
               background: 'var(--bg-subtle)',
               display: 'flex',
               flexDirection: 'column',
-              gap: 6,
+              gap: 6
             }}
           >
             <input
               autoFocus
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="搜索代理 / 节点…"
+              placeholder="搜索节点 / 订阅 / IP…"
               style={{
                 width: '100%',
                 boxSizing: 'border-box',
-                padding: '6px 8px',
+                padding: '5px 8px',
                 fontSize: 12,
                 color: 'var(--text)',
                 background: 'var(--bg-elevated)',
                 border: '1px solid var(--border)',
                 borderRadius: 6,
-                outline: 'none',
+                outline: 'none'
               }}
             />
             <label
@@ -336,7 +250,7 @@ export function EdgeNodePicker({
                 fontSize: 11,
                 color: 'var(--muted)',
                 cursor: 'pointer',
-                userSelect: 'none',
+                userSelect: 'none'
               }}
             >
               <input
@@ -344,113 +258,156 @@ export function EdgeNodePicker({
                 checked={k30Only}
                 onChange={(e) => setK30Only(e.target.checked)}
               />
-              仅看 K30 兼容
+              仅看 K30 兼容协议（ss / vmess / vless / socks5 / http）
             </label>
           </div>
 
           <div style={{ flex: 1, overflowY: 'auto', padding: 4 }}>
-            {globalDefault ? (
+            {globalTarget && (
               <>
-                <SectionLabel>全局默认</SectionLabel>
-                <PickerRow
-                  primary={(globalDefault as any).label ?? (globalDefault as any).name ?? '默认出口'}
-                  accent
+                <div style={sectionLabelStyle}>全局默认</div>
+                <button
+                  type="button"
+                  style={rowStyle(false, true, false)}
                   onClick={() => {
-                    setOpen(false);
-                    onClear();
+                    if (globalTarget.kind === 'proxy') pickProxy(globalTarget.item);
+                    else pickVpn(globalTarget.item);
                   }}
-                />
+                >
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    ★ {globalDefault?.label}
+                  </span>
+                  <span style={{ fontSize: 10, color: 'var(--accent)', flexShrink: 0 }}>一键应用</span>
+                </button>
               </>
-            ) : null}
+            )}
 
-            {filteredProxies.length ? (
+            {filteredProxies.length > 0 && (
               <>
-                <SectionLabel>Xiya 代理池</SectionLabel>
-                {filteredProxies.map((p, i) => (
-                  <PickerRow
-                    key={`px-${(p as any).id ?? proxyName(p)}-${i}`}
-                    primary={proxyName(p)}
-                    active={rowActive(proxyName(p))}
-                    onClick={() => pickProxy(p)}
-                  />
-                ))}
-              </>
-            ) : null}
-
-            {groups.map(([groupName, nodes]) => (
-              <div key={`grp-${groupName}`}>
-                <SectionLabel>{groupName}</SectionLabel>
-                {nodes.map((n, i) => {
-                  const supported = isK30SupportedProtocol(n.protocol);
-                  const lat = latencyOf(n);
+                <div style={sectionLabelStyle}>Xiya 代理池（{filteredProxies.length}）</div>
+                {filteredProxies.map((p) => {
+                  const active = matchedKey === `proxy:${p.id}`;
                   return (
-                    <PickerRow
-                      key={`vn-${nodeName(n)}-${i}`}
-                      primary={nodeName(n)}
-                      active={rowActive(nodeName(n))}
+                    <button
+                      key={`px-${p.id}`}
+                      type="button"
+                      style={rowStyle(active, false, false)}
+                      onClick={() => pickProxy(p)}
+                    >
+                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {p.label}
+                      </span>
+                      <span style={{ fontSize: 10, color: 'var(--muted)', flexShrink: 0 }}>
+                        {p.proxyType.toUpperCase()}
+                        {active ? ' ✓' : ''}
+                      </span>
+                    </button>
+                  );
+                })}
+              </>
+            )}
+
+            {groupedVpn.map(([groupName, list]) => (
+              <div key={`grp-${groupName}`}>
+                <div style={sectionLabelStyle}>
+                  {groupName}（{list.length}）
+                </div>
+                {list.map((n) => {
+                  const supported = isK30SupportedProtocol(n.protocol);
+                  const active = matchedKey === `vpn:${n.id}`;
+                  const lat = formatLatencyTone(n);
+                  return (
+                    <button
+                      key={`vn-${n.id}`}
+                      type="button"
                       disabled={!supported}
+                      style={rowStyle(active, false, !supported)}
                       onClick={() => pickVpn(n)}
-                      secondary={
-                        <>
-                          {lat && !/^(undefined|null|)$/i.test(lat) ? (
-                            <span style={{ fontSize: 10, color: 'var(--muted)' }}>{lat}</span>
-                          ) : null}
-                          {!supported ? (
-                            <span
-                              style={{
-                                fontSize: 10,
-                                color: 'var(--muted)',
-                                padding: '0 6px',
-                                borderRadius: 999,
-                                border: '1px solid var(--border)',
-                              }}
-                            >
-                              K30 不支持
-                            </span>
-                          ) : null}
-                        </>
-                      }
-                    />
+                    >
+                      <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        {n.name}
+                      </span>
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
+                        <span style={{ fontSize: 10, color: lat.colorVar, fontFamily: 'monospace' }}>
+                          {lat.text}
+                        </span>
+                        {!supported ? (
+                          <span style={{ fontSize: 10, color: 'var(--warning)' }}>不支持</span>
+                        ) : active ? (
+                          <span style={{ fontSize: 10, color: 'var(--accent)' }}>✓</span>
+                        ) : null}
+                      </span>
+                    </button>
                   );
                 })}
               </div>
             ))}
 
-            {!filteredProxies.length && !groups.length && !globalDefault ? (
-              <div style={{ padding: '16px 10px', fontSize: 12, color: 'var(--muted)' }}>
-                没有匹配的节点
+            {filteredProxies.length === 0 && groupedVpn.length === 0 && !globalTarget && (
+              <div style={{ padding: '16px 10px', fontSize: 12, color: 'var(--muted)', textAlign: 'center' }}>
+                没有匹配的 K30 兼容节点
               </div>
-            ) : null}
+            )}
           </div>
 
-          {currentLabel ? (
+          {currentLabel && (
             <div
               style={{
                 padding: 8,
                 borderTop: '1px solid var(--border)',
-                background: 'var(--bg-subtle)',
+                background: 'var(--bg-subtle)'
               }}
             >
               <button
                 type="button"
-                onClick={clear}
+                onClick={() => {
+                  setOpen(false);
+                  onClear();
+                }}
                 style={{
                   width: '100%',
                   padding: '6px 10px',
-                  fontSize: 12,
+                  fontSize: 11,
                   borderRadius: 6,
                   cursor: 'pointer',
                   color: 'var(--danger)',
                   background: 'transparent',
-                  border: '1px solid var(--danger)',
+                  border: '1px solid var(--danger)'
                 }}
               >
                 停止代理（恢复直连）
               </button>
             </div>
-          ) : null}
+          )}
         </div>
-      ) : null}
+      )}
     </>
   );
+}
+
+const sectionLabelStyle: CSSProperties = {
+  padding: '6px 10px 3px',
+  fontSize: 10,
+  fontWeight: 600,
+  color: 'var(--muted)',
+  letterSpacing: 0.3
+};
+
+function rowStyle(active: boolean, accent: boolean, disabled: boolean): CSSProperties {
+  return {
+    display: 'flex',
+    width: '100%',
+    gap: 8,
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    padding: '6px 10px',
+    background: active ? 'var(--bg-subtle)' : 'transparent',
+    border: 0,
+    borderRadius: 6,
+    textAlign: 'left',
+    cursor: disabled ? 'not-allowed' : 'pointer',
+    color: disabled ? 'var(--muted)' : accent ? 'var(--accent)' : 'var(--text)',
+    fontSize: 12,
+    opacity: disabled ? 0.55 : 1
+  };
 }
