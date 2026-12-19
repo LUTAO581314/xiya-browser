@@ -1,7 +1,7 @@
 # Xiya Browser（希雅浏览器）
 
 <p>
-  <img src="https://img.shields.io/badge/version-v0.4.0-4f8cff?style=flat-square" alt="Version v0.4.0" />
+  <img src="https://img.shields.io/badge/version-v0.4.1-4f8cff?style=flat-square" alt="Version v0.4.1" />
   <img src="https://img.shields.io/badge/license-AGPL--3.0-22c55e?style=flat-square" alt="License AGPL-3.0" />
   <img src="https://img.shields.io/badge/platform-Windows%20x64%20%2B%20Linux%20x64%20%2B%20macOS%20ARM64-0078d4?style=flat-square" alt="Windows x64, Linux x64, macOS ARM64" />
   <img src="https://img.shields.io/badge/stack-Tauri%202%20%2B%20Rust%20%2B%20React-f59e0b?style=flat-square" alt="Tauri 2 + Rust + React" />
@@ -11,7 +11,7 @@
 
 **Xiya Browser** 是一套开源、免费、可商用的 **PC 多账号指纹浏览器 + 云手机（VMOS Edge K30）统一控制台**，基于 **Tauri 2 + Rust + React** 构建，底层浏览器内核锁定通过 M0 全项实测的 **FingerprintChromium `148.0.7778.215`**。
 
-单机形态提供隔离指纹环境、**40 工具闭环 Local REST API / MCP**、物理级 AI 拟人化护栏、**云手机实时 H.264/WebCodecs 投屏与一键群控控制台**以及 **多订阅 VPN / 机场订阅导入与 TCP 测速**；团队形态提供 **自托管 E2EE 团队协作**与**零公网端口**的 PC / 云手机远程监工台反向中继（**Team Server v0.7.1，`v0.4.0` 无需升级服务端**）。
+单机形态提供隔离指纹环境、**40 工具闭环 Local REST API / MCP**、物理级 AI 拟人化护栏、**云手机实时 H.264/WebCodecs 投屏与一键群控控制台**以及 **多订阅 VPN / 机场订阅导入与 TCP 测速**；团队形态提供 **自托管 E2EE 团队协作**与**零公网端口**的 PC / 云手机远程监工台反向中继（**Team Server v0.7.1，`v0.4.1` 无需升级服务端**）。
 
 ## 核心能力总览
 
@@ -20,7 +20,7 @@
 | **PC 指纹浏览器（M1）** | 双主题 UI（暗夜 / 日照）、自定义分组、独立用户目录与 `--fingerprint` 种子、6 源 GeoIP 多数投票对齐、硬代理熔断转发桥（Kill-Switch 阻断回退直连）、MV3 扩展挂载、本机加密存储（Windows DPAPI / Linux Secret Service / macOS `--use-mock-keychain`） |
 | **云手机（VMOS Edge K30）** | 多宿主机管理与实时 KPI、实例生命周期（创建 / 启停 / 重启 / 重置 / 克隆 / 一键新机）、**`@vmosedge/web-sdk` 实时 H.264/WebCodecs 投屏工作台（1~4 路并排 + 原生多指触控 + 一键群控，经 Rust 本地 Loopback WS 桥安全透传）** 与 ADB 命令；一机一 IP `shared-mihomo TPROXY`（fail-close + 容器禁 IPv6 + 健康状态徽章 + 可选链式 `transit` 中转 + `409` 旧版冲突一键切换） |
 | **网络代理 & VPN 订阅** | 「网络代理」行内一键批量绑定到多台云手机；支持粘贴 VPN / 机场订阅链接（仅 `http://` / `https://`，拒绝 `file://` 与回环地址）、明文 URI、Base64、Clash inline YAML；节点加密保存在本机（**当前 VPN 节点用于云手机内置 mihomo，PC Chromium 仍走 HTTP / SOCKS5 代理桥**） |
-| **40 工具 MCP / Local API（M2+）** | 25 个浏览器 / 团队 / AI 拟人化工具 + 15 个 `edge_*` 云手机控制工具（含 Shell / GPS / 批量 APK / 批量上传 / 系统属性）；`xiya-agent-sdk.mjs` 提供浏览器与物理拟人化自动化，云手机经 `/api/v1/edge/*` 与 MCP `edge_*` 调用 |
+| **40 工具 MCP / Local API（M2+）** | 25 个浏览器 / 团队 / AI 拟人化工具 + 15 个 `edge_*` 云手机控制工具（自动附带官方 VMOS 原生 Control MCP SSE 地址，详见 [vmos-edge-mcp-and-skills.md](docs/vmos-edge-mcp-and-skills.md)）；`xiya-agent-sdk.mjs` 提供浏览器与物理拟人化自动化 |
 | **E2EE 团队协作（M3+）** | 自托管 Team Server（Argon2id + 4 角色 RBAC、环境独占锁、29 类责任审计 + CSV 导出、微信一键接入码）；团队会话快照**只同步 Cookies 与站点存储白名单，不同步 `Login Data`（已保存密码）和 `Web Data`** |
 | **远程监工台 3.0 & 反向中继（M4 · M5）** | `/remote` 提供 PC 浏览器缩略图巡检墙 + `XYF1` 二进制接管，并新增「**云手机（边缘实机）**」远程面板（`/remote/api/edge/*`：`check_auth` + CSRF + `viewer` 只读 `403` + TTL 90s 独占锁、自动剔除 `adi_pass` 与脱敏凭据）；经 Team Server `ws_bin_v1` 主动外连中继，**无需暴露 K30 的 `18182`/`18185` 到公网** |
 

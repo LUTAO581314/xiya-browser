@@ -1,5 +1,13 @@
 # 更新记录
 
+## 0.4.1（2026-12-19）
+
+- **轻量接入 VMOS Edge 原生云机 MCP SSE**：
+  - `k30_mcp.rs` 在 `edge_list_instances` 与 `edge_adb_info` 返回中自动附带 `mcpSseUrl`（`bridge` 模式 `http://{host}:18182/android_api/v2/{db_id}/mcp/sse`，`macvlan` 模式 `http://{ip}:18185/mcp/sse`），不增加工具数量（保持 40 工具 MCP），让任意 AI Agent 可直接发现并协同调用 VMOS 原生 UI 节点树与控件级操控能力。
+  - `edgeUtils.ts` 新增 `buildVmosMcpSseUrl` 与 `buildVmosMcpConfigSnippet`；「云手机」行内 `...` 更多菜单新增 **「复制官方 MCP 配置 (SSE)」**，一键生成兼容 Cursor / Claude Code / Gemini / Antigravity 的 JSON 配置。
+- **官方 `vmos-edge-skills`（MIT）协同指南**：新增 [docs/vmos-edge-mcp-and-skills.md](docs/vmos-edge-mcp-and-skills.md)，梳理双 MCP 协同架构及 `vmos-edge-control-api`、`vmos-edge-container-api`、`vmos-edge-flowsmith` 一键安装方法。
+- Team Server 仍为 **v0.7.1**，无需升级服务端。
+
 ## 0.4.0（2026-12-19）
 
 - **云手机升级为 `@vmosedge/web-sdk` 实时 H.264/WebCodecs 投屏与独立工作台**：

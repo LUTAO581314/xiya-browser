@@ -254,6 +254,62 @@ fn client_for(ctx: &AppContext, args: &Map<String, Value>) -> Result<K30Client, 
     K30Client::new(&host.base_url).map_err(err_str)
 }
 
+fn host_and_client_for(
+    ctx: &AppContext,
+    args: &Map<String, Value>,
+) -> Result<(crate::k30::models::K30HostConfig, K30Client), String> {
+    let host_id = opt_str(args, "hostId");
+    let host = resolve_host_in(ctx, host_id.as_deref()).map_err(err_str)?;
+    let client = K30Client::new(&host.base_url).map_err(err_str)?;
+    Ok((host, client))
+}
+
+/// 根据 K30 宿主机地址与实例信息生成官方 VMOS Edge Control MCP SSE 端点。
+/// - Macvlan 实例：`http://{device_ip}:18185/mcp/sse`
+/// - Bridge/NAT 实例：`http://{host_base_url}/android_api/v2/{db_id}/mcp/sse`
+pub(crate) fn build_vmos_mcp_sse_url(base_url: &str, db_id: &str, macvlan_ip: Option<&str>) -> String {
+    if let Some(ip) = macvlan_ip.map(str::trim).filter(|s| !s.is_empty()) {
+        return format!("http://{ip}:18185/mcp/sse");
+    }
+    let trimmed = base_url.trim().trim_end_matches('/');
+    format!("{trimmed}/android_api/v2/{}/mcp/sse", db_id.trim())
+}
+
+fn attach_mcp_sse_url(mut item: Value, base_url: &str) -> Value {
+    if let Some(obj) = item.as_object_mut() {
+        let db_id = obj
+            .get("db_id")
+            .or_else(|| obj.get("dbId"))
+            .or_else(|| obj.get("name"))
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let is_macvlan = obj
+            .get("network_mode")
+            .or_else(|| obj.get("networkMode"))
+            .and_then(Value::as_str)
+            .map(|s| s.eq_ignore_ascii_case("macvlan"))
+            .unwrap_or(false)
+            || obj
+                .get("is_macvlan")
+                .or_else(|| obj.get("isMacvlan"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        let macvlan_ip = if is_macvlan {
+            obj.get("macvlan_ip")
+                .or_else(|| obj.get("macvlanIp"))
+                .or_else(|| obj.get("ip"))
+                .and_then(Value::as_str)
+        } else {
+            None
+        };
+        if let Some(id) = db_id.filter(|s| !s.trim().is_empty()) {
+            let url = build_vmos_mcp_sse_url(base_url, &id, macvlan_ip);
+            obj.insert("mcpSseUrl".to_string(), Value::String(url));
+        }
+    }
+    item
+}
+
 pub(super) async fn dispatch_edge_tool(
     ctx: &AppContext,
     name: &str,
@@ -279,12 +335,15 @@ pub(super) async fn dispatch_edge_tool(
                 .map_err(err_str),
             Err(e) => Err(e),
         },
-        "edge_list_instances" => match client_for(ctx, args) {
-            Ok(client) => client
+        "edge_list_instances" => match host_and_client_for(ctx, args) {
+            Ok((host, client)) => client
                 .list_instances()
                 .await
                 .map(|v| {
-                    let sanitized: Vec<Value> = v.iter().map(sanitize_instance_json).collect();
+                    let sanitized: Vec<Value> = v
+                        .iter()
+                        .map(|item| attach_mcp_sse_url(sanitize_instance_json(item), &host.base_url))
+                        .collect();
                     json!(sanitized)
                 })
                 .map_err(err_str),
@@ -387,8 +446,18 @@ pub(super) async fn dispatch_edge_tool(
             (Ok(db_id), Ok(client)) => client.screenshot_data_url(&db_id).await.map_err(err_str),
             (Err(e), _) | (_, Err(e)) => Err(e),
         },
-        "edge_adb_info" => match (req_str(args, "dbId"), client_for(ctx, args)) {
-            (Ok(db_id), Ok(client)) => client.adb_info(&db_id).await.map_err(err_str),
+        "edge_adb_info" => match (req_str(args, "dbId"), host_and_client_for(ctx, args)) {
+            (Ok(db_id), Ok((host, client))) => client
+                .adb_info(&db_id)
+                .await
+                .map(|mut val| {
+                    let url = build_vmos_mcp_sse_url(&host.base_url, &db_id, None);
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("mcpSseUrl".to_string(), Value::String(url));
+                    }
+                    val
+                })
+                .map_err(err_str),
             (Err(e), _) | (_, Err(e)) => Err(e),
         },
         "edge_exec_shell" => match (req_str(args, "dbId"), req_str(args, "cmd"), client_for(ctx, args)) {
@@ -449,4 +518,39 @@ pub(super) async fn dispatch_edge_tool(
         _ => return None,
     };
     Some(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_vmos_mcp_sse_url_for_bridge_and_macvlan() {
+        assert_eq!(
+            build_vmos_mcp_sse_url("http://192.168.1.106:18182/", "EDGENE2KN61NJZ6N", None),
+            "http://192.168.1.106:18182/android_api/v2/EDGENE2KN61NJZ6N/mcp/sse"
+        );
+        assert_eq!(
+            build_vmos_mcp_sse_url("http://192.168.1.106:18182", "EDGE1", Some("192.168.1.210")),
+            "http://192.168.1.210:18185/mcp/sse"
+        );
+    }
+
+    #[test]
+    fn attach_mcp_sse_url_handles_bridge_and_macvlan_objects() {
+        let bridge = attach_mcp_sse_url(
+            json!({ "db_id": "EDGEB1", "network_mode": "bridge", "ip": "172.17.0.3" }),
+            "http://192.168.1.106:18182",
+        );
+        assert_eq!(
+            bridge["mcpSseUrl"],
+            "http://192.168.1.106:18182/android_api/v2/EDGEB1/mcp/sse"
+        );
+
+        let mac = attach_mcp_sse_url(
+            json!({ "db_id": "EDGEM1", "network_mode": "macvlan", "macvlan_ip": "192.168.1.220" }),
+            "http://192.168.1.106:18182",
+        );
+        assert_eq!(mac["mcpSseUrl"], "http://192.168.1.220:18185/mcp/sse");
+    }
 }
