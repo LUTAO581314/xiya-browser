@@ -1141,5 +1141,29 @@ export const api = {
       apiPath,
       body: body ?? null
     });
+  },
+
+  async k30FetchSubscription(url: string): Promise<string> {
+    if (!isTauriRuntime()) throw new Error('拉取 VPN 订阅需要在 Tauri 桌面端中执行');
+    return invoke<string>('k30_fetch_subscription', { url });
+  },
+
+  async k30ListVpnNodes(): Promise<import('./utils/vpnParser').K30VpnNode[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke('k30_list_vpn_nodes');
+  },
+
+  async k30SaveVpnNodes(
+    nodes: import('./utils/vpnParser').K30VpnNode[]
+  ): Promise<import('./utils/vpnParser').K30VpnNode[]> {
+    if (!isTauriRuntime()) throw new Error('保存 VPN 节点需要在 Tauri 桌面端中执行');
+    return invoke('k30_save_vpn_nodes', { nodes });
+  },
+
+  async k30DeleteVpnNode(
+    nodeId: string
+  ): Promise<import('./utils/vpnParser').K30VpnNode[]> {
+    if (!isTauriRuntime()) throw new Error('删除 VPN 节点需要在 Tauri 桌面端中执行');
+    return invoke('k30_delete_vpn_node', { nodeId });
   }
 };

@@ -70,7 +70,7 @@ function canonicalResourceId(resourceId: string): string {
 
 const CORE_NAV_TABS: { id: MainTabId; label: string; icon: typeof Monitor }[] = [
   { id: 'profiles', label: '环境配置', icon: Monitor },
-  { id: 'edge', label: 'K30 云机', icon: Smartphone },
+  { id: 'edge', label: '云手机', icon: Smartphone },
   { id: 'proxies', label: '网络代理', icon: Globe },
   { id: 'extensions', label: '插件扩展', icon: Puzzle }
 ];
@@ -86,8 +86,8 @@ const TAB_HEADERS: Record<MainTabId, { title: string; subtitle: string }> = {
     subtitle: '独立指纹种子、本地隔离目录与代理绑定，一环境一账号防关联运行'
   },
   edge: {
-    title: 'K30 云机',
-    subtitle: 'VMOS Edge K30 ARM 边缘实机监控、虚拟手机生命周期与一机一 IP 透明代理'
+    title: '云手机',
+    subtitle: '边缘实机监控、虚拟 Android 实例生命周期与一机一 IP 透明代理'
   },
   proxies: {
     title: '网络代理',
@@ -994,6 +994,7 @@ export default function App() {
               onTestProxy={handleTestProxy}
               onTestAll={() => handleTestProxies(proxies.map((proxy) => proxy.id))}
               testingAll={testingProxies}
+              onNotify={(msg, tone) => notify(msg, tone === 'error' ? 'err' : 'ok')}
             />
           )}
 
