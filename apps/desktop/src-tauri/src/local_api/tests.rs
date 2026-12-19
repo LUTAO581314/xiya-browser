@@ -1596,8 +1596,12 @@
             spawn_fake_cdp_server(png_b64.clone(), jpeg_b64.clone()).await;
 
         #[cfg(windows)]
-        let child = std::process::Command::new("cmd")
-            .args(["/C", "timeout", "/T", "60", "/NOBREAK"])
+        let child = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "Start-Sleep -Seconds 60",
+            ])
             .spawn()
             .unwrap();
         #[cfg(not(windows))]
@@ -1670,8 +1674,13 @@
             18801,
         )
         .await;
-        assert_eq!(rest_response.status(), StatusCode::OK);
+        let rest_status = rest_response.status();
         let body = json_body(rest_response).await;
+        assert_eq!(
+            rest_status,
+            StatusCode::OK,
+            "REST screenshot failed: {body}"
+        );
         assert_eq!(body["data"]["format"], "jpeg");
         assert_eq!(body["data"]["data"].as_str(), Some(jpeg_b64.as_str()));
 
