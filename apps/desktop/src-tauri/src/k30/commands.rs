@@ -448,3 +448,32 @@ pub async fn k30_update_user_prop(
         .await
         .map_err(ipc_err)
 }
+
+#[tauri::command]
+pub async fn k30_open_stream_session(
+    ctx: State<'_, AppContext>,
+    host_id: Option<String>,
+    db_id: String,
+    touch_only: Option<bool>,
+) -> Result<super::stream_bridge::K30StreamSessionInfo, String> {
+    let host = resolve_host_in(&ctx, host_id.as_deref()).map_err(ipc_err)?;
+    super::stream_bridge::global_stream_bridge()
+        .open_for_host(&host, &db_id, touch_only.unwrap_or(false))
+        .await
+        .map_err(ipc_err)
+}
+
+#[tauri::command]
+pub async fn k30_close_stream_session(session_id: String) -> Result<bool, String> {
+    super::stream_bridge::global_stream_bridge()
+        .close_session(&session_id)
+        .map_err(ipc_err)
+}
+
+#[tauri::command]
+pub async fn k30_list_stream_sessions(
+) -> Result<Vec<super::stream_bridge::K30StreamSessionInfo>, String> {
+    super::stream_bridge::global_stream_bridge()
+        .list_sessions()
+        .map_err(ipc_err)
+}

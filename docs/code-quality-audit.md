@@ -5,10 +5,10 @@
 
 ## 1. 基线与门禁状态
 
-- 静态门禁：**通过**（0 个阻断项，19 个提示项）
-- 生产源码：**132** 个文件、**75,198** 行
-- 测试：**327** 个测试用例（Rust 316，Node 11），分布在 10 个独立测试文件（10,569 行）和 38 个含内联测试的 Rust 源文件
-- 大型文件：30 个超过建议关注阈值 800 行，其中 14 个登记参考行数；行数仅作治理提示，不阻断正常修复
+- 静态门禁：**通过**（0 个阻断项，21 个提示项）
+- 生产源码：**134** 个文件、**76,924** 行
+- 测试：**333** 个测试用例（Rust 322，Node 11），分布在 10 个独立测试文件（10,569 行）和 39 个含内联测试的 Rust 源文件
+- 大型文件：32 个超过建议关注阈值 800 行，其中 14 个登记参考行数；行数仅作治理提示，不阻断正常修复
 - 跨文件重复：108 个 8 行重复窗口，覆盖约 1.0% 的规范化生产源码行
 - 高风险模式：`.ok()?` 静默丢弃 15 处，`unsafe` 20 处，TODO/FIXME/XXX/HACK 0 处
 
@@ -30,20 +30,20 @@
 | 行数 | 文件 | 参考行数 | 提示 |
 |---:|---|---:|---|
 | 2721 | `apps/desktop/src-tauri/src/launcher.rs` | 2645 | 高于参考值（提示） |
-| 2329 | `apps/desktop/src-tauri/src/lib.rs` | 2283 | 高于参考值（提示） |
+| 2332 | `apps/desktop/src-tauri/src/lib.rs` | 2283 | 高于参考值（提示） |
 | 1970 | `apps/desktop/src/components/TeamView.tsx` | 2043 | 参考值内 |
 | 1901 | `apps/desktop/src/components/ProfileDrawer.tsx` | 1901 | 参考值 |
 | 1794 | `apps/team-server/src/relay.rs` | 1794 | 参考值 |
 | 1635 | `apps/desktop/src/components/TeamHubView.tsx` | 1635 | 参考值 |
 | 1627 | `apps/team-server/src/hub.rs` | 1627 | 参考值 |
+| 1555 | `apps/desktop/src/components/k30/EdgeDevicesView.tsx` | — | 超软阈值（提示） |
 | 1529 | `apps/team-server/src/api.rs` | 1529 | 参考值 |
 | 1498 | `apps/desktop/src/components/ApiView.tsx` | 1498 | 参考值 |
 | 1471 | `apps/desktop/src-tauri/src/proxy_bridge.rs` | 1471 | 参考值 |
 | 1469 | `apps/desktop/src/components/ProxiesView.tsx` | — | 超软阈值（提示） |
-| 1455 | `apps/desktop/src/components/k30/EdgeDevicesView.tsx` | — | 超软阈值（提示） |
 | 1325 | `apps/desktop/src-tauri/src/cookie_bot.rs` | 1325 | 参考值 |
+| 1306 | `apps/desktop/src/api.ts` | — | 超软阈值（提示） |
 | 1288 | `apps/desktop/src-tauri/src/team_hub.rs` | 1288 | 参考值 |
-| 1281 | `apps/desktop/src/api.ts` | — | 超软阈值（提示） |
 | 1276 | `apps/desktop/src-tauri/src/team_sync/session_pack/portable.rs` | — | 超软阈值（提示） |
 | 1269 | `apps/desktop/src-tauri/src/relay.rs` | 1255 | 高于参考值（提示） |
 | 1242 | `apps/desktop/src-tauri/src/remote_console/screencast.rs` | 1242 | 参考值 |
@@ -82,7 +82,7 @@
 | 339 | 53 | `apps/desktop/src-tauri/src/local_api/mcp.rs:207` `mcp_page_tools` |
 | 307 | 0 | `apps/desktop/src-tauri/src/local_api/tools.rs:45` `tools` |
 | 226 | 39 | `apps/desktop/src-tauri/src/team_sync/share.rs:92` `team_share_profiles_in` |
-| 222 | 8 | `apps/desktop/src-tauri/src/lib.rs:1469` `run` |
+| 225 | 8 | `apps/desktop/src-tauri/src/lib.rs:1469` `run` |
 | 221 | 34 | `apps/desktop/src-tauri/src/launcher.rs:998` `launch_profile_session` |
 | 210 | 45 | `apps/desktop/src-tauri/src/proxy_bridge.rs:539` `handle_client_connection` |
 | 210 | 19 | `apps/desktop/src-tauri/src/team_sync/snapshot.rs:787` `finalize_close_with_report` |
@@ -137,8 +137,8 @@
 - Rust: `apps/desktop/src-tauri/src/team_sync/session_pack/portable.rs:364 `secure_store_rejects_unavailable_service``
 - Rust: `apps/desktop/src-tauri/src/team_sync/session_pack/portable.rs:375 `secure_store_rejects_failed_key_persistence``
 - Rust: `apps/desktop/src-tauri/src/team_sync/session_pack/portable.rs:384 `secure_store_verifies_created_key``
-- TS/JS: `apps/desktop/src/components/k30/edgeUtils.ts:576 `buildK30ProxyRequestFromXiyaProxy``
-- TS/JS: `apps/desktop/src/components/k30/edgeUtils.ts:617 `redactProxyDisplay``
+- TS/JS: `apps/desktop/src/components/k30/edgeUtils.ts:619 `buildK30ProxyRequestFromXiyaProxy``
+- TS/JS: `apps/desktop/src/components/k30/edgeUtils.ts:660 `redactProxyDisplay``
 - TS/JS: `apps/desktop/src/utils/vpnParser.ts:445 `maskVpnUri``
 
 ## 8. 优先整改清单
@@ -162,19 +162,21 @@ CI 在 `.github/workflows/ci.yml` 的 `quality-gate` 任务中执行静态门禁
 
 ## 提示项
 
-- apps/desktop/src/api.ts: 1281 lines is above advisory review threshold 1200 (non-blocking)
+- apps/desktop/src/api.ts: 1306 lines is above advisory review threshold 1200 (non-blocking)
 - apps/desktop/src/App.tsx: 1200 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
-- apps/desktop/src/components/k30/EdgeDevicesView.tsx: 1455 lines is above advisory review threshold 1200 (non-blocking)
+- apps/desktop/src/components/k30/EdgeDevicesView.tsx: 1555 lines is above advisory review threshold 1200 (non-blocking)
 - apps/desktop/src/components/k30/EdgeProxyModal.tsx: 821 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
+- apps/desktop/src/components/k30/EdgeScreenPlayer.tsx: 915 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
 - apps/desktop/src/components/NewProfileModal.tsx: 879 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
 - apps/desktop/src/components/ProfilesView.tsx: 1050 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
 - apps/desktop/src/components/ProxiesView.tsx: 1469 lines is above advisory review threshold 1200 (non-blocking)
 - apps/desktop/src-tauri/src/hygiene.rs: 1004 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
 - apps/desktop/src-tauri/src/launcher.rs: 2721 lines is above advisory reference 2645 (non-blocking); review whether a focused extraction is warranted
-- apps/desktop/src-tauri/src/lib.rs: 2329 lines is above advisory reference 2283 (non-blocking); review whether a focused extraction is warranted
+- apps/desktop/src-tauri/src/lib.rs: 2332 lines is above advisory reference 2283 (non-blocking); review whether a focused extraction is warranted
 - apps/desktop/src-tauri/src/local_api/mcp.rs: 864 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
 - apps/desktop/src-tauri/src/relay.rs: 1269 lines is above advisory reference 1255 (non-blocking); review whether a focused extraction is warranted
 - apps/desktop/src-tauri/src/remote_console/http_api.rs: 947 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
+- apps/desktop/src-tauri/src/remote_console/k30_remote.rs: 938 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
 - apps/desktop/src-tauri/src/session_lifecycle.rs: 999 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
 - apps/desktop/src-tauri/src/team_resources.rs: 1094 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
 - apps/desktop/src-tauri/src/team_sync/session_pack/portable.rs: 1276 lines is above advisory review threshold 1200 (non-blocking)

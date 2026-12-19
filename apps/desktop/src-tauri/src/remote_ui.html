@@ -4609,13 +4609,95 @@
       if (!btn) return;
       var shotId = btn.getAttribute('data-k30-shot');
       if (shotId) {
-        k30OpenModal(btn.getAttribute('data-k30-name') + ' 实时截图', '<div>加载中…</div>');
-        apiFetch(REMOTE_BASE + '/api/edge/instances/' + encodeURIComponent(shotId) + '/screenshot?hostId=' + encodeURIComponent(k30State.hostId))
-          .then(function (r) {
-            var u = r.data && r.data.dataUrl;
-            k30OpenModal(btn.getAttribute('data-k30-name') + ' 实时截图', u ? '<img src="' + k30Esc(u) + '" style="width:100%;border-radius:8px;" alt="K30 screenshot">' : '暂无截图数据');
-          })
-          .catch(function (e) { k30OpenModal('截图失败', k30Esc(k30ErrMsg(e))); });
+        var phoneTitle = btn.getAttribute('data-k30-name') || shotId;
+        k30OpenModal(
+          phoneTitle + ' 远程操控画面',
+          '<div style="display:flex;flex-direction:column;gap:8px;">' +
+          '<div style="position:relative;background:#090b10;border-radius:8px;min-height:240px;display:flex;align-items:center;justify-content:center;overflow:hidden;">' +
+          '<img id="k30-remote-img" style="width:100%;max-height:60vh;object-fit:contain;cursor:crosshair;user-select:none;" alt="K30 screen" draggable="false">' +
+          '</div>' +
+          '<div style="display:flex;gap:6px;">' +
+          '<input id="k30-remote-text" class="input-text" style="flex:1;" placeholder="输入文字发送到云手机…">' +
+          '<button type="button" class="btn btn-sm" id="k30-remote-send">发送</button>' +
+          '</div>' +
+          '<div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:space-between;">' +
+          '<div style="display:flex;gap:6px;">' +
+          '<button type="button" class="btn btn-sm" data-rk="4">返回</button>' +
+          '<button type="button" class="btn btn-sm" data-rk="3">主页</button>' +
+          '<button type="button" class="btn btn-sm" data-rk="187">多任务</button>' +
+          '</div>' +
+          '<button type="button" class="btn btn-sm" id="k30-remote-refresh">刷新画面</button>' +
+          '</div></div>'
+        );
+        var refreshShot = function () {
+          apiFetch(REMOTE_BASE + '/api/edge/instances/' + encodeURIComponent(shotId) + '/screenshot?hostId=' + encodeURIComponent(k30State.hostId))
+            .then(function (r) {
+              var u = r.data && r.data.dataUrl;
+              var img = k30El('k30-remote-img');
+              if (img && u) img.src = u;
+            })
+            .catch(function (e) { showToast(k30ErrMsg(e), 'error'); });
+        };
+        var sendInput = function (payload) {
+          payload.hostId = k30State.hostId;
+          payload.holder = k30State.holder;
+          apiFetch(REMOTE_BASE + '/api/edge/instances/' + encodeURIComponent(shotId) + '/input', {
+            method: 'POST',
+            body: payload
+          }).then(function () {
+            setTimeout(refreshShot, 350);
+          }).catch(function (e) {
+            if (!handle401(e)) showToast(k30ErrMsg(e), 'error');
+          });
+        };
+        var imgEl = k30El('k30-remote-img');
+        var dragStart = null;
+        if (imgEl) {
+          imgEl.onpointerdown = function (e) {
+            var rect = imgEl.getBoundingClientRect();
+            var nw = imgEl.naturalWidth || 720;
+            var nh = imgEl.naturalHeight || 1280;
+            dragStart = {
+              x: Math.round(((e.clientX - rect.left) / rect.width) * nw),
+              y: Math.round(((e.clientY - rect.top) / rect.height) * nh),
+              cx: e.clientX,
+              cy: e.clientY
+            };
+          };
+          imgEl.onpointerup = function (e) {
+            if (!dragStart) return;
+            var s = dragStart;
+            dragStart = null;
+            var rect = imgEl.getBoundingClientRect();
+            var nw = imgEl.naturalWidth || 720;
+            var nh = imgEl.naturalHeight || 1280;
+            var ex = Math.round(((e.clientX - rect.left) / rect.width) * nw);
+            var ey = Math.round(((e.clientY - rect.top) / rect.height) * nh);
+            if (Math.hypot(e.clientX - s.cx, e.clientY - s.cy) > 14) {
+              sendInput({ kind: 'swipe', x: s.x, y: s.y, x2: ex, y2: ey, durationMs: 280 });
+            } else {
+              sendInput({ kind: 'tap', x: ex, y: ey });
+            }
+          };
+        }
+        var bodyEl = k30El('k30-modal-body');
+        if (bodyEl) {
+          bodyEl.querySelectorAll('[data-rk]').forEach(function (kb) {
+            kb.onclick = function () { sendInput({ kind: 'keyevent', keyCode: Number(kb.getAttribute('data-rk')) }); };
+          });
+        }
+        var sendBtn = k30El('k30-remote-send');
+        if (sendBtn) {
+          sendBtn.onclick = function () {
+            var inp = k30El('k30-remote-text');
+            if (!inp || !inp.value.trim()) return;
+            sendInput({ kind: 'text', text: inp.value.trim() });
+            inp.value = '';
+          };
+        }
+        var refBtn = k30El('k30-remote-refresh');
+        if (refBtn) refBtn.onclick = refreshShot;
+        refreshShot();
         return;
       }
       var act = btn.getAttribute('data-k30-act');

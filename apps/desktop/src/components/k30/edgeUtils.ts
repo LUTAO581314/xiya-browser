@@ -88,6 +88,20 @@ export interface K30HostOverview {
   warnings: string[];
 }
 
+export interface K30StreamSessionInfo {
+  sessionId: string;
+  hostId: string;
+  deviceId: string;
+  ip: string;
+  videoPort?: number;
+  touchPort?: number;
+  networkMode: string;
+  upstreamHost: string;
+  upstreamVideoPort?: number;
+  upstreamTouchPort?: number;
+  touchOnly: boolean;
+}
+
 export interface K30InstanceView {
   dbId: string;
   userName: string;
@@ -96,7 +110,12 @@ export interface K30InstanceView {
   aospVersion: string;
   networkMode: 'macvlan' | 'nat';
   ip: string;
+  hostIp: string;
+  tcpPort: number;
+  tcpControlPort: number;
+  tcpAudioPort: number;
   proxyLabel: string;
+  proxyHealthy: boolean | null;
   hasTransit: boolean;
   adbPort: string;
   deviceType: string;
@@ -234,8 +253,14 @@ export function normalizeInstanceRow(raw: Record<string, unknown>): K30InstanceV
   const adiName =
     pickString(raw, ['model_name', 'model', 'adiName', 'adi_name', 'brand']) || '-';
   const aospVersion = pickString(raw, ['aosp_version', 'aospVersion', 'android_version']) || '-';
-  const isMacvlan = pickBool(raw, ['is_macvlan', 'isMacvlan', 'bool_macvlan', 'boolMacvlan', 'macvlan']);
+  const isMacvlan =
+    pickString(raw, ['network_mode', 'networkMode']).toLowerCase() === 'macvlan' ||
+    pickBool(raw, ['is_macvlan', 'isMacvlan', 'bool_macvlan', 'boolMacvlan', 'macvlan']);
   const ip = pickString(raw, ['macvlan_ip', 'macvlanIp', 'container_ip', 'ip']) || '-';
+  const hostIp = pickString(raw, ['host_ip', 'hostIp']);
+  const tcpPort = isMacvlan ? 9999 : pickNumber(raw, ['tcp_port', 'tcpPort']);
+  const tcpControlPort = isMacvlan ? 9997 : pickNumber(raw, ['tcp_control_port', 'tcpControlPort']);
+  const tcpAudioPort = pickNumber(raw, ['tcp_audio_port', 'tcpAudioPort']);
 
   const proxyObj = asRecord(raw.proxy_config) ?? asRecord(raw.proxyConfig);
 
@@ -259,7 +284,12 @@ export function normalizeInstanceRow(raw: Record<string, unknown>): K30InstanceV
     aospVersion,
     networkMode: isMacvlan ? 'macvlan' : 'nat',
     ip,
+    hostIp,
+    tcpPort,
+    tcpControlPort,
+    tcpAudioPort,
     proxyLabel,
+    proxyHealthy: null,
     hasTransit,
     adbPort: pickString(raw, ['adb', 'adb_port', 'adbPort']),
     deviceType: pickString(raw, ['device_type', 'deviceType']),
@@ -295,6 +325,7 @@ export function enrichInstanceWithProxy(
     return {
       ...inst,
       proxyLabel: '',
+      proxyHealthy: null,
       proxyServer: '',
       proxyPort: 0,
       proxyType: '',
@@ -302,6 +333,16 @@ export function enrichInstanceWithProxy(
       hasTransit: false
     };
   }
+
+  const healthyRaw = data.healthy ?? activeObj?.healthy;
+  const proxyHealthy: boolean | null =
+    typeof healthyRaw === 'boolean'
+      ? healthyRaw
+      : healthyRaw === 1 || healthyRaw === 'true'
+        ? true
+        : healthyRaw === 0 || healthyRaw === 'false'
+          ? false
+          : null;
 
   const src = activeObj ?? data;
   const enabledVal = src.enabled ?? src.enable;
@@ -339,6 +380,7 @@ export function enrichInstanceWithProxy(
     return {
       ...inst,
       proxyLabel: '',
+      proxyHealthy: null,
       proxyServer: '',
       proxyPort: 0,
       proxyType: '',
@@ -352,6 +394,7 @@ export function enrichInstanceWithProxy(
   return {
     ...inst,
     proxyLabel,
+    proxyHealthy,
     proxyServer: server,
     proxyPort: port,
     proxyType,

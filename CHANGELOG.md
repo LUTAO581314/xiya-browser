@@ -1,5 +1,20 @@
 # 更新记录
 
+## 0.4.0（2026-12-19）
+
+- **云手机升级为 `@vmosedge/web-sdk` 实时 H.264/WebCodecs 投屏与独立工作台**：
+  - 集成 VMOS Edge 官方开源 SDK `@vmosedge/web-sdk@^1.2.7`（ISC 协议、零依赖），移除旧版纯截图抽屉 `EdgePreviewDrawer.tsx`，统一为独立多窗 **「云手机实时投屏工作台」**（`EdgeStreamWorkbench.tsx` + `EdgeScreenPlayer.tsx`），支持单屏 1~4 台并排硬件加速渲染、原生多指触控、滚轮、键盘直接输入、剪贴板双向同步、画面旋转与实时 FPS/解码器状态显示；WebCodecs 不可用或建链失败时自动无缝降级为截图 + Shell 兜底。
+  - 新增 Rust 本地 Loopback TCP/WebSocket 桥接模块 `k30/stream_bridge.rs`（`k30_open_stream_session` / `k30_close_stream_session` / `k30_list_stream_sessions`）：每次开流实时从 K30 `get_db` 解析真实端口（自动适配 `bridge` 动态 `tcp_port` / `tcp_control_port` 与 `macvlan` 固定 `9999` / `9997`），通过 `127.0.0.1` 随机端口 + `TCP_NODELAY` 零封装双向透传，Tauri CSP 仅最小化放行 `ws://127.0.0.1:*` 与 `worker-src 'self' blob:`。
+- **VMOS 级一键群控（Group Control）**：
+  - 复用 `@vmosedge/web-sdk` 原生 `isGroupControl` / `joinGroupControl` / `leaveGroupControl` 协议与 Rust `touch_only` 桥接：1 台主控机开启实时画面 + 触控，其余 N 台从控机仅建立触控通道（零额外视频解码开销），实现毫秒级多机同步点击、滑动、按键与文字输入。
+- **代理连通闭环与批量操作体验优化**：
+  - `edgeUtils.ts` 解析 K30 `cbs_proxy_get` 实时 `healthy` 字段，云手机行内代理选择器旁直接展示绿/橙健康状态点；绑定后延迟 1.6s 自动复查健康状态。
+  - `VpnNodesPanel.tsx` 自动检测缺少嵌套 `rawConfig` 的旧版 VLESS/AnyTLS/Hy2/Trojan 节点并提供「一键刷新订阅补齐」横幅。
+  - 优化「批量操作」弹层：未勾选云机时顶部直接提供「一键全选运行中（N 台）」快捷入口。
+- **远程监工台 K30 互动操控升级**：
+  - `remote_console/k30_remote.rs` 新增 `POST /remote/api/edge/instances/{db_id}/input`（受 `check_auth` + CSRF + `viewer` 只读 `403` + 90s 独占锁保护，严格校验参数与 POSIX 转义），并在 `remote_ui.html` 云手机弹窗中支持团队成员直接点击/滑动/按键/发文字。
+- Team Server 仍为 **v0.7.1**，无需升级服务端。
+
 ## 0.3.10（2026-12-19）
 
 - **修复「云手机」页面崩溃（`页面加载失败`）**：重写 `EdgeNodePicker.tsx`，修复 `formatLatencyTone` 错传 `latencyMs` 数值导致 `TypeError` 崩溃、代理名错读 `p.name`（应为 `p.label`）以及点击「全局默认」误触发 `onClear()` 的 3 个问题。

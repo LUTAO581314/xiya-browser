@@ -16,6 +16,7 @@ import {
   Pencil,
   Play,
   Plus,
+  Radio,
   RefreshCw,
   RotateCw,
   Search,
@@ -41,7 +42,7 @@ import {
 import CreateEdgeInstanceModal from './CreateEdgeInstanceModal';
 import { EdgeBatchOpsModal, type BatchOpMode } from './EdgeBatchOpsModal';
 import { EdgeNodePicker } from './EdgeNodePicker';
-import { EdgePreviewDrawer } from './EdgePreviewDrawer';
+import { EdgeStreamWorkbench } from './EdgeStreamWorkbench';
 import EdgeProxyModal from './EdgeProxyModal';
 import {
   buildK30ProxyRequestFromVpnNode,
@@ -115,7 +116,9 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
 
   const [createModalOpen, setCreateModalOpen] = useState(false);
   const [proxyModalTarget, setProxyModalTarget] = useState<K30InstanceView | null>(null);
-  const [previewTarget, setPreviewTarget] = useState<K30InstanceView | null>(null);
+  const [workbenchOpen, setWorkbenchOpen] = useState(false);
+  const [workbenchDbIds, setWorkbenchDbIds] = useState<string[]>([]);
+  const [workbenchGroupControl, setWorkbenchGroupControl] = useState(false);
   const [batchOpMode, setBatchOpMode] = useState<BatchOpMode | null>(null);
   const [batchOpTargets, setBatchOpTargets] = useState<K30InstanceView[]>([]);
   const [confirmStopProxyIds, setConfirmStopProxyIds] = useState<string[] | null>(null);
@@ -371,8 +374,19 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
     setBusyProxyIds((prev) => [...prev, dbId]);
     try {
       await api.k30ProxySet(activeHost.id, dbId, buildK30ProxyRequestFromVpnNode(node));
-      notify(`已绑定「${node.name}」`, 'success');
+      notify(`已绑定「${node.name}」，正在校验节点连通性…`, 'success');
       await loadOverview(activeHost.id);
+      const hid = activeHost.id;
+      window.setTimeout(() => {
+        void api
+          .k30ProxyGet(hid, dbId)
+          .then((res) => {
+            setInstances((prev) =>
+              prev.map((item) => (item.dbId === dbId ? enrichInstanceWithProxy(item, res) : item))
+            );
+          })
+          .catch(() => {});
+      }, 1600);
     } catch (err) {
       notify(`绑定失败：${parseK30Error(err).message}`, 'error');
     } finally {
@@ -749,8 +763,23 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
             </button>
             {batchMenuOpen && (
               <div className="absolute left-0 top-full mt-1.5 z-40 w-[440px] max-w-[90vw] rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] shadow-2xl p-3 space-y-2.5">
-                <div className="text-[11px] text-[var(--muted)]">
-                  作用于：{selectedIds.length > 0 ? `已选 ${selectedIds.length} 台云手机` : `当前列表请先勾选`}
+                <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--muted)]">
+                  <span>
+                    作用于：{selectedIds.length > 0 ? `已选 ${selectedIds.length} 台云手机` : '当前未勾选云手机'}
+                  </span>
+                  {selectedIds.length === 0 && instances.some((i) => i.status === 'running') && (
+                    <button
+                      type="button"
+                      className="text-[var(--accent)] hover:underline cursor-pointer font-medium"
+                      onClick={() =>
+                        setSelectedIds(
+                          instances.filter((i) => i.status === 'running').map((i) => i.dbId)
+                        )
+                      }
+                    >
+                      一键全选运行中（{instances.filter((i) => i.status === 'running').length} 台）
+                    </button>
+                  )}
                 </div>
                 <MenuGroup title="生命周期">
                   <MenuBtn icon={<Play className="w-3.5 h-3.5" />} label="启动云机" onClick={() => { setBatchMenuOpen(false); void handleAction('run', selectedIds, '启动'); }} disabled={selectedIds.length === 0} />
@@ -788,6 +817,46 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
               </div>
             )}
           </div>
+
+          <button
+            type="button"
+            className="xiya-btn xiya-btn-secondary py-1 px-2.5 text-xs cursor-pointer"
+            title="打开实时投屏工作台（支持 1~4 台并排）"
+            onClick={() => {
+              const running = instances.filter((i) => i.status === 'running').map((i) => i.dbId);
+              const picked = selectedIds.length > 0 ? selectedIds : running.slice(0, 1);
+              if (picked.length === 0) {
+                notify('暂无运行中的云手机可投屏', 'info');
+                return;
+              }
+              setWorkbenchDbIds(picked);
+              setWorkbenchGroupControl(false);
+              setWorkbenchOpen(true);
+            }}
+          >
+            <Smartphone className="w-3.5 h-3.5" />
+            实时投屏
+          </button>
+
+          <button
+            type="button"
+            className="xiya-btn xiya-btn-secondary py-1 px-2.5 text-xs cursor-pointer"
+            title="主控 1 台，同步操作所有选中的运行中云手机"
+            onClick={() => {
+              const running = instances.filter((i) => i.status === 'running').map((i) => i.dbId);
+              const picked = selectedIds.length >= 2 ? selectedIds : running;
+              if (picked.length < 2) {
+                notify('一键群控至少需要 2 台运行中的云手机', 'info');
+                return;
+              }
+              setWorkbenchDbIds(picked);
+              setWorkbenchGroupControl(true);
+              setWorkbenchOpen(true);
+            }}
+          >
+            <Radio className="w-3.5 h-3.5 text-[var(--accent)]" />
+            一键群控
+          </button>
 
           <div className="relative">
             <Search className="w-3.5 h-3.5 text-[var(--muted)] absolute left-2.5 top-1/2 -translate-y-1/2" />
@@ -977,19 +1046,36 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
                           <div className="text-[10px] text-[var(--muted)]">Android {inst.aospVersion}</div>
                         </td>
                         <td className="py-2 px-2">
-                          <EdgeNodePicker
-                            currentLabel={inst.proxyLabel}
-                            hasTransit={inst.hasTransit}
-                            matchedKey={matchedKey}
-                            proxies={proxies}
-                            vpnNodes={vpnNodes}
-                            globalDefault={globalDefault}
-                            busy={busyProxyIds.includes(inst.dbId)}
-                            compact
-                            onSelectProxy={(p) => void bindProxyToPhone(inst.dbId, p)}
-                            onSelectVpn={(v) => void bindVpnToPhone(inst.dbId, v)}
-                            onClear={() => setConfirmStopProxyIds([inst.dbId])}
-                          />
+                          <div className="flex items-center gap-1.5">
+                            <EdgeNodePicker
+                              currentLabel={inst.proxyLabel}
+                              hasTransit={inst.hasTransit}
+                              matchedKey={matchedKey}
+                              proxies={proxies}
+                              vpnNodes={vpnNodes}
+                              globalDefault={globalDefault}
+                              busy={busyProxyIds.includes(inst.dbId)}
+                              compact
+                              onSelectProxy={(p) => void bindProxyToPhone(inst.dbId, p)}
+                              onSelectVpn={(v) => void bindVpnToPhone(inst.dbId, v)}
+                              onClear={() => setConfirmStopProxyIds([inst.dbId])}
+                            />
+                            {inst.proxyLabel && inst.proxyHealthy !== null && (
+                              <span
+                                title={
+                                  inst.proxyHealthy
+                                    ? 'mihomo 代理健康检查通过'
+                                    : 'mihomo 已加载但节点健康检查未通过，请切换可用节点'
+                                }
+                                className="inline-block w-2 h-2 rounded-full shrink-0"
+                                style={{
+                                  background: inst.proxyHealthy
+                                    ? 'var(--success)'
+                                    : 'var(--warning)'
+                                }}
+                              />
+                            )}
+                          </div>
                         </td>
                         <td className="py-2 px-2 max-w-[160px] truncate font-mono text-[10px] text-[var(--muted)]" title={inst.image}>
                           {inst.image || '-'}
@@ -1002,10 +1088,14 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
                             <button
                               type="button"
                               className="xiya-btn xiya-btn-secondary py-1 px-2 text-[11px] cursor-pointer"
-                              onClick={() => setPreviewTarget(inst)}
+                              onClick={() => {
+                                setWorkbenchDbIds([inst.dbId]);
+                                setWorkbenchGroupControl(false);
+                                setWorkbenchOpen(true);
+                              }}
                             >
                               <Smartphone className="w-3 h-3" />
-                              打开窗口
+                              实时投屏
                             </button>
                             <div className="relative">
                               <button
@@ -1059,7 +1149,11 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
               >
                 <div
                   className="relative aspect-[9/14] max-h-60 bg-[var(--bg-subtle)] flex items-center justify-center cursor-pointer overflow-hidden"
-                  onClick={() => setPreviewTarget(inst)}
+                  onClick={() => {
+                    setWorkbenchDbIds([inst.dbId]);
+                    setWorkbenchGroupControl(false);
+                    setWorkbenchOpen(true);
+                  }}
                 >
                   {thumb ? (
                     <img src={thumb} alt={inst.userName} className="w-full h-full object-contain" />
@@ -1105,9 +1199,13 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
                     <button
                       type="button"
                       className="xiya-btn xiya-btn-secondary py-1 px-2 text-[11px] flex-1 cursor-pointer"
-                      onClick={() => setPreviewTarget(inst)}
+                      onClick={() => {
+                        setWorkbenchDbIds([inst.dbId]);
+                        setWorkbenchGroupControl(false);
+                        setWorkbenchOpen(true);
+                      }}
                     >
-                      打开窗口
+                      实时投屏
                     </button>
                     <button
                       type="button"
@@ -1174,13 +1272,15 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
         onNotify={notify}
       />
 
-      <EdgePreviewDrawer
-        open={previewTarget !== null}
+      <EdgeStreamWorkbench
+        open={workbenchOpen}
         hostId={activeHost?.id ?? ''}
-        instance={previewTarget}
-        onClose={() => setPreviewTarget(null)}
+        instances={instances}
+        initialDbIds={workbenchDbIds}
+        initialGroupControl={workbenchGroupControl}
+        onClose={() => setWorkbenchOpen(false)}
         onOpenProxy={(inst) => {
-          setPreviewTarget(null);
+          setWorkbenchOpen(false);
           setProxyModalTarget(inst);
         }}
         onAction={(action, dbId) => handleAction(action, [dbId], action)}

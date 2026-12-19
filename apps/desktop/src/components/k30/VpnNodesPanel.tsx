@@ -329,6 +329,47 @@ export function VpnNodesPanel({
         )}
       </div>
 
+      {/* 旧版订阅节点缺少嵌套 rawConfig 时的自愈刷新提示 */}
+      {(() => {
+        const legacyNodes = nodes.filter(
+          (n) =>
+            !(n.isInfo || isInfoNode(n.name)) &&
+            ['vless', 'anytls', 'hysteria2', 'trojan'].includes(n.protocol.toLowerCase()) &&
+            !n.rawConfig
+        );
+        const refreshableSubs = subscriptions.filter((s) => Boolean(s.url));
+        if (legacyNodes.length === 0) return null;
+        return (
+          <div className="rounded-lg border border-[var(--warning)]/40 bg-[var(--warning)]/10 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="text-[var(--text)]">
+              检测到 {legacyNodes.length} 个旧版导入的 VLESS/AnyTLS/Hy2/Trojan 节点缺少完整结构化参数，刷新订阅后可一键补齐以确保 K30 绑定成功。
+            </span>
+            {refreshableSubs.length > 0 && (
+              <button
+                type="button"
+                className="xiya-btn xiya-btn-secondary py-1 px-2.5 text-[11px] cursor-pointer shrink-0"
+                disabled={refreshingSubId !== null}
+                onClick={async () => {
+                  for (const sub of refreshableSubs) {
+                    setRefreshingSubId(sub.id);
+                    try {
+                      await onRefreshSubscription(sub);
+                    } finally {
+                      setRefreshingSubId(null);
+                    }
+                  }
+                }}
+              >
+                <RefreshCw
+                  className={`w-3 h-3 ${refreshingSubId !== null ? 'animate-spin' : ''}`}
+                />
+                一键刷新订阅补齐
+              </button>
+            )}
+          </div>
+        );
+      })()}
+
       {/* 单订阅信息条（流量 / 到期 / 刷新 / 删除整条订阅） */}
       {activeSub && (
         <div className="xiya-subtle rounded-lg px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
