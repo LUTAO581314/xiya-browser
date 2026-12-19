@@ -469,10 +469,28 @@ pub fn count_exported_cookies(json_text: &str) -> usize {
 }
 
 /// 从 CDP `exceptionDetails` 中提取真实异常描述，避免仅显示 `"Uncaught"`。
-/// 统计当前浏览器实例中的 Cookie 总数（非致命，失败时返回 `None`）。
+/// 统计当前浏览器实例中的 Cookie 总数（非致命，失败时记录日志并返回 `None`）。
 pub async fn count_browser_cookies(cdp_port: u16) -> Option<usize> {
-    let browser_ws = wait_cdp_ready(cdp_port, Duration::from_secs(3)).await.ok()?;
-    let mut browser = CdpClient::connect(&browser_ws).await.ok()?;
-    let res = browser.call("Storage.getCookies", json!({})).await.ok()?;
+    let browser_ws = match wait_cdp_ready(cdp_port, Duration::from_secs(3)).await {
+        Ok(ws) => ws,
+        Err(err) => {
+            eprintln!("[cdp::cookies] 等待 CDP 就绪失败 (port={cdp_port}): {err}");
+            return None;
+        }
+    };
+    let mut browser = match CdpClient::connect(&browser_ws).await {
+        Ok(client) => client,
+        Err(err) => {
+            eprintln!("[cdp::cookies] 连接 CDP 失败 (port={cdp_port}): {err}");
+            return None;
+        }
+    };
+    let res = match browser.call("Storage.getCookies", json!({})).await {
+        Ok(value) => value,
+        Err(err) => {
+            eprintln!("[cdp::cookies] 读取 Cookie 数量失败 (port={cdp_port}): {err}");
+            return None;
+        }
+    };
     res.get("cookies").and_then(Value::as_array).map(Vec::len)
 }

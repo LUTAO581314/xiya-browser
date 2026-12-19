@@ -1,0 +1,801 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowRight,
+  CheckCircle2,
+  Globe,
+  Link2,
+  Loader2,
+  Network,
+  Play,
+  Radio,
+  Server,
+  ShieldCheck,
+  Square,
+  X,
+} from 'lucide-react';
+import { api } from '../../api';
+import type { ProxyView } from '../../types';
+import {
+  type K30InstanceView,
+  type K30ProxyRequest,
+  parseCommaLines,
+  parseK30Error,
+  redactProxyDisplay,
+} from './edgeUtils';
+
+type Tab = 'xiya' | 'uri' | 'advanced';
+
+interface EdgeProxyModalProps {
+  open: boolean;
+  hostId: string;
+  instance: K30InstanceView | null;
+  proxies: ProxyView[];
+  onClose: () => void;
+  onUpdated: () => void;
+  onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
+}
+
+function errInfo(e: unknown): { code?: string; message: string } {
+  let parsed: any = null;
+  try {
+    parsed = parseK30Error(e);
+  } catch {
+    parsed = null;
+  }
+  const code: string | undefined =
+    typeof parsed === 'string' ? undefined : parsed?.code ?? (e as any)?.code;
+  const message: string =
+    (typeof parsed === 'string' ? parsed : parsed?.message) ||
+    (e instanceof Error ? e.message : String(e)) ||
+    '操作失败';
+  return { code, message };
+}
+
+function proxyLabel(p: any): string {
+  const name = p?.name || p?.label || p?.id || '未命名节点';
+  const proto = p?.protocol || p?.type || '';
+  const host = p?.host || p?.server || '';
+  const port = p?.port;
+  const addr = host && port ? `${host}:${port}` : host;
+  return [name, proto, addr].filter(Boolean).join(' · ');
+}
+
+export default function EdgeProxyModal({
+  open,
+  hostId,
+  instance,
+  proxies,
+  onClose,
+  onUpdated,
+  onNotify,
+}: EdgeProxyModalProps) {
+  const dbId = instance?.dbId ?? '';
+  const instName = (instance as any)?.name || '未命名实例';
+
+  const [tab, setTab] = useState<Tab>('xiya');
+  const [current, setCurrent] = useState<unknown>(null);
+  const [loadingCurrent, setLoadingCurrent] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [conflict, setConflict] = useState<{ message: string; tab: Tab } | null>(null);
+  const [confirmStop, setConfirmStop] = useState(false);
+
+  // Xiya tab
+  const [exitId, setExitId] = useState('');
+  const [relayId, setRelayId] = useState('');
+  const [xiyaBypassIps, setXiyaBypassIps] = useState('');
+  const [xiyaBypassDomains, setXiyaBypassDomains] = useState('');
+
+  // URI tab
+  const [uriText, setUriText] = useState('');
+  const [uriName, setUriName] = useState('');
+
+  // Advanced tab
+  const [proxyType, setProxyType] = useState('socks5');
+  const [advServer, setAdvServer] = useState('');
+  const [advPort, setAdvPort] = useState('');
+  const [advUsername, setAdvUsername] = useState('');
+  const [advPassword, setAdvPassword] = useState('');
+  const [advUuid, setAdvUuid] = useState('');
+  const [advCipher, setAdvCipher] = useState('');
+  const [advBypassIps, setAdvBypassIps] = useState('');
+  const [advBypassDomains, setAdvBypassDomains] = useState('');
+
+  const refreshCurrent = useCallback(async () => {
+    if (!hostId || !dbId) return;
+    setLoadingCurrent(true);
+    try {
+      const res = await api.k30ProxyGet(hostId, dbId);
+      setCurrent(res);
+    } catch (e) {
+      const info = errInfo(e);
+      setError(info.message);
+    } finally {
+      setLoadingCurrent(false);
+    }
+  }, [hostId, dbId]);
+
+  useEffect(() => {
+    if (!open || !dbId) return;
+    setError(null);
+    setConflict(null);
+    setConfirmStop(false);
+    void refreshCurrent();
+  }, [open, dbId, refreshCurrent]);
+
+  const redactedSummary = useMemo(() => {
+    if (!current) return '';
+    try {
+      const r = (redactProxyDisplay as any)(current);
+      if (typeof r === 'string') return r;
+      return JSON.stringify(r ?? current, null, 2);
+    } catch {
+      try {
+        return JSON.stringify(current, null, 2);
+      } catch {
+        return String(current);
+      }
+    }
+  }, [current]);
+
+  const proxyName = (id: string) => {
+    const p = (proxies as any[]).find((x) => x?.id === id);
+    return p ? proxyLabel(p) : '未选择';
+  };
+
+  const buildXiyaPayload = () => ({
+    exitProxyId: exitId || undefined,
+    relayProxyId: relayId || undefined,
+    bypassIpList: parseCommaLines(xiyaBypassIps),
+    bypassDomainList: parseCommaLines(xiyaBypassDomains),
+  });
+
+  const buildUriPayload = () => ({
+    uri: uriText.trim(),
+    name: uriName.trim() || undefined,
+  });
+
+  const buildAdvancedRequest = (): K30ProxyRequest =>
+    ({
+      proxyType,
+      server: advServer.trim(),
+      port: Number(advPort) || 0,
+      username: advUsername.trim() || undefined,
+      password: advPassword || undefined,
+      uuid: advUuid.trim() || undefined,
+      cipher: advCipher.trim() || undefined,
+      bypassIpList: parseCommaLines(advBypassIps),
+      bypassDomainList: parseCommaLines(advBypassDomains),
+    }) as unknown as K30ProxyRequest;
+
+  const submit = async (kind: Tab) => {
+    if (!hostId || !dbId || busy) return;
+    if (kind === 'xiya' && !exitId) {
+      setError('请先选择出口节点');
+      return;
+    }
+    if (kind === 'uri' && !uriText.trim()) {
+      setError('请粘贴代理 URI');
+      return;
+    }
+    if (kind === 'advanced') {
+      if (!advServer.trim() || !advPort) {
+        setError('请填写服务器地址与端口');
+        return;
+      }
+    }
+
+    setBusy(true);
+    setError(null);
+    setConflict(null);
+    try {
+      if (kind === 'xiya') {
+        await (api.k30ProxySetFromXiya as any)(hostId, dbId, buildXiyaPayload());
+      } else if (kind === 'uri') {
+        await (api.k30ProxySet as any)(hostId, dbId, buildUriPayload());
+      } else {
+        await (api.k30ProxySet as any)(hostId, dbId, buildAdvancedRequest());
+      }
+      onNotify('代理配置已保存并生效', 'success');
+      onUpdated();
+      await refreshCurrent();
+    } catch (e) {
+      const info = errInfo(e);
+      if (info.code === 'LEGACY_PROXY_CONFLICT') {
+        setConflict({ message: info.message, tab: kind });
+      } else {
+        setError(info.message);
+        onNotify(info.message, 'error');
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const cleanLegacyAndRetry = async () => {
+    if (!conflict || !hostId || !dbId || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      if (conflict.tab === 'xiya') {
+        await (api.k30ProxyStop as any)(hostId, dbId, true);
+        await (api.k30ProxySetFromXiya as any)(hostId, dbId, buildXiyaPayload());
+      } else if (conflict.tab === 'uri') {
+        await (api.k30ProxySwitchFromLegacy as any)(hostId, dbId, buildUriPayload());
+      } else {
+        await (api.k30ProxySwitchFromLegacy as any)(hostId, dbId, buildAdvancedRequest());
+      }
+      setConflict(null);
+      onNotify('已清理旧版代理并切换到新配置', 'success');
+      onUpdated();
+      await refreshCurrent();
+    } catch (e) {
+      const info = errInfo(e);
+      if (info.code === 'LEGACY_PROXY_CONFLICT') {
+        setConflict({ message: info.message, tab: conflict.tab });
+      } else {
+        setError(info.message);
+        onNotify(info.message, 'error');
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const stopProxy = async () => {
+    if (!hostId || !dbId || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await (api.k30ProxyStop as any)(hostId, dbId, false);
+      setConfirmStop(false);
+      setConflict(null);
+      onNotify('代理已停止，回落到局域网直连', 'success');
+      onUpdated();
+      await refreshCurrent();
+    } catch (e) {
+      const info = errInfo(e);
+      setError(info.message);
+      onNotify(info.message, 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const chainNodes = useMemo(() => {
+    const nodes: Array<{ label: string; value: string; Icon: any }> = [];
+    nodes.push({ label: '安卓实例', value: instName || dbId || '实例', Icon: Server });
+    if (relayId) nodes.push({ label: '中转节点', value: proxyName(relayId), Icon: Network });
+    nodes.push({ label: '出口 IP', value: exitId ? proxyName(exitId) : '未选择', Icon: Globe });
+    nodes.push({ label: '互联网', value: '目标站点', Icon: Radio });
+    return nodes;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [instName, dbId, relayId, exitId, proxies]);
+
+  if (!open) return null;
+
+  const tabBtn = (key: Tab, text: string) => {
+    const active = tab === key;
+    return (
+      <button
+        key={key}
+        type="button"
+        onClick={() => {
+          setTab(key);
+          setError(null);
+          setConflict(null);
+        }}
+        className="px-3 py-2 text-xs font-medium rounded-md transition-colors"
+        style={{
+          background: active ? 'var(--bg-elevated)' : 'transparent',
+          color: active ? 'var(--text)' : 'var(--text-secondary)',
+          border: `1px solid ${active ? 'var(--border)' : 'transparent'}`,
+        }}
+      >
+        {text}
+      </button>
+    );
+  };
+
+  const fieldLabel = (t: string) => (
+    <label className="mb-1 block text-[11px] font-medium text-[var(--text-secondary)]">{t}</label>
+  );
+
+  const inputCls =
+    'w-full rounded-md border border-[var(--border)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs text-[var(--text)] outline-none placeholder:text-[var(--muted)] focus:border-[var(--accent)]';
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+      <div
+        className="xiya-modal-enter flex max-h-[90vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border border-[var(--border)] shadow-2xl"
+        style={{ background: 'var(--bg-surface)' }}
+      >
+        {/* Header */}
+        <div className="flex items-start justify-between gap-3 border-b border-[var(--border)] px-5 py-4">
+          <div className="min-w-0">
+            <div className="flex items-center gap-2 text-sm font-semibold text-[var(--text)]">
+              <ShieldCheck className="h-4 w-4" style={{ color: 'var(--accent)' }} />
+              边缘代理配置
+            </div>
+            <div className="mt-1 truncate text-xs text-[var(--muted)]">
+              {instName} · dbId: <span className="font-mono">{dbId || '—'}</span>
+            </div>
+            <div className="mt-2 flex flex-wrap items-center gap-1.5">
+              <span className="xiya-badge">shared-mihomo TPROXY</span>
+              <span className="xiya-badge">Fail-close</span>
+              <span className="xiya-badge">IPv6 已禁用</span>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="关闭"
+            className="rounded-md p-1 text-[var(--muted)] hover:bg-[var(--bg-subtle)]"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        {/* Body */}
+        <div className="flex-1 overflow-y-auto px-5 py-4">
+          {/* Current status card */}
+          <div className="xiya-card-elevated mb-4">
+            <div className="mb-2 flex items-center justify-between">
+              <div className="flex items-center gap-2 text-xs font-semibold text-[var(--text)]">
+                <Link2 className="h-3.5 w-3.5" style={{ color: 'var(--accent)' }} />
+                当前代理状态
+              </div>
+              <button
+                type="button"
+                onClick={() => void refreshCurrent()}
+                disabled={loadingCurrent}
+                className="text-[11px] text-[var(--text-secondary)] hover:text-[var(--text)] disabled:opacity-50"
+              >
+                {loadingCurrent ? '读取中…' : '刷新'}
+              </button>
+            </div>
+            {loadingCurrent && !current ? (
+              <div className="flex items-center gap-2 text-xs text-[var(--muted)]">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" /> 正在读取…
+              </div>
+            ) : redactedSummary ? (
+              <pre
+                className="max-h-40 overflow-auto rounded-md border border-[var(--border)] p-2 text-[11px] leading-relaxed"
+                style={{
+                  background: 'var(--bg-subtle)',
+                  color: 'var(--text-secondary)',
+                  fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+                }}
+              >
+                {redactedSummary}
+              </pre>
+            ) : (
+              <div className="text-xs text-[var(--muted)]">尚未读取到代理状态</div>
+            )}
+          </div>
+
+          {/* Tabs */}
+          <div
+            className="mb-4 flex items-center gap-1 rounded-lg p-1"
+            style={{ background: 'var(--bg-subtle)', border: '1px solid var(--border)' }}
+          >
+            {tabBtn('xiya', 'Xiya 代理库')}
+            {tabBtn('uri', '粘贴代理 URI')}
+            {tabBtn('advanced', '高级结构化配置')}
+          </div>
+
+          {/* Error / conflict */}
+          {error && (
+            <div
+              className="mb-3 flex items-start gap-2 rounded-md border px-3 py-2 text-xs"
+              style={{
+                borderColor: 'var(--danger)',
+                color: 'var(--danger)',
+                background: 'var(--bg-subtle)',
+              }}
+            >
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+              <span className="break-all">{error}</span>
+            </div>
+          )}
+
+          {conflict && (
+            <div
+              className="mb-3 rounded-md border p-3"
+              style={{
+                borderColor: 'var(--warning)',
+                background: 'var(--bg-subtle)',
+              }}
+            >
+              <div
+                className="flex items-start gap-2 text-xs font-medium"
+                style={{ color: 'var(--warning)' }}
+              >
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                <div>
+                  <div>检测到旧版代理配置冲突（LEGACY_PROXY_CONFLICT）</div>
+                  <div className="mt-1 font-normal text-[var(--text-secondary)]">
+                    {conflict.message ||
+                      '该实例当前仍由旧版代理模块接管，需先清理旧版代理后才能切换到新的 TPROXY 配置。'}
+                  </div>
+                </div>
+              </div>
+              <div className="mt-3 flex justify-end">
+                <button
+                  type="button"
+                  className="xiya-btn xiya-btn-primary"
+                  disabled={busy}
+                  onClick={() => void cleanLegacyAndRetry()}
+                >
+                  {busy ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                  )}
+                  一键清理旧版代理并切换
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Tab: Xiya */}
+          {tab === 'xiya' && (
+            <div className="space-y-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  {fieldLabel('出口节点（必选）')}
+                  <select
+                    className={inputCls}
+                    value={exitId}
+                    onChange={(e) => setExitId(e.target.value)}
+                  >
+                    <option value="">请选择出口节点</option>
+                    {(proxies as any[]).map((p) => (
+                      <option key={p?.id} value={p?.id}>
+                        {proxyLabel(p)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  {fieldLabel('中转节点（可选，串联前置）')}
+                  <select
+                    className={inputCls}
+                    value={relayId}
+                    onChange={(e) => setRelayId(e.target.value)}
+                  >
+                    <option value="">不使用中转</option>
+                    {(proxies as any[])
+                      .filter((p) => p?.id !== exitId)
+                      .map((p) => (
+                        <option key={p?.id} value={p?.id}>
+                          {proxyLabel(p)}
+                        </option>
+                      ))}
+                  </select>
+                </div>
+              </div>
+
+              {/* Chain diagram */}
+              <div
+                className="flex flex-wrap items-center gap-2 rounded-md border p-3"
+                style={{ borderColor: 'var(--border)', background: 'var(--bg-subtle)' }}
+              >
+                {chainNodes.map((n, i) => (
+                  <React.Fragment key={`${n.label}-${i}`}>
+                    <div
+                      className="flex min-w-[104px] flex-col rounded-md border px-2.5 py-2"
+                      style={{
+                        borderColor: 'var(--border)',
+                        background: 'var(--bg-elevated)',
+                      }}
+                    >
+                      <div className="flex items-center gap-1.5 text-[10px] text-[var(--muted)]">
+                        <n.Icon className="h-3 w-3" />
+                        {n.label}
+                      </div>
+                      <div className="mt-0.5 truncate text-[11px] text-[var(--text)]">
+                        {n.value}
+                      </div>
+                    </div>
+                    {i < chainNodes.length - 1 && (
+                      <ArrowRight className="h-3.5 w-3.5 shrink-0" style={{ color: 'var(--muted)' }} />
+                    )}
+                  </React.Fragment>
+                ))}
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  {fieldLabel('绕过 IP 列表（每行或逗号分隔，可选）')}
+                  <textarea
+                    className={inputCls}
+                    rows={3}
+                    placeholder="10.0.0.0/8, 192.168.1.10"
+                    value={xiyaBypassIps}
+                    onChange={(e) => setXiyaBypassIps(e.target.value)}
+                  />
+                </div>
+                <div>
+                  {fieldLabel('绕过域名列表（每行或逗号分隔，可选）')}
+                  <textarea
+                    className={inputCls}
+                    rows={3}
+                    placeholder="example.com, *.local"
+                    value={xiyaBypassDomains}
+                    onChange={(e) => setXiyaBypassDomains(e.target.value)}
+                  />
+                </div>
+              </div>
+
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  className="xiya-btn xiya-btn-primary"
+                  disabled={busy || !exitId}
+                  onClick={() => void submit('xiya')}
+                >
+                  {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
+                  应用 Xiya 代理
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Tab: URI */}
+          {tab === 'uri' && (
+            <div className="space-y-3">
+              <div>
+                {fieldLabel('代理 URI（支持 socks5:// · http:// · vless:// · vmess:// · ss://）')}
+                <textarea
+                  className={inputCls}
+                  rows={4}
+                  placeholder="socks5://user:pass@203.0.113.10:1080"
+                  value={uriText}
+                  onChange={(e) => setUriText(e.target.value)}
+                  spellCheck={false}
+                />
+                <div className="mt-1 text-[11px] text-[var(--muted)]">
+                  粘贴完整分享链接即可，系统会自动解析协议、服务器与认证信息。
+                </div>
+              </div>
+              <div>
+                {fieldLabel('显示名称（可选）')}
+                <input
+                  className={inputCls}
+                  value={uriName}
+                  onChange={(e) => setUriName(e.target.value)}
+                  placeholder="例如：东京出口-01"
+                />
+              </div>
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  className="xiya-btn xiya-btn-primary"
+                  disabled={busy || !uriText.trim()}
+                  onClick={() => void submit('uri')}
+                >
+                  {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
+                  应用代理 URI
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Tab: Advanced */}
+          {tab === 'advanced' && (
+            <div className="space-y-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <div>
+                  {fieldLabel('代理类型')}
+                  <select
+                    className={inputCls}
+                    value={proxyType}
+                    onChange={(e) => setProxyType(e.target.value)}
+                  >
+                    <option value="socks5">socks5</option>
+                    <option value="http">http</option>
+                    <option value="shadowsocks">shadowsocks</option>
+                    <option value="vmess">vmess</option>
+                    <option value="vless">vless</option>
+                  </select>
+                </div>
+                <div className="sm:col-span-2">
+                  {fieldLabel('服务器地址')}
+                  <input
+                    className={inputCls}
+                    value={advServer}
+                    onChange={(e) => setAdvServer(e.target.value)}
+                    placeholder="203.0.113.10 或 example.com"
+                    spellCheck={false}
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <div>
+                  {fieldLabel('端口')}
+                  <input
+                    className={inputCls}
+                    value={advPort}
+                    onChange={(e) => setAdvPort(e.target.value.replace(/[^\d]/g, ''))}
+                    placeholder="1080"
+                    inputMode="numeric"
+                  />
+                </div>
+                <div>
+                  {fieldLabel('用户名（可选）')}
+                  <input
+                    className={inputCls}
+                    value={advUsername}
+                    onChange={(e) => setAdvUsername(e.target.value)}
+                    autoComplete="off"
+                  />
+                </div>
+                <div>
+                  {fieldLabel('密码（可选）')}
+                  <input
+                    className={inputCls}
+                    type="password"
+                    value={advPassword}
+                    onChange={(e) => setAdvPassword(e.target.value)}
+                    autoComplete="new-password"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  {fieldLabel('UUID（vmess / vless，可选）')}
+                  <input
+                    className={inputCls}
+                    value={advUuid}
+                    onChange={(e) => setAdvUuid(e.target.value)}
+                    spellCheck={false}
+                  />
+                </div>
+                <div>
+                  {fieldLabel('加密方式 / Cipher（可选）')}
+                  <input
+                    className={inputCls}
+                    value={advCipher}
+                    onChange={(e) => setAdvCipher(e.target.value)}
+                    placeholder="aes-256-gcm / auto"
+                    spellCheck={false}
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div>
+                  {fieldLabel('绕过 IP 列表（每行或逗号分隔）')}
+                  <textarea
+                    className={inputCls}
+                    rows={3}
+                    placeholder="10.0.0.0/8, 192.168.1.10"
+                    value={advBypassIps}
+                    onChange={(e) => setAdvBypassIps(e.target.value)}
+                  />
+                </div>
+                <div>
+                  {fieldLabel('绕过域名列表（每行或逗号分隔）')}
+                  <textarea
+                    className={inputCls}
+                    rows={3}
+                    placeholder="example.com, *.local"
+                    value={advBypassDomains}
+                    onChange={(e) => setAdvBypassDomains(e.target.value)}
+                  />
+                </div>
+              </div>
+
+              <div
+                className="flex items-start gap-2 rounded-md border px-3 py-2 text-[11px]"
+                style={{
+                  borderColor: 'var(--border)',
+                  background: 'var(--bg-subtle)',
+                  color: 'var(--text-secondary)',
+                }}
+              >
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" style={{ color: 'var(--warning)' }} />
+                <span>
+                  注意：当前为 <span className="font-mono">engineType=2</span>（TPROXY）模式，
+                  <span className="font-medium" style={{ color: 'var(--warning)' }}>
+                   不支持 bypassPackageList（按包名绕过）
+                  </span>
+                  ，仅可通过 IP / 域名列表进行绕过。
+                </span>
+              </div>
+
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  className="xiya-btn xiya-btn-primary"
+                  disabled={busy || !advServer.trim() || !advPort}
+                  onClick={() => void submit('advanced')}
+                >
+                  {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
+                  应用结构化配置
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Footer: stop proxy with inline confirmation */}
+        <div
+          className="border-t px-5 py-3"
+          style={{ borderColor: 'var(--border)', background: 'var(--bg-elevated)' }}
+        >
+          {confirmStop ? (
+            <div
+              className="rounded-md border p-3 text-xs"
+              style={{ borderColor: 'var(--danger)', background: 'var(--bg-subtle)' }}
+            >
+              <div className="flex items-start gap-2" style={{ color: 'var(--danger)' }}>
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                <div>
+                  <div className="font-medium">确认停止代理？</div>
+                  <div className="mt-1 text-[var(--text-secondary)]">
+                    <span className="font-mono">cbs_proxy_stop</span> 是{' '}
+                    <span className="font-medium" style={{ color: 'var(--danger)' }}>
+                      fail-open
+                    </span>{' '}
+                    操作：停止后该实例将回落到局域网直连，流量不再经过代理。
+                    <br />
+                    如需切换节点，请直接覆盖绑定（bind），<span className="font-medium">不要先停止代理</span>。
+                  </div>
+                </div>
+              </div>
+              <div className="mt-3 flex justify-end gap-2">
+                <button
+                  type="button"
+                  className="xiya-btn xiya-btn-secondary"
+                  disabled={busy}
+                  onClick={() => setConfirmStop(false)}
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="xiya-btn xiya-btn-danger"
+                  disabled={busy}
+                  onClick={() => void stopProxy()}
+                >
+                  {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Square className="h-3.5 w-3.5" />}
+                  确认停止代理
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="flex items-center justify-between gap-3">
+              <div className="text-[11px] text-[var(--muted)]">
+                TPROXY + Fail-close：代理异常时默认阻断，避免流量泄漏。
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  className="xiya-btn xiya-btn-secondary"
+                  disabled={busy}
+                  onClick={onClose}
+                >
+                  关闭
+                </button>
+                <button
+                  type="button"
+                  className="xiya-btn xiya-btn-danger"
+                  disabled={busy}
+                  onClick={() => setConfirmStop(true)}
+                >
+                  <Square className="h-3.5 w-3.5" />
+                  停止代理
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -163,16 +163,34 @@ pub(super) async fn api_logout(
 }
 
 pub(super) async fn fetch_active_tab_info(client: &reqwest::Client, cdp_port: u16) -> Option<(String, String)> {
-    let response = client
+    let response = match client
         .get(format!("http://127.0.0.1:{cdp_port}/json/list"))
         .send()
         .await
-        .ok()?;
+    {
+        Ok(resp) => resp,
+        Err(err) => {
+            eprintln!("[remote_console] 读取活动标签页失败 (port={cdp_port}): {err}");
+            return None;
+        }
+    };
     if !response.status().is_success() {
         return None;
     }
-    let bytes = response.bytes().await.ok()?;
-    let targets = targets_from_list(&bytes).ok()?;
+    let bytes = match response.bytes().await {
+        Ok(data) => data,
+        Err(err) => {
+            eprintln!("[remote_console] 读取活动标签页响应体失败 (port={cdp_port}): {err}");
+            return None;
+        }
+    };
+    let targets = match targets_from_list(&bytes) {
+        Ok(list) => list,
+        Err(err) => {
+            eprintln!("[remote_console] 解析活动标签页列表失败 (port={cdp_port}): {err}");
+            return None;
+        }
+    };
     let first = targets.first()?;
     let title = first.get("title").and_then(Value::as_str).unwrap_or("").to_string();
     let url = first.get("url").and_then(Value::as_str).unwrap_or("").to_string();

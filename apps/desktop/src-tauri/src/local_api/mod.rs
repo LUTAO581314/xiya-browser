@@ -35,6 +35,8 @@ mod mcp;
 use mcp::mcp;
 mod rest;
 use rest::rest;
+mod k30_routes;
+mod k30_mcp;
 #[cfg(test)]
 use rest::session_summary;
 

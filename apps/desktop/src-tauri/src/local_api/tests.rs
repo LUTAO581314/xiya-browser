@@ -354,9 +354,19 @@
                 "download_team_media",
                 "update_team_post_status",
                 "page_upload_files",
+                "edge_list_hosts",
+                "edge_host_status",
+                "edge_list_instances",
+                "edge_create_instance",
+                "edge_instance_action",
+                "edge_proxy_get",
+                "edge_proxy_set",
+                "edge_proxy_stop",
+                "edge_screenshot",
+                "edge_adb_info",
             ]
         );
-        assert_eq!(names.len(), 25);
+        assert_eq!(names.len(), 35);
         let definitions = result["result"]["tools"].as_array().unwrap().clone();
         for schema in &definitions {
             assert_eq!(schema["inputSchema"]["additionalProperties"], false);

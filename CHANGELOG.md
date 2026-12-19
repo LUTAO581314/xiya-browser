@@ -1,15 +1,29 @@
 # 更新记录
 
+## 0.3.7（2026-12-19，待发版）
+
+- **跨平台会话与 Cookie 安全加固**（合入 `v0.3.6` 之后 4 个修复提交 `74dc4f6`、`85bb573`、`c1c27c8`、`cac7766`）：
+  - **Linux Cookie 迁移保数据**：修复旧 basic-store `v10` Cookie 迁移到 Secret Service（`v11`）时的原子暂存与回滚逻辑，确保迁移异常时保留原始配置与数据目录。
+  - **跨平台会话加固**：统一内存 SQLite online backup 转换路径，遇到未知格式/损坏数据/错密钥时 fail-closed 整包拒绝，避免半残快照覆盖云端。
+  - **Linux Secret Service CI 与确定性测试**：补齐 `.github/workflows/unix.yml` 桌面测试所需的 Secret Service 环境，使密钥存储检查稳定可复现。
+- **口径对齐**：明确团队快照**只同步 Cookies 与站点存储白名单，不同步 `Login Data`（已保存密码）和 `Web Data`**；修正 `v0.3.6` 旧条目与 `docs/unix-desktop.md` / `README.md` 的描述差异。
+- **错误处理收敛**：清理 `team_sync/session_pack.rs`、`cdp/cookies.rs`、`relay.rs`、`remote_console/http_api.rs` 中的 13 处 `.ok()?` 静默丢弃，改为显式匹配与非敏感上下文日志（全仓基线从 28 收紧至 15）。
+- **VMOS Edge K30 虚拟手机接入**（桌面端独立 `k30/` 模块 + Local API/MCP 扩展 + 双主题 UI）：
+  - 新增 `apps/desktop/src-tauri/src/k30/` 独立模块（多宿主机配置持久化、心跳/系统/镜像/ADI、实例生命周期、截图与 ADB、`shared-mihomo TPROXY` `cbs_proxy_set` 含 `transit` 链式代理与 `409` 旧版冲突一键切换）。
+  - 新增 Local REST API（`/api/v1/edge/*`）与 MCP `edge_*` 工具，并同步扩展 `tools/local-api/xiya-agent-sdk.mjs`。
+  - 新增独立 React 双主题视图 `apps/desktop/src/components/k30/`（宿主机 KPI、实例管理、创建弹窗、代理绑定与链路视图、实时截图预览抽屉）。
+- Team Server 仍为 **v0.7.1**，无需升级服务端。
+
 ## 0.3.6（2026-12-17）
 
-- **macOS 团队登录态**：快照打包时把 Cookie / 保存的密码解密为可跨系统格式（v10 标记）随端到端加密快照传输，解包时按本机 Chromium 加密方案重新加密，Windows、macOS、Linux 之间共享环境不再需要重新登录。Launch 参数统一使用确定性密钥存储，旧本机登录态升级后首次需重新登录一次。
+- **macOS 团队登录态**：快照打包时把 Cookie 解密为可跨系统便携格式随端到端加密快照传输，解包时按本机 Chromium 加密方案重新加密，Windows、macOS、Linux 之间共享环境不再需要重新登录。Launch 参数统一使用确定性密钥存储，旧本机登录态升级后首次需重新登录一次。
 - **macOS 自动更新**：关于页会识别官方 `Xiya-Browser-<版本>-macos-arm64.dmg`，校验 SHA-256 后通过 `hdiutil` 挂载并替换应用。
 - **Canvas 文本指标修复**：内置 `canvas-text-fix` 扩展随指纹内核加载，修正 Chromium 148/150 在 Canvas 指纹噪声下 `measureText` 宽度被缩小的问题；Linux/macOS 恢复 Canvas 指纹伪装。
 - **Linux / macOS 进程清理**：启动 Chromium 时创建独立进程组，关闭环境时整组终止；常规关闭优先发送 SIGTERM。
 - **macOS 最低系统版本**：应用与内核要求 macOS 12.0 及以上（Intel 不支持）。
 - **CI**：macOS 构建增加 runner 容量不足重试；Cookie 便携迁移与快照测试补齐。
 
-- **保存的密码随快照同步**：Chromium `Login Data` / `Login Data For Account` 纳入会话快照白名单，端到端加密传输，并随 Cookie 一起完成跨系统便携迁移。
+- **快照同步范围修正（已由后续提交 `74dc4f6` 收口）**：`Login Data` / `Login Data For Account` 与 `Web Data` **不再纳入**团队会话快照白名单，始终保留在各设备本机；原 `v0.3.6` 早期说明已修正以对齐代码与 `docs/unix-desktop.md`。
 - **旧环境备份不再整目录搬走**：缺少版本标记的待上传会话只复制白名单文件到 `conflict-backups`，原目录保留；下载失败时本地会话完整保留，拉取成功后扩展本体等非白名单文件原地保留。
 - **空会话 fail-closed**：本地会话已清除、云端有快照但未配置 Vault Key 时拒绝启动并保留清除标记，避免空会话覆盖云端。
 

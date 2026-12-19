@@ -192,12 +192,38 @@ const LEGACY_OS_KEY_ENTRY: &str = ".xiya-os-crypt-key";
 #[cfg(windows)]
 fn export_os_key(user_data_dir: &Path) -> Option<Vec<u8>> {
     use base64::{engine::general_purpose::STANDARD, Engine};
-    let text = fs::read_to_string(user_data_dir.join(LOCAL_STATE_FILE)).ok()?;
-    let json: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let raw = STANDARD
-        .decode(json["os_crypt"]["encrypted_key"].as_str()?)
-        .ok()?;
-    let key = crate::storage::dpapi_unprotect(raw.strip_prefix(b"DPAPI")?).ok()?;
+    let text = match fs::read_to_string(user_data_dir.join(LOCAL_STATE_FILE)) {
+        Ok(value) => value,
+        Err(err) => {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                eprintln!("[session_pack] 读取 Local State 失败: {err}");
+            }
+            return None;
+        }
+    };
+    let json: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(value) => value,
+        Err(err) => {
+            eprintln!("[session_pack] 解析 Local State JSON 失败: {err}");
+            return None;
+        }
+    };
+    let encoded = json["os_crypt"]["encrypted_key"].as_str()?;
+    let raw = match STANDARD.decode(encoded) {
+        Ok(value) => value,
+        Err(_) => {
+            eprintln!("[session_pack] 解码 os_crypt 密钥条目失败（内容已隐藏）");
+            return None;
+        }
+    };
+    let prefixed = raw.strip_prefix(b"DPAPI")?;
+    let key = match crate::storage::dpapi_unprotect(prefixed) {
+        Ok(value) => value,
+        Err(err) => {
+            eprintln!("[session_pack] DPAPI 解密 os_crypt 密钥失败: {err}");
+            return None;
+        }
+    };
     (key.len() == 32).then_some(key)
 }
 

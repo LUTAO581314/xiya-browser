@@ -993,5 +993,153 @@ export const api = {
       throw new Error('清理已发布媒体空间需要在 Tauri 桌面端中执行');
     }
     return invoke<HubPurgeResult>('team_purge_published_media');
+  },
+
+  // VMOS Edge K30 边缘实机管理接口
+  async k30ListHosts(): Promise<import('./components/k30/edgeUtils').K30HostConfig[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke('k30_list_hosts');
+  },
+
+  async k30SaveHost(
+    input: import('./components/k30/edgeUtils').K30HostConfig
+  ): Promise<import('./components/k30/edgeUtils').K30HostConfig[]> {
+    if (!isTauriRuntime()) throw new Error('管理 K30 宿主机需要在 Tauri 桌面端中执行');
+    return invoke('k30_save_host', { input });
+  },
+
+  async k30DeleteHost(
+    hostId: string
+  ): Promise<import('./components/k30/edgeUtils').K30HostConfig[]> {
+    if (!isTauriRuntime()) throw new Error('管理 K30 宿主机需要在 Tauri 桌面端中执行');
+    return invoke('k30_delete_host', { hostId });
+  },
+
+  async k30HostOverview(
+    hostId?: string | null
+  ): Promise<import('./components/k30/edgeUtils').K30HostOverview> {
+    if (!isTauriRuntime()) throw new Error('查询 K30 状态需要在 Tauri 桌面端中执行');
+    return invoke('k30_host_overview', { hostId: hostId ?? null });
+  },
+
+  async k30ListImages(hostId?: string | null): Promise<unknown[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke('k30_list_images', { hostId: hostId ?? null });
+  },
+
+  async k30ListAdi(hostId?: string | null): Promise<unknown[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke('k30_list_adi', { hostId: hostId ?? null });
+  },
+
+  async k30ListInstances(hostId?: string | null): Promise<Record<string, unknown>[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke('k30_list_instances', { hostId: hostId ?? null });
+  },
+
+  async k30CreateInstance(
+    hostId: string | null | undefined,
+    input: import('./components/k30/edgeUtils').K30CreateInstanceInput
+  ): Promise<Record<string, unknown>> {
+    if (!isTauriRuntime()) throw new Error('创建 K30 云机需要在 Tauri 桌面端中执行');
+    return invoke('k30_create_instance', { hostId: hostId ?? null, input });
+  },
+
+  async k30CloneInstance(
+    hostId: string | null | undefined,
+    input: { dbId: string; userName: string; count: number; updateProp?: boolean }
+  ): Promise<Record<string, unknown>> {
+    if (!isTauriRuntime()) throw new Error('克隆 K30 云机需要在 Tauri 桌面端中执行');
+    return invoke('k30_clone_instance', { hostId: hostId ?? null, input });
+  },
+
+  async k30InstanceAction(
+    hostId: string | null | undefined,
+    action: import('./components/k30/edgeUtils').K30InstanceAction,
+    dbIds: string[]
+  ): Promise<Record<string, unknown>> {
+    if (!isTauriRuntime()) throw new Error('操作 K30 云机需要在 Tauri 桌面端中执行');
+    return invoke('k30_instance_action', { hostId: hostId ?? null, action, dbIds });
+  },
+
+  async k30AdbInfo(hostId: string | null | undefined, dbId: string): Promise<Record<string, unknown>> {
+    if (!isTauriRuntime()) throw new Error('获取 ADB 信息需要在 Tauri 桌面端中执行');
+    return invoke('k30_adb_info', { hostId: hostId ?? null, dbId });
+  },
+
+  async k30Screenshot(
+    hostId: string | null | undefined,
+    dbId: string
+  ): Promise<Record<string, unknown>> {
+    if (!isTauriRuntime()) throw new Error('获取 K30 截图需要在 Tauri 桌面端中执行');
+    return invoke('k30_screenshot', { hostId: hostId ?? null, dbId });
+  },
+
+  async k30ProxyGet(hostId: string | null | undefined, dbId: string): Promise<Record<string, unknown>> {
+    if (!isTauriRuntime()) throw new Error('查询 K30 代理需要在 Tauri 桌面端中执行');
+    return invoke('k30_proxy_get', { hostId: hostId ?? null, dbId });
+  },
+
+  async k30ProxySet(
+    hostId: string | null | undefined,
+    dbId: string,
+    request: import('./components/k30/edgeUtils').K30ProxyRequest
+  ): Promise<Record<string, unknown>> {
+    if (!isTauriRuntime()) throw new Error('设置 K30 代理需要在 Tauri 桌面端中执行');
+    return invoke('k30_proxy_set', { hostId: hostId ?? null, dbId, request });
+  },
+
+  async k30ProxySetFromXiya(
+    hostId: string | null | undefined,
+    dbId: string,
+    proxyId: string,
+    transitProxyId?: string | null,
+    bypassIpList?: string[],
+    bypassDomainList?: string[]
+  ): Promise<Record<string, unknown>> {
+    if (!isTauriRuntime()) throw new Error('从 Xiya 代理库绑定需要在 Tauri 桌面端中执行');
+    return invoke('k30_proxy_set_from_xiya', {
+      hostId: hostId ?? null,
+      dbId,
+      proxyId,
+      transitProxyId: transitProxyId ?? null,
+      bypassIpList: bypassIpList ?? [],
+      bypassDomainList: bypassDomainList ?? []
+    });
+  },
+
+  async k30ProxyStop(
+    hostId: string | null | undefined,
+    dbId: string,
+    legacy = false
+  ): Promise<Record<string, unknown>> {
+    if (!isTauriRuntime()) throw new Error('停止 K30 代理需要在 Tauri 桌面端中执行');
+    return invoke('k30_proxy_stop', { hostId: hostId ?? null, dbId, legacy });
+  },
+
+  async k30ProxySwitchFromLegacy(
+    hostId: string | null | undefined,
+    dbId: string,
+    request: import('./components/k30/edgeUtils').K30ProxyRequest
+  ): Promise<Record<string, unknown>> {
+    if (!isTauriRuntime()) throw new Error('切换 K30 代理引擎需要在 Tauri 桌面端中执行');
+    return invoke('k30_proxy_switch_from_legacy', { hostId: hostId ?? null, dbId, request });
+  },
+
+  async k30ControlForward(
+    hostId: string | null | undefined,
+    dbId: string,
+    method: string,
+    apiPath: string,
+    body?: Record<string, unknown> | null
+  ): Promise<Record<string, unknown>> {
+    if (!isTauriRuntime()) throw new Error('调用 K30 Control API 需要在 Tauri 桌面端中执行');
+    return invoke('k30_control_forward', {
+      hostId: hostId ?? null,
+      dbId,
+      method,
+      apiPath,
+      body: body ?? null
+    });
   }
 };
