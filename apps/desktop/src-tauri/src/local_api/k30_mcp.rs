@@ -4,11 +4,12 @@ use serde_json::{json, Map, Value};
 use crate::k30::client::K30Client;
 use crate::k30::commands::{build_xiya_proxy_request_in, list_hosts_in, resolve_host_in};
 use crate::k30::models::{
-    sanitize_instance_json, K30CreateInstanceInput, K30Error, K30InstanceAction, K30ProxyRequest,
+    normalize_user_prop_value, sanitize_instance_json, validate_k30_proxy_request,
+    K30CreateInstanceInput, K30Error, K30InstanceAction, K30ProxyRequest,
 };
 use crate::AppContext;
 
-pub(super) const EDGE_TOOL_NAMES: [&str; 15] = [
+pub(super) const EDGE_TOOL_NAMES: [&str; 16] = [
     "edge_list_hosts",
     "edge_host_status",
     "edge_list_instances",
@@ -17,6 +18,7 @@ pub(super) const EDGE_TOOL_NAMES: [&str; 15] = [
     "edge_proxy_get",
     "edge_proxy_set",
     "edge_proxy_stop",
+    "edge_proxy_probe_egress",
     "edge_screenshot",
     "edge_adb_info",
     "edge_exec_shell",
@@ -71,14 +73,17 @@ pub(super) fn edge_tools() -> Vec<Value> {
                 "userName": { "type": "string" },
                 "imageRepository": { "type": "string" },
                 "adiId": { "type": "integer" },
-                "count": { "type": "integer", "minimum": 1, "maximum": 12 },
+                "count": { "type": "integer", "minimum": 1, "maximum": 12, "description": "创建数量，取值 1..=12（本地校验）。" },
                 "boolStart": { "type": "boolean" },
                 "boolMacvlan": { "type": "boolean" },
                 "country": { "type": "string" },
                 "locale": { "type": "string" },
                 "timezone": { "type": "string" },
                 "resolution": { "type": "object" },
-                "userProp": { "type": "string" }
+                "userProp": {
+                    "description": "可选。自定义 Android 系统属性：JSON 对象，或内容为 JSON 对象的字符串（两种形式等价）。",
+                    "oneOf": [{ "type": "object" }, { "type": "string" }]
+                }
             }),
             json!(["userName", "imageRepository"]),
         ),
@@ -110,7 +115,7 @@ pub(super) fn edge_tools() -> Vec<Value> {
         ),
         edge_tool(
             "edge_proxy_set",
-            "通过 shared-mihomo TPROXY (cbs_proxy_set) 为 K30 实例绑定或覆盖代理，支持 Xiya 代理库、proxyUrl 与 transit 链式代理。",
+            "通过 shared-mihomo TPROXY (cbs_proxy_set) 为 K30 实例绑定或覆盖代理（会先清理 legacy 与 shared-mihomo 旧绑定再设置，确保热重绑生效）。必须提供 proxyUrl（socks5/http/https/ss/vmess/vless），或提供 proxyType + server + port；支持 extra 协议参数、udp 与 transit 链式代理。支持 Xiya 代理库（proxyId/transitProxyId）。",
             json!({
                 "hostId": { "type": "string" },
                 "dbId": { "type": "string" },
@@ -118,9 +123,10 @@ pub(super) fn edge_tools() -> Vec<Value> {
                 "transitProxyId": { "type": "string", "description": "可选，引用 Xiya 已保存的中转节点 ID。" },
                 "proxyUrl": { "type": "string" },
                 "name": { "type": "string" },
-                "proxyType": { "type": "string", "enum": ["socks5", "http", "ss", "shadowsocks", "vmess", "vless", "trojan", "hysteria2", "anytls"] },
+                "proxyType": { "type": "string", "enum": ["socks5", "http", "ss", "shadowsocks", "vmess", "vless", "hysteria2"] },
                 "server": { "type": "string" },
-                "port": { "type": "integer" },
+                "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                "udp": { "type": "boolean", "description": "可选，UDP 转发开关；结构化请求缺省为 true。" },
                 "extra": { "type": "object" },
                 "transit": { "type": "object" },
                 "bypassIpList": { "type": "array", "items": { "type": "string" } },
@@ -136,6 +142,15 @@ pub(super) fn edge_tools() -> Vec<Value> {
                 "hostId": { "type": "string" },
                 "dbId": { "type": "string" },
                 "legacy": { "type": "boolean" }
+            }),
+            json!(["dbId"]),
+        ),
+        edge_tool(
+            "edge_proxy_probe_egress",
+            "探测指定 K30 实例经当前代理绑定的真实容器出口：通过异步 shell 执行 curl 并经本机一次性回调收集出口 IP、退出码与耗时，返回 controlPlaneHealthy / engineType / appliedRev / egressOk / exitIp / latencyMs / error。仅真实容器出口成功时 egressOk 才为 true；无代理绑定返回 NO_ACTIVE_PROXY；控制面不可用返回 CONTROL_PLANE_UNAVAILABLE；超时返回 EGRESS_TIMEOUT。",
+            json!({
+                "hostId": { "type": "string" },
+                "dbId": { "type": "string" }
             }),
             json!(["dbId"]),
         ),
@@ -209,7 +224,10 @@ pub(super) fn edge_tools() -> Vec<Value> {
             json!({
                 "hostId": { "type": "string" },
                 "dbIds": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
-                "userProp": { "type": "object" },
+                "userProp": {
+                    "description": "自定义 Android 系统属性：JSON 对象，或内容为 JSON 对象的字符串（两种形式等价）。",
+                    "oneOf": [{ "type": "object" }, { "type": "string" }]
+                },
                 "isRestart": { "type": "boolean" }
             }),
             json!(["dbIds", "userProp"]),
@@ -246,6 +264,15 @@ fn opt_str_list(args: &Map<String, Value>, key: &str) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// 统一解析 MCP `userProp` 参数：接受 JSON 对象或内容为 JSON 对象的字符串；
+/// 缺失/null 视为未提供；其余类型使用统一错误消息拒绝。
+fn normalize_user_prop_arg(args: &Map<String, Value>) -> Result<Option<String>, String> {
+    match args.get("userProp") {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => normalize_user_prop_value(value).map(Some).map_err(err_str),
+    }
 }
 
 fn client_for(ctx: &AppContext, args: &Map<String, Value>) -> Result<K30Client, String> {
@@ -350,11 +377,16 @@ pub(super) async fn dispatch_edge_tool(
             Err(e) => Err(e),
         },
         "edge_create_instance" => {
+            let user_prop = match normalize_user_prop_arg(args) {
+                Ok(value) => value,
+                Err(e) => return Some(Err(e)),
+            };
             let mut body = Value::Object(args.clone());
             if let Some(obj) = body.as_object_mut() {
                 obj.remove("hostId");
+                obj.remove("userProp");
             }
-            let input: K30CreateInstanceInput = match serde_json::from_value(body) {
+            let mut input: K30CreateInstanceInput = match serde_json::from_value(body) {
                 Ok(v) => v,
                 Err(err) => {
                     return Some(Err(err_str(K30Error::invalid_input(format!(
@@ -362,6 +394,12 @@ pub(super) async fn dispatch_edge_tool(
                     )))));
                 }
             };
+            if !(1..=12).contains(&input.count) {
+                return Some(Err(err_str(K30Error::invalid_input(
+                    "count 必须在 1 到 12 之间",
+                ))));
+            }
+            input.user_prop = user_prop;
             match client_for(ctx, args) {
                 Ok(client) => client.create_instance(&input).await.map_err(err_str),
                 Err(e) => Err(e),
@@ -424,15 +462,22 @@ pub(super) async fn dispatch_edge_tool(
                     err_str(K30Error::invalid_input(format!("代理参数无效: {err}")))
                 })
             };
-            match (req_res, client_for(ctx, args)) {
-                (Ok(req), Ok(client)) => {
+            let req = match req_res {
+                Ok(req) => req,
+                Err(e) => return Some(Err(e)),
+            };
+            if let Err(err) = validate_k30_proxy_request(&req) {
+                return Some(Err(err_str(err)));
+            }
+            match client_for(ctx, args) {
+                Ok(client) => {
                     if switch_legacy {
                         client.switch_from_legacy_proxy(&db_id, &req).await.map_err(err_str)
                     } else {
-                        client.proxy_set(&db_id, &req).await.map_err(err_str)
+                        client.proxy_replace(&db_id, &req).await.map_err(err_str)
                     }
                 }
-                (Err(e), _) | (_, Err(e)) => Err(e),
+                Err(e) => Err(e),
             }
         }
         "edge_proxy_stop" => {
@@ -442,6 +487,10 @@ pub(super) async fn dispatch_edge_tool(
                 (Err(e), _) | (_, Err(e)) => Err(e),
             }
         }
+        "edge_proxy_probe_egress" => match (req_str(args, "dbId"), client_for(ctx, args)) {
+            (Ok(db_id), Ok(client)) => client.proxy_probe_egress(&db_id).await.map_err(err_str),
+            (Err(e), _) | (_, Err(e)) => Err(e),
+        },
         "edge_screenshot" => match (req_str(args, "dbId"), client_for(ctx, args)) {
             (Ok(db_id), Ok(client)) => client.screenshot_data_url(&db_id).await.map_err(err_str),
             (Err(e), _) | (_, Err(e)) => Err(e),
@@ -498,18 +547,19 @@ pub(super) async fn dispatch_edge_tool(
         }
         "edge_update_user_prop" => {
             let db_ids = opt_str_list(args, "dbIds");
-            let user_prop = match args.get("userProp") {
-                Some(v) => v.clone(),
-                None => {
+            let user_prop = match normalize_user_prop_arg(args) {
+                Ok(Some(value)) => value,
+                Ok(None) => {
                     return Some(Err(err_str(K30Error::invalid_input(
                         "缺少必填参数: userProp",
                     ))));
                 }
+                Err(e) => return Some(Err(e)),
             };
             let is_restart = args.get("isRestart").and_then(Value::as_bool).unwrap_or(false);
             match client_for(ctx, args) {
                 Ok(client) => client
-                    .update_user_prop(&db_ids, &user_prop, is_restart)
+                    .update_user_prop(&db_ids, &Value::String(user_prop), is_restart)
                     .await
                     .map_err(err_str),
                 Err(e) => Err(e),
@@ -552,5 +602,89 @@ mod tests {
             "http://192.168.1.106:18182",
         );
         assert_eq!(mac["mcpSseUrl"], "http://192.168.1.220:18185/mcp/sse");
+    }
+
+    #[test]
+    fn edge_tool_catalog_exposes_proxy_probe_and_matching_schemas() {
+        assert_eq!(EDGE_TOOL_NAMES.len(), 16);
+        assert!(EDGE_TOOL_NAMES.contains(&"edge_proxy_probe_egress"));
+        let tools = edge_tools();
+        assert_eq!(tools.len(), 16);
+
+        let probe = tools
+            .iter()
+            .find(|tool| tool["name"] == "edge_proxy_probe_egress")
+            .expect("应存在 edge_proxy_probe_egress 工具");
+        assert_eq!(probe["inputSchema"]["required"], json!(["dbId"]));
+        assert_eq!(probe["inputSchema"]["additionalProperties"], false);
+        assert!(probe["inputSchema"]["properties"]["hostId"].is_object());
+
+        let proxy_set = tools
+            .iter()
+            .find(|tool| tool["name"] == "edge_proxy_set")
+            .expect("应存在 edge_proxy_set 工具");
+        let enum_values = proxy_set["inputSchema"]["properties"]["proxyType"]["enum"]
+            .as_array()
+            .expect("proxyType enum")
+            .clone();
+        let expected: Vec<Value> = crate::k30::models::K30_ALLOWED_PROXY_TYPES
+            .iter()
+            .map(|value| Value::String((*value).to_string()))
+            .collect();
+        assert_eq!(enum_values, expected);
+        assert!(proxy_set["inputSchema"]["properties"]["udp"].is_object());
+
+        for tool_name in ["edge_create_instance", "edge_update_user_prop"] {
+            let tool = tools
+                .iter()
+                .find(|tool| tool["name"] == tool_name)
+                .unwrap_or_else(|| panic!("应存在 {tool_name} 工具"));
+            assert_eq!(
+                tool["inputSchema"]["properties"]["userProp"]["oneOf"],
+                json!([{ "type": "object" }, { "type": "string" }]),
+                "{tool_name} 的 userProp schema 应接受对象或字符串"
+            );
+        }
+    }
+
+    #[test]
+    fn user_prop_arg_accepts_object_and_object_string_with_consistent_errors() {
+        let object_form = json!({ "userProp": { "a": "b" } });
+        let string_form = json!({ "userProp": " {\"a\":\"b\"} " });
+        assert_eq!(
+            normalize_user_prop_arg(object_form.as_object().expect("args 对象"))
+                .expect("对象形式"),
+            Some("{\"a\":\"b\"}".to_string())
+        );
+        assert_eq!(
+            normalize_user_prop_arg(string_form.as_object().expect("args 对象"))
+                .expect("字符串形式"),
+            Some("{\"a\":\"b\"}".to_string())
+        );
+        assert_eq!(
+            normalize_user_prop_arg(json!({}).as_object().expect("args 对象")).expect("缺省"),
+            None
+        );
+        assert_eq!(
+            normalize_user_prop_arg(json!({ "userProp": null }).as_object().expect("args 对象"))
+                .expect("null 视为缺省"),
+            None
+        );
+
+        let expected_error = err_str(K30Error::invalid_input(
+            crate::k30::models::USER_PROP_INVALID_MESSAGE,
+        ));
+        for bad in [
+            json!({ "userProp": "not-json" }),
+            json!({ "userProp": "[1,2]" }),
+            json!({ "userProp": [1, 2] }),
+            json!({ "userProp": 12 }),
+            json!({ "userProp": true }),
+        ] {
+            assert_eq!(
+                normalize_user_prop_arg(bad.as_object().expect("args 对象")).expect_err("应拒绝"),
+                expected_error
+            );
+        }
     }
 }

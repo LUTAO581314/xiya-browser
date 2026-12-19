@@ -24,13 +24,17 @@ import { VpnNodesPanel } from './k30/VpnNodesPanel';
 import { VpnSubscribeModal } from './k30/VpnSubscribeModal';
 import {
   buildK30ProxyRequestFromVpnNode,
+  defaultBypassIpsForHost,
   enrichInstanceWithProxy,
   matchInstanceToNode,
   normalizeInstanceRow,
+  normalizeProxyProbeResult,
+  parseK30Error,
   type K30InstanceView
 } from './k30/edgeUtils';
 import {
   extractTrafficSummaryFromNodes,
+  getK30ProtocolSupport,
   isInfoNode,
   parseSubscriptionUserinfo,
   parseVpnInput,
@@ -123,6 +127,7 @@ export function ProxiesView({
   const [vpnSubs, setVpnSubs] = useState<K30VpnSubscription[]>([]);
   const [globalDefault, setGlobalDefault] = useState<K30GlobalDefaultProxy | null>(null);
   const [edgeHostId, setEdgeHostId] = useState<string>('');
+  const [edgeHostBaseUrl, setEdgeHostBaseUrl] = useState<string>('');
   const [edgeInstances, setEdgeInstances] = useState<K30InstanceView[]>([]);
 
   const reloadEdgeBindings = async () => {
@@ -131,10 +136,12 @@ export function ProxiesView({
       const target = hosts.find((h) => h.isDefault) ?? hosts[0];
       if (!target) {
         setEdgeHostId('');
+        setEdgeHostBaseUrl('');
         setEdgeInstances([]);
         return;
       }
       setEdgeHostId(target.id);
+      setEdgeHostBaseUrl(target.baseUrl || '');
       const rawList = await api.k30ListInstances(target.id);
       const base = rawList.map((r) => normalizeInstanceRow(r));
       const enriched = await Promise.all(
@@ -216,42 +223,85 @@ export function ProxiesView({
     }
   };
 
+  const triggerEdgeEgressProbe = async (hostId: string, dbId: string, label: string) => {
+    try {
+      const raw = await api.k30ProxyProbeEgress(hostId, dbId);
+      const result = normalizeProxyProbeResult(raw);
+      if (!result) {
+        if (onNotify) onNotify(`「${label}」出网拨测返回格式无法识别`, 'error');
+        return;
+      }
+      if (!result.egressOk) {
+        if (onNotify) onNotify(`「${label}」出网不通 (${result.error || 'EGRESS_FAILED'})`, 'error');
+      }
+    } catch (err) {
+      if (onNotify) onNotify(`「${label}」出网拨测失败：${parseK30Error(err).message}`, 'error');
+    }
+  };
+
   const handleApplyGlobalToAllPhones = async () => {
     if (!globalDefault || !edgeHostId || edgeInstances.length === 0) {
       if (onNotify) onNotify('请先确保已配置云手机宿主机与全局默认节点', 'info');
       return;
     }
+    const hostId = edgeHostId;
+    let hostBaseUrl = edgeHostBaseUrl;
+    if (!hostBaseUrl) {
+      try {
+        const hosts = await api.k30ListHosts();
+        hostBaseUrl = hosts.find((h) => h.id === hostId)?.baseUrl ?? '';
+      } catch {
+        hostBaseUrl = '';
+      }
+    }
+    const bypassIpList = defaultBypassIpsForHost(hostBaseUrl);
     let ok = 0;
     let fail = 0;
+    let lastError = '';
+    const boundIds: string[] = [];
     for (const inst of edgeInstances) {
       try {
         if (globalDefault.source === 'vpn') {
           const v = vpnNodes.find((n) => n.id === globalDefault.id);
           if (!v) throw new Error('全局 VPN 节点已不存在');
-          await api.k30ProxySet(edgeHostId, inst.dbId, buildK30ProxyRequestFromVpnNode(v));
+          const support = getK30ProtocolSupport(v.protocol);
+          if (!support.usable) {
+            throw new Error(support.reason || `K30 不支持 ${v.protocol.toUpperCase()} 协议`);
+          }
+          await api.k30ProxySet(
+            hostId,
+            inst.dbId,
+            buildK30ProxyRequestFromVpnNode(v, null, bypassIpList)
+          );
         } else {
           const p = proxies.find((x) => x.id === globalDefault.id);
           if (!p) throw new Error('全局代理节点已不存在');
           await api.k30ProxySetFromXiya(
-            edgeHostId,
+            hostId,
             inst.dbId,
             p.id,
             globalDefault.transitProxyId || null,
-            [],
+            bypassIpList,
             []
           );
         }
         ok++;
-      } catch {
+        boundIds.push(inst.dbId);
+      } catch (err) {
         fail++;
+        if (!lastError) lastError = parseK30Error(err).message;
       }
     }
     await reloadEdgeBindings();
     if (onNotify) {
       onNotify(
-        `全局节点「${globalDefault.label}」应用完成：成功 ${ok} 台${fail > 0 ? `，失败 ${fail} 台` : ''}`,
+        `全局节点「${globalDefault.label}」应用完成：成功 ${ok} 台${fail > 0 ? `，失败 ${fail} 台${lastError ? `（${lastError}）` : ''}` : ''}`,
         fail > 0 ? 'error' : 'success'
       );
+    }
+    // 绑定成功后再拨测；拨测失败只提示，不影响绑定成功计数
+    for (const dbId of boundIds) {
+      void triggerEdgeEgressProbe(hostId, dbId, globalDefault.label);
     }
   };
 

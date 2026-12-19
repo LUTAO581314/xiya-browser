@@ -1080,6 +1080,14 @@ export const api = {
     return invoke('k30_proxy_get', { hostId: hostId ?? null, dbId });
   },
 
+  async k30ProxyProbeEgress(
+    hostId: string | null | undefined,
+    dbId: string
+  ): Promise<import('./components/k30/edgeUtils').K30ProxyProbeResult> {
+    if (!isTauriRuntime()) throw new Error('出网拨测需要在 Tauri 桌面端中执行');
+    return invoke('k30_proxy_probe_egress', { hostId: hostId ?? null, dbId });
+  },
+
   async k30ProxySet(
     hostId: string | null | undefined,
     dbId: string,

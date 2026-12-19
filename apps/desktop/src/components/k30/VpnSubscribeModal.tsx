@@ -7,8 +7,8 @@ import {
   deriveSubscriptionName,
   extractTrafficSummaryFromNodes,
   formatCleanNodeSubtitle,
+  getK30ProtocolSupport,
   isInfoNode,
-  isK30SupportedProtocol,
   parseSubscriptionUserinfo,
   parseVpnInput
 } from '../../utils/vpnParser';
@@ -40,7 +40,7 @@ export function VpnSubscribeModal({ open, onClose, onSaved, onNotify }: VpnSubsc
 
   const stats = useMemo(() => {
     const real = parsedNodes.filter((n) => !n.isInfo);
-    const compat = real.filter((n) => isK30SupportedProtocol(n.protocol));
+    const compat = real.filter((n) => getK30ProtocolSupport(n.protocol).usable);
     const info = parsedNodes.filter((n) => n.isInfo);
     return { realCount: real.length, compatCount: compat.length, infoCount: info.length };
   }, [parsedNodes]);
@@ -134,7 +134,7 @@ export function VpnSubscribeModal({ open, onClose, onSaved, onNotify }: VpnSubsc
               导入 VPN / 机场订阅（支持多订阅管理）
             </h3>
             <p className="text-[11px] text-[var(--muted)] mt-0.5">
-              支持订阅链接、明文节点 URI、Base64 与 Clash inline YAML。每个订阅独立分组，可随时测速、刷新与删除。
+              支持订阅链接、明文节点 URI、Base64 与 Clash YAML（含多行 proxies 段）。每个订阅独立分组，可随时测速、刷新与删除。
             </p>
           </div>
           <button type="button" className="xiya-btn xiya-btn-ghost p-1 cursor-pointer" onClick={onClose}>
@@ -192,7 +192,7 @@ export function VpnSubscribeModal({ open, onClose, onSaved, onNotify }: VpnSubsc
             <div className="space-y-1.5">
               <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
                 <span className="text-[var(--text-secondary)]">
-                  预览：有效节点 <b className="text-[var(--text)]">{stats.realCount}</b> · K30 兼容{' '}
+                  预览：有效节点 <b className="text-[var(--text)]">{stats.realCount}</b> · K30 可用{' '}
                   <b style={{ color: stats.compatCount > 0 ? 'var(--success)' : 'var(--warning)' }}>
                     {stats.compatCount}
                   </b>
@@ -209,7 +209,7 @@ export function VpnSubscribeModal({ open, onClose, onSaved, onNotify }: VpnSubsc
                 <div className="rounded-lg border border-[var(--warning)]/40 bg-[var(--warning-soft)] px-3 py-2 text-[11px] text-[var(--warning)] flex items-start gap-2">
                   <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
                   <span>
-                    当前订阅不含 K30 CBS 支持的协议（<code>ss / vmess / vless / socks5 / http</code>）。可尝试向服务商索取 v2ray/ss 格式订阅，或直接使用「网络代理」中的 SOCKS5/HTTP 节点。
+                    当前订阅不含当前 K30 固件可用的协议（<code>ss / vmess / vless / hysteria2 / socks5 / http</code>；anytls 已确认不可用，trojan 为实验性）。可尝试向服务商索取 v2ray/ss 格式订阅，或直接使用「网络代理」中的 SOCKS5/HTTP 节点。
                   </span>
                 </div>
               )}
@@ -219,7 +219,17 @@ export function VpnSubscribeModal({ open, onClose, onSaved, onNotify }: VpnSubsc
                   .filter((n) => !n.isInfo)
                   .slice(0, 60)
                   .map((n) => {
-                    const ok = isK30SupportedProtocol(n.protocol);
+                    const support = getK30ProtocolSupport(n.protocol);
+                    const usable = support.usable;
+                    const blocked = !support.supported || support.warning?.level === 'unsupported';
+                    const experimental = support.warning?.level === 'experimental';
+                    const badgeLabel = !support.supported
+                      ? 'K30 不支持'
+                      : support.warning?.level === 'unsupported'
+                        ? 'K30 已停用'
+                        : experimental
+                          ? 'K30 实验性'
+                          : 'K30 可用';
                     return (
                       <div key={n.id} className="px-3 py-1.5 flex items-center justify-between gap-2">
                         <div className="min-w-0">
@@ -230,12 +240,16 @@ export function VpnSubscribeModal({ open, onClose, onSaved, onNotify }: VpnSubsc
                         </div>
                         <span
                           className="text-[10px] px-1.5 py-0.5 rounded shrink-0"
-                          style={{
-                            color: ok ? 'var(--success)' : 'var(--warning)',
-                            background: ok ? 'rgba(34,197,94,0.12)' : 'rgba(245,158,11,0.12)'
-                          }}
+                          title={support.warning?.message || support.reason || '真机验证可用'}
+                          style={
+                            usable && !experimental
+                              ? { color: 'var(--success)', background: 'rgba(34,197,94,0.12)' }
+                              : blocked
+                                ? { color: 'var(--danger)', background: 'rgba(239,68,68,0.12)' }
+                                : { color: 'var(--warning)', background: 'rgba(245,158,11,0.12)' }
+                          }
                         >
-                          {ok ? 'K30 兼容' : 'K30 不支持'}
+                          {badgeLabel}
                         </span>
                       </div>
                     );

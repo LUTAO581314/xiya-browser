@@ -30,6 +30,7 @@ import {
   parseK30Error,
   type K30InstanceAction,
   type K30InstanceView,
+  type K30ProxyStatusView,
   type K30StreamSessionInfo
 } from './edgeUtils';
 
@@ -47,6 +48,8 @@ export interface EdgeScreenPlayerProps {
   onOpenProxy: (instance: K30InstanceView) => void;
   onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
   onGroupJoinedChange?: (slaveIds: string[]) => void;
+  /** 真实出网拨测状态（来自 EdgeDevicesView 的 k30_proxy_probe_egress 结果）；缺省时中性展示 */
+  proxyStatus?: K30ProxyStatusView | null;
 }
 
 type StreamMode = 'live' | 'fallback';
@@ -62,7 +65,8 @@ export function EdgeScreenPlayer({
   onAction,
   onOpenProxy,
   onNotify,
-  onGroupJoinedChange
+  onGroupJoinedChange,
+  proxyStatus = null
 }: EdgeScreenPlayerProps) {
   const dbId = instance.dbId;
   const [mode, setMode] = useState<StreamMode>(() =>
@@ -627,13 +631,18 @@ export function EdgeScreenPlayer({
               {stats?.decoderType && <span>{stats.decoderType}</span>}
               {instance.proxyLabel && (
                 <span
+                  title={`${instance.proxyLabel}${
+                    proxyStatus ? ` · ${proxyStatus.label}` : ' · 未拨测（仅表示配置已下发）'
+                  }`}
                   style={{
                     color:
-                      instance.proxyHealthy === true
+                      proxyStatus?.tone === 'success'
                         ? 'var(--success)'
-                        : instance.proxyHealthy === false
-                          ? 'var(--warning)'
-                          : 'var(--muted)',
+                        : proxyStatus?.tone === 'danger'
+                          ? 'var(--danger)'
+                          : proxyStatus?.tone === 'warning'
+                            ? 'var(--warning)'
+                            : 'var(--muted)',
                     maxWidth: 110,
                     overflow: 'hidden',
                     textOverflow: 'ellipsis',

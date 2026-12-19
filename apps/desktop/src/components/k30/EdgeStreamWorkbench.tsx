@@ -1,7 +1,11 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Layers, Plus, Radio, Smartphone, X } from 'lucide-react';
 import { EdgeScreenPlayer } from './EdgeScreenPlayer';
-import type { K30InstanceAction, K30InstanceView } from './edgeUtils';
+import type {
+  K30InstanceAction,
+  K30InstanceView,
+  K30ProxyStatusView
+} from './edgeUtils';
 
 const MAX_VIDEO_TILES = 4;
 
@@ -9,6 +13,7 @@ interface EdgeStreamWorkbenchProps {
   open: boolean;
   hostId: string;
   instances: K30InstanceView[];
+  proxyStatusByDbId?: Record<string, K30ProxyStatusView>;
   initialDbIds: string[];
   initialGroupControl?: boolean;
   onClose: () => void;
@@ -21,6 +26,7 @@ export function EdgeStreamWorkbench({
   open,
   hostId,
   instances,
+  proxyStatusByDbId,
   initialDbIds,
   initialGroupControl = false,
   onClose,
@@ -350,6 +356,7 @@ export function EdgeStreamWorkbench({
             key={`${hostId}:${inst.dbId}`}
             hostId={hostId}
             instance={inst}
+            proxyStatus={proxyStatusByDbId?.[inst.dbId] ?? null}
             isMaster={groupControl && inst.dbId === masterDbId}
             groupSlaves={groupControl && inst.dbId === masterDbId ? groupSlaves : []}
             compact={activeTiles.length >= 3}

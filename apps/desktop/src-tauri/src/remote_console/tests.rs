@@ -651,6 +651,9 @@
             "--no-proxy-server",
             "--no-first-run",
             "--no-default-browser-check",
+            // The headless test fixture uses an isolated loopback profile. Some
+            // CI/job-object environments cannot initialize Chromium's sandbox.
+            "--no-sandbox",
             &format!("--remote-debugging-port={cdp_port}"),
             &format!("--user-data-dir={}", dir.display()),
             "about:blank",

@@ -1,0 +1,486 @@
+// Standalone frontend pure-helper tests for K30 (no extra npm dependencies).
+// Uses the TypeScript compiler already installed in apps/desktop to transpile the
+// two pure TS modules into a temp dir and runs assertions with node:test.
+//
+// Run from repo root:
+//   node --test apps/desktop/scripts/test-k30-pure-helpers.mjs
+
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { after, test } from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import ts from 'typescript';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const desktopRoot = path.resolve(__dirname, '..');
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xiya-k30-pure-'));
+
+function transpileToTemp(relSource, outName) {
+  const srcPath = path.join(desktopRoot, relSource);
+  const source = fs.readFileSync(srcPath, 'utf8');
+  const result = ts.transpileModule(source, {
+    compilerOptions: {
+      module: ts.ModuleKind.ESNext,
+      target: ts.ScriptTarget.ES2021,
+      isolatedModules: true
+    },
+    fileName: srcPath
+  });
+  const outPath = path.join(tmpDir, outName);
+  fs.writeFileSync(outPath, result.outputText, 'utf8');
+  return outPath;
+}
+
+const vpnParserFile = transpileToTemp('src/utils/vpnParser.ts', 'vpnParser.mjs');
+const edgeUtilsFile = transpileToTemp('src/components/k30/edgeUtils.ts', 'edgeUtils.mjs');
+const vpnParser = await import(pathToFileURL(vpnParserFile).href);
+const edgeUtils = await import(pathToFileURL(edgeUtilsFile).href);
+
+after(() => {
+  try {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  } catch {
+    // best-effort temp cleanup
+  }
+});
+
+test('parseInlineYamlValue parses YAML null forms and keeps quoted strings', () => {
+  assert.equal(vpnParser.parseInlineYamlValue('null'), null);
+  assert.equal(vpnParser.parseInlineYamlValue('Null'), null);
+  assert.equal(vpnParser.parseInlineYamlValue('NULL'), null);
+  assert.equal(vpnParser.parseInlineYamlValue('~'), null);
+  assert.equal(vpnParser.parseInlineYamlValue('"null"'), 'null');
+  assert.equal(vpnParser.parseInlineYamlValue("'null'"), 'null');
+  assert.equal(vpnParser.parseInlineYamlValue('"~"'), '~');
+  assert.equal(vpnParser.parseInlineYamlValue('true'), true);
+  assert.equal(vpnParser.parseInlineYamlValue('False'), false);
+  assert.equal(vpnParser.parseInlineYamlValue('443'), 443);
+  assert.equal(vpnParser.parseInlineYamlValue('"443"'), '443');
+});
+
+const multiLineYaml = [
+  '# synthetic test fixture, no real credentials',
+  'proxies:',
+  '  - name: "US-01"',
+  '    type: vless',
+  '    server: edge.example.com',
+  '    port: 443 # inline comment',
+  '',
+  '    uuid: 11111111-2222-3333-4444-555555555555',
+  '    udp: true',
+  '    tls: true',
+  '    servername: edge.example.com',
+  '    sni: null',
+  '    skip-cert-verify: false',
+  '    client-fingerprint: chrome',
+  '    alpn:',
+  '      - h2',
+  '      - http/1.1',
+  '    ws-opts:',
+  '      path: /ws',
+  '      headers:',
+  '        Host: edge.example.com',
+  '        User-Agent: "Mozilla/5.0"',
+  '    reality-opts:',
+  '      public-key: test-public-key',
+  '      short-id: "abcd"',
+  '    grpc-opts:',
+  '      grpc-service-name: svc-name',
+  '    flow: "null"',
+  '  - {name: "SS-Inline", type: ss, server: 10.0.0.2, port: 8388, cipher: aes-128-gcm, password: "null", udp: false, alpn: [h2]}',
+  '  - name: HY2-NoDashIndent',
+  '    type: hysteria2',
+  '    server: h.example.com',
+  '    port: 8443',
+  '    sni: edge-sni.example.com',
+  '    alpn:',
+  '    - h3',
+  'proxy-groups:',
+  '  - name: PROXY',
+  '    type: select',
+  '    proxies:',
+  '      - US-01',
+  'rules:',
+  '  - MATCH,DIRECT'
+].join('\r\n');
+
+test('parseClashYamlProxies parses multi-line Clash YAML with nested maps/lists and CRLF', () => {
+  const nodes = vpnParser.parseClashYamlProxies(multiLineYaml, 'test-group');
+  assert.equal(nodes.length, 3);
+
+  const [vless, ss, hy2] = nodes;
+  assert.equal(vless.name, 'US-01');
+  assert.equal(vless.protocol, 'vless');
+  assert.equal(vless.server, 'edge.example.com');
+  assert.equal(vless.port, 443);
+  assert.equal(vless.group, 'test-group');
+  assert.match(vless.uri, /^vless:\/\/edge\.example\.com:443#/);
+  assert.equal(vless.uri.includes('11111111'), false);
+
+  const cfg = vless.rawConfig;
+  assert.equal(cfg.uuid, '11111111-2222-3333-4444-555555555555');
+  assert.equal(cfg.udp, true);
+  assert.equal(cfg.tls, true);
+  assert.equal(cfg.servername, 'edge.example.com');
+  assert.equal(cfg.sni, null);
+  assert.equal(cfg['skip-cert-verify'], false);
+  assert.equal(cfg['client-fingerprint'], 'chrome');
+  assert.deepEqual(cfg.alpn, ['h2', 'http/1.1']);
+  assert.deepEqual(cfg['ws-opts'], {
+    path: '/ws',
+    headers: { Host: 'edge.example.com', 'User-Agent': 'Mozilla/5.0' }
+  });
+  assert.deepEqual(cfg['reality-opts'], {
+    'public-key': 'test-public-key',
+    'short-id': 'abcd'
+  });
+  assert.deepEqual(cfg['grpc-opts'], { 'grpc-service-name': 'svc-name' });
+  assert.equal(cfg.flow, 'null');
+
+  assert.equal(ss.name, 'SS-Inline');
+  assert.equal(ss.protocol, 'shadowsocks');
+  assert.equal(ss.rawConfig.type, 'ss');
+  assert.equal(ss.rawConfig.port, 8388);
+  assert.equal(ss.rawConfig.password, 'null');
+  assert.equal(ss.rawConfig.udp, false);
+  assert.deepEqual(ss.rawConfig.alpn, ['h2']);
+
+  assert.equal(hy2.name, 'HY2-NoDashIndent');
+  assert.equal(hy2.protocol, 'hysteria2');
+  assert.equal(hy2.rawConfig.sni, 'edge-sni.example.com');
+  assert.deepEqual(hy2.rawConfig.alpn, ['h3']);
+
+  // proxy-groups / rules must not be parsed as proxy nodes
+  assert.equal(nodes.some((n) => n.name === 'PROXY' || n.name === 'MATCH,DIRECT'), false);
+
+  const viaInput = vpnParser.parseVpnInput(multiLineYaml, 'test-group');
+  assert.equal(viaInput.length, 3);
+  assert.equal(viaInput[0].name, 'US-01');
+});
+
+test('parseVpnInput keeps URI and base64 subscription parsing intact', () => {
+  const uri =
+    'vless://11111111-2222-3333-4444-555555555555@edge.example.com:443?security=tls&type=ws&path=%2Fws&host=edge.example.com&sni=edge.example.com#Node-A';
+  const direct = vpnParser.parseVpnInput(uri, 'g');
+  assert.equal(direct.length, 1);
+  assert.equal(direct[0].protocol, 'vless');
+  assert.equal(direct[0].server, 'edge.example.com');
+  assert.equal(direct[0].port, 443);
+
+  const plain = `${uri}\nss://YWVzLTEyOC1nY206cGFzcw==@198.51.100.7:8388#Node-B`;
+  const b64 = Buffer.from(plain, 'utf8').toString('base64');
+  const decoded = vpnParser.parseVpnInput(b64, 'g');
+  assert.equal(decoded.length, 2);
+  assert.equal(decoded[1].protocol, 'shadowsocks');
+  assert.equal(decoded[1].port, 8388);
+});
+
+test('buildK30ProxyRequestFromVpnNode sanitizes extra, maps udp, preserves nested fields', () => {
+  const node = {
+    name: 'VLESS-Test',
+    protocol: 'vless',
+    uri: '',
+    rawConfig: {
+      name: 'VLESS-Test',
+      type: 'vless',
+      server: 'edge.example.com',
+      port: '443',
+      uuid: '11111111-2222-3333-4444-555555555555',
+      udp: true,
+      flow: 'null',
+      sni: 'undefined',
+      servername: 'edge.example.com',
+      'skip-cert-verify': true,
+      'client-fingerprint': 'chrome',
+      alpn: ['h2', '', 'null', 'http/1.1'],
+      'ws-opts': {
+        path: '/ws',
+        headers: { Host: 'edge.example.com', 'X-Empty': '', 'X-None': 'None' }
+      },
+      'reality-opts': { 'public-key': 'test-public-key', 'short-id': 'abcd' },
+      emptyStr: '',
+      emptyNull: null,
+      emptyUndef: undefined,
+      literalNone: 'None'
+    }
+  };
+  const req = edgeUtils.buildK30ProxyRequestFromVpnNode(node);
+  assert.equal(req.proxyType, 'vless');
+  assert.equal(req.server, 'edge.example.com');
+  assert.equal(req.port, 443);
+  assert.equal(req.udp, true);
+  assert.equal('udp' in req.extra, false);
+  assert.equal('flow' in req.extra, false);
+  assert.equal('sni' in req.extra, false);
+  assert.equal('emptyStr' in req.extra, false);
+  assert.equal('emptyNull' in req.extra, false);
+  assert.equal('emptyUndef' in req.extra, false);
+  assert.equal('literalNone' in req.extra, false);
+  assert.equal(req.extra.servername, 'edge.example.com');
+  assert.equal(req.extra['skip-cert-verify'], true);
+  assert.equal(req.extra['client-fingerprint'], 'chrome');
+  assert.deepEqual(req.extra.alpn, ['h2', 'http/1.1']);
+  assert.deepEqual(req.extra['ws-opts'], {
+    path: '/ws',
+    headers: { Host: 'edge.example.com' }
+  });
+  assert.deepEqual(req.extra['reality-opts'], {
+    'public-key': 'test-public-key',
+    'short-id': 'abcd'
+  });
+});
+
+test('buildK30ProxyRequestFromVpnNode omits abnormal SNI values', () => {
+  for (const bad of ['', '   ', '*.localhost', 'foo.localhost', '*.example.com', 'null', undefined]) {
+    const req = edgeUtils.buildK30ProxyRequestFromVpnNode({
+      name: 'bad-sni',
+      protocol: 'vless',
+      uri: '',
+      rawConfig: {
+        type: 'vless',
+        server: 'edge.example.com',
+        port: 443,
+        uuid: 'test-uuid',
+        sni: bad,
+        servername: bad
+      }
+    });
+    assert.equal('sni' in (req.extra ?? {}), false);
+    assert.equal('servername' in (req.extra ?? {}), false);
+  }
+});
+
+test('validateK30Sni accepts hostnames and rejects abnormal values', () => {
+  assert.equal(edgeUtils.validateK30Sni('edge.example.com'), undefined);
+  assert.equal(edgeUtils.validateK30Sni('sub.edge.example.com'), undefined);
+  assert.ok(edgeUtils.validateK30Sni(''));
+  assert.ok(edgeUtils.validateK30Sni('*.localhost'));
+  assert.ok(edgeUtils.validateK30Sni('node.localhost'));
+  assert.ok(edgeUtils.validateK30Sni('*.example.com'));
+  assert.ok(edgeUtils.validateK30Sni('null'));
+  assert.ok(edgeUtils.validateK30Sni('192.0.2.10'));
+});
+
+test('buildK30ProxyRequestFromVpnNode keeps VLESS URI TLS/REALITY/WS options', () => {
+  const uri =
+    'vless://11111111-2222-3333-4444-555555555555@edge.example.com:443?security=reality&type=ws&sni=edge.example.com&insecure=1&alpn=h2%2Chttp%2F1.1&path=%2Fws&host=edge.example.com&fp=chrome&pbk=test-public-key&sid=abcd#VLESS-URI';
+  const req = edgeUtils.buildK30ProxyRequestFromVpnNode({
+    name: 'VLESS-URI',
+    protocol: 'vless',
+    uri
+  });
+  assert.equal(req.proxyType, 'vless');
+  assert.equal(req.server, 'edge.example.com');
+  assert.equal(req.port, 443);
+  assert.equal(req.extra.uuid, '11111111-2222-3333-4444-555555555555');
+  assert.equal(req.extra.tls, true);
+  assert.equal(req.extra.servername, 'edge.example.com');
+  assert.equal(req.extra['skip-cert-verify'], true);
+  assert.deepEqual(req.extra.alpn, ['h2', 'http/1.1']);
+  assert.deepEqual(req.extra['ws-opts'], {
+    path: '/ws',
+    headers: { Host: 'edge.example.com' }
+  });
+  assert.equal(req.extra['client-fingerprint'], 'chrome');
+  assert.deepEqual(req.extra['reality-opts'], {
+    'public-key': 'test-public-key',
+    'short-id': 'abcd'
+  });
+
+  const badSni = edgeUtils.buildK30ProxyRequestFromVpnNode({
+    name: 'bad-sni-uri',
+    protocol: 'vless',
+    uri: 'vless://test-uuid@edge.example.com:443?sni=node.localhost&type=tcp#bad'
+  });
+  assert.equal('servername' in (badSni.extra ?? {}), false);
+});
+
+test('transit emits type (not proxyType) for both builders', () => {
+  const req = edgeUtils.buildK30ProxyRequestFromVpnNode(
+    {
+      name: 'Exit',
+      protocol: 'socks5',
+      uri: '',
+      rawConfig: {
+        type: 'socks5',
+        server: 'exit.example.com',
+        port: 1080,
+        username: 'test-user',
+        password: 'test-pass'
+      }
+    },
+    {
+      label: 'Relay',
+      protocol: 'socks5',
+      host: 'relay.example.com',
+      port: 1080,
+      username: 'relay-user',
+      password: 'relay-pass'
+    }
+  );
+  assert.ok(req.transit);
+  assert.equal(req.transit.type, 'socks5');
+  assert.equal('proxyType' in req.transit, false);
+  assert.equal(req.transit.name, 'Relay');
+  assert.equal(req.transit.server, 'relay.example.com');
+  assert.equal(req.transit.port, 1080);
+
+  const xi = edgeUtils.buildK30ProxyRequestFromXiyaProxy(
+    { label: 'Exit', protocol: 'socks5', host: 'exit.example.com', port: 1080 },
+    { label: 'Relay', protocol: 'http', host: 'relay.example.com', port: 8080 }
+  );
+  assert.ok(xi.transit);
+  assert.equal(xi.transit.type, 'http');
+  assert.equal('proxyType' in xi.transit, false);
+});
+
+test('defaultBypassIpsForHost derives /24 only for private LAN IPv4', () => {
+  assert.deepEqual(edgeUtils.defaultBypassIpsForHost('http://192.168.1.106:18182'), [
+    '192.168.1.0/24'
+  ]);
+  assert.deepEqual(edgeUtils.defaultBypassIpsForHost('http://10.20.30.40:18182'), [
+    '10.20.30.0/24'
+  ]);
+  assert.deepEqual(edgeUtils.defaultBypassIpsForHost('http://172.16.5.9:18182'), [
+    '172.16.5.0/24'
+  ]);
+  assert.deepEqual(edgeUtils.defaultBypassIpsForHost('http://172.31.255.1'), [
+    '172.31.255.0/24'
+  ]);
+  assert.deepEqual(edgeUtils.defaultBypassIpsForHost('192.168.50.7:18182'), [
+    '192.168.50.0/24'
+  ]);
+  assert.deepEqual(edgeUtils.defaultBypassIpsForHost('http://172.32.0.1'), []);
+  assert.deepEqual(edgeUtils.defaultBypassIpsForHost('http://8.8.8.8:18182'), []);
+  assert.deepEqual(edgeUtils.defaultBypassIpsForHost('http://localhost:18182'), []);
+  assert.deepEqual(edgeUtils.defaultBypassIpsForHost('http://[::1]:18182'), []);
+  assert.deepEqual(edgeUtils.defaultBypassIpsForHost(''), []);
+});
+
+test('protocol warnings reflect real-device matrix', () => {
+  assert.equal(vpnParser.k30ProtocolWarning('anytls')?.level, 'unsupported');
+  assert.match(vpnParser.k30ProtocolWarning('anytls')?.message ?? '', /healthy:true/);
+  assert.equal(vpnParser.k30ProtocolWarning('trojan')?.level, 'experimental');
+  assert.equal(vpnParser.k30ProtocolWarning('hysteria2'), undefined);
+  assert.equal(vpnParser.k30ProtocolWarning('hy2'), undefined);
+  assert.equal(vpnParser.k30ProtocolWarning('shadowsocks'), undefined);
+  assert.equal(vpnParser.k30ProtocolWarning('vless'), undefined);
+  assert.equal(vpnParser.k30ProtocolWarning('socks5'), undefined);
+
+  assert.equal(vpnParser.isK30SupportedProtocol('shadowsocks'), true);
+  assert.equal(vpnParser.isK30SupportedProtocol('hysteria2'), true);
+  assert.equal(vpnParser.isK30SupportedProtocol('vless'), true);
+  assert.equal(vpnParser.isK30SupportedProtocol('trojan'), true);
+  assert.equal(vpnParser.isK30SupportedProtocol('anytls'), true);
+  assert.equal(vpnParser.getK30ProtocolSupport('anytls').usable, false);
+  assert.equal(vpnParser.getK30ProtocolSupport('trojan').usable, true);
+  assert.equal(vpnParser.getK30ProtocolSupport('hysteria2').usable, true);
+  assert.equal(vpnParser.getK30ProtocolSupport('shadowsocks').usable, true);
+  assert.equal(vpnParser.getK30ProtocolSupport('ssr').usable, false);
+  assert.equal(vpnParser.isK30ProtocolUsable('anytls'), false);
+  assert.equal(vpnParser.isK30ProtocolUsable('vless'), true);
+});
+
+test('computeK30ProxyStatus implements three-state proxy status', () => {
+  const ok = edgeUtils.computeK30ProxyStatus({
+    controlPlaneHealthy: true,
+    engineType: 1,
+    appliedRev: 0,
+    egressOk: true,
+    exitIp: '203.0.113.10',
+    latencyMs: 42,
+    error: null
+  });
+  assert.equal(ok.state, 'egress_ok');
+  assert.equal(ok.tone, 'success');
+  assert.equal(ok.label, '已通 · 203.0.113.10');
+  assert.match(ok.warning ?? '', /engineType=1/);
+
+  const unprobed = edgeUtils.computeK30ProxyStatus(null, { engineType: 1, appliedRev: 0 });
+  assert.equal(unprobed.state, 'unprobed');
+  assert.equal(unprobed.tone, 'warning');
+  assert.equal(unprobed.label, '已下发(未拨测)');
+  assert.equal(unprobed.warning, '固件上报 engineType=1 / appliedRev=0');
+
+  const failed = edgeUtils.computeK30ProxyStatus({
+    controlPlaneHealthy: true,
+    engineType: 1,
+    appliedRev: 0,
+    egressOk: false,
+    exitIp: null,
+    latencyMs: 0,
+    error: 'EGRESS_TIMEOUT'
+  });
+  assert.equal(failed.state, 'egress_failed');
+  assert.equal(failed.tone, 'danger');
+  assert.equal(failed.label, '出网不通 (EGRESS_TIMEOUT)');
+});
+
+test('normalizeProxyProbeResult handles camelCase, snake_case and envelopes', () => {
+  const direct = edgeUtils.normalizeProxyProbeResult({
+    controlPlaneHealthy: true,
+    engineType: 1,
+    appliedRev: 0,
+    egressOk: true,
+    exitIp: '198.51.100.5',
+    latencyMs: 12,
+    error: null
+  });
+  assert.ok(direct);
+  assert.equal(direct.egressOk, true);
+  assert.equal(direct.exitIp, '198.51.100.5');
+  assert.equal(direct.engineType, 1);
+  assert.equal(direct.appliedRev, 0);
+
+  const wrapped = edgeUtils.normalizeProxyProbeResult({
+    code: 200,
+    data: {
+      control_plane_healthy: false,
+      engine_type: 2,
+      applied_rev: 3,
+      egress_ok: false,
+      error: 'DNS_FAIL'
+    }
+  });
+  assert.ok(wrapped);
+  assert.equal(wrapped.egressOk, false);
+  assert.equal(wrapped.engineType, 2);
+  assert.equal(wrapped.appliedRev, 3);
+  assert.equal(wrapped.error, 'DNS_FAIL');
+
+  assert.equal(edgeUtils.normalizeProxyProbeResult({ foo: 1 }), null);
+  assert.equal(edgeUtils.normalizeProxyProbeResult(null), null);
+});
+
+test('k30ProbeResultFromError preserves structured error code', () => {
+  const failure = edgeUtils.k30ProbeResultFromError(
+    JSON.stringify({ code: 'HTTP_STATUS', message: 'probe failed', httpStatus: 502 })
+  );
+  assert.equal(failure.egressOk, false);
+  assert.equal(failure.error, 'HTTP_STATUS');
+  assert.equal(edgeUtils.computeK30ProxyStatus(failure).label, '出网不通 (HTTP_STATUS)');
+});
+
+test('readK30SwapStatus unwraps systeminfo envelopes and warns at >=85%', () => {
+  const wrapped = edgeUtils.readK30SwapStatus({
+    code: 200,
+    data: { swap_percent: 100, swap_total: 4095 }
+  });
+  assert.equal(wrapped.percent, 100);
+  assert.equal(wrapped.totalMb, 4095);
+  assert.equal(wrapped.warning, 'Swap 100% · 建议停掉闲置云机或扩容');
+
+  const direct = edgeUtils.readK30SwapStatus({ swap_percent: 40, swap_total: 1024 });
+  assert.equal(direct.percent, 40);
+  assert.equal(direct.warning, null);
+
+  const nested = edgeUtils.readK30SwapStatus({
+    data: { data: { swap_percent: '87.5', swap_total: '2048' } }
+  });
+  assert.equal(nested.percent, 87.5);
+  assert.equal(nested.warning, 'Swap 87.5% · 建议停掉闲置云机或扩容');
+
+  assert.equal(edgeUtils.readK30SwapStatus(null).warning, null);
+});

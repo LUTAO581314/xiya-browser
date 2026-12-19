@@ -255,6 +255,34 @@ pub(super) async fn page_screenshot_action(
     Ok(json!({ "profileId": profile_id, "format": fmt, "data": data }))
 }
 
+/// Cookie 存档为空时的统一错误文案：明确区分“Xiya 环境存档为空”和“运行中浏览器无实时 Cookie”。
+pub(super) const INJECT_COOKIES_ARCHIVE_EMPTY_ERROR: &str =
+    "环境存档中无已保存 Cookie（可先用 export_cookies(save:true) 保存或直接传入 cookies 数组）；该错误仅表示 Xiya 环境存档为空，不代表运行中的浏览器没有实时 Cookie";
+
+/// 注入 Cookie 前校验来源：未显式传入 cookies 时环境存档必须已有 Cookie。
+///
+/// 在护栏配额与 CDP 会话检查之前执行，避免因“存档为空”消耗配额或返回含糊提示。
+pub(super) fn ensure_inject_cookies_source(
+    ctx: &AppContext,
+    profile_id: &str,
+    cookies: Option<&str>,
+) -> Result<(), String> {
+    if cookies.map(str::trim).is_some_and(|value| !value.is_empty()) {
+        return Ok(());
+    }
+    ctx.read(|state| {
+        let profile = state
+            .profiles
+            .iter()
+            .find(|profile| profile.id == profile_id)
+            .ok_or_else(|| format!("找不到环境: {profile_id}"))?;
+        if profile.cookies.trim().is_empty() {
+            return Err(INJECT_COOKIES_ARCHIVE_EMPTY_ERROR.to_string());
+        }
+        Ok(())
+    })
+}
+
 pub(super) async fn human_click_action(
     ctx: &AppContext,
     profile_id: &str,
@@ -458,9 +486,17 @@ pub(super) async fn rest(
                 Err(message) => return error(StatusCode::BAD_REQUEST, message),
             };
             match crate::guardrails::check_and_record(ctx, id, "inject_cookies", 1).await {
-                Ok(()) => crate::inject_profile_cookies_in(ctx, id, cookies.as_deref(), url.as_deref())
+                Ok(()) => match ensure_inject_cookies_source(ctx, id, cookies.as_deref()) {
+                    Ok(()) => crate::inject_profile_cookies_in(
+                        ctx,
+                        id,
+                        cookies.as_deref(),
+                        url.as_deref(),
+                    )
                     .await
                     .map(|injected| json!({"profileId":id,"injected":injected})),
+                    Err(err) => Err(err),
+                },
                 Err(err) => Err(err),
             }
         }

@@ -16,9 +16,14 @@ import {
 } from 'lucide-react';
 import { api } from '../../api';
 import type { ProxyView } from '../../types';
+import { getK30ProtocolSupport } from '../../utils/vpnParser';
 import {
   buildK30ProxyRequestFromVpnNode,
+  defaultBypassIpsForHost,
+  k30ProbeResultFromError,
+  normalizeProxyProbeResult,
   type K30InstanceView,
+  type K30ProxyProbeResult,
   type K30ProxyRequest,
   parseCommaLines,
   parseK30Error,
@@ -29,10 +34,12 @@ type Tab = 'xiya' | 'uri' | 'advanced';
 interface EdgeProxyModalProps {
   open: boolean;
   hostId: string;
+  hostBaseUrl?: string;
   instance: K30InstanceView | null;
   proxies: ProxyView[];
   onClose: () => void;
   onUpdated: () => void;
+  onProbeResult?: (dbId: string, result: K30ProxyProbeResult) => void;
   onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }
 
@@ -64,10 +71,12 @@ function proxyLabel(p: any): string {
 export default function EdgeProxyModal({
   open,
   hostId,
+  hostBaseUrl = '',
   instance,
   proxies,
   onClose,
   onUpdated,
+  onProbeResult,
   onNotify,
 }: EdgeProxyModalProps) {
   const dbId = instance?.dbId ?? '';
@@ -84,12 +93,17 @@ export default function EdgeProxyModal({
   // Xiya tab
   const [exitId, setExitId] = useState('');
   const [relayId, setRelayId] = useState('');
-  const [xiyaBypassIps, setXiyaBypassIps] = useState('');
+  const [xiyaBypassIps, setXiyaBypassIps] = useState(() =>
+    defaultBypassIpsForHost(hostBaseUrl).join(', ')
+  );
   const [xiyaBypassDomains, setXiyaBypassDomains] = useState('');
 
   // URI tab
   const [uriText, setUriText] = useState('');
   const [uriName, setUriName] = useState('');
+  const [uriBypassIps, setUriBypassIps] = useState(() =>
+    defaultBypassIpsForHost(hostBaseUrl).join(', ')
+  );
 
   // Advanced tab
   const [proxyType, setProxyType] = useState('socks5');
@@ -99,7 +113,9 @@ export default function EdgeProxyModal({
   const [advPassword, setAdvPassword] = useState('');
   const [advUuid, setAdvUuid] = useState('');
   const [advCipher, setAdvCipher] = useState('');
-  const [advBypassIps, setAdvBypassIps] = useState('');
+  const [advBypassIps, setAdvBypassIps] = useState(() =>
+    defaultBypassIpsForHost(hostBaseUrl).join(', ')
+  );
   const [advBypassDomains, setAdvBypassDomains] = useState('');
 
   const refreshCurrent = useCallback(async () => {
@@ -121,8 +137,12 @@ export default function EdgeProxyModal({
     setError(null);
     setConflict(null);
     setConfirmStop(false);
+    const bypassDefault = defaultBypassIpsForHost(hostBaseUrl).join(', ');
+    setXiyaBypassIps(bypassDefault);
+    setUriBypassIps(bypassDefault);
+    setAdvBypassIps(bypassDefault);
     void refreshCurrent();
-  }, [open, dbId, refreshCurrent]);
+  }, [open, dbId, hostBaseUrl, refreshCurrent]);
 
   const redactedSummary = useMemo(() => {
     if (!current) return '';
@@ -141,11 +161,15 @@ export default function EdgeProxyModal({
   const buildUriPayload = (): K30ProxyRequest => {
     const trimmed = uriText.trim();
     const scheme = trimmed.split('://')[0]?.toLowerCase() ?? '';
-    return buildK30ProxyRequestFromVpnNode({
-      name: uriName.trim() || scheme || 'proxy',
-      protocol: scheme,
-      uri: trimmed
-    });
+    return buildK30ProxyRequestFromVpnNode(
+      {
+        name: uriName.trim() || scheme || 'proxy',
+        protocol: scheme,
+        uri: trimmed
+      },
+      null,
+      parseCommaLines(uriBypassIps)
+    );
   };
 
   const buildAdvancedRequest = (): K30ProxyRequest => {
@@ -164,6 +188,31 @@ export default function EdgeProxyModal({
     };
   };
 
+  const triggerProbe = (label: string) => {
+    if (!hostId || !dbId) return;
+    // 绑定 invoke 已成功；拨测结果异步回报，失败只提示、不回滚绑定
+    void api
+      .k30ProxyProbeEgress(hostId, dbId)
+      .then((raw) => {
+        const result = normalizeProxyProbeResult(raw);
+        if (!result) {
+          onNotify(`「${label}」出网拨测返回格式无法识别`, 'error');
+          return;
+        }
+        onProbeResult?.(dbId, result);
+        if (result.egressOk) {
+          onNotify(`「${label}」出网已通${result.exitIp ? ` · ${result.exitIp}` : ''}`, 'success');
+        } else {
+          onNotify(`「${label}」出网不通 (${result.error || 'EGRESS_FAILED'})`, 'error');
+        }
+      })
+      .catch((err) => {
+        const failure = k30ProbeResultFromError(err);
+        onProbeResult?.(dbId, failure);
+        onNotify(`「${label}」出网拨测失败：${parseK30Error(err).message}`, 'error');
+      });
+  };
+
   const submit = async (kind: Tab) => {
     if (!hostId || !dbId || busy) return;
     if (kind === 'xiya' && !exitId) {
@@ -177,15 +226,33 @@ export default function EdgeProxyModal({
         return;
       }
       const scheme = trimmedUri.split('://')[0]?.toLowerCase() ?? '';
-      if (scheme && !['ss', 'shadowsocks', 'vmess', 'vless', 'trojan', 'hysteria2', 'hy2', 'anytls', 'socks5', 'http', 'https'].includes(scheme)) {
-        setError(`不支持的协议：${scheme.toUpperCase()}`);
-        return;
+      if (scheme) {
+        const support = getK30ProtocolSupport(scheme);
+        if (!support.supported) {
+          setError(`不支持的协议：${scheme.toUpperCase()}`);
+          return;
+        }
+        if (!support.usable) {
+          setError(support.reason || `${scheme.toUpperCase()} 在当前 K30 固件不可用`);
+          return;
+        }
+        if (support.warning?.level === 'experimental') {
+          onNotify(support.warning.message, 'info');
+        }
       }
     }
     if (kind === 'advanced') {
       if (!advServer.trim() || !advPort) {
         setError('请填写服务器地址与端口');
         return;
+      }
+      const support = getK30ProtocolSupport(proxyType);
+      if (!support.supported || !support.usable) {
+        setError(support.reason || `不支持的协议类型：${proxyType.toUpperCase()}`);
+        return;
+      }
+      if (support.warning?.level === 'experimental') {
+        onNotify(support.warning.message, 'info');
       }
     }
 
@@ -207,8 +274,15 @@ export default function EdgeProxyModal({
       } else {
         await api.k30ProxySet(hostId, dbId, buildAdvancedRequest());
       }
-      onNotify('代理配置已保存并生效', 'success');
+      const probeLabel =
+        kind === 'xiya'
+          ? proxyName(exitId)
+          : kind === 'uri'
+            ? uriName.trim() || uriText.trim().split('://')[0] || 'URI 代理'
+            : `结构化代理 (${proxyType})`;
+      onNotify('代理配置已下发，正在拨测出网…', 'success');
       onUpdated();
+      triggerProbe(probeLabel);
       await refreshCurrent();
     } catch (e) {
       const info = errInfo(e);
@@ -225,10 +299,11 @@ export default function EdgeProxyModal({
 
   const cleanLegacyAndRetry = async () => {
     if (!conflict || !hostId || !dbId || busy) return;
+    const legacyTab = conflict.tab;
     setBusy(true);
     setError(null);
     try {
-      if (conflict.tab === 'xiya') {
+      if (legacyTab === 'xiya') {
         await api.k30ProxyStop(hostId, dbId, true);
         await api.k30ProxySetFromXiya(
           hostId,
@@ -238,14 +313,21 @@ export default function EdgeProxyModal({
           parseCommaLines(xiyaBypassIps),
           parseCommaLines(xiyaBypassDomains)
         );
-      } else if (conflict.tab === 'uri') {
+      } else if (legacyTab === 'uri') {
         await api.k30ProxySwitchFromLegacy(hostId, dbId, buildUriPayload());
       } else {
         await api.k30ProxySwitchFromLegacy(hostId, dbId, buildAdvancedRequest());
       }
       setConflict(null);
-      onNotify('已清理旧版代理并切换到新配置', 'success');
+      const probeLabel =
+        legacyTab === 'xiya'
+          ? proxyName(exitId)
+          : legacyTab === 'uri'
+            ? uriName.trim() || uriText.trim().split('://')[0] || 'URI 代理'
+            : `结构化代理 (${proxyType})`;
+      onNotify('已清理旧版代理并下发新配置，正在拨测出网…', 'success');
       onUpdated();
+      triggerProbe(probeLabel);
       await refreshCurrent();
     } catch (e) {
       const info = errInfo(e);
@@ -291,6 +373,14 @@ export default function EdgeProxyModal({
   }, [instName, dbId, relayId, exitId, proxies]);
 
   if (!open) return null;
+
+  const uriScheme = uriText.trim().split('://')[0]?.toLowerCase() ?? '';
+  const uriSupport = uriText.trim().includes('://')
+    ? getK30ProtocolSupport(uriScheme)
+    : null;
+  const uriBlocked = Boolean(uriText.trim() && uriSupport && !uriSupport.usable);
+  const advSupport = getK30ProtocolSupport(proxyType);
+  const advBlocked = !advSupport.usable;
 
   const tabBtn = (key: Tab, text: string) => {
     const active = tab === key;
@@ -564,7 +654,7 @@ export default function EdgeProxyModal({
           {tab === 'uri' && (
             <div className="space-y-3">
               <div>
-                {fieldLabel('代理 URI（支持 socks5:// · http:// · vless:// · vmess:// · ss://）')}
+                {fieldLabel('代理 URI（支持 socks5:// · http:// · https:// · vless:// · vmess:// · ss:// · hysteria2://）')}
                 <textarea
                   className={inputCls}
                   rows={4}
@@ -574,9 +664,22 @@ export default function EdgeProxyModal({
                   spellCheck={false}
                 />
                 <div className="mt-1 text-[11px] text-[var(--muted)]">
-                  粘贴完整分享链接即可，系统会自动解析协议、服务器与认证信息。
+                  粘贴完整分享链接即可，系统会自动解析协议、服务器与认证信息；anytls 在当前 K30 固件已确认不可用，trojan 为实验性。
                 </div>
               </div>
+              {uriSupport && (!uriSupport.supported || uriSupport.warning) && (
+                <div
+                  className="flex items-start gap-2 rounded-md border px-3 py-2 text-[11px]"
+                  style={{
+                    borderColor: uriBlocked ? 'var(--danger)' : 'var(--warning)',
+                    background: 'var(--bg-subtle)',
+                    color: uriBlocked ? 'var(--danger)' : 'var(--warning)'
+                  }}
+                >
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <span>{uriSupport.reason || uriSupport.warning?.message}</span>
+                </div>
+              )}
               <div>
                 {fieldLabel('显示名称（可选）')}
                 <input
@@ -586,11 +689,21 @@ export default function EdgeProxyModal({
                   placeholder="例如：东京出口-01"
                 />
               </div>
+              <div>
+                {fieldLabel('直连白名单 IP / CIDR（每行或逗号分隔）')}
+                <input
+                  className={inputCls}
+                  value={uriBypassIps}
+                  onChange={(e) => setUriBypassIps(e.target.value)}
+                  placeholder="例如 192.168.1.0/24（按宿主机网段自动填入）"
+                  spellCheck={false}
+                />
+              </div>
               <div className="flex justify-end">
                 <button
                   type="button"
                   className="xiya-btn xiya-btn-primary"
-                  disabled={busy || !uriText.trim()}
+                  disabled={busy || !uriText.trim() || uriBlocked}
                   onClick={() => void submit('uri')}
                 >
                   {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
@@ -616,9 +729,11 @@ export default function EdgeProxyModal({
                     <option value="ss">shadowsocks (ss)</option>
                     <option value="vmess">vmess</option>
                     <option value="vless">vless</option>
-                    <option value="trojan">trojan</option>
+                    <option value="trojan">trojan（实验性，未验证）</option>
                     <option value="hysteria2">hysteria2</option>
-                    <option value="anytls">anytls</option>
+                    <option value="anytls" disabled>
+                      anytls（当前固件已确认不可用）
+                    </option>
                   </select>
                 </div>
                 <div className="sm:col-span-2">
@@ -632,6 +747,33 @@ export default function EdgeProxyModal({
                   />
                 </div>
               </div>
+
+              {!advSupport.usable && (
+                <div
+                  className="flex items-start gap-2 rounded-md border px-3 py-2 text-[11px]"
+                  style={{
+                    borderColor: 'var(--danger)',
+                    background: 'var(--bg-subtle)',
+                    color: 'var(--danger)'
+                  }}
+                >
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <span>{advSupport.reason || `${proxyType.toUpperCase()} 在当前 K30 固件不可用`}</span>
+                </div>
+              )}
+              {advSupport.usable && advSupport.warning && (
+                <div
+                  className="flex items-start gap-2 rounded-md border px-3 py-2 text-[11px]"
+                  style={{
+                    borderColor: 'var(--warning)',
+                    background: 'var(--bg-subtle)',
+                    color: 'var(--warning)'
+                  }}
+                >
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                  <span>{advSupport.warning.message}</span>
+                </div>
+              )}
 
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                 <div>
@@ -732,7 +874,7 @@ export default function EdgeProxyModal({
                 <button
                   type="button"
                   className="xiya-btn xiya-btn-primary"
-                  disabled={busy || !advServer.trim() || !advPort}
+                  disabled={busy || !advServer.trim() || !advPort || advBlocked}
                   onClick={() => void submit('advanced')}
                 >
                   {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}

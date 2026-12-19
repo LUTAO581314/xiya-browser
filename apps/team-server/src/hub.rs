@@ -31,6 +31,14 @@ const MAX_MESSAGE_CHARS: usize = 4000;
 const ORPHAN_MEDIA_RETENTION_HOURS: i64 = 24;
 const SWEEP_INTERVAL_SECS: u64 = 15 * 60;
 
+// 与桌面端 `team_hub.rs` 统一的团队作品/媒体错误码与文案。
+pub(crate) const HUB_POST_NOT_FOUND_CODE: &str = "post_not_found";
+pub(crate) const HUB_POST_NOT_FOUND_MESSAGE: &str = "作品不存在";
+pub(crate) const HUB_MEDIA_NOT_FOUND_CODE: &str = "media_not_found";
+pub(crate) const HUB_MEDIA_NOT_FOUND_MESSAGE: &str = "媒体文件不存在";
+pub(crate) const HUB_MEDIA_PURGED_CODE: &str = "media_purged";
+pub(crate) const HUB_MEDIA_PURGED_MESSAGE: &str = "该视频已发布并完成自动空间清理";
+
 // ---------------------------------------------------------------------------
 // DTOs
 // ---------------------------------------------------------------------------
@@ -584,9 +592,10 @@ pub fn sweep_media(state: &AppState, incoming_bytes: u64) -> Result<SweepOutcome
         [&now_str],
     )?;
 
-    // 4) Truncate the WAL file after each sweep: SQLite's auto-checkpoint reuses the
-    //    `-wal` file but never shrinks it, which wastes disk on small VPS hosts.
-    let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+    // 4) Best-effort SQLite maintenance after each sweep: truncate the `-wal` file
+    //    (auto-checkpoint reuses it but never shrinks it) and reclaim free pages via
+    //    incremental auto_vacuum. Busy/locked conditions are logged and skipped.
+    let _ = crate::db::best_effort_maintenance(&conn);
 
     Ok(outcome)
 }
@@ -681,8 +690,9 @@ pub(crate) async fn create_message(
     let created_at = state::now_string();
     let conn = state.conn()?;
     if let Some(ref pid) = post_id {
-        let post = find_post(&conn, pid)?
-            .ok_or_else(|| AppError::not_found("post_not_found", "关联作品不存在"))?;
+        let post = find_post(&conn, pid)?.ok_or_else(|| {
+            AppError::not_found(HUB_POST_NOT_FOUND_CODE, HUB_POST_NOT_FOUND_MESSAGE)
+        })?;
         if !can_access_group(&authed.user, &post.group) {
             return Err(AppError::forbidden("forbidden", "无权关联该作品"));
         }
@@ -868,8 +878,9 @@ pub(crate) async fn create_post(
     let tx = conn.transaction()?;
 
     for media_id in &unique_media_ids {
-        let media = find_media_meta(&tx, media_id)?
-            .ok_or_else(|| AppError::not_found("media_not_found", "关联的媒体素材不存在"))?;
+        let media = find_media_meta(&tx, media_id)?.ok_or_else(|| {
+            AppError::not_found(HUB_MEDIA_NOT_FOUND_CODE, HUB_MEDIA_NOT_FOUND_MESSAGE)
+        })?;
         if !can_access_group(&authed.user, &media.group) {
             return Err(AppError::forbidden("forbidden", "无权关联该媒体素材"));
         }
@@ -888,8 +899,8 @@ pub(crate) async fn create_post(
         if media.purged {
             return Err(AppError::new(
                 StatusCode::GONE,
-                "media_purged",
-                "媒体素材已被清理，无法关联",
+                HUB_MEDIA_PURGED_CODE,
+                HUB_MEDIA_PURGED_MESSAGE,
             ));
         }
     }
@@ -980,8 +991,9 @@ pub(crate) async fn update_post_status(
     let note = clean_optional_text(request.note, 2000, "note")?;
 
     let mut conn = state.conn()?;
-    let existing = find_post(&conn, &post_id)?
-        .ok_or_else(|| AppError::not_found("post_not_found", "作品不存在"))?;
+    let existing = find_post(&conn, &post_id)?.ok_or_else(|| {
+        AppError::not_found(HUB_POST_NOT_FOUND_CODE, HUB_POST_NOT_FOUND_MESSAGE)
+    })?;
     if !can_access_group(&authed.user, &existing.group) {
         return Err(AppError::forbidden("forbidden", "无权操作该作品"));
     }
@@ -1117,8 +1129,9 @@ pub(crate) async fn delete_post(
     validate_id(&post_id, "invalid_post_id")?;
 
     let mut conn = state.conn()?;
-    let post = find_post(&conn, &post_id)?
-        .ok_or_else(|| AppError::not_found("post_not_found", "作品不存在"))?;
+    let post = find_post(&conn, &post_id)?.ok_or_else(|| {
+        AppError::not_found(HUB_POST_NOT_FOUND_CODE, HUB_POST_NOT_FOUND_MESSAGE)
+    })?;
 
     let is_creator = !rbac::is_viewer(&authed.user) && post.created_by_id == authed.user.id;
     if !rbac::is_admin(&authed.user) && !is_creator {
@@ -1399,8 +1412,9 @@ pub(crate) async fn download_media(
 
     let media = {
         let conn = state.conn()?;
-        find_media_meta(&conn, &media_id)?
-            .ok_or_else(|| AppError::not_found("media_not_found", "媒体文件不存在"))?
+        find_media_meta(&conn, &media_id)?.ok_or_else(|| {
+            AppError::not_found(HUB_MEDIA_NOT_FOUND_CODE, HUB_MEDIA_NOT_FOUND_MESSAGE)
+        })?
     };
 
     if !can_access_group(&authed.user, &media.group) {
@@ -1410,8 +1424,8 @@ pub(crate) async fn download_media(
     if media.purged {
         return Err(AppError::new(
             StatusCode::GONE,
-            "media_purged",
-            "该视频已发布并完成自动空间清理",
+            HUB_MEDIA_PURGED_CODE,
+            HUB_MEDIA_PURGED_MESSAGE,
         ));
     }
 

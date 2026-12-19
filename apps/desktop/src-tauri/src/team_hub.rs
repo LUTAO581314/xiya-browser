@@ -21,6 +21,19 @@ const MEDIA_TRANSFER_TIMEOUT_SECS: u64 = 600;
 const IO_CHUNK_BYTES: usize = 64 * 1024;
 const CACHE_DIR_NAME: &str = "ai-media-cache";
 
+// 与 Team Server `hub.rs` 统一的错误码与文案；客户端错误与远端错误都使用 `文案（code）` 格式。
+const HUB_POST_NOT_FOUND_CODE: &str = "post_not_found";
+const HUB_POST_NOT_FOUND_MESSAGE: &str = "作品不存在";
+const HUB_MEDIA_NOT_FOUND_CODE: &str = "media_not_found";
+const HUB_MEDIA_NOT_FOUND_MESSAGE: &str = "媒体文件不存在";
+const HUB_MEDIA_PURGED_CODE: &str = "media_purged";
+const HUB_MEDIA_PURGED_MESSAGE: &str = "该视频已发布并完成自动空间清理";
+const HUB_INVALID_REQUEST_CODE: &str = "invalid_request";
+
+fn hub_error_with_code(message: &str, code: &str) -> String {
+    format!("{message}（{code}）")
+}
+
 // ---------------------------------------------------------------------------
 // DTOs
 // ---------------------------------------------------------------------------
@@ -649,7 +662,10 @@ async fn resolve_media_metadata(
         .transpose()?;
 
     if clean_post_id.is_none() && clean_media_id.is_none() {
-        return Err("请至少提供 postId 或 mediaId".to_string());
+        return Err(hub_error_with_code(
+            "请至少提供 postId 或 mediaId",
+            HUB_INVALID_REQUEST_CODE,
+        ));
     }
 
     let posts = fetch_posts(client, cfg, None, None, None, None, 500).await?;
@@ -658,11 +674,19 @@ async fn resolve_media_metadata(
         let post = posts
             .iter()
             .find(|p| &p.id == pid)
-            .ok_or_else(|| format!("找不到作品：{pid}"))?;
+            .ok_or_else(|| {
+                format!(
+                    "{}：{pid}",
+                    hub_error_with_code(HUB_POST_NOT_FOUND_MESSAGE, HUB_POST_NOT_FOUND_CODE)
+                )
+            })?;
         if let Some(ref mid) = clean_media_id {
             if let Some(meta) = post.media.iter().find(|m| &m.id == mid) {
                 if meta.purged {
-                    return Err("该视频已发布并完成自动空间清理".to_string());
+                    return Err(hub_error_with_code(
+                        HUB_MEDIA_PURGED_MESSAGE,
+                        HUB_MEDIA_PURGED_CODE,
+                    ));
                 }
                 return Ok((Some(pid.clone()), mid.clone(), Some(meta.clone())));
             }
@@ -670,9 +694,15 @@ async fn resolve_media_metadata(
         }
         let Some(first_active) = post.media.iter().find(|m| !m.purged) else {
             if post.media.iter().any(|m| m.purged) {
-                return Err("该视频已发布并完成自动空间清理".to_string());
+                return Err(hub_error_with_code(
+                    HUB_MEDIA_PURGED_MESSAGE,
+                    HUB_MEDIA_PURGED_CODE,
+                ));
             }
-            return Err("该作品未关联任何媒体文件".to_string());
+            return Err(hub_error_with_code(
+                "该作品未关联任何媒体文件",
+                HUB_MEDIA_NOT_FOUND_CODE,
+            ));
         };
         return Ok((
             Some(pid.clone()),
@@ -685,7 +715,10 @@ async fn resolve_media_metadata(
     for post in &posts {
         if let Some(meta) = post.media.iter().find(|m| m.id == mid) {
             if meta.purged {
-                return Err("该视频已发布并完成自动空间清理".to_string());
+                return Err(hub_error_with_code(
+                    HUB_MEDIA_PURGED_MESSAGE,
+                    HUB_MEDIA_PURGED_CODE,
+                ));
             }
             return Ok((Some(post.id.clone()), mid, Some(meta.clone())));
         }
@@ -775,6 +808,18 @@ async fn download_media_to_path(
         let text = resp.text().await.unwrap_or_default();
         if let Some(msg) = team_sync::extract_error(&text) {
             return Err(msg);
+        }
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Err(hub_error_with_code(
+                HUB_MEDIA_NOT_FOUND_MESSAGE,
+                HUB_MEDIA_NOT_FOUND_CODE,
+            ));
+        }
+        if status == reqwest::StatusCode::GONE {
+            return Err(hub_error_with_code(
+                HUB_MEDIA_PURGED_MESSAGE,
+                HUB_MEDIA_PURGED_CODE,
+            ));
         }
         return Err(format!("下载媒体失败：HTTP {}", status.as_u16()));
     }
@@ -1283,6 +1328,98 @@ mod tests {
         assert_eq!(recovered.2, expected_sha);
 
         server.abort();
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    async fn spawn_http_fixture(status: &'static str, body: &'static str) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = socket.read(&mut buf).await;
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn media_lookup_errors_align_with_team_server_codes_and_messages() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 作品不存在：与 Team Server 一致输出 `作品不存在（post_not_found）`。
+        let addr = spawn_http_fixture("200 OK", r#"{"posts":[]}"#).await;
+        let cfg = team_sync::TeamConfig {
+            server_url: format!("http://{addr}"),
+            session_token: "test-token".into(),
+            ..Default::default()
+        };
+        let error = resolve_media_metadata(&client, &cfg, Some("post-missing"), None)
+            .await
+            .expect_err("缺失作品应报错");
+        assert_eq!(error, "作品不存在（post_not_found）：post-missing");
+
+        let error = resolve_media_metadata(&client, &cfg, None, None)
+            .await
+            .expect_err("缺少 postId/mediaId 应报错");
+        assert_eq!(error, "请至少提供 postId 或 mediaId（invalid_request）");
+
+        // 已清理媒体：与 Team Server `media_purged` 文案/错误码一致。
+        let purged_posts = r#"{"posts":[{"id":"post-1","group":"*","platform":"x","title":"t","body":"","hashtags":"","status":"published","createdById":"u","createdByUsername":"u","createdAt":"t","updatedAt":"t","media":[{"id":"med-1","postId":"post-1","group":"*","fileName":"a.mp4","mimeType":"video/mp4","sizeBytes":1,"sha256":"x","uploadedById":"u","uploadedByUsername":"u","createdAt":"t","purged":true,"purgedReason":"r","purgedAt":"t"}]}]}"#;
+        let addr = spawn_http_fixture("200 OK", purged_posts).await;
+        let cfg = team_sync::TeamConfig {
+            server_url: format!("http://{addr}"),
+            session_token: "test-token".into(),
+            ..Default::default()
+        };
+        let error = resolve_media_metadata(&client, &cfg, Some("post-1"), Some("med-1"))
+            .await
+            .expect_err("已清理媒体应报错");
+        assert_eq!(error, "该视频已发布并完成自动空间清理（media_purged）");
+        let error = resolve_media_metadata(&client, &cfg, Some("post-1"), None)
+            .await
+            .expect_err("仅剩已清理媒体时也应报错");
+        assert_eq!(error, "该视频已发布并完成自动空间清理（media_purged）");
+
+        // 作品未关联媒体：补充 media_not_found 错误码。
+        let empty_posts = r#"{"posts":[{"id":"post-2","group":"*","platform":"x","title":"t","body":"","hashtags":"","status":"pending","createdById":"u","createdByUsername":"u","createdAt":"t","updatedAt":"t","media":[]}]}"#;
+        let addr = spawn_http_fixture("200 OK", empty_posts).await;
+        let cfg = team_sync::TeamConfig {
+            server_url: format!("http://{addr}"),
+            session_token: "test-token".into(),
+            ..Default::default()
+        };
+        let error = resolve_media_metadata(&client, &cfg, Some("post-2"), None)
+            .await
+            .expect_err("无媒体作品应报错");
+        assert_eq!(error, "该作品未关联任何媒体文件（media_not_found）");
+
+        // 媒体下载 404 且响应体不可解析时，仍返回统一错误码/文案。
+        let addr = spawn_http_fixture("404 Not Found", "").await;
+        let dir = std::env::temp_dir().join(format!("xiya-hub-404-{}", uuid::Uuid::new_v4()));
+        let dest = dir.join("missing.mp4");
+        let error = download_media_to_path(
+            &client,
+            &format!("http://{addr}/api/v1/hub/media/med-x"),
+            "",
+            &dest,
+            None,
+            None,
+        )
+        .await
+        .expect_err("404 应返回错误");
+        assert_eq!(error, "媒体文件不存在（media_not_found）");
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
 }
