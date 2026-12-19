@@ -12,6 +12,7 @@ import {
   Search,
   Smartphone,
   Sparkles,
+  Star,
   Trash2,
   Upload,
   X,
@@ -19,8 +20,24 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import { BindProxyToEdgeModal } from './k30/BindProxyToEdgeModal';
+import { VpnNodesPanel } from './k30/VpnNodesPanel';
 import { VpnSubscribeModal } from './k30/VpnSubscribeModal';
-import { maskVpnUri, type K30VpnNode } from '../utils/vpnParser';
+import {
+  buildK30ProxyRequestFromVpnNode,
+  enrichInstanceWithProxy,
+  matchInstanceToNode,
+  normalizeInstanceRow,
+  type K30InstanceView
+} from './k30/edgeUtils';
+import {
+  extractTrafficSummaryFromNodes,
+  isInfoNode,
+  parseSubscriptionUserinfo,
+  parseVpnInput,
+  type K30GlobalDefaultProxy,
+  type K30VpnNode,
+  type K30VpnSubscription
+} from '../utils/vpnParser';
 import type { CreateProxyInput, Profile, ProxyView, TeamStatus } from '../types';
 import {
   PROXY_FORMAT_OPTIONS,
@@ -103,21 +120,140 @@ export function ProxiesView({
   const [bindingVpnNode, setBindingVpnNode] = useState<K30VpnNode | null>(null);
   const [vpnModalOpen, setVpnModalOpen] = useState(false);
   const [vpnNodes, setVpnNodes] = useState<K30VpnNode[]>([]);
+  const [vpnSubs, setVpnSubs] = useState<K30VpnSubscription[]>([]);
+  const [globalDefault, setGlobalDefault] = useState<K30GlobalDefaultProxy | null>(null);
+  const [edgeHostId, setEdgeHostId] = useState<string>('');
+  const [edgeInstances, setEdgeInstances] = useState<K30InstanceView[]>([]);
+
+  const reloadEdgeBindings = async () => {
+    try {
+      const hosts = await api.k30ListHosts();
+      const target = hosts.find((h) => h.isDefault) ?? hosts[0];
+      if (!target) {
+        setEdgeHostId('');
+        setEdgeInstances([]);
+        return;
+      }
+      setEdgeHostId(target.id);
+      const rawList = await api.k30ListInstances(target.id);
+      const base = rawList.map((r) => normalizeInstanceRow(r));
+      const enriched = await Promise.all(
+        base.map(async (inst) => {
+          try {
+            const p = await api.k30ProxyGet(target.id, inst.dbId);
+            return enrichInstanceWithProxy(inst, p);
+          } catch {
+            return inst;
+          }
+        })
+      );
+      setEdgeInstances(enriched);
+    } catch {
+      // K30 未配置或离线时保持静默
+    }
+  };
 
   useEffect(() => {
     let cancelled = false;
-    api
-      .k30ListVpnNodes()
-      .then((list) => {
-        if (!cancelled) setVpnNodes(list);
-      })
-      .catch(() => {
-        if (!cancelled) setVpnNodes([]);
-      });
+    void Promise.all([
+      api.k30ListVpnNodes().catch(() => [] as K30VpnNode[]),
+      api.k30ListVpnSubscriptions().catch(() => [] as K30VpnSubscription[]),
+      api.k30GetGlobalDefaultProxy().catch(() => null)
+    ]).then(([nodesList, subsList, defProxy]) => {
+      if (cancelled) return;
+      setVpnNodes(nodesList);
+      setVpnSubs(subsList);
+      setGlobalDefault(defProxy);
+    });
+    void reloadEdgeBindings();
     return () => {
       cancelled = true;
     };
   }, []);
+
+  const { boundPhonesByProxyId, boundPhonesByVpnId } = useMemo(() => {
+    const byProxy: Record<string, string[]> = {};
+    const byVpn: Record<string, string[]> = {};
+    for (const inst of edgeInstances) {
+      const m = matchInstanceToNode(inst, proxies, vpnNodes);
+      if (!m) continue;
+      if (m.source === 'proxy') {
+        (byProxy[m.id] ??= []).push(inst.userName);
+      } else {
+        (byVpn[m.id] ??= []).push(inst.userName);
+      }
+    }
+    return { boundPhonesByProxyId: byProxy, boundPhonesByVpnId: byVpn };
+  }, [edgeInstances, proxies, vpnNodes]);
+
+  const handleRefreshSubscription = async (sub: K30VpnSubscription) => {
+    try {
+      const meta = await api.k30FetchSubscriptionMeta(sub.url);
+      const parsed = parseVpnInput(meta.content, sub.name).map((n) => ({
+        ...n,
+        subscriptionId: sub.id,
+        subscriptionName: sub.name,
+        group: sub.name,
+        isInfo: Boolean(n.isInfo || isInfoNode(n.name))
+      }));
+      const realCount = parsed.filter((n) => !n.isInfo).length;
+      const trafficInfo =
+        parseSubscriptionUserinfo(meta.userinfo || '') || extractTrafficSummaryFromNodes(parsed);
+      const res = await api.k30SaveVpnSubscription(
+        {
+          ...sub,
+          nodeCount: realCount,
+          trafficInfo: trafficInfo || sub.trafficInfo,
+          updatedAt: Math.floor(Date.now() / 1000)
+        },
+        parsed
+      );
+      setVpnNodes(res.nodes);
+      setVpnSubs(res.subscriptions);
+      if (onNotify) onNotify(`已刷新订阅「${sub.name}」（${realCount} 个节点）`, 'success');
+    } catch (err) {
+      if (onNotify) onNotify(`刷新订阅失败：${String(err)}`, 'error');
+    }
+  };
+
+  const handleApplyGlobalToAllPhones = async () => {
+    if (!globalDefault || !edgeHostId || edgeInstances.length === 0) {
+      if (onNotify) onNotify('请先确保已配置云手机宿主机与全局默认节点', 'info');
+      return;
+    }
+    let ok = 0;
+    let fail = 0;
+    for (const inst of edgeInstances) {
+      try {
+        if (globalDefault.source === 'vpn') {
+          const v = vpnNodes.find((n) => n.id === globalDefault.id);
+          if (!v) throw new Error('全局 VPN 节点已不存在');
+          await api.k30ProxySet(edgeHostId, inst.dbId, buildK30ProxyRequestFromVpnNode(v));
+        } else {
+          const p = proxies.find((x) => x.id === globalDefault.id);
+          if (!p) throw new Error('全局代理节点已不存在');
+          await api.k30ProxySetFromXiya(
+            edgeHostId,
+            inst.dbId,
+            p.id,
+            globalDefault.transitProxyId || null,
+            [],
+            []
+          );
+        }
+        ok++;
+      } catch {
+        fail++;
+      }
+    }
+    await reloadEdgeBindings();
+    if (onNotify) {
+      onNotify(
+        `全局节点「${globalDefault.label}」应用完成：成功 ${ok} 台${fail > 0 ? `，失败 ${fail} 台` : ''}`,
+        fail > 0 ? 'error' : 'success'
+      );
+    }
+  };
 
   // Search & status filters
   const [search, setSearch] = useState('');
@@ -475,36 +611,44 @@ export function ProxiesView({
 
   return (
     <div className="space-y-3 text-xs">
-      {/* 4-Card KPI Summary Strip */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
-        <div className="xiya-card p-3.5 space-y-1">
-          <div className="text-[var(--muted)]">节点总数</div>
-          <div className="text-lg font-semibold font-mono tabular-nums">{kpis.total}</div>
+      {/* Compact 5-Card KPI Summary Strip */}
+      <div className="grid grid-cols-2 md:grid-cols-5 gap-2">
+        <div className="xiya-card px-3 py-2 flex items-center justify-between gap-2">
+          <span className="text-[11px] text-[var(--muted)]">代理节点</span>
+          <span className="text-sm font-semibold font-mono tabular-nums">{kpis.total}</span>
         </div>
-        <div className="xiya-card p-3.5 space-y-1">
-          <div className="text-[var(--muted)]">已测活可用</div>
-          <div className="flex items-baseline gap-2">
-            <span className="text-lg font-semibold font-mono tabular-nums" style={{ color: kpis.okCount > 0 ? 'var(--success)' : undefined }}>
+        <div className="xiya-card px-3 py-2 flex items-center justify-between gap-2">
+          <span className="text-[11px] text-[var(--muted)]">测活可用</span>
+          <div className="flex items-baseline gap-1.5">
+            <span className="text-sm font-semibold font-mono tabular-nums" style={{ color: kpis.okCount > 0 ? 'var(--success)' : undefined }}>
               {kpis.okCount}
             </span>
             {kpis.failedCount > 0 && (
-              <span className="text-[11px] font-mono tabular-nums" style={{ color: 'var(--danger)' }}>
+              <span className="text-[10px] font-mono tabular-nums" style={{ color: 'var(--danger)' }}>
                 {kpis.failedCount} 异常
               </span>
             )}
           </div>
         </div>
-        <div className="xiya-card p-3.5 space-y-1">
-          <div className="text-[var(--muted)]">平均延迟</div>
-          <div className="text-lg font-semibold font-mono tabular-nums">
+        <div className="xiya-card px-3 py-2 flex items-center justify-between gap-2">
+          <span className="text-[11px] text-[var(--muted)]">平均延迟</span>
+          <span className="text-sm font-semibold font-mono tabular-nums">
             {kpis.avgLatency !== null ? `${kpis.avgLatency}ms` : '—'}
-          </div>
+          </span>
         </div>
-        <div className="xiya-card p-3.5 space-y-1">
-          <div className="text-[var(--muted)]">覆盖国家/地区</div>
-          <div className="flex items-center gap-1.5 text-lg font-semibold font-mono tabular-nums">
-            <Globe className="w-4 h-4 text-[var(--accent)]" aria-hidden="true" />
+        <div className="xiya-card px-3 py-2 flex items-center justify-between gap-2">
+          <span className="text-[11px] text-[var(--muted)]">VPN 订阅节点</span>
+          <span className="text-sm font-semibold font-mono tabular-nums text-[var(--accent)]">
+            {vpnNodes.filter((n) => !(n.isInfo || isInfoNode(n.name))).length}
+          </span>
+        </div>
+        <div className="xiya-card px-3 py-2 flex items-center justify-between gap-2">
+          <span className="text-[11px] text-[var(--muted)]">国家 / 已绑云机</span>
+          <div className="flex items-center gap-1.5 text-sm font-semibold font-mono tabular-nums">
+            <Globe className="w-3.5 h-3.5 text-[var(--accent)]" aria-hidden="true" />
             <span>{kpis.countryCount}</span>
+            <span className="text-[var(--muted)] font-normal">/</span>
+            <span>{edgeInstances.filter((i) => Boolean(i.proxyLabel)).length}</span>
           </div>
         </div>
       </div>
@@ -1024,7 +1168,7 @@ export function ProxiesView({
                   <th className="py-2.5 px-3 font-medium">协议</th>
                   <th className="py-2.5 px-3 font-medium">国家 / 出口 IP</th>
                   <th className="py-2.5 px-3 font-medium">测活延迟</th>
-                  <th className="py-2.5 px-3 font-medium">绑定环境</th>
+                  <th className="py-2.5 px-3 font-medium">绑定环境 / 云手机</th>
                   <th className="py-2.5 px-3 font-medium" style={{ textAlign: 'right' }}>操作</th>
                 </tr>
               </thead>
@@ -1158,15 +1302,27 @@ export function ProxiesView({
                         )}
                       </td>
                       <td className="py-2.5 px-3 whitespace-nowrap">
-                        <span
-                          className="xiya-badge font-mono tabular-nums"
-                          style={{
-                            background: boundCount > 0 ? 'var(--accent-soft)' : 'var(--bg-chip)',
-                            color: boundCount > 0 ? 'var(--accent)' : 'var(--muted)'
-                          }}
-                        >
-                          {boundCount} 个环境
-                        </span>
+                        <div className="flex flex-wrap items-center gap-1">
+                          <span
+                            className="xiya-badge font-mono tabular-nums"
+                            style={{
+                              background: boundCount > 0 ? 'var(--accent-soft)' : 'var(--bg-chip)',
+                              color: boundCount > 0 ? 'var(--accent)' : 'var(--muted)'
+                            }}
+                          >
+                            {boundCount} 个环境
+                          </span>
+                          {(boundPhonesByProxyId[px.id] ?? []).map((phoneName) => (
+                            <span
+                              key={phoneName}
+                              className="xiya-badge inline-flex items-center gap-0.5 text-[10px]"
+                              style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+                            >
+                              <Smartphone className="w-2.5 h-2.5" />
+                              {phoneName}
+                            </span>
+                          ))}
+                        </div>
                       </td>
                       <td className="py-2.5 px-3 whitespace-nowrap text-right">
                         <div className="inline-flex items-center gap-1.5">
@@ -1183,6 +1339,39 @@ export function ProxiesView({
                               共享
                             </button>
                           )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void api
+                                .k30SetGlobalDefaultProxy({
+                                  source: 'proxy',
+                                  id: px.id,
+                                  label: px.label,
+                                  transitProxyId: null
+                                })
+                                .then((def) => {
+                                  setGlobalDefault(def);
+                                  if (onNotify) onNotify(`已将「${px.label}」设为云手机全局默认节点`, 'success');
+                                })
+                                .catch((err) => {
+                                  if (onNotify) onNotify(`设置失败：${String(err)}`, 'error');
+                                });
+                            }}
+                            className="xiya-btn xiya-btn-ghost p-1 cursor-pointer"
+                            title={
+                              globalDefault?.source === 'proxy' && globalDefault.id === px.id
+                                ? '当前云手机全局默认节点'
+                                : '设为云手机全局默认节点'
+                            }
+                          >
+                            <Star
+                              className={`w-3.5 h-3.5 ${
+                                globalDefault?.source === 'proxy' && globalDefault.id === px.id
+                                  ? 'text-[var(--accent)] fill-[var(--accent)]'
+                                  : 'text-[var(--muted)]'
+                              }`}
+                            />
+                          </button>
                           <button
                             type="button"
                             onClick={() => setBindingEdgeProxy(px)}
@@ -1239,7 +1428,9 @@ export function ProxiesView({
         onClose={() => {
           setBindingEdgeProxy(null);
           setBindingVpnNode(null);
+          void reloadEdgeBindings();
         }}
+        onGlobalDefaultChange={(def) => setGlobalDefault(def)}
         onNotify={(msg, tone) => {
           if (onNotify) onNotify(msg, tone);
         }}
@@ -1247,67 +1438,32 @@ export function ProxiesView({
       <VpnSubscribeModal
         open={vpnModalOpen}
         onClose={() => setVpnModalOpen(false)}
-        onSaved={(list) => setVpnNodes(list)}
+        onSaved={(list, subs) => {
+          setVpnNodes(list);
+          setVpnSubs(subs);
+        }}
         onNotify={(msg, tone) => {
           if (onNotify) onNotify(msg, tone);
         }}
       />
-      {vpnNodes.length > 0 && (
-        <div className="xiya-card-elevated p-4 space-y-2.5">
-          <div className="flex items-center justify-between gap-2">
-            <div className="text-sm font-semibold flex items-center gap-1.5">
-              <Link2 className="w-4 h-4 text-[var(--accent)]" />
-              VPN / 机场订阅节点（{vpnNodes.length}）
-            </div>
-            <span className="text-[11px] text-[var(--muted)]">
-              加密保存在本机，可直接一键绑定到云手机（shared-mihomo TPROXY）
-            </span>
-          </div>
-          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2">
-            {vpnNodes.map((node) => (
-              <div
-                key={node.id}
-                className="xiya-subtle rounded-lg px-3 py-2 flex items-center justify-between gap-2"
-              >
-                <div className="min-w-0">
-                  <div className="text-xs font-medium text-[var(--text)] truncate">{node.name}</div>
-                  <div className="text-[10px] font-mono text-[var(--muted)] truncate">
-                    {node.protocol.toUpperCase()} · {maskVpnUri(node.uri)}
-                  </div>
-                </div>
-                <div className="flex items-center gap-1 shrink-0">
-                  <button
-                    type="button"
-                    className="xiya-btn xiya-btn-secondary py-1 px-2 text-[11px] cursor-pointer"
-                    onClick={() => setBindingVpnNode(node)}
-                  >
-                    <Smartphone className="w-3 h-3" />
-                    云手机
-                  </button>
-                  <button
-                    type="button"
-                    className="xiya-btn xiya-btn-ghost p-1 text-[var(--danger)] cursor-pointer"
-                    title="删除 VPN 节点"
-                    onClick={() => {
-                      void api
-                        .k30DeleteVpnNode(node.id)
-                        .then((next) => {
-                          setVpnNodes(next);
-                          if (onNotify) onNotify(`已删除 VPN 节点「${node.name}」`, 'success');
-                        })
-                        .catch((err) => {
-                          if (onNotify) onNotify(`删除失败：${String(err)}`, 'error');
-                        });
-                    }}
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
+      <VpnNodesPanel
+        nodes={vpnNodes}
+        subscriptions={vpnSubs}
+        globalDefault={globalDefault}
+        boundPhonesByVpnId={boundPhonesByVpnId}
+        onOpenImport={() => setVpnModalOpen(true)}
+        onNodesChange={(nextNodes, nextSubs) => {
+          setVpnNodes(nextNodes);
+          if (nextSubs) setVpnSubs(nextSubs);
+        }}
+        onGlobalDefaultChange={(next) => setGlobalDefault(next)}
+        onBindNodeToPhones={(node) => setBindingVpnNode(node)}
+        onApplyGlobalToAllPhones={() => void handleApplyGlobalToAllPhones()}
+        onRefreshSubscription={handleRefreshSubscription}
+        onNotify={(msg, tone) => {
+          if (onNotify) onNotify(msg, tone);
+        }}
+      />
     </div>
   );
 }

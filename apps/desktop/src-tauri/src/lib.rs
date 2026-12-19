@@ -1633,10 +1633,22 @@ pub fn run() {
             k30::commands::k30_proxy_stop,
             k30::commands::k30_proxy_switch_from_legacy,
             k30::commands::k30_control_forward,
+            k30::commands::k30_exec_shell,
+            k30::commands::k30_gps_inject,
+            k30::commands::k30_install_apk_batch,
+            k30::commands::k30_upload_file_batch,
+            k30::commands::k30_update_user_prop,
             k30::vpn::k30_fetch_subscription,
+            k30::vpn::k30_fetch_subscription_meta,
             k30::vpn::k30_list_vpn_nodes,
             k30::vpn::k30_save_vpn_nodes,
             k30::vpn::k30_delete_vpn_node,
+            k30::vpn::k30_list_vpn_subscriptions,
+            k30::vpn::k30_save_vpn_subscription,
+            k30::vpn::k30_delete_vpn_subscription,
+            k30::vpn::k30_test_vpn_nodes,
+            k30::vpn::k30_get_global_default_proxy,
+            k30::vpn::k30_set_global_default_proxy,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Xiya Browser tauri application");

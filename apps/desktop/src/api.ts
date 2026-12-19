@@ -1148,6 +1148,13 @@ export const api = {
     return invoke<string>('k30_fetch_subscription', { url });
   },
 
+  async k30FetchSubscriptionMeta(
+    url: string
+  ): Promise<import('./utils/vpnParser').SubscriptionFetchMeta> {
+    if (!isTauriRuntime()) throw new Error('拉取 VPN 订阅需要在 Tauri 桌面端中执行');
+    return invoke('k30_fetch_subscription_meta', { url });
+  },
+
   async k30ListVpnNodes(): Promise<import('./utils/vpnParser').K30VpnNode[]> {
     if (!isTauriRuntime()) return [];
     return invoke('k30_list_vpn_nodes');
@@ -1165,5 +1172,110 @@ export const api = {
   ): Promise<import('./utils/vpnParser').K30VpnNode[]> {
     if (!isTauriRuntime()) throw new Error('删除 VPN 节点需要在 Tauri 桌面端中执行');
     return invoke('k30_delete_vpn_node', { nodeId });
+  },
+
+  async k30ListVpnSubscriptions(): Promise<import('./utils/vpnParser').K30VpnSubscription[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke('k30_list_vpn_subscriptions');
+  },
+
+  async k30SaveVpnSubscription(
+    subscription: import('./utils/vpnParser').K30VpnSubscription,
+    nodes: import('./utils/vpnParser').K30VpnNode[]
+  ): Promise<{
+    subscriptions: import('./utils/vpnParser').K30VpnSubscription[];
+    nodes: import('./utils/vpnParser').K30VpnNode[];
+  }> {
+    if (!isTauriRuntime()) throw new Error('保存 VPN 订阅需要在 Tauri 桌面端中执行');
+    return invoke('k30_save_vpn_subscription', { subscription, nodes });
+  },
+
+  async k30DeleteVpnSubscription(subscriptionId: string): Promise<{
+    subscriptions: import('./utils/vpnParser').K30VpnSubscription[];
+    nodes: import('./utils/vpnParser').K30VpnNode[];
+  }> {
+    if (!isTauriRuntime()) throw new Error('删除 VPN 订阅需要在 Tauri 桌面端中执行');
+    return invoke('k30_delete_vpn_subscription', { subscriptionId });
+  },
+
+  async k30TestVpnNodes(
+    nodeIds?: string[]
+  ): Promise<import('./utils/vpnParser').K30VpnNode[]> {
+    if (!isTauriRuntime()) throw new Error('节点测速需要在 Tauri 桌面端中执行');
+    return invoke('k30_test_vpn_nodes', { nodeIds: nodeIds ?? null });
+  },
+
+  async k30GetGlobalDefaultProxy(): Promise<
+    import('./utils/vpnParser').K30GlobalDefaultProxy | null
+  > {
+    if (!isTauriRuntime()) return null;
+    return invoke('k30_get_global_default_proxy');
+  },
+
+  async k30SetGlobalDefaultProxy(
+    defaultProxy: import('./utils/vpnParser').K30GlobalDefaultProxy | null
+  ): Promise<import('./utils/vpnParser').K30GlobalDefaultProxy | null> {
+    if (!isTauriRuntime()) throw new Error('设置全局默认节点需要在 Tauri 桌面端中执行');
+    return invoke('k30_set_global_default_proxy', { defaultProxy });
+  },
+
+  async k30ExecShell(hostId: string | undefined, dbId: string, cmd: string): Promise<unknown> {
+    if (!isTauriRuntime()) throw new Error('执行命令需要在 Tauri 桌面端中执行');
+    return invoke('k30_exec_shell', { hostId: hostId ?? null, dbId, cmd });
+  },
+
+  async k30GpsInject(
+    hostId: string | undefined,
+    dbId: string,
+    payload: {
+      latitude: number;
+      longitude: number;
+      altitude?: number;
+      speed?: number;
+      bearing?: number;
+      horizontalAccuracyMeters?: number;
+    }
+  ): Promise<unknown> {
+    if (!isTauriRuntime()) throw new Error('修改位置需要在 Tauri 桌面端中执行');
+    return invoke('k30_gps_inject', { hostId: hostId ?? null, dbId, payload });
+  },
+
+  async k30InstallApkBatch(
+    hostId: string | undefined,
+    dbIds: string[],
+    url: string
+  ): Promise<unknown> {
+    if (!isTauriRuntime()) throw new Error('批量安装 APK 需要在 Tauri 桌面端中执行');
+    return invoke('k30_install_apk_batch', { hostId: hostId ?? null, dbIds, url });
+  },
+
+  async k30UploadFileBatch(
+    hostId: string | undefined,
+    dbIds: string[],
+    url: string,
+    path?: string
+  ): Promise<unknown> {
+    if (!isTauriRuntime()) throw new Error('批量上传文件需要在 Tauri 桌面端中执行');
+    return invoke('k30_upload_file_batch', {
+      hostId: hostId ?? null,
+      dbIds,
+      url,
+      path: path ?? null
+    });
+  },
+
+  async k30UpdateUserProp(
+    hostId: string | undefined,
+    dbIds: string[],
+    userProp: Record<string, unknown> | string,
+    isRestart?: boolean
+  ): Promise<unknown> {
+    if (!isTauriRuntime()) throw new Error('修改系统属性需要在 Tauri 桌面端中执行');
+    return invoke('k30_update_user_prop', {
+      hostId: hostId ?? null,
+      dbIds,
+      userProp,
+      isRestart: Boolean(isRestart)
+    });
   }
 };

@@ -1,5 +1,24 @@
 # 更新记录
 
+## 0.3.9（2026-12-19）
+
+- **多订阅 VPN、TCP 并发测速与全局默认节点**：
+  - 新增 `K30VpnSubscription` 独立订阅分组管理（刷新、删除整条订阅、按 URI 继承历史延迟、解析 `Subscription-Userinfo` 流量/到期头），自动识别并分离机场信息伪节点、安全解码节点名并精简显示 `PROTOCOL · server:port`。
+  - 新增 `k30_test_vpn_nodes`（并发 Tokio TCP 测速，超时 4s，结果加密落盘），支持 `一键测速` / 单节点测速 / 按延迟排序 / 仅看可用 / 仅看 K30 兼容筛选。
+  - 明确标注 K30 CBS `shared-mihomo TPROXY` 协议兼容性（仅支持 `ss / vmess / vless / socks5 / http`，`anytls / hysteria2 / trojan` 提前拦截提醒）。
+  - 新增全局默认出口节点（`k30_get_global_default_proxy` / `k30_set_global_default_proxy`），支持在「网络代理」页与「云手机」页一键应用到全部或所选云手机。
+- **节点 ↔ 云手机双向联动与 VMOS 风格完整控制台**：
+  - 「网络代理」行内与 VPN 节点卡片新增「已绑云手机」徽章；顶部 KPI 收紧为 5 个紧凑单行芯片（含 VPN 节点数与已绑云机数）。
+  - 「云手机」页修复 `systemInfo.data` 未解包导致 KPI 全 `-`、双层滚动导致标题裁切的问题，新增 CPU / 内存 / MMC 水位进度条与 `tabular-nums`。
+  - 对齐 VMOS 控制台工具栏与完整列（`全选 / 反选 / 批量操作 ▾`、`ADB端口` 一键复制、行内 `EdgeNodePicker` 搜索下拉、实时缩略图宫格视图），接入真实 K30 批量操控 API（`exec_shell`、`gps_inject`、`install_apk_from_url_batch`、`upload_file_from_url_batch`、`update_user_prop`、一键新机与克隆）及一机一节点轮询分配。
+- **真机联调与安全审计修复（8 项）**：
+  - 修复 `EdgeProxyModal.tsx` 3 个 tab 的错误 IPC 参数（移除 `as any` 强转，修复 `k30ProxySetFromXiya` / `proxyUrl` / `extra` 传参及冲突切换）。
+  - 修复 `edgeUtils.ts` 读取 K30 真实 `cbs_proxy_get` 返回结构（`data.proxy_config`、`ip`、`enabled: false`），修正 Shell 输出读取 `data.message`，以及 `remote_ui.html` 解包 `systemInfo.data`。
+  - 加固 `k30/vpn.rs` SSRF 防护（拦截 `127.0.0.0/8`、`0.0.0.0`、`::`、`[::ffff:127.0.0.1]`、`169.254.0.0/16`、`*.localhost` 并对重定向逐跳校验）。
+  - 加固 `k30/models.rs`、`k30/client.rs`、`local_api/k30_mcp.rs`、`local_api/k30_routes.rs` 与 `remote_console/k30_remote.rs` 脱敏（剥离 `adi_pass` / `s5_text`，补齐 `ssr/hy2/hysteria2/anytls` URI 掩码，`proxy_stop` 返回脱敏，`control_forward` 拒绝 `%2e/%2f/%5c/%00` 编码穿越）。
+- **MCP 扩充至 40 个工具**：新增 `edge_exec_shell`、`edge_gps_inject`、`edge_install_apk_batch`、`edge_upload_file_batch`、`edge_update_user_prop`（已同步更新 40 工具单测断言）。
+- Team Server 仍为 **v0.7.1**，无需升级服务端。
+
 ## 0.3.8（2026-12-19）
 
 - **K30 边缘实机团队远程调用（经既有远程监工台 + Team Server 反向中继）**：

@@ -4,11 +4,11 @@ use serde_json::{json, Map, Value};
 use crate::k30::client::K30Client;
 use crate::k30::commands::{build_xiya_proxy_request_in, list_hosts_in, resolve_host_in};
 use crate::k30::models::{
-    K30CreateInstanceInput, K30Error, K30InstanceAction, K30ProxyRequest,
+    sanitize_instance_json, K30CreateInstanceInput, K30Error, K30InstanceAction, K30ProxyRequest,
 };
 use crate::AppContext;
 
-pub(super) const EDGE_TOOL_NAMES: [&str; 10] = [
+pub(super) const EDGE_TOOL_NAMES: [&str; 15] = [
     "edge_list_hosts",
     "edge_host_status",
     "edge_list_instances",
@@ -19,6 +19,11 @@ pub(super) const EDGE_TOOL_NAMES: [&str; 10] = [
     "edge_proxy_stop",
     "edge_screenshot",
     "edge_adb_info",
+    "edge_exec_shell",
+    "edge_gps_inject",
+    "edge_install_apk_batch",
+    "edge_upload_file_batch",
+    "edge_update_user_prop",
 ];
 
 fn edge_tool(name: &str, description: &str, properties: Value, required: Value) -> Value {
@@ -152,6 +157,63 @@ pub(super) fn edge_tools() -> Vec<Value> {
             }),
             json!(["dbId"]),
         ),
+        edge_tool(
+            "edge_exec_shell",
+            "在指定 K30 云手机实例内执行 ADB Shell 命令（返回 data.message 输出）。",
+            json!({
+                "hostId": { "type": "string" },
+                "dbId": { "type": "string" },
+                "cmd": { "type": "string", "description": "要执行的 shell 命令（无需 adb shell 前缀）。" }
+            }),
+            json!(["dbId", "cmd"]),
+        ),
+        edge_tool(
+            "edge_gps_inject",
+            "向指定 K30 云手机实例注入 GPS 定位坐标。",
+            json!({
+                "hostId": { "type": "string" },
+                "dbId": { "type": "string" },
+                "latitude": { "type": "number" },
+                "longitude": { "type": "number" },
+                "altitude": { "type": "number" },
+                "speed": { "type": "number" },
+                "bearing": { "type": "number" },
+                "horizontalAccuracyMeters": { "type": "number" }
+            }),
+            json!(["dbId", "latitude", "longitude"]),
+        ),
+        edge_tool(
+            "edge_install_apk_batch",
+            "通过 HTTP(S) URL 向多台 K30 云手机批量安装 APK。",
+            json!({
+                "hostId": { "type": "string" },
+                "dbIds": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+                "url": { "type": "string" }
+            }),
+            json!(["dbIds", "url"]),
+        ),
+        edge_tool(
+            "edge_upload_file_batch",
+            "通过 HTTP(S) URL 向多台 K30 云手机批量上传文件。",
+            json!({
+                "hostId": { "type": "string" },
+                "dbIds": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+                "url": { "type": "string" },
+                "path": { "type": "string", "description": "可选，目标目录，默认 /storage/emulated/0/Download。" }
+            }),
+            json!(["dbIds", "url"]),
+        ),
+        edge_tool(
+            "edge_update_user_prop",
+            "批量更新指定 K30 云手机的自定义 Android 系统属性。",
+            json!({
+                "hostId": { "type": "string" },
+                "dbIds": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+                "userProp": { "type": "object" },
+                "isRestart": { "type": "boolean" }
+            }),
+            json!(["dbIds", "userProp"]),
+        ),
     ]
 }
 
@@ -203,11 +265,29 @@ pub(super) async fn dispatch_edge_tool(
     let result = match name {
         "edge_list_hosts" => list_hosts_in(ctx).map(|h| json!(h)).map_err(err_str),
         "edge_host_status" => match client_for(ctx, args) {
-            Ok(client) => client.host_overview().await.map_err(err_str),
+            Ok(client) => client
+                .host_overview()
+                .await
+                .map(|mut ov| {
+                    if let Some(arr) = ov.get_mut("instances").and_then(Value::as_array_mut) {
+                        for item in arr.iter_mut() {
+                            *item = sanitize_instance_json(item);
+                        }
+                    }
+                    ov
+                })
+                .map_err(err_str),
             Err(e) => Err(e),
         },
         "edge_list_instances" => match client_for(ctx, args) {
-            Ok(client) => client.list_instances().await.map(|v| json!(v)).map_err(err_str),
+            Ok(client) => client
+                .list_instances()
+                .await
+                .map(|v| {
+                    let sanitized: Vec<Value> = v.iter().map(sanitize_instance_json).collect();
+                    json!(sanitized)
+                })
+                .map_err(err_str),
             Err(e) => Err(e),
         },
         "edge_create_instance" => {
@@ -311,6 +391,61 @@ pub(super) async fn dispatch_edge_tool(
             (Ok(db_id), Ok(client)) => client.adb_info(&db_id).await.map_err(err_str),
             (Err(e), _) | (_, Err(e)) => Err(e),
         },
+        "edge_exec_shell" => match (req_str(args, "dbId"), req_str(args, "cmd"), client_for(ctx, args)) {
+            (Ok(db_id), Ok(cmd), Ok(client)) => client.exec_shell(&db_id, &cmd).await.map_err(err_str),
+            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Err(e),
+        },
+        "edge_gps_inject" => {
+            let mut payload = Value::Object(args.clone());
+            if let Some(obj) = payload.as_object_mut() {
+                obj.remove("hostId");
+                obj.remove("dbId");
+            }
+            match (req_str(args, "dbId"), client_for(ctx, args)) {
+                (Ok(db_id), Ok(client)) => client.gps_inject(&db_id, &payload).await.map_err(err_str),
+                (Err(e), _) | (_, Err(e)) => Err(e),
+            }
+        }
+        "edge_install_apk_batch" => {
+            let db_ids = opt_str_list(args, "dbIds");
+            match (req_str(args, "url"), client_for(ctx, args)) {
+                (Ok(url), Ok(client)) => client
+                    .install_apk_from_url_batch(&db_ids, &url)
+                    .await
+                    .map_err(err_str),
+                (Err(e), _) | (_, Err(e)) => Err(e),
+            }
+        }
+        "edge_upload_file_batch" => {
+            let db_ids = opt_str_list(args, "dbIds");
+            let path = opt_str(args, "path");
+            match (req_str(args, "url"), client_for(ctx, args)) {
+                (Ok(url), Ok(client)) => client
+                    .upload_file_from_url_batch(&db_ids, &url, path.as_deref())
+                    .await
+                    .map_err(err_str),
+                (Err(e), _) | (_, Err(e)) => Err(e),
+            }
+        }
+        "edge_update_user_prop" => {
+            let db_ids = opt_str_list(args, "dbIds");
+            let user_prop = match args.get("userProp") {
+                Some(v) => v.clone(),
+                None => {
+                    return Some(Err(err_str(K30Error::invalid_input(
+                        "缺少必填参数: userProp",
+                    ))));
+                }
+            };
+            let is_restart = args.get("isRestart").and_then(Value::as_bool).unwrap_or(false);
+            match client_for(ctx, args) {
+                Ok(client) => client
+                    .update_user_prop(&db_ids, &user_prop, is_restart)
+                    .await
+                    .map_err(err_str),
+                Err(e) => Err(e),
+            }
+        }
         _ => return None,
     };
     Some(result)

@@ -364,9 +364,14 @@
                 "edge_proxy_stop",
                 "edge_screenshot",
                 "edge_adb_info",
+                "edge_exec_shell",
+                "edge_gps_inject",
+                "edge_install_apk_batch",
+                "edge_upload_file_batch",
+                "edge_update_user_prop",
             ]
         );
-        assert_eq!(names.len(), 35);
+        assert_eq!(names.len(), 40);
         let definitions = result["result"]["tools"].as_array().unwrap().clone();
         for schema in &definitions {
             assert_eq!(schema["inputSchema"]["additionalProperties"], false);

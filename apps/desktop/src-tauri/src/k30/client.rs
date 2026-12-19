@@ -340,7 +340,8 @@ impl K30Client {
     pub async fn adb_info(&self, db_id: &str) -> Result<Value, K30Error> {
         validate_db_id(db_id)?;
         let path = format!("/container_api/v1/adb_start/{db_id}");
-        self.get_json(&path).await
+        let v = self.get_json(&path).await?;
+        Ok(redact_json_secrets(&v))
     }
 
     /// 拉取截图；若为图片 Content-Type 则转 dataURL
@@ -426,7 +427,8 @@ impl K30Client {
         } else {
             format!("/android_api/v1/cbs_proxy_stop/{db_id}")
         };
-        self.get_json(&path).await
+        let v = self.get_json(&path).await?;
+        Ok(redact_json_secrets(&v))
     }
 
     pub async fn switch_from_legacy_proxy(
@@ -449,8 +451,17 @@ impl K30Client {
         body: Option<Value>,
     ) -> Result<Value, K30Error> {
         validate_db_id(db_id)?;
-        // 校验 api_path，避免路径穿越
-        if api_path.is_empty() || api_path.contains("..") || api_path.contains('\\') {
+        // 校验 api_path，避免明文或 URL 编码路径穿越
+        let lower_path = api_path.to_ascii_lowercase();
+        if api_path.is_empty()
+            || api_path.contains("..")
+            || api_path.contains('\\')
+            || api_path.contains('\0')
+            || lower_path.contains("%2e")
+            || lower_path.contains("%5c")
+            || lower_path.contains("%2f")
+            || lower_path.contains("%00")
+        {
             return Err(K30Error::invalid_input("api_path 不能为空或含非法字符"));
         }
         let upper = method.to_ascii_uppercase();
@@ -479,6 +490,132 @@ impl K30Client {
             }
             _ => Err(K30Error::invalid_input(format!("不支持的 HTTP 方法: {method}"))),
         }
+    }
+    /// 在指定实例中异步提交 ADB Shell 命令（不带 `adb shell` 前缀）。
+    pub async fn exec_shell(&self, db_id: &str, cmd: &str) -> Result<Value, K30Error> {
+        let id = db_id.trim();
+        let command = cmd.trim();
+        if id.is_empty() {
+            return Err(K30Error::invalid_input("db_id 不能为空"));
+        }
+        if command.is_empty() {
+            return Err(K30Error::invalid_input("shell 命令不能为空"));
+        }
+        let body = json!({ "cmd": command });
+        self.post_json(&format!("/android_api/v1/shell/{id}"), &body)
+            .await
+    }
+
+    /// 向运行中的 Android 实例注入 GPS 定位。
+    pub async fn gps_inject(&self, db_id: &str, payload: &Value) -> Result<Value, K30Error> {
+        let id = db_id.trim();
+        if id.is_empty() {
+            return Err(K30Error::invalid_input("db_id 不能为空"));
+        }
+        let obj = payload
+            .as_object()
+            .ok_or_else(|| K30Error::invalid_input("GPS 参数必须为 JSON 对象"))?;
+        if !obj.contains_key("latitude") || !obj.contains_key("longitude") {
+            return Err(K30Error::invalid_input("latitude 与 longitude 为必填项"));
+        }
+        self.post_json(&format!("/android_api/v1/gps_inject/{id}"), payload)
+            .await
+    }
+
+    /// 通过 HTTP(S) URL 批量安装 APK 到多个实例。
+    pub async fn install_apk_from_url_batch(
+        &self,
+        db_ids: &[String],
+        url: &str,
+    ) -> Result<Value, K30Error> {
+        let ids = join_clean_db_ids(db_ids)?;
+        let safe_url = validate_http_url(url, "APK 下载地址")?;
+        let body = json!({ "db_ids": ids, "url": safe_url });
+        self.post_json("/android_api/v1/install_apk_from_url_batch", &body)
+            .await
+    }
+
+    /// 通过 HTTP(S) URL 批量上传文件到多个实例。
+    pub async fn upload_file_from_url_batch(
+        &self,
+        db_ids: &[String],
+        url: &str,
+        path: Option<&str>,
+    ) -> Result<Value, K30Error> {
+        let ids = join_clean_db_ids(db_ids)?;
+        let safe_url = validate_http_url(url, "文件下载地址")?;
+        let target_path = path
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("/storage/emulated/0/Download");
+        let body = json!({ "db_ids": ids, "url": safe_url, "path": target_path });
+        self.post_json("/android_api/v1/upload_file_from_url_batch", &body)
+            .await
+    }
+
+    /// 批量更新 Android 实例自定义系统属性。
+    pub async fn update_user_prop(
+        &self,
+        db_ids: &[String],
+        user_prop: &Value,
+        is_restart: bool,
+    ) -> Result<Value, K30Error> {
+        let ids: Vec<String> = db_ids
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if ids.is_empty() {
+            return Err(K30Error::invalid_input("请至少选择一个云手机实例"));
+        }
+        let prop_str = match user_prop {
+            Value::String(s) => {
+                let trimmed = s.trim();
+                let parsed: Value = serde_json::from_str(trimmed)
+                    .map_err(|_| K30Error::invalid_input("user_prop 必须是有效的 JSON 对象字符串"))?;
+                if !parsed.is_object() {
+                    return Err(K30Error::invalid_input("user_prop 必须是 JSON 对象"));
+                }
+                trimmed.to_string()
+            }
+            Value::Object(_) => serde_json::to_string(user_prop)
+                .map_err(|e| K30Error::invalid_input(format!("序列化 user_prop 失败: {e}")))?,
+            _ => return Err(K30Error::invalid_input("user_prop 必须是 JSON 对象")),
+        };
+        let body = json!({
+            "db_ids": ids,
+            "user_prop": prop_str,
+            "isRestart": is_restart,
+        });
+        self.post_json("/container_api/v1/update_user_prop", &body)
+            .await
+    }
+}
+
+fn join_clean_db_ids(db_ids: &[String]) -> Result<String, K30Error> {
+    let cleaned: Vec<String> = db_ids
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if cleaned.is_empty() {
+        return Err(K30Error::invalid_input("请至少选择一个云手机实例"));
+    }
+    Ok(cleaned.join(","))
+}
+
+fn validate_http_url(raw: &str, label: &str) -> Result<String, K30Error> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(K30Error::invalid_input(format!("{label}不能为空")));
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|_| K30Error::invalid_input(format!("{label}格式无效")))?;
+    match parsed.scheme() {
+        "http" | "https" => Ok(trimmed.to_string()),
+        _ => Err(K30Error::invalid_input(format!(
+            "{label}仅支持 http:// 或 https://"
+        ))),
     }
 }
 

@@ -1,12 +1,18 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowUpDown,
+  ChevronDown,
+  ClipboardCopy,
   Copy,
   Cpu,
-  Eye,
   HardDrive,
   LayoutGrid,
   List,
+  Loader2,
+  MapPin,
+  MoreHorizontal,
+  Package,
   Pencil,
   Play,
   Plus,
@@ -14,71 +20,126 @@ import {
   RotateCw,
   Search,
   Server,
-  Shield,
+  ShieldOff,
+  Sliders,
   Smartphone,
   Square,
+  Star,
+  Terminal,
   Thermometer,
   Trash2,
-  X
+  Upload
 } from 'lucide-react';
 import { api } from '../../api';
 import type { ProxyView } from '../../types';
+import {
+  isInfoNode,
+  isK30SupportedProtocol,
+  type K30GlobalDefaultProxy,
+  type K30VpnNode
+} from '../../utils/vpnParser';
 import CreateEdgeInstanceModal from './CreateEdgeInstanceModal';
+import { EdgeBatchOpsModal, type BatchOpMode } from './EdgeBatchOpsModal';
+import { EdgeNodePicker } from './EdgeNodePicker';
 import { EdgePreviewDrawer } from './EdgePreviewDrawer';
 import EdgeProxyModal from './EdgeProxyModal';
 import {
+  buildK30ProxyRequestFromVpnNode,
+  enrichInstanceWithProxy,
+  extractHostIp,
+  formatMb,
+  matchInstanceToNode,
+  normalizeInstanceRow,
+  parseK30Error,
+  statusTone,
+  unwrapEnvelope,
   type K30HostConfig,
   type K30HostOverview,
   type K30InstanceAction,
-  type K30InstanceView,
-  formatMb,
-  normalizeInstanceRow,
-  parseK30Error,
-  statusTone
+  type K30InstanceView
 } from './edgeUtils';
 
 interface EdgeDevicesViewProps {
   proxies: ProxyView[];
-  onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
+  onNotify?: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }
 
-const DEFAULT_HOST_URL = 'http://192.168.1.106:18182';
+type SortKey = 'userName' | 'createdAt' | 'status';
 
 export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
+  const notify = useCallback(
+    (msg: string, tone: 'info' | 'success' | 'error' = 'info') => {
+      onNotify?.(msg, tone);
+    },
+    [onNotify]
+  );
+
   const [hosts, setHosts] = useState<K30HostConfig[]>([]);
-  const [activeHostId, setActiveHostId] = useState<string>('');
-  const [overview, setOverview] = useState<K30HostOverview | null>(null);
   const [loadingHosts, setLoadingHosts] = useState(true);
+  const [activeHostId, setActiveHostId] = useState('');
+  const [overview, setOverview] = useState<K30HostOverview | null>(null);
+  const [instances, setInstances] = useState<K30InstanceView[]>([]);
   const [loadingOverview, setLoadingOverview] = useState(false);
   const [hostError, setHostError] = useState<string | null>(null);
 
+  const [vpnNodes, setVpnNodes] = useState<K30VpnNode[]>([]);
+  const [globalDefault, setGlobalDefault] = useState<K30GlobalDefaultProxy | null>(null);
+
+  // Filters & view
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'running' | 'stopped'>('all');
-  const [viewMode, setViewMode] = useState<'table' | 'card'>('table');
+  const [typeFilter, setTypeFilter] = useState<'all' | 'real' | 'virtual'>('all');
+  const [proxyFilter, setProxyFilter] = useState<'all' | 'bound' | 'unbound'>('all');
+  const [sortKey, setSortKey] = useState<SortKey>('userName');
+  const [sortAsc, setSortAsc] = useState(true);
+  const [viewMode, setViewMode] = useState<'table' | 'grid'>('table');
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
-  const [busyKey, setBusyKey] = useState<string | null>(null);
 
-  // 宿主机弹窗状态
+  // Live thumbnails for grid view
+  const [thumbnails, setThumbnails] = useState<Record<string, string>>({});
+  const [loadingThumbs, setLoadingThumbs] = useState(false);
+
+  // Menus & modals
+  const [batchMenuOpen, setBatchMenuOpen] = useState(false);
+  const batchMenuRef = useRef<HTMLDivElement>(null);
+  const [rowMenuId, setRowMenuId] = useState<string | null>(null);
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [busyProxyIds, setBusyProxyIds] = useState<string[]>([]);
+
   const [hostModalOpen, setHostModalOpen] = useState(false);
-  const [editingHost, setEditingHost] = useState<K30HostConfig>({
-    id: '',
-    name: 'K30 主机',
-    baseUrl: DEFAULT_HOST_URL,
-    note: '',
-    isDefault: true
-  });
+  const [editingHost, setEditingHost] = useState<K30HostConfig | null>(null);
+  const [hostFormName, setHostFormName] = useState('');
+  const [hostFormUrl, setHostFormUrl] = useState('http://192.168.1.106:18182');
+  const [hostFormNote, setHostFormNote] = useState('');
   const [savingHost, setSavingHost] = useState(false);
 
-  // 子弹窗 / 抽屉状态
-  const [createOpen, setCreateOpen] = useState(false);
-  const [proxyTarget, setProxyTarget] = useState<K30InstanceView | null>(null);
+  const [createModalOpen, setCreateModalOpen] = useState(false);
+  const [proxyModalTarget, setProxyModalTarget] = useState<K30InstanceView | null>(null);
   const [previewTarget, setPreviewTarget] = useState<K30InstanceView | null>(null);
-  const [confirmDelete, setConfirmDelete] = useState<K30InstanceView | null>(null);
+  const [batchOpMode, setBatchOpMode] = useState<BatchOpMode | null>(null);
+  const [batchOpTargets, setBatchOpTargets] = useState<K30InstanceView[]>([]);
+  const [confirmStopProxyIds, setConfirmStopProxyIds] = useState<string[] | null>(null);
+  const [confirmDeleteIds, setConfirmDeleteIds] = useState<string[] | null>(null);
+  const [assignAllOpen, setAssignAllOpen] = useState(false);
+  const [assignMode, setAssignMode] = useState<'single' | 'roundRobin'>('roundRobin');
 
   const activeHost = useMemo(
-    () => hosts.find((h) => h.id === activeHostId) ?? hosts.find((h) => h.isDefault) ?? hosts[0] ?? null,
+    () => hosts.find((h) => h.id === activeHostId) ?? hosts[0] ?? null,
     [hosts, activeHostId]
   );
+
+  const loadMeta = useCallback(async () => {
+    try {
+      const [vn, def] = await Promise.all([
+        api.k30ListVpnNodes().catch(() => [] as K30VpnNode[]),
+        api.k30GetGlobalDefaultProxy().catch(() => null)
+      ]);
+      setVpnNodes(vn);
+      setGlobalDefault(def);
+    } catch {
+      // 忽略本地 VPN 读取错误
+    }
+  }, []);
 
   const loadHosts = useCallback(async () => {
     setLoadingHosts(true);
@@ -90,18 +151,17 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
         return list.find((h) => h.isDefault)?.id ?? list[0]?.id ?? '';
       });
     } catch (err) {
-      const parsed = parseK30Error(err);
-      onNotify(`读取 K30 宿主机列表失败：${parsed.message}`, 'error');
+      notify(`加载宿主机失败：${parseK30Error(err).message}`, 'error');
     } finally {
       setLoadingHosts(false);
     }
-  }, [onNotify]);
+  }, [notify]);
 
   const loadOverview = useCallback(
     async (hostId: string) => {
       if (!hostId) {
         setOverview(null);
-        setHostError(null);
+        setInstances([]);
         return;
       }
       setLoadingOverview(true);
@@ -109,14 +169,23 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
       try {
         const data = await api.k30HostOverview(hostId);
         setOverview(data);
-        setSelectedIds((prev) => {
-          const valid = new Set(data.instances.map((raw) => normalizeInstanceRow(raw).dbId));
-          return prev.filter((id) => valid.has(id));
-        });
+        const baseRows = (data.instances ?? []).map((raw) => normalizeInstanceRow(raw));
+        // 并行读取每台实例的实时 cbs_proxy_get 状态
+        const enriched = await Promise.all(
+          baseRows.map(async (inst) => {
+            try {
+              const p = await api.k30ProxyGet(hostId, inst.dbId);
+              return enrichInstanceWithProxy(inst, p);
+            } catch {
+              return inst;
+            }
+          })
+        );
+        setInstances(enriched);
       } catch (err) {
-        const parsed = parseK30Error(err);
         setOverview(null);
-        setHostError(parsed.message);
+        setInstances([]);
+        setHostError(parseK30Error(err).message);
       } finally {
         setLoadingOverview(false);
       }
@@ -126,77 +195,323 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
 
   useEffect(() => {
     void loadHosts();
-  }, [loadHosts]);
+    void loadMeta();
+  }, [loadHosts, loadMeta]);
 
   useEffect(() => {
-    if (activeHost?.id) {
-      void loadOverview(activeHost.id);
-    } else {
-      setOverview(null);
-      setHostError(null);
+    if (activeHostId) {
+      void loadOverview(activeHostId);
     }
-  }, [activeHost?.id, loadOverview]);
+  }, [activeHostId, loadOverview]);
 
-  const instances = useMemo(
-    () => (overview?.instances ?? []).map((raw) => normalizeInstanceRow(raw)),
-    [overview?.instances]
+  useEffect(() => {
+    const onClickOutside = (e: MouseEvent) => {
+      if (batchMenuRef.current && !batchMenuRef.current.contains(e.target as Node)) {
+        setBatchMenuOpen(false);
+      }
+      if (!(e.target as HTMLElement)?.closest('[data-row-menu]')) {
+        setRowMenuId(null);
+      }
+    };
+    window.addEventListener('mousedown', onClickOutside);
+    return () => window.removeEventListener('mousedown', onClickOutside);
+  }, []);
+
+  const refreshThumbnails = useCallback(
+    async (list: K30InstanceView[]) => {
+      if (!activeHost) return;
+      const running = list.filter((i) => i.status === 'running');
+      if (running.length === 0) return;
+      setLoadingThumbs(true);
+      const next: Record<string, string> = {};
+      await Promise.all(
+        running.map(async (inst) => {
+          try {
+            const resp = await api.k30Screenshot(activeHost.id, inst.dbId);
+            if (resp && typeof resp.dataUrl === 'string') {
+              next[inst.dbId] = resp.dataUrl;
+            }
+          } catch {
+            // 单台截屏失败不阻塞其他
+          }
+        })
+      );
+      setThumbnails((prev) => ({ ...prev, ...next }));
+      setLoadingThumbs(false);
+    },
+    [activeHost]
   );
+
+  useEffect(() => {
+    if (viewMode === 'grid' && instances.length > 0 && Object.keys(thumbnails).length === 0) {
+      void refreshThumbnails(instances);
+    }
+  }, [viewMode, instances, thumbnails, refreshThumbnails]);
 
   const filteredInstances = useMemo(() => {
     const kw = search.trim().toLowerCase();
-    return instances.filter((inst) => {
+    const list = instances.filter((inst) => {
       if (statusFilter === 'running' && inst.status !== 'running') return false;
-      if (statusFilter === 'stopped' && inst.status !== 'stopped' && inst.status !== 'exited') return false;
-      if (!kw) return true;
-      return (
-        inst.userName.toLowerCase().includes(kw) ||
-        inst.dbId.toLowerCase().includes(kw) ||
-        inst.adiName.toLowerCase().includes(kw) ||
-        inst.ip.toLowerCase().includes(kw) ||
-        inst.proxyLabel.toLowerCase().includes(kw)
-      );
+      if (statusFilter === 'stopped' && inst.status !== 'stopped' && inst.status !== 'exited') {
+        return false;
+      }
+      if (typeFilter === 'real' && inst.deviceType !== 'real') return false;
+      if (typeFilter === 'virtual' && inst.deviceType === 'real') return false;
+      if (proxyFilter === 'bound' && !inst.proxyLabel) return false;
+      if (proxyFilter === 'unbound' && inst.proxyLabel) return false;
+      if (kw) {
+        const hay = `${inst.userName} ${inst.dbId} ${inst.ip} ${inst.adbPort} ${inst.adiName} ${inst.proxyLabel}`.toLowerCase();
+        if (!hay.includes(kw)) return false;
+      }
+      return true;
     });
-  }, [instances, search, statusFilter]);
+    return [...list].sort((a, b) => {
+      const av = (a[sortKey] ?? '').toLowerCase();
+      const bv = (b[sortKey] ?? '').toLowerCase();
+      return sortAsc ? av.localeCompare(bv) : bv.localeCompare(av);
+    });
+  }, [instances, search, statusFilter, typeFilter, proxyFilter, sortKey, sortAsc]);
+
+  const selectedInstances = useMemo(
+    () => instances.filter((i) => selectedIds.includes(i.dbId)),
+    [instances, selectedIds]
+  );
+
+  // 解包 { code, data } —— 修复此前 KPI 全显示 `-` 的 Bug
+  const sysInfo = unwrapEnvelope(overview?.systemInfo);
+  const hbData = unwrapEnvelope(overview?.heartbeat);
+  const storageStatus = unwrapEnvelope(overview?.storageStatus);
+  const hostIp = activeHost ? extractHostIp(activeHost.baseUrl) : '';
+
+  const cbsVersion = String(sysInfo?.cbs_version ?? hbData?.version ?? '-');
+  const kernelVersion = String(sysInfo?.kernel_version ?? '-');
+  const cpuPercent =
+    sysInfo?.cpu !== undefined && sysInfo?.cpu !== null ? `${sysInfo.cpu}%` : '-';
+  const memText =
+    sysInfo?.mem_total !== undefined && sysInfo?.mem_total !== null
+      ? `${sysInfo.mem_percent ?? 0}% · ${formatMb(sysInfo.mem_total)}`
+      : '-';
+  const mmcText =
+    sysInfo?.mmc_total !== undefined && sysInfo?.mmc_total !== null
+      ? `${sysInfo.mmc_percent ?? 0}% · ${formatMb(sysInfo.mmc_total)}`
+      : '-';
+  const tempText =
+    sysInfo?.temperatures !== undefined && sysInfo?.temperatures !== null
+      ? `${sysInfo.temperatures}°C`
+      : '-';
+  const imagesEmpty = overview !== null && overview.images.length === 0;
+  const ssdUnmounted = storageStatus !== null && storageStatus.mounted === false;
+
+  const toggleSort = (key: SortKey) => {
+    if (sortKey === key) {
+      setSortAsc((v) => !v);
+    } else {
+      setSortKey(key);
+      setSortAsc(true);
+    }
+  };
+
+  const toggleSelect = (dbId: string) => {
+    setSelectedIds((prev) =>
+      prev.includes(dbId) ? prev.filter((id) => id !== dbId) : [...prev, dbId]
+    );
+  };
+
+  const selectAllVisible = () => {
+    setSelectedIds(filteredInstances.map((i) => i.dbId));
+  };
+
+  const invertSelection = () => {
+    const visible = filteredInstances.map((i) => i.dbId);
+    setSelectedIds(visible.filter((id) => !selectedIds.includes(id)));
+  };
+
+  const handleAction = async (action: K30InstanceAction, dbIds: string[], label: string) => {
+    if (!activeHost || dbIds.length === 0) return;
+    setBusyKey(`${action}-${dbIds.join(',')}`);
+    try {
+      await api.k30InstanceAction(activeHost.id, action, dbIds);
+      notify(`已提交「${label}」（${dbIds.length} 台）`, 'success');
+      setTimeout(() => void loadOverview(activeHost.id), 1200);
+    } catch (err) {
+      notify(`${label}失败：${parseK30Error(err).message}`, 'error');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const bindProxyToPhone = async (dbId: string, proxy: ProxyView) => {
+    if (!activeHost) return;
+    setBusyProxyIds((prev) => [...prev, dbId]);
+    try {
+      await api.k30ProxySetFromXiya(activeHost.id, dbId, proxy.id, null, [], []);
+      notify(`已绑定「${proxy.label}」`, 'success');
+      await loadOverview(activeHost.id);
+    } catch (err) {
+      const parsed = parseK30Error(err);
+      if (parsed.code === 'LEGACY_PROXY_CONFLICT') {
+        notify('检测到旧版代理，请点击「更多/绑代理」一键切换', 'error');
+      } else {
+        notify(`绑定失败：${parsed.message}`, 'error');
+      }
+    } finally {
+      setBusyProxyIds((prev) => prev.filter((id) => id !== dbId));
+    }
+  };
+
+  const bindVpnToPhone = async (dbId: string, node: K30VpnNode) => {
+    if (!activeHost) return;
+    if (!isK30SupportedProtocol(node.protocol)) {
+      notify(
+        `K30 CBS 暂不支持 ${node.protocol.toUpperCase()}，请选择 ss/vmess/vless/socks5/http`,
+        'error'
+      );
+      return;
+    }
+    setBusyProxyIds((prev) => [...prev, dbId]);
+    try {
+      await api.k30ProxySet(activeHost.id, dbId, buildK30ProxyRequestFromVpnNode(node));
+      notify(`已绑定「${node.name}」`, 'success');
+      await loadOverview(activeHost.id);
+    } catch (err) {
+      notify(`绑定失败：${parseK30Error(err).message}`, 'error');
+    } finally {
+      setBusyProxyIds((prev) => prev.filter((id) => id !== dbId));
+    }
+  };
+
+  const handleStopProxyConfirmed = async (dbIds: string[]) => {
+    if (!activeHost || dbIds.length === 0) return;
+    setConfirmStopProxyIds(null);
+    let ok = 0;
+    for (const dbId of dbIds) {
+      try {
+        await api.k30ProxyStop(activeHost.id, dbId, false);
+        ok++;
+      } catch (err) {
+        notify(`${dbId} 停止代理失败：${parseK30Error(err).message}`, 'error');
+      }
+    }
+    if (ok > 0) notify(`已停止 ${ok} 台云手机的代理（恢复宿主机直连）`, 'info');
+    await loadOverview(activeHost.id);
+  };
+
+  const handleApplyGlobal = async (targetIds: string[]) => {
+    if (!activeHost || !globalDefault || targetIds.length === 0) return;
+    let ok = 0;
+    let fail = 0;
+    for (const dbId of targetIds) {
+      try {
+        if (globalDefault.source === 'vpn') {
+          const v = vpnNodes.find((n) => n.id === globalDefault.id);
+          if (!v) throw new Error('全局 VPN 节点已不存在');
+          await api.k30ProxySet(activeHost.id, dbId, buildK30ProxyRequestFromVpnNode(v));
+        } else {
+          const p = proxies.find((x) => x.id === globalDefault.id);
+          if (!p) throw new Error('全局代理节点已不存在');
+          await api.k30ProxySetFromXiya(
+            activeHost.id,
+            dbId,
+            p.id,
+            globalDefault.transitProxyId || null,
+            [],
+            []
+          );
+        }
+        ok++;
+      } catch {
+        fail++;
+      }
+    }
+    notify(
+      `全局节点「${globalDefault.label}」应用完成：成功 ${ok} 台${fail > 0 ? `，失败 ${fail} 台` : ''}`,
+      fail > 0 ? 'error' : 'success'
+    );
+    await loadOverview(activeHost.id);
+  };
+
+  const handleRoundRobinAssign = async (targets: K30InstanceView[]) => {
+    if (!activeHost || targets.length === 0) return;
+    const compatPool: Array<{ kind: 'proxy'; p: ProxyView } | { kind: 'vpn'; v: K30VpnNode }> = [
+      ...proxies.map((p) => ({ kind: 'proxy' as const, p })),
+      ...vpnNodes
+        .filter((v) => !(v.isInfo || isInfoNode(v.name)) && isK30SupportedProtocol(v.protocol))
+        .sort((a, b) => (a.latencyMs ?? 999999) - (b.latencyMs ?? 999999))
+        .map((v) => ({ kind: 'vpn' as const, v }))
+    ];
+    if (compatPool.length === 0) {
+      notify('没有可用于分配的 K30 兼容代理或 VPN 节点', 'error');
+      return;
+    }
+    setAssignAllOpen(false);
+    let ok = 0;
+    let fail = 0;
+    for (let i = 0; i < targets.length; i++) {
+      const inst = targets[i];
+      const item = assignMode === 'single' ? compatPool[0] : compatPool[i % compatPool.length];
+      try {
+        if (item.kind === 'proxy') {
+          await api.k30ProxySetFromXiya(activeHost.id, inst.dbId, item.p.id, null, [], []);
+        } else {
+          await api.k30ProxySet(
+            activeHost.id,
+            inst.dbId,
+            buildK30ProxyRequestFromVpnNode(item.v)
+          );
+        }
+        ok++;
+      } catch {
+        fail++;
+      }
+    }
+    notify(
+      `批量分配完成：成功 ${ok} 台${fail > 0 ? `，失败 ${fail} 台` : ''}`,
+      fail > 0 ? 'error' : 'success'
+    );
+    await loadOverview(activeHost.id);
+  };
+
+  const copyText = async (text: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      notify(`已复制${label}`, 'success');
+    } catch {
+      notify('复制失败，请检查剪贴板权限', 'error');
+    }
+  };
 
   const openAddHost = () => {
-    setEditingHost({
-      id: '',
-      name: hosts.length === 0 ? 'K30 边缘实机' : `K30 节点 ${hosts.length + 1}`,
-      baseUrl: DEFAULT_HOST_URL,
-      note: '',
-      isDefault: hosts.length === 0
-    });
+    setEditingHost(null);
+    setHostFormName('K30 边缘实机');
+    setHostFormUrl('http://192.168.1.106:18182');
+    setHostFormNote('');
     setHostModalOpen(true);
   };
 
-  const openEditHost = (host: K30HostConfig) => {
-    setEditingHost({ ...host });
+  const openEditHost = (h: K30HostConfig) => {
+    setEditingHost(h);
+    setHostFormName(h.name);
+    setHostFormUrl(h.baseUrl);
+    setHostFormNote(h.note || '');
     setHostModalOpen(true);
   };
 
   const handleSaveHost = async () => {
-    if (!editingHost.name.trim() || !editingHost.baseUrl.trim()) {
-      onNotify('请填写宿主机名称和地址（如 http://192.168.1.106:18182）', 'error');
-      return;
-    }
     setSavingHost(true);
     try {
-      const next = await api.k30SaveHost({
-        ...editingHost,
-        name: editingHost.name.trim(),
-        baseUrl: editingHost.baseUrl.trim()
+      const saved = await api.k30SaveHost({
+        id: editingHost?.id ?? '',
+        name: hostFormName.trim() || 'K30 边缘实机',
+        baseUrl: hostFormUrl.trim(),
+        note: hostFormNote.trim(),
+        isDefault: editingHost?.isDefault ?? hosts.length === 0
       });
-      setHosts(next);
-      const picked =
-        (editingHost.id && next.find((h) => h.id === editingHost.id)) ||
-        next.find((h) => h.baseUrl === editingHost.baseUrl.trim().replace(/\/+$/, '')) ||
-        next[next.length - 1];
-      if (picked) setActiveHostId(picked.id);
+      setHosts(saved);
       setHostModalOpen(false);
-      onNotify('K30 宿主机配置已保存', 'success');
+      if (!activeHostId && saved[0]) setActiveHostId(saved[0].id);
+      notify('宿主机配置已保存', 'success');
     } catch (err) {
-      const parsed = parseK30Error(err);
-      onNotify(`保存宿主机失败：${parsed.message}`, 'error');
+      notify(`保存失败：${parseK30Error(err).message}`, 'error');
     } finally {
       setSavingHost(false);
     }
@@ -208,200 +523,64 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
     try {
       const next = await api.k30DeleteHost(activeHost.id);
       setHosts(next);
-      setActiveHostId(next.find((h) => h.isDefault)?.id ?? next[0]?.id ?? '');
-      onNotify(`已移除宿主机「${activeHost.name}」`, 'success');
+      setActiveHostId(next[0]?.id ?? '');
+      notify('已移除宿主机', 'info');
     } catch (err) {
-      onNotify(`删除宿主机失败：${parseK30Error(err).message}`, 'error');
+      notify(`移除失败：${parseK30Error(err).message}`, 'error');
     } finally {
       setBusyKey(null);
     }
   };
 
-  const runAction = useCallback(
-    async (action: K30InstanceAction, dbIds: string[]) => {
-      if (!activeHost || dbIds.length === 0) return;
-      setBusyKey(`${action}:${dbIds.join(',')}`);
-      try {
-        await api.k30InstanceAction(activeHost.id, action, dbIds);
-        const labels: Record<K30InstanceAction, string> = {
-          run: '启动',
-          stop: '停止',
-          reboot: '重启',
-          reset: '重置',
-          delete: '删除',
-          replace_devinfo: '一键新机'
-        };
-        onNotify(`已下发「${labels[action]}」指令（${dbIds.length} 台）`, 'success');
-        if (action === 'delete') {
-          setSelectedIds((prev) => prev.filter((id) => !dbIds.includes(id)));
-          setConfirmDelete(null);
-        }
-        await loadOverview(activeHost.id);
-      } catch (err) {
-        onNotify(`操作失败：${parseK30Error(err).message}`, 'error');
-      } finally {
-        setBusyKey(null);
-      }
-    },
-    [activeHost, loadOverview, onNotify]
-  );
-
-  const handleCopyAdb = async (dbId: string) => {
-    if (!activeHost) return;
-    try {
-      const info = await api.k30AdbInfo(activeHost.id, dbId);
-      const dataObj =
-        info && typeof info === 'object' && info.data && typeof info.data === 'object'
-          ? (info.data as Record<string, unknown>)
-          : info;
-      const cmd =
-        (typeof dataObj.adb_command === 'string' && dataObj.adb_command) ||
-        (typeof dataObj.command === 'string' && dataObj.command) ||
-        (typeof dataObj.cmd === 'string' && dataObj.cmd) ||
-        (typeof info.msg === 'string' && info.msg.includes('adb') && info.msg) ||
-        JSON.stringify(dataObj);
-      await navigator.clipboard.writeText(cmd);
-      onNotify(`已复制 ADB 命令：${cmd}`, 'success');
-    } catch (err) {
-      onNotify(`获取 ADB 命令失败：${parseK30Error(err).message}`, 'error');
+  const openBatchOp = (mode: BatchOpMode, targets: K30InstanceView[]) => {
+    setBatchMenuOpen(false);
+    setRowMenuId(null);
+    if (targets.length === 0) {
+      notify('请先勾选至少一台云手机', 'info');
+      return;
     }
+    setBatchOpTargets(targets);
+    setBatchOpMode(mode);
   };
-
-  const toggleSelect = (dbId: string) => {
-    setSelectedIds((prev) => (prev.includes(dbId) ? prev.filter((id) => id !== dbId) : [...prev, dbId]));
-  };
-
-  const toggleSelectAll = () => {
-    const visibleIds = filteredInstances.map((i) => i.dbId);
-    const allSelected = visibleIds.length > 0 && visibleIds.every((id) => selectedIds.includes(id));
-    setSelectedIds(allSelected ? [] : visibleIds);
-  };
-
-  const sysInfo = overview?.systemInfo ?? null;
-  const hbData =
-    overview?.heartbeat && typeof overview.heartbeat.data === 'object'
-      ? (overview.heartbeat.data as Record<string, unknown>)
-      : overview?.heartbeat ?? null;
-  const storageStatus = overview?.storageStatus ?? null;
-  const cbsVersion = String(sysInfo?.cbs_version ?? hbData?.version ?? '-');
-  const kernelVersion = String(sysInfo?.kernel_version ?? '-');
-  const cpuPercent = sysInfo?.cpu !== undefined ? `${sysInfo.cpu}%` : '-';
-  const memText =
-    sysInfo?.mem_total !== undefined
-      ? `${sysInfo.mem_percent ?? 0}% · ${formatMb(sysInfo.mem_total)}`
-      : '-';
-  const mmcText =
-    sysInfo?.mmc_total !== undefined
-      ? `${sysInfo.mmc_percent ?? 0}% · ${formatMb(sysInfo.mmc_total)}`
-      : '-';
-  const tempText = sysInfo?.temperatures !== undefined ? `${sysInfo.temperatures}°C` : '-';
-  const imagesEmpty = overview !== null && overview.images.length === 0;
-  const ssdUnmounted = storageStatus !== null && storageStatus.mounted === false;
 
   if (!loadingHosts && hosts.length === 0) {
     return (
-      <div className="h-full flex items-center justify-center p-6">
+      <div className="py-12 flex items-center justify-center">
         <div className="xiya-card-elevated max-w-md w-full p-8 text-center space-y-4">
           <div className="mx-auto w-12 h-12 rounded-2xl flex items-center justify-center bg-[var(--bg-subtle)] text-[var(--accent)]">
             <Server className="w-6 h-6" />
           </div>
-          <div>
-            <h3 className="text-base font-semibold text-[var(--text)]">尚未接入 VMOS Edge K30 实机</h3>
-            <p className="text-xs text-[var(--muted)] mt-1.5 leading-relaxed">
-              添加局域网内的 K30 ARM 边缘服务器后，即可统一管理虚拟 Android 手机、一键新机、截图预览与
-              shared-mihomo 透明代理（含 transit 链式住宅 IP）。
+          <div className="space-y-1">
+            <h2 className="text-base font-semibold text-[var(--text)]">接入第一台 VMOS Edge K30</h2>
+            <p className="text-xs text-[var(--muted)]">
+              配置局域网内 K30 边缘实机地址（如 http://192.168.1.106:18182），即可统一管理虚拟 Android 云手机与一机一 IP 透明代理。
             </p>
           </div>
-          <div className="xiya-subtle rounded-lg px-3 py-2 text-[11px] font-mono text-[var(--text-secondary)]">
-            默认地址：{DEFAULT_HOST_URL}
-          </div>
-          <button type="button" className="xiya-btn xiya-btn-primary w-full justify-center" onClick={openAddHost}>
+          <button type="button" className="xiya-btn xiya-btn-primary cursor-pointer" onClick={openAddHost}>
             <Plus className="w-4 h-4" />
-            添加 K30 宿主机
+            添加宿主机
           </button>
         </div>
-
-        {hostModalOpen && renderHostModal()}
-      </div>
-    );
-  }
-
-  function renderHostModal() {
-    return (
-      <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
-        <div className="xiya-card-elevated xiya-modal-enter w-full max-w-md p-5 space-y-4">
-          <div className="flex items-center justify-between">
-            <h3 className="text-sm font-semibold text-[var(--text)]">
-              {editingHost.id ? '编辑 K30 宿主机' : '添加 K30 宿主机'}
-            </h3>
-            <button
-              type="button"
-              className="xiya-btn xiya-btn-ghost p-1"
-              onClick={() => setHostModalOpen(false)}
-            >
-              <X className="w-4 h-4" />
-            </button>
-          </div>
-          <div className="space-y-3 text-xs">
-            <label className="block space-y-1">
-              <span className="text-[var(--text-secondary)]">宿主机别名</span>
-              <input
-                type="text"
-                value={editingHost.name}
-                onChange={(e) => setEditingHost((prev) => ({ ...prev, name: e.target.value }))}
-                placeholder="例如：办公室 K30"
-                className="w-full rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] px-3 py-2 text-[var(--text)] focus:outline-none focus:border-[var(--accent)]"
-              />
-            </label>
-            <label className="block space-y-1">
-              <span className="text-[var(--text-secondary)]">Web API 地址（仅限可信局域网）</span>
-              <input
-                type="text"
-                value={editingHost.baseUrl}
-                onChange={(e) => setEditingHost((prev) => ({ ...prev, baseUrl: e.target.value }))}
-                placeholder={DEFAULT_HOST_URL}
-                className="w-full rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] px-3 py-2 font-mono text-[var(--text)] focus:outline-none focus:border-[var(--accent)]"
-              />
-            </label>
-            <label className="block space-y-1">
-              <span className="text-[var(--text-secondary)]">备注（可选）</span>
-              <input
-                type="text"
-                value={editingHost.note}
-                onChange={(e) => setEditingHost((prev) => ({ ...prev, note: e.target.value }))}
-                placeholder="机房位置 / 用途"
-                className="w-full rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] px-3 py-2 text-[var(--text)] focus:outline-none focus:border-[var(--accent)]"
-              />
-            </label>
-            <label className="flex items-center gap-2 text-[var(--text-secondary)] cursor-pointer">
-              <input
-                type="checkbox"
-                checked={editingHost.isDefault}
-                onChange={(e) => setEditingHost((prev) => ({ ...prev, isDefault: e.target.checked }))}
-              />
-              <span>设为默认宿主机</span>
-            </label>
-          </div>
-          <div className="flex items-center justify-end gap-2 pt-2">
-            <button type="button" className="xiya-btn xiya-btn-secondary" onClick={() => setHostModalOpen(false)}>
-              取消
-            </button>
-            <button
-              type="button"
-              className="xiya-btn xiya-btn-primary"
-              disabled={savingHost}
-              onClick={() => void handleSaveHost()}
-            >
-              {savingHost ? '保存中...' : '保存'}
-            </button>
-          </div>
-        </div>
+        {hostModalOpen && (
+          <HostModal
+            editing={editingHost}
+            name={hostFormName}
+            url={hostFormUrl}
+            note={hostFormNote}
+            saving={savingHost}
+            onName={setHostFormName}
+            onUrl={setHostFormUrl}
+            onNote={setHostFormNote}
+            onCancel={() => setHostModalOpen(false)}
+            onSave={() => void handleSaveHost()}
+          />
+        )}
       </div>
     );
   }
 
   return (
-    <div className="h-full flex flex-col gap-3 p-4 overflow-y-auto">
+    <div className="flex flex-col gap-3 min-w-0">
       {/* 顶部宿主机与 KPI 栏 */}
       <div className="xiya-card-elevated p-3.5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -432,7 +611,7 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
             )}
           </div>
           <div className="flex items-center gap-1.5">
-            <button type="button" className="xiya-btn xiya-btn-secondary text-xs" onClick={openAddHost}>
+            <button type="button" className="xiya-btn xiya-btn-secondary text-xs cursor-pointer" onClick={openAddHost}>
               <Plus className="w-3.5 h-3.5" />
               添加宿主机
             </button>
@@ -440,7 +619,7 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
               <>
                 <button
                   type="button"
-                  className="xiya-btn xiya-btn-ghost p-1.5"
+                  className="xiya-btn xiya-btn-ghost p-1.5 cursor-pointer"
                   title="编辑宿主机"
                   onClick={() => openEditHost(activeHost)}
                 >
@@ -448,7 +627,7 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
                 </button>
                 <button
                   type="button"
-                  className="xiya-btn xiya-btn-ghost p-1.5 text-[var(--danger)]"
+                  className="xiya-btn xiya-btn-ghost p-1.5 text-[var(--danger)] cursor-pointer"
                   title="移除宿主机"
                   disabled={busyKey === 'delete-host'}
                   onClick={() => void handleDeleteHost()}
@@ -460,16 +639,63 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
           </div>
         </div>
 
-        {/* KPI 条 */}
+        {/* KPI 条（已修复 systemInfo.data 解包，附资源水位条） */}
         <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
-          <KpiChip icon={<Cpu className="w-3.5 h-3.5" />} label="CPU" value={cpuPercent} />
-          <KpiChip icon={<Server className="w-3.5 h-3.5" />} label="内存" value={memText} />
-          <KpiChip icon={<HardDrive className="w-3.5 h-3.5" />} label="MMC" value={mmcText} />
+          <KpiChip
+            icon={<Cpu className="w-3.5 h-3.5" />}
+            label="CPU"
+            value={cpuPercent}
+            percent={typeof sysInfo?.cpu === 'number' ? sysInfo.cpu : Number(sysInfo?.cpu)}
+          />
+          <KpiChip
+            icon={<Server className="w-3.5 h-3.5" />}
+            label="内存"
+            value={memText}
+            percent={typeof sysInfo?.mem_percent === 'number' ? sysInfo.mem_percent : Number(sysInfo?.mem_percent)}
+          />
+          <KpiChip
+            icon={<HardDrive className="w-3.5 h-3.5" />}
+            label="MMC"
+            value={mmcText}
+            percent={typeof sysInfo?.mmc_percent === 'number' ? sysInfo.mmc_percent : Number(sysInfo?.mmc_percent)}
+          />
           <KpiChip icon={<Thermometer className="w-3.5 h-3.5" />} label="温度" value={tempText} />
-          <KpiChip icon={<Smartphone className="w-3.5 h-3.5" />} label="实例数" value={String(instances.length)} />
+          <KpiChip
+            icon={<Smartphone className="w-3.5 h-3.5" />}
+            label="实例 / 已绑代理"
+            value={`${instances.length} / ${instances.filter((i) => Boolean(i.proxyLabel)).length}`}
+          />
         </div>
 
-        {/* 异常与引导横幅 */}
+        {/* 全局默认节点条 */}
+        {globalDefault && (
+          <div className="rounded-lg border border-[var(--accent)]/35 bg-[var(--accent)]/10 px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-1.5">
+              <Star className="w-3.5 h-3.5 text-[var(--accent)] fill-[var(--accent)]" />
+              <span className="text-[var(--muted)]">全局默认节点：</span>
+              <span className="font-medium text-[var(--text)]">{globalDefault.label}</span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              {selectedIds.length > 0 && (
+                <button
+                  type="button"
+                  className="xiya-btn xiya-btn-secondary py-1 px-2 text-[11px] cursor-pointer"
+                  onClick={() => void handleApplyGlobal(selectedIds)}
+                >
+                  应用到已选（{selectedIds.length}）
+                </button>
+              )}
+              <button
+                type="button"
+                className="xiya-btn xiya-btn-primary py-1 px-2 text-[11px] cursor-pointer"
+                onClick={() => void handleApplyGlobal(instances.map((i) => i.dbId))}
+              >
+                应用到全部（{instances.length}）
+              </button>
+            </div>
+          </div>
+        )}
+
         {hostError && (
           <div className="rounded-lg border border-[var(--danger)]/40 bg-[var(--danger-soft)] px-3 py-2 text-xs text-[var(--danger)] flex items-center gap-2">
             <AlertTriangle className="w-4 h-4 shrink-0" />
@@ -479,7 +705,7 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
         {imagesEmpty && (
           <div className="rounded-lg border border-[var(--warning)]/40 bg-[var(--warning-soft)] px-3 py-2 text-xs text-[var(--warning)] flex items-center gap-2">
             <AlertTriangle className="w-4 h-4 shrink-0" />
-            <span>尚未导入 Android 系统镜像，请先在 VMOS Edge 客户端或通过 `/v1/import_image` 导入后再创建云机。</span>
+            <span>尚未导入 Android 系统镜像，请先通过 VMOS Edge 或 /v1/import_image 导入后再创建云机。</span>
           </div>
         )}
         {ssdUnmounted && (
@@ -490,93 +716,163 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
         )}
       </div>
 
-      {/* 工具栏 */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
+      {/* VMOS 风格选择与批量操作栏 */}
+      <div className="xiya-card-elevated px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
         <div className="flex flex-wrap items-center gap-2">
+          <button type="button" className="hover:text-[var(--accent)] cursor-pointer" onClick={selectAllVisible}>
+            全选
+          </button>
+          <button type="button" className="hover:text-[var(--accent)] cursor-pointer" onClick={invertSelection}>
+            反选
+          </button>
+          <span className="font-mono text-[var(--accent)] font-medium">{selectedIds.length} 已选</span>
+          {selectedIds.length > 0 && (
+            <button
+              type="button"
+              className="text-[var(--muted)] hover:text-[var(--text)] cursor-pointer"
+              onClick={() => setSelectedIds([])}
+            >
+              取消选择
+            </button>
+          )}
+
+          {/* 批量操作下拉菜单 */}
+          <div className="relative" ref={batchMenuRef}>
+            <button
+              type="button"
+              className="xiya-btn xiya-btn-secondary py-1 px-2.5 text-xs cursor-pointer"
+              onClick={() => setBatchMenuOpen((v) => !v)}
+            >
+              <Sliders className="w-3.5 h-3.5" />
+              批量操作
+              <ChevronDown className="w-3.5 h-3.5" />
+            </button>
+            {batchMenuOpen && (
+              <div className="absolute left-0 top-full mt-1.5 z-40 w-[440px] max-w-[90vw] rounded-xl border border-[var(--border)] bg-[var(--bg-elevated)] shadow-2xl p-3 space-y-2.5">
+                <div className="text-[11px] text-[var(--muted)]">
+                  作用于：{selectedIds.length > 0 ? `已选 ${selectedIds.length} 台云手机` : `当前列表请先勾选`}
+                </div>
+                <MenuGroup title="生命周期">
+                  <MenuBtn icon={<Play className="w-3.5 h-3.5" />} label="启动云机" onClick={() => { setBatchMenuOpen(false); void handleAction('run', selectedIds, '启动'); }} disabled={selectedIds.length === 0} />
+                  <MenuBtn icon={<RotateCw className="w-3.5 h-3.5" />} label="重启云机" onClick={() => { setBatchMenuOpen(false); void handleAction('reboot', selectedIds, '重启'); }} disabled={selectedIds.length === 0} />
+                  <MenuBtn icon={<Square className="w-3.5 h-3.5" />} label="关闭云机" onClick={() => { setBatchMenuOpen(false); void handleAction('stop', selectedIds, '关闭'); }} disabled={selectedIds.length === 0} />
+                  <MenuBtn icon={<RefreshCw className="w-3.5 h-3.5" />} label="一键新机" onClick={() => { setBatchMenuOpen(false); void handleAction('replace_devinfo', selectedIds, '一键新机'); }} disabled={selectedIds.length === 0} />
+                  <MenuBtn icon={<Copy className="w-3.5 h-3.5" />} label="克隆云机" onClick={() => openBatchOp('clone', selectedInstances.slice(0, 1))} disabled={selectedIds.length !== 1} />
+                  <MenuBtn icon={<RotateCw className="w-3.5 h-3.5" />} label="重置云机" onClick={() => { setBatchMenuOpen(false); void handleAction('reset', selectedIds, '重置'); }} disabled={selectedIds.length === 0} />
+                  <MenuBtn icon={<Trash2 className="w-3.5 h-3.5 text-[var(--danger)]" />} label="删除云机" danger onClick={() => { setBatchMenuOpen(false); if (selectedIds.length) setConfirmDeleteIds(selectedIds); }} disabled={selectedIds.length === 0} />
+                </MenuGroup>
+                <MenuGroup title="网络代理">
+                  <MenuBtn icon={<Server className="w-3.5 h-3.5" />} label="一键分配节点" onClick={() => { setBatchMenuOpen(false); setAssignAllOpen(true); }} disabled={instances.length === 0} />
+                  <MenuBtn icon={<Star className="w-3.5 h-3.5" />} label="应用全局默认" onClick={() => { setBatchMenuOpen(false); void handleApplyGlobal(selectedIds.length ? selectedIds : instances.map((i) => i.dbId)); }} disabled={!globalDefault} />
+                  <MenuBtn icon={<ShieldOff className="w-3.5 h-3.5 text-[var(--danger)]" />} label="关闭代理(直连)" danger onClick={() => { setBatchMenuOpen(false); if (selectedIds.length) setConfirmStopProxyIds(selectedIds); }} disabled={selectedIds.length === 0} />
+                </MenuGroup>
+                <MenuGroup title="运维操控（真实 K30 API）">
+                  <MenuBtn icon={<Terminal className="w-3.5 h-3.5" />} label="执行命令" onClick={() => openBatchOp('shell', selectedInstances)} disabled={selectedIds.length === 0} />
+                  <MenuBtn icon={<Package className="w-3.5 h-3.5" />} label="批量安装 APK" onClick={() => openBatchOp('apk', selectedInstances)} disabled={selectedIds.length === 0} />
+                  <MenuBtn icon={<Upload className="w-3.5 h-3.5" />} label="批量上传文件" onClick={() => openBatchOp('upload', selectedInstances)} disabled={selectedIds.length === 0} />
+                  <MenuBtn icon={<MapPin className="w-3.5 h-3.5" />} label="修改位置 GPS" onClick={() => openBatchOp('gps', selectedInstances)} disabled={selectedIds.length === 0} />
+                  <MenuBtn icon={<Sliders className="w-3.5 h-3.5" />} label="修改系统属性" onClick={() => openBatchOp('prop', selectedInstances)} disabled={selectedIds.length === 0} />
+                  <MenuBtn
+                    icon={<ClipboardCopy className="w-3.5 h-3.5" />}
+                    label="复制信息"
+                    onClick={() => {
+                      setBatchMenuOpen(false);
+                      const text = selectedInstances
+                        .map((i) => `${i.userName}\t${i.dbId}\t${hostIp}:${i.adbPort}\t${i.proxyLabel || '未绑定'}`)
+                        .join('\n');
+                      void copyText(text, ` ${selectedInstances.length} 台云机信息`);
+                    }}
+                    disabled={selectedIds.length === 0}
+                  />
+                </MenuGroup>
+              </div>
+            )}
+          </div>
+
           <div className="relative">
-            <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--muted)]" />
+            <Search className="w-3.5 h-3.5 text-[var(--muted)] absolute left-2.5 top-1/2 -translate-y-1/2" />
             <input
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="搜索实例名 / db_id / IP / 代理..."
-              className="pl-8 pr-3 py-1.5 w-60 rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] text-xs text-[var(--text)] focus:outline-none focus:border-[var(--accent)]"
+              placeholder="搜索云机名 / ID / ADB / 节点…"
+              className="w-48 sm:w-56 rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] pl-8 pr-2.5 py-1 text-xs text-[var(--text)]"
             />
           </div>
-          <div className="flex items-center rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] p-0.5 text-xs">
-            {([
-              ['all', '全部'],
-              ['running', '运行中'],
-              ['stopped', '已停止']
-            ] as const).map(([key, label]) => (
-              <button
-                key={key}
-                type="button"
-                onClick={() => setStatusFilter(key)}
-                className={`px-2.5 py-1 rounded-md transition ${
-                  statusFilter === key
-                    ? 'bg-[var(--accent)] text-white'
-                    : 'text-[var(--text-secondary)] hover:text-[var(--text)]'
-                }`}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-          {selectedIds.length > 0 && (
-            <div className="flex items-center gap-1.5 text-xs">
-              <span className="text-[var(--muted)]">已选 {selectedIds.length} 台：</span>
-              <button
-                type="button"
-                className="xiya-btn xiya-btn-secondary py-1 text-xs"
-                onClick={() => void runAction('run', selectedIds)}
-              >
-                <Play className="w-3 h-3" /> 批量启动
-              </button>
-              <button
-                type="button"
-                className="xiya-btn xiya-btn-secondary py-1 text-xs"
-                onClick={() => void runAction('stop', selectedIds)}
-              >
-                <Square className="w-3 h-3" /> 批量停止
-              </button>
-            </div>
-          )}
+          <select
+            value={typeFilter}
+            onChange={(e) => setTypeFilter(e.target.value as 'all' | 'real' | 'virtual')}
+            className="rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] px-2 py-1 text-xs text-[var(--text)]"
+          >
+            <option value="all">全部类型</option>
+            <option value="real">云真机</option>
+            <option value="virtual">虚拟</option>
+          </select>
+          <select
+            value={statusFilter}
+            onChange={(e) => setStatusFilter(e.target.value as 'all' | 'running' | 'stopped')}
+            className="rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] px-2 py-1 text-xs text-[var(--text)]"
+          >
+            <option value="all">全部状态</option>
+            <option value="running">运行中</option>
+            <option value="stopped">已停止</option>
+          </select>
+          <select
+            value={proxyFilter}
+            onChange={(e) => setProxyFilter(e.target.value as 'all' | 'bound' | 'unbound')}
+            className="rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] px-2 py-1 text-xs text-[var(--text)]"
+          >
+            <option value="all">全部代理状态</option>
+            <option value="bound">已绑代理</option>
+            <option value="unbound">未绑代理</option>
+          </select>
         </div>
 
         <div className="flex items-center gap-1.5">
-          <div className="flex items-center rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] p-0.5">
+          <div className="inline-flex rounded-lg border border-[var(--border)] overflow-hidden">
             <button
               type="button"
-              className={`p-1.5 rounded ${viewMode === 'table' ? 'bg-[var(--bg-subtle)] text-[var(--text)]' : 'text-[var(--muted)]'}`}
-              title="紧凑表格"
+              className={`px-2 py-1 cursor-pointer ${viewMode === 'table' ? 'bg-[var(--accent)] text-white' : 'bg-[var(--bg-subtle)] text-[var(--muted)]'}`}
+              title="列表视图"
               onClick={() => setViewMode('table')}
             >
               <List className="w-3.5 h-3.5" />
             </button>
             <button
               type="button"
-              className={`p-1.5 rounded ${viewMode === 'card' ? 'bg-[var(--bg-subtle)] text-[var(--text)]' : 'text-[var(--muted)]'}`}
-              title="卡片视图"
-              onClick={() => setViewMode('card')}
+              className={`px-2 py-1 cursor-pointer ${viewMode === 'grid' ? 'bg-[var(--accent)] text-white' : 'bg-[var(--bg-subtle)] text-[var(--muted)]'}`}
+              title="实时缩略图宫格"
+              onClick={() => setViewMode('grid')}
             >
               <LayoutGrid className="w-3.5 h-3.5" />
             </button>
           </div>
+          {viewMode === 'grid' && (
+            <button
+              type="button"
+              className="xiya-btn xiya-btn-secondary py-1 px-2 text-xs cursor-pointer"
+              disabled={loadingThumbs}
+              onClick={() => void refreshThumbnails(filteredInstances)}
+            >
+              {loadingThumbs ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+              刷新画面
+            </button>
+          )}
           <button
             type="button"
-            className="xiya-btn xiya-btn-secondary text-xs"
-            disabled={loadingOverview || !activeHost}
-            onClick={() => activeHost && void loadOverview(activeHost.id)}
+            className="xiya-btn xiya-btn-secondary py-1 px-2 text-xs cursor-pointer"
+            disabled={loadingOverview}
+            onClick={() => {
+              void loadMeta();
+              if (activeHost) void loadOverview(activeHost.id);
+            }}
           >
             <RefreshCw className={`w-3.5 h-3.5 ${loadingOverview ? 'animate-spin' : ''}`} />
-            刷新
           </button>
           <button
             type="button"
-            className="xiya-btn xiya-btn-primary text-xs"
-            disabled={!activeHost}
-            onClick={() => setCreateOpen(true)}
+            className="xiya-btn xiya-btn-primary py-1 px-2.5 text-xs cursor-pointer"
+            onClick={() => setCreateModalOpen(true)}
           >
             <Plus className="w-3.5 h-3.5" />
             创建云机
@@ -584,210 +880,250 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
         </div>
       </div>
 
-      {/* 实例列表 */}
-      {filteredInstances.length === 0 ? (
-        <div className="xiya-card-elevated flex-1 min-h-[220px] flex flex-col items-center justify-center p-6 text-center gap-2">
-          <Smartphone className="w-8 h-8 text-[var(--muted)]" />
-          <p className="text-sm font-medium text-[var(--text)]">暂无虚拟 Android 实例</p>
-          <p className="text-xs text-[var(--muted)]">
-            {imagesEmpty
-              ? '请先向 K30 导入 Android 系统镜像，然后再点击「创建云机」。'
-              : '点击右上角「创建云机」启动首台实例并绑定代理 IP。'}
-          </p>
-        </div>
-      ) : viewMode === 'table' ? (
-        <div className="xiya-card-elevated overflow-x-auto">
-          <table className="w-full text-xs">
-            <thead className="border-b border-[var(--border)] bg-[var(--bg-subtle)] text-[var(--muted)]">
-              <tr>
-                <th className="p-2.5 text-left w-8">
-                  <input
-                    type="checkbox"
-                    checked={
-                      filteredInstances.length > 0 &&
-                      filteredInstances.every((i) => selectedIds.includes(i.dbId))
-                    }
-                    onChange={toggleSelectAll}
-                  />
-                </th>
-                <th className="p-2.5 text-left">实例 / db_id</th>
-                <th className="p-2.5 text-left">机型 / Android</th>
-                <th className="p-2.5 text-left">状态</th>
-                <th className="p-2.5 text-left">网络</th>
-                <th className="p-2.5 text-left">代理 (TPROXY)</th>
-                <th className="p-2.5 text-right">操作</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[var(--border)]">
-              {filteredInstances.map((inst) => {
-                const tone = statusTone(inst.status);
-                const isRunning = inst.status === 'running';
-                return (
-                  <tr key={inst.dbId} className="hover:bg-[var(--bg-hover)] transition">
-                    <td className="p-2.5">
-                      <input
-                        type="checkbox"
-                        checked={selectedIds.includes(inst.dbId)}
-                        onChange={() => toggleSelect(inst.dbId)}
-                      />
-                    </td>
-                    <td className="p-2.5">
-                      <div className="font-medium text-[var(--text)]">{inst.userName}</div>
-                      <div className="text-[11px] font-mono text-[var(--muted)]">{inst.dbId}</div>
-                    </td>
-                    <td className="p-2.5 text-[var(--text-secondary)]">
-                      {inst.adiName}
-                      <span className="ml-1.5 text-[11px] text-[var(--muted)]">AOSP {inst.aospVersion}</span>
-                    </td>
-                    <td className="p-2.5">
-                      <span className="xiya-badge inline-flex items-center gap-1.5 text-[11px]">
-                        <span
-                          className={`xiya-status-dot ${tone.live ? 'xiya-status-dot-live' : ''}`}
-                          style={{ background: tone.colorVar }}
-                        />
-                        {tone.label}
-                      </span>
-                    </td>
-                    <td className="p-2.5 font-mono text-[11px] text-[var(--text-secondary)]">
-                      {inst.networkMode === 'macvlan' ? `Macvlan · ${inst.ip}` : 'NAT'}
-                    </td>
-                    <td className="p-2.5">
-                      {inst.proxyLabel ? (
-                        <div className="flex items-center gap-1.5">
-                          <span className="text-[var(--text)]">{inst.proxyLabel}</span>
-                          {inst.hasTransit && (
-                            <span className="xiya-badge text-[10px] text-[var(--accent)]">链式</span>
-                          )}
-                        </div>
-                      ) : (
-                        <span className="text-[var(--warning)] text-[11px]">未绑定</span>
-                      )}
-                    </td>
-                    <td className="p-2.5">
-                      <div className="flex items-center justify-end gap-1">
-                        <button
-                          type="button"
-                          className="xiya-btn xiya-btn-ghost p-1.5"
-                          title={isRunning ? '停止' : '启动'}
-                          onClick={() => void runAction(isRunning ? 'stop' : 'run', [inst.dbId])}
-                        >
-                          {isRunning ? <Square className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-                        </button>
-                        <button
-                          type="button"
-                          className="xiya-btn xiya-btn-ghost p-1.5"
-                          title="重启"
-                          onClick={() => void runAction('reboot', [inst.dbId])}
-                        >
-                          <RotateCw className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          className="xiya-btn xiya-btn-secondary py-1 px-2 text-[11px]"
-                          onClick={() => setProxyTarget(inst)}
-                        >
-                          <Shield className="w-3 h-3" /> 绑代理
-                        </button>
-                        <button
-                          type="button"
-                          className="xiya-btn xiya-btn-ghost p-1.5"
-                          title="预览 / 截图"
-                          onClick={() => setPreviewTarget(inst)}
-                        >
-                          <Eye className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          className="xiya-btn xiya-btn-ghost p-1.5"
-                          title="复制 ADB 命令"
-                          onClick={() => void handleCopyAdb(inst.dbId)}
-                        >
-                          <Copy className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          className="xiya-btn xiya-btn-ghost p-1.5 text-[var(--danger)]"
-                          title="删除实例"
-                          onClick={() => setConfirmDelete(inst)}
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
+      {/* 列表视图（对齐 VMOS 完整列 + 行内节点下拉选择） */}
+      {viewMode === 'table' ? (
+        <div className="xiya-card-elevated overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="xiya-table w-full text-left border-collapse text-xs">
+              <thead>
+                <tr className="border-b border-[var(--border)] bg-[var(--bg-elevated)] text-[var(--muted)]">
+                  <th className="py-2.5 px-3 w-8">
+                    <input
+                      type="checkbox"
+                      checked={
+                        filteredInstances.length > 0 &&
+                        filteredInstances.every((i) => selectedIds.includes(i.dbId))
+                      }
+                      onChange={(e) => (e.target.checked ? selectAllVisible() : setSelectedIds([]))}
+                    />
+                  </th>
+                  <th className="py-2.5 px-2 font-medium cursor-pointer" onClick={() => toggleSort('userName')}>
+                    云机名称 <ArrowUpDown className="w-3 h-3 inline ml-0.5 opacity-60" />
+                  </th>
+                  <th className="py-2.5 px-2 font-medium">云机ID</th>
+                  <th className="py-2.5 px-2 font-medium">类型</th>
+                  <th className="py-2.5 px-2 font-medium">ADB端口</th>
+                  <th className="py-2.5 px-2 font-medium cursor-pointer" onClick={() => toggleSort('status')}>
+                    状态
+                  </th>
+                  <th className="py-2.5 px-2 font-medium">机型 / Android</th>
+                  <th className="py-2.5 px-2 font-medium min-w-[180px]">代理节点（点击快选）</th>
+                  <th className="py-2.5 px-2 font-medium">镜像版本</th>
+                  <th className="py-2.5 px-2 font-medium cursor-pointer" onClick={() => toggleSort('createdAt')}>
+                    创建时间
+                  </th>
+                  <th className="py-2.5 px-3 font-medium text-right">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                {filteredInstances.length === 0 ? (
+                  <tr>
+                    <td colSpan={11} className="py-10 text-center text-[var(--muted)]">
+                      {loadingOverview ? '加载云手机列表中…' : '暂无符合条件的云手机实例'}
                     </td>
                   </tr>
-                );
-              })}
-            </tbody>
-          </table>
+                ) : (
+                  filteredInstances.map((inst) => {
+                    const tone = statusTone(inst.status);
+                    const matched = matchInstanceToNode(inst, proxies, vpnNodes);
+                    const matchedKey = matched ? `${matched.source}:${matched.id}` : null;
+                    const adbCmd = inst.adbPort ? `${hostIp}:${inst.adbPort}` : '-';
+
+                    return (
+                      <tr key={inst.dbId} className="border-b border-[var(--border)]/60 hover:bg-[var(--bg-subtle)]/40">
+                        <td className="py-2 px-3">
+                          <input
+                            type="checkbox"
+                            checked={selectedIds.includes(inst.dbId)}
+                            onChange={() => toggleSelect(inst.dbId)}
+                          />
+                        </td>
+                        <td className="py-2 px-2 font-semibold text-[var(--text)] whitespace-nowrap">
+                          {inst.userName}
+                        </td>
+                        <td className="py-2 px-2 font-mono text-[11px] text-[var(--muted)] whitespace-nowrap">
+                          {inst.dbId}
+                        </td>
+                        <td className="py-2 px-2 whitespace-nowrap">
+                          <span
+                            className="xiya-badge text-[10px]"
+                            style={{ color: 'var(--success)', background: 'rgba(34,197,94,0.12)' }}
+                          >
+                            {inst.deviceType === 'real' ? '云真机' : inst.deviceType || '虚拟'}
+                          </span>
+                        </td>
+                        <td className="py-2 px-2 whitespace-nowrap">
+                          {inst.adbPort ? (
+                            <button
+                              type="button"
+                              className="font-mono text-[11px] text-[var(--accent)] hover:underline cursor-pointer"
+                              title="点击复制 adb connect 命令"
+                              onClick={() => void copyText(`adb connect ${adbCmd}`, ' ADB 连接命令')}
+                            >
+                              {adbCmd}
+                            </button>
+                          ) : (
+                            <span className="text-[var(--muted)]">-</span>
+                          )}
+                        </td>
+                        <td className="py-2 px-2 whitespace-nowrap">
+                          <span className="xiya-badge inline-flex items-center gap-1 text-[11px]" style={{ color: tone.colorVar }}>
+                            <span className={`xiya-status-dot ${tone.live ? 'xiya-status-dot-live' : ''}`} style={{ background: tone.colorVar }} />
+                            {tone.label}
+                          </span>
+                        </td>
+                        <td className="py-2 px-2 whitespace-nowrap">
+                          <div className="text-[var(--text)]">{inst.adiName}</div>
+                          <div className="text-[10px] text-[var(--muted)]">Android {inst.aospVersion}</div>
+                        </td>
+                        <td className="py-2 px-2">
+                          <EdgeNodePicker
+                            currentLabel={inst.proxyLabel}
+                            hasTransit={inst.hasTransit}
+                            matchedKey={matchedKey}
+                            proxies={proxies}
+                            vpnNodes={vpnNodes}
+                            globalDefault={globalDefault}
+                            busy={busyProxyIds.includes(inst.dbId)}
+                            compact
+                            onSelectProxy={(p) => void bindProxyToPhone(inst.dbId, p)}
+                            onSelectVpn={(v) => void bindVpnToPhone(inst.dbId, v)}
+                            onClear={() => setConfirmStopProxyIds([inst.dbId])}
+                          />
+                        </td>
+                        <td className="py-2 px-2 max-w-[160px] truncate font-mono text-[10px] text-[var(--muted)]" title={inst.image}>
+                          {inst.image || '-'}
+                        </td>
+                        <td className="py-2 px-2 whitespace-nowrap font-mono text-[10px] text-[var(--muted)]">
+                          {inst.createdAt || '-'}
+                        </td>
+                        <td className="py-2 px-3 whitespace-nowrap text-right">
+                          <div className="inline-flex items-center gap-1" data-row-menu>
+                            <button
+                              type="button"
+                              className="xiya-btn xiya-btn-secondary py-1 px-2 text-[11px] cursor-pointer"
+                              onClick={() => setPreviewTarget(inst)}
+                            >
+                              <Smartphone className="w-3 h-3" />
+                              打开窗口
+                            </button>
+                            <div className="relative">
+                              <button
+                                type="button"
+                                className="xiya-btn xiya-btn-ghost p-1 cursor-pointer"
+                                onClick={() => setRowMenuId(rowMenuId === inst.dbId ? null : inst.dbId)}
+                              >
+                                <MoreHorizontal className="w-4 h-4" />
+                              </button>
+                              {rowMenuId === inst.dbId && (
+                                <div className="absolute right-0 top-full mt-1 z-40 w-44 rounded-lg border border-[var(--border)] bg-[var(--bg-elevated)] shadow-xl py-1 text-left text-xs">
+                                  <RowMenuItem label="高级代理 / 中转链" onClick={() => { setRowMenuId(null); setProxyModalTarget(inst); }} />
+                                  <RowMenuItem label={inst.status === 'running' ? '关闭云机' : '启动云机'} onClick={() => { setRowMenuId(null); void handleAction(inst.status === 'running' ? 'stop' : 'run', [inst.dbId], inst.status === 'running' ? '关闭' : '启动'); }} />
+                                  <RowMenuItem label="重启云机" onClick={() => { setRowMenuId(null); void handleAction('reboot', [inst.dbId], '重启'); }} />
+                                  <RowMenuItem label="一键新机" onClick={() => { setRowMenuId(null); void handleAction('replace_devinfo', [inst.dbId], '一键新机'); }} />
+                                  <RowMenuItem label="克隆云机" onClick={() => openBatchOp('clone', [inst])} />
+                                  <RowMenuItem label="执行命令 (Shell)" onClick={() => openBatchOp('shell', [inst])} />
+                                  <RowMenuItem label="修改位置 (GPS)" onClick={() => openBatchOp('gps', [inst])} />
+                                  <RowMenuItem label="修改系统属性" onClick={() => openBatchOp('prop', [inst])} />
+                                  <RowMenuItem label="重置云机" onClick={() => { setRowMenuId(null); void handleAction('reset', [inst.dbId], '重置'); }} />
+                                  <RowMenuItem label="删除云机" danger onClick={() => { setRowMenuId(null); setConfirmDeleteIds([inst.dbId]); }} />
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
         </div>
       ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+        /* 实时缩略图宫格视图 */
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3">
           {filteredInstances.map((inst) => {
             const tone = statusTone(inst.status);
-            const isRunning = inst.status === 'running';
+            const matched = matchInstanceToNode(inst, proxies, vpnNodes);
+            const matchedKey = matched ? `${matched.source}:${matched.id}` : null;
+            const thumb = thumbnails[inst.dbId];
+            const checked = selectedIds.includes(inst.dbId);
+
             return (
-              <div key={inst.dbId} className="xiya-card-elevated p-3.5 space-y-2.5">
-                <div className="flex items-start justify-between gap-2">
-                  <div>
-                    <div className="text-sm font-semibold text-[var(--text)]">{inst.userName}</div>
-                    <div className="text-[11px] font-mono text-[var(--muted)]">{inst.dbId}</div>
-                  </div>
-                  <span className="xiya-badge inline-flex items-center gap-1.5 text-[11px]">
-                    <span
-                      className={`xiya-status-dot ${tone.live ? 'xiya-status-dot-live' : ''}`}
-                      style={{ background: tone.colorVar }}
-                    />
+              <div
+                key={inst.dbId}
+                className={`xiya-card-elevated overflow-hidden flex flex-col border ${
+                  checked ? 'border-[var(--accent)]' : 'border-[var(--border)]'
+                }`}
+              >
+                <div
+                  className="relative aspect-[9/14] max-h-60 bg-[var(--bg-subtle)] flex items-center justify-center cursor-pointer overflow-hidden"
+                  onClick={() => setPreviewTarget(inst)}
+                >
+                  {thumb ? (
+                    <img src={thumb} alt={inst.userName} className="w-full h-full object-contain" />
+                  ) : (
+                    <div className="text-center text-[11px] text-[var(--muted)] space-y-1">
+                      <Smartphone className="w-6 h-6 mx-auto opacity-40" />
+                      <div>{inst.status === 'running' ? '点击刷新画面或打开窗口' : '实例未运行'}</div>
+                    </div>
+                  )}
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onClick={(e) => e.stopPropagation()}
+                    onChange={() => toggleSelect(inst.dbId)}
+                    className="absolute left-2 top-2 w-4 h-4 cursor-pointer"
+                  />
+                  <span
+                    className="xiya-badge absolute right-2 top-2 text-[10px] backdrop-blur-sm bg-black/50"
+                    style={{ color: tone.colorVar }}
+                  >
                     {tone.label}
                   </span>
                 </div>
-                <div className="text-xs text-[var(--text-secondary)] flex flex-wrap gap-x-3 gap-y-1">
-                  <span>{inst.adiName} (AOSP {inst.aospVersion})</span>
-                  <span className="font-mono">{inst.networkMode === 'macvlan' ? inst.ip : 'NAT'}</span>
-                </div>
-                <div className="text-xs flex items-center gap-1.5">
-                  <Shield className="w-3.5 h-3.5 text-[var(--muted)]" />
-                  {inst.proxyLabel ? (
-                    <span className="text-[var(--text)]">
-                      {inst.proxyLabel} {inst.hasTransit ? '（链式）' : ''}
-                    </span>
-                  ) : (
-                    <span className="text-[var(--warning)]">未绑定代理</span>
-                  )}
-                </div>
-                <div className="flex items-center justify-between pt-2 border-t border-[var(--border)]">
-                  <div className="flex items-center gap-1">
-                    <button
-                      type="button"
-                      className="xiya-btn xiya-btn-secondary py-1 px-2 text-xs"
-                      onClick={() => void runAction(isRunning ? 'stop' : 'run', [inst.dbId])}
-                    >
-                      {isRunning ? <Square className="w-3 h-3" /> : <Play className="w-3 h-3" />}
-                      {isRunning ? '停止' : '启动'}
-                    </button>
-                    <button
-                      type="button"
-                      className="xiya-btn xiya-btn-secondary py-1 px-2 text-xs"
-                      onClick={() => setProxyTarget(inst)}
-                    >
-                      <Shield className="w-3 h-3" /> 绑代理
-                    </button>
+                <div className="p-2.5 space-y-2 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-[var(--text)] truncate">{inst.userName}</span>
+                    <span className="text-[10px] font-mono text-[var(--muted)]">{inst.adbPort ? `:${inst.adbPort}` : ''}</span>
                   </div>
-                  <div className="flex items-center gap-1">
+                  <EdgeNodePicker
+                    currentLabel={inst.proxyLabel}
+                    hasTransit={inst.hasTransit}
+                    matchedKey={matchedKey}
+                    proxies={proxies}
+                    vpnNodes={vpnNodes}
+                    globalDefault={globalDefault}
+                    busy={busyProxyIds.includes(inst.dbId)}
+                    compact
+                    onSelectProxy={(p) => void bindProxyToPhone(inst.dbId, p)}
+                    onSelectVpn={(v) => void bindVpnToPhone(inst.dbId, v)}
+                    onClear={() => setConfirmStopProxyIds([inst.dbId])}
+                  />
+                  <div className="flex items-center justify-between gap-1 pt-0.5">
                     <button
                       type="button"
-                      className="xiya-btn xiya-btn-ghost p-1.5"
-                      title="预览"
+                      className="xiya-btn xiya-btn-secondary py-1 px-2 text-[11px] flex-1 cursor-pointer"
                       onClick={() => setPreviewTarget(inst)}
                     >
-                      <Eye className="w-3.5 h-3.5" />
+                      打开窗口
                     </button>
                     <button
                       type="button"
-                      className="xiya-btn xiya-btn-ghost p-1.5 text-[var(--danger)]"
-                      title="删除"
-                      onClick={() => setConfirmDelete(inst)}
+                      className="xiya-btn xiya-btn-ghost p-1 cursor-pointer"
+                      title="重启"
+                      onClick={() => void handleAction('reboot', [inst.dbId], '重启')}
                     >
-                      <Trash2 className="w-3.5 h-3.5" />
+                      <RotateCw className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      className="xiya-btn xiya-btn-ghost p-1 cursor-pointer"
+                      title="高级代理配置"
+                      onClick={() => setProxyModalTarget(inst)}
+                    >
+                      <Sliders className="w-3.5 h-3.5" />
                     </button>
                   </div>
                 </div>
@@ -797,61 +1133,167 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
         </div>
       )}
 
-      {/* 子弹窗与抽屉 */}
-      {hostModalOpen && renderHostModal()}
-
-      {activeHost && (
-        <>
-          <CreateEdgeInstanceModal
-            open={createOpen}
-            hostId={activeHost.id}
-            images={overview?.images ?? []}
-            adiList={overview?.adiList ?? []}
-            onClose={() => setCreateOpen(false)}
-            onCreated={() => void loadOverview(activeHost.id)}
-            onNotify={onNotify}
-          />
-          <EdgeProxyModal
-            open={proxyTarget !== null}
-            hostId={activeHost.id}
-            instance={proxyTarget}
-            proxies={proxies}
-            onClose={() => setProxyTarget(null)}
-            onUpdated={() => void loadOverview(activeHost.id)}
-            onNotify={onNotify}
-          />
-          <EdgePreviewDrawer
-            open={previewTarget !== null}
-            hostId={activeHost.id}
-            instance={previewTarget}
-            onClose={() => setPreviewTarget(null)}
-            onAction={async (action, dbId) => {
-              await runAction(action, [dbId]);
-            }}
-            onOpenProxy={(inst) => {
-              setPreviewTarget(null);
-              setProxyTarget(inst);
-            }}
-            onNotify={onNotify}
-          />
-        </>
+      {/* 子弹窗 / 抽屉 */}
+      {hostModalOpen && (
+        <HostModal
+          editing={editingHost}
+          name={hostFormName}
+          url={hostFormUrl}
+          note={hostFormNote}
+          saving={savingHost}
+          onName={setHostFormName}
+          onUrl={setHostFormUrl}
+          onNote={setHostFormNote}
+          onCancel={() => setHostModalOpen(false)}
+          onSave={() => void handleSaveHost()}
+        />
       )}
 
-      {confirmDelete && (
+      <CreateEdgeInstanceModal
+        open={createModalOpen}
+        hostId={activeHost?.id ?? ''}
+        images={overview?.images ?? []}
+        adiList={overview?.adiList ?? []}
+        onClose={() => setCreateModalOpen(false)}
+        onCreated={() => {
+          setCreateModalOpen(false);
+          if (activeHost) void loadOverview(activeHost.id);
+        }}
+        onNotify={notify}
+      />
+
+      <EdgeProxyModal
+        open={proxyModalTarget !== null}
+        hostId={activeHost?.id ?? ''}
+        instance={proxyModalTarget}
+        proxies={proxies}
+        onClose={() => setProxyModalTarget(null)}
+        onUpdated={() => {
+          if (activeHost) void loadOverview(activeHost.id);
+        }}
+        onNotify={notify}
+      />
+
+      <EdgePreviewDrawer
+        open={previewTarget !== null}
+        hostId={activeHost?.id ?? ''}
+        instance={previewTarget}
+        onClose={() => setPreviewTarget(null)}
+        onOpenProxy={(inst) => {
+          setPreviewTarget(null);
+          setProxyModalTarget(inst);
+        }}
+        onAction={(action, dbId) => handleAction(action, [dbId], action)}
+        onNotify={notify}
+      />
+
+      <EdgeBatchOpsModal
+        mode={batchOpMode}
+        hostId={activeHost?.id}
+        targets={batchOpTargets}
+        onClose={() => setBatchOpMode(null)}
+        onDone={() => {
+          if (activeHost) void loadOverview(activeHost.id);
+        }}
+        onNotify={notify}
+      />
+
+      {/* 一键分配节点弹窗 */}
+      {assignAllOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
-          <div className="xiya-card-elevated xiya-modal-enter w-full max-w-sm p-5 space-y-4">
-            <h3 className="text-sm font-semibold text-[var(--text)]">确认删除云机实例</h3>
-            <p className="text-xs text-[var(--text-secondary)]">
-              确定要永久删除「{confirmDelete.userName}」（<code className="font-mono">{confirmDelete.dbId}</code>）吗？此操作不可撤销。
+          <div className="xiya-card-elevated max-w-md w-full p-5 space-y-4 text-xs">
+            <h3 className="text-sm font-semibold text-[var(--text)]">一键分配代理节点到云手机</h3>
+            <p className="text-[var(--muted)]">
+              目标：{selectedIds.length > 0 ? `已选 ${selectedIds.length} 台` : `全部 ${instances.length} 台`}。自动跳过不支持的协议（如 anytls/hysteria2/trojan）并优先选择低延迟节点。
             </p>
+            <div className="space-y-2">
+              <label className="flex items-start gap-2 cursor-pointer xiya-subtle p-2.5 rounded-lg">
+                <input
+                  type="radio"
+                  checked={assignMode === 'roundRobin'}
+                  onChange={() => setAssignMode('roundRobin')}
+                />
+                <div>
+                  <div className="font-medium text-[var(--text)]">一机一节点（按顺序轮询分配）</div>
+                  <div className="text-[11px] text-[var(--muted)]">优先使用 Xiya 代理池与低延迟 K30 兼容 VPN 节点，尽量避免多台撞 IP。</div>
+                </div>
+              </label>
+              <label className="flex items-start gap-2 cursor-pointer xiya-subtle p-2.5 rounded-lg">
+                <input
+                  type="radio"
+                  checked={assignMode === 'single'}
+                  onChange={() => setAssignMode('single')}
+                />
+                <div>
+                  <div className="font-medium text-[var(--text)]">统一绑定首个兼容节点</div>
+                  <div className="text-[11px] text-[var(--muted)]">所有目标云手机共用同一个出口节点。</div>
+                </div>
+              </label>
+            </div>
             <div className="flex justify-end gap-2">
-              <button type="button" className="xiya-btn xiya-btn-secondary" onClick={() => setConfirmDelete(null)}>
+              <button type="button" className="xiya-btn xiya-btn-secondary cursor-pointer" onClick={() => setAssignAllOpen(false)}>
                 取消
               </button>
               <button
                 type="button"
-                className="xiya-btn xiya-btn-danger"
-                onClick={() => void runAction('delete', [confirmDelete.dbId])}
+                className="xiya-btn xiya-btn-primary cursor-pointer"
+                onClick={() => void handleRoundRobinAssign(selectedIds.length ? selectedInstances : instances)}
+              >
+                立即分配
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Fail-open 停止代理二次确认 */}
+      {confirmStopProxyIds && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <div className="xiya-card-elevated max-w-sm w-full p-5 space-y-3 text-xs">
+            <h3 className="text-sm font-semibold text-[var(--danger)] flex items-center gap-1.5">
+              <AlertTriangle className="w-4 h-4" />
+              确认停止代理（fail-open 提醒）
+            </h3>
+            <p className="text-[var(--muted)] leading-relaxed">
+              停止代理后，所选 <b>{confirmStopProxyIds.length}</b> 台云手机将恢复<b>宿主机直连</b>，可能暴露真实网络 IP。如只是切换节点，请直接在下拉框选择新节点覆盖即可。
+            </p>
+            <div className="flex justify-end gap-2 pt-1">
+              <button type="button" className="xiya-btn xiya-btn-secondary cursor-pointer" onClick={() => setConfirmStopProxyIds(null)}>
+                取消
+              </button>
+              <button
+                type="button"
+                className="xiya-btn bg-[var(--danger)] text-white cursor-pointer"
+                onClick={() => void handleStopProxyConfirmed(confirmStopProxyIds)}
+              >
+                确认停止并直连
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 删除确认 */}
+      {confirmDeleteIds && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <div className="xiya-card-elevated max-w-sm w-full p-5 space-y-3 text-xs">
+            <h3 className="text-sm font-semibold text-[var(--danger)]">确认删除云手机？</h3>
+            <p className="text-[var(--muted)]">
+              即将永久删除 <b>{confirmDeleteIds.length}</b> 台云手机实例及其容器数据，此操作不可恢复。
+            </p>
+            <div className="flex justify-end gap-2 pt-1">
+              <button type="button" className="xiya-btn xiya-btn-secondary cursor-pointer" onClick={() => setConfirmDeleteIds(null)}>
+                取消
+              </button>
+              <button
+                type="button"
+                className="xiya-btn bg-[var(--danger)] text-white cursor-pointer"
+                onClick={() => {
+                  const ids = confirmDeleteIds;
+                  setConfirmDeleteIds(null);
+                  setSelectedIds([]);
+                  void handleAction('delete', ids, '删除');
+                }}
               >
                 确认删除
               </button>
@@ -863,13 +1305,150 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
   );
 }
 
-function KpiChip({ icon, label, value }: { icon: React.ReactNode; label: string; value: string }) {
+function KpiChip({
+  icon,
+  label,
+  value,
+  percent
+}: {
+  icon: React.ReactNode;
+  label: string;
+  value: string;
+  percent?: number;
+}) {
+  const clamped =
+    percent !== undefined && Number.isFinite(percent)
+      ? Math.max(0, Math.min(100, percent))
+      : null;
+  const barColor =
+    clamped === null
+      ? 'var(--accent)'
+      : clamped >= 85
+        ? 'var(--danger)'
+        : clamped >= 70
+          ? 'var(--warning)'
+          : 'var(--success)';
   return (
-    <div className="xiya-subtle rounded-lg px-2.5 py-2 flex items-center gap-2 min-w-0">
-      <span className="text-[var(--muted)] shrink-0">{icon}</span>
-      <div className="min-w-0">
-        <div className="text-[10px] text-[var(--muted)] uppercase tracking-wide">{label}</div>
-        <div className="text-xs font-mono font-medium text-[var(--text)] truncate">{value}</div>
+    <div className="xiya-subtle rounded-lg px-2.5 py-2 flex flex-col gap-1.5 min-w-0">
+      <div className="flex items-center gap-2 min-w-0">
+        <div className="text-[var(--muted)] shrink-0">{icon}</div>
+        <div className="min-w-0 flex-1">
+          <div className="text-[10px] text-[var(--muted)] truncate">{label}</div>
+          <div className="text-xs font-semibold font-mono tabular-nums text-[var(--text)] truncate">{value}</div>
+        </div>
+      </div>
+      {clamped !== null && (
+        <div className="h-1 w-full rounded-full bg-[var(--border)]/50 overflow-hidden">
+          <div
+            className="h-full rounded-full transition-all duration-300"
+            style={{ width: `${clamped}%`, background: barColor }}
+          />
+        </div>
+      )}
+    </div>
+  );
+}
+
+function MenuGroup({ title, children }: { title: string; children: React.ReactNode }) {
+  return (
+    <div className="space-y-1">
+      <div className="text-[10px] uppercase tracking-wider text-[var(--muted)]">{title}</div>
+      <div className="grid grid-cols-3 gap-1">{children}</div>
+    </div>
+  );
+}
+
+function MenuBtn({
+  icon,
+  label,
+  onClick,
+  disabled,
+  danger
+}: {
+  icon: React.ReactNode;
+  label: string;
+  onClick: () => void;
+  disabled?: boolean;
+  danger?: boolean;
+}) {
+  return (
+    <button
+      type="button"
+      disabled={disabled}
+      onClick={onClick}
+      className={`flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-[11px] border border-[var(--border)]/60 bg-[var(--bg-subtle)] hover:bg-[var(--bg-elevated)] transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+        danger ? 'text-[var(--danger)]' : 'text-[var(--text)]'
+      }`}
+    >
+      {icon}
+      <span className="truncate">{label}</span>
+    </button>
+  );
+}
+
+function RowMenuItem({ label, onClick, danger }: { label: string; onClick: () => void; danger?: boolean }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={`w-full px-3 py-1.5 text-left hover:bg-[var(--bg-subtle)] cursor-pointer ${
+        danger ? 'text-[var(--danger)]' : 'text-[var(--text)]'
+      }`}
+    >
+      {label}
+    </button>
+  );
+}
+
+function HostModal({
+  editing,
+  name,
+  url,
+  note,
+  saving,
+  onName,
+  onUrl,
+  onNote,
+  onCancel,
+  onSave
+}: {
+  editing: K30HostConfig | null;
+  name: string;
+  url: string;
+  note: string;
+  saving: boolean;
+  onName: (v: string) => void;
+  onUrl: (v: string) => void;
+  onNote: (v: string) => void;
+  onCancel: () => void;
+  onSave: () => void;
+}) {
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+      <div className="xiya-card-elevated max-w-md w-full p-5 space-y-3 text-xs">
+        <h3 className="text-sm font-semibold text-[var(--text)]">
+          {editing ? '编辑 K30 宿主机' : '添加 K30 宿主机'}
+        </h3>
+        <label className="block space-y-1">
+          <span className="text-[var(--muted)]">别名</span>
+          <input value={name} onChange={(e) => onName(e.target.value)} className="w-full rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-[var(--text)]" />
+        </label>
+        <label className="block space-y-1">
+          <span className="text-[var(--muted)]">地址（局域网 IP:18182）</span>
+          <input value={url} onChange={(e) => onUrl(e.target.value)} className="w-full rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] px-2.5 py-1.5 font-mono text-[var(--text)]" />
+        </label>
+        <label className="block space-y-1">
+          <span className="text-[var(--muted)]">备注</span>
+          <input value={note} onChange={(e) => onNote(e.target.value)} className="w-full rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-[var(--text)]" />
+        </label>
+        <div className="flex justify-end gap-2 pt-2">
+          <button type="button" className="xiya-btn xiya-btn-secondary cursor-pointer" onClick={onCancel}>
+            取消
+          </button>
+          <button type="button" className="xiya-btn xiya-btn-primary cursor-pointer" disabled={saving} onClick={onSave}>
+            {saving ? '保存中…' : '保存'}
+          </button>
+        </div>
       </div>
     </div>
   );
