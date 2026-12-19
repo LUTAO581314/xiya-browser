@@ -1589,11 +1589,11 @@
 
         #[cfg(windows)]
         let child = std::process::Command::new("cmd")
-            .args(["/C", "timeout", "/T", "10", "/NOBREAK"])
+            .args(["/C", "timeout", "/T", "60", "/NOBREAK"])
             .spawn()
             .unwrap();
         #[cfg(not(windows))]
-        let child = std::process::Command::new("sleep").arg("10").spawn().unwrap();
+        let child = std::process::Command::new("sleep").arg("60").spawn().unwrap();
         {
             let mut sessions = ctx.sessions.sessions.lock().await;
             sessions.insert(
