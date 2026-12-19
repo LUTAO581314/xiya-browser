@@ -9,12 +9,14 @@ import {
   Pencil,
   Plus,
   Search,
+  Smartphone,
   Sparkles,
   Trash2,
   Upload,
   X,
   XCircle
 } from 'lucide-react';
+import { BindProxyToEdgeModal } from './k30/BindProxyToEdgeModal';
 import type { CreateProxyInput, Profile, ProxyView, TeamStatus } from '../types';
 import {
   PROXY_FORMAT_OPTIONS,
@@ -43,6 +45,7 @@ interface Props {
   onTestProxy: (id: string) => Promise<unknown>;
   onTestAll: () => Promise<void>;
   testingAll: boolean;
+  onNotify?: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }
 
 interface PreviewRow {
@@ -80,7 +83,8 @@ export function ProxiesView({
   onDeleteProxy,
   onTestProxy,
   onTestAll,
-  testingAll
+  testingAll,
+  onNotify
 }: Props) {
   const [showImport, setShowImport] = useState(false);
   const [showAdd, setShowAdd] = useState(false);
@@ -91,6 +95,7 @@ export function ProxiesView({
   const [sharingProxyId, setSharingProxyId] = useState<string | null>(null);
   const [shareGroup, setShareGroup] = useState('');
   const [sharingBusy, setSharingBusy] = useState(false);
+  const [bindingEdgeProxy, setBindingEdgeProxy] = useState<ProxyView | null>(null);
 
   // Search & status filters
   const [search, setSearch] = useState('');
@@ -1150,6 +1155,15 @@ export function ProxiesView({
                           )}
                           <button
                             type="button"
+                            onClick={() => setBindingEdgeProxy(px)}
+                            className="xiya-btn xiya-btn-ghost inline-flex items-center gap-1 px-2 py-1 font-medium cursor-pointer"
+                            title="一键绑定该代理到云手机（支持 transit 链式代理）"
+                          >
+                            <Smartphone className="w-3.5 h-3.5" />
+                            云手机
+                          </button>
+                          <button
+                            type="button"
                             disabled={testingAll || Boolean(testingId)}
                             onClick={() => handleTest(px.id)}
                             className="xiya-btn xiya-btn-secondary inline-flex items-center gap-1 px-2.5 py-1 font-medium cursor-pointer disabled:opacity-50"
@@ -1187,6 +1201,15 @@ export function ProxiesView({
           </div>
         </div>
       )}
+      <BindProxyToEdgeModal
+        open={bindingEdgeProxy !== null}
+        proxy={bindingEdgeProxy}
+        proxies={proxies}
+        onClose={() => setBindingEdgeProxy(null)}
+        onNotify={(msg, tone) => {
+          if (onNotify) onNotify(msg, tone);
+        }}
+      />
     </div>
   );
 }

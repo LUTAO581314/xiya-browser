@@ -6,7 +6,7 @@
 ## 1. 基线与门禁状态
 
 - 静态门禁：**通过**（0 个阻断项，19 个提示项）
-- 生产源码：**125** 个文件、**69,862** 行
+- 生产源码：**126** 个文件、**70,241** 行
 - 测试：**321** 个测试用例（Rust 310，Node 11），分布在 10 个独立测试文件（10,435 行）和 37 个含内联测试的 Rust 源文件
 - 大型文件：30 个超过建议关注阈值 800 行，其中 14 个登记参考行数；行数仅作治理提示，不阻断正常修复
 - 跨文件重复：111 个 8 行重复窗口，覆盖约 1.1% 的规范化生产源码行
@@ -44,8 +44,8 @@
 | 1276 | `apps/desktop/src-tauri/src/team_sync/session_pack/portable.rs` | — | 超软阈值（提示） |
 | 1269 | `apps/desktop/src-tauri/src/relay.rs` | 1255 | 高于参考值（提示） |
 | 1242 | `apps/desktop/src-tauri/src/remote_console/screencast.rs` | 1242 | 参考值 |
-| 1199 | `apps/desktop/src/App.tsx` | — | 超软阈值（提示） |
-| 1192 | `apps/desktop/src/components/ProxiesView.tsx` | — | 超软阈值（提示） |
+| 1215 | `apps/desktop/src/components/ProxiesView.tsx` | — | 超软阈值（提示） |
+| 1200 | `apps/desktop/src/App.tsx` | — | 超软阈值（提示） |
 | 1155 | `tools/local-api/xiya-agent-sdk.mjs` | — | 超软阈值（提示） |
 | 1154 | `apps/desktop/src-tauri/src/team_sync/snapshot.rs` | — | 超软阈值（提示） |
 | 1145 | `apps/desktop/src/api.ts` | — | 超软阈值（提示） |
@@ -160,12 +160,12 @@ CI 在 `.github/workflows/ci.yml` 的 `quality-gate` 任务中执行静态门禁
 ## 提示项
 
 - apps/desktop/src/api.ts: 1145 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
-- apps/desktop/src/App.tsx: 1199 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
+- apps/desktop/src/App.tsx: 1200 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
 - apps/desktop/src/components/k30/EdgeDevicesView.tsx: 876 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
 - apps/desktop/src/components/k30/EdgeProxyModal.tsx: 801 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
 - apps/desktop/src/components/NewProfileModal.tsx: 879 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
 - apps/desktop/src/components/ProfilesView.tsx: 1050 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
-- apps/desktop/src/components/ProxiesView.tsx: 1192 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
+- apps/desktop/src/components/ProxiesView.tsx: 1215 lines is above advisory review threshold 1200 (non-blocking)
 - apps/desktop/src-tauri/src/hygiene.rs: 1004 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
 - apps/desktop/src-tauri/src/launcher.rs: 2721 lines is above advisory reference 2645 (non-blocking); review whether a focused extraction is warranted
 - apps/desktop/src-tauri/src/lib.rs: 2313 lines is above advisory reference 2283 (non-blocking); review whether a focused extraction is warranted
