@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, Check, Loader2, Shield, Smartphone, X } from 'lucide-react';
 import { api } from '../../api';
 import type { ProxyView } from '../../types';
+import type { K30VpnNode } from '../../utils/vpnParser';
 import {
   type K30HostConfig,
   type K30InstanceView,
@@ -14,6 +15,7 @@ import {
 interface BindProxyToEdgeModalProps {
   open: boolean;
   proxy: ProxyView | null;
+  vpnNode?: K30VpnNode | null;
   proxies: ProxyView[];
   onClose: () => void;
   onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
@@ -22,6 +24,7 @@ interface BindProxyToEdgeModalProps {
 export function BindProxyToEdgeModal({
   open,
   proxy,
+  vpnNode = null,
   proxies,
   onClose,
   onNotify
@@ -58,7 +61,7 @@ export function BindProxyToEdgeModal({
   }, []);
 
   useEffect(() => {
-    if (!open || !proxy) return;
+    if (!open || (!proxy && !vpnNode)) return;
     setTransitProxyId('');
     setSelectedIds([]);
     setConflictIds([]);
@@ -88,7 +91,7 @@ export function BindProxyToEdgeModal({
     return () => {
       cancelled = true;
     };
-  }, [open, proxy, loadInstances]);
+  }, [open, proxy, vpnNode, loadInstances]);
 
   const transitOptions = useMemo(
     () => proxies.filter((p) => p.id !== proxy?.id),
@@ -100,7 +103,9 @@ export function BindProxyToEdgeModal({
     [transitOptions, transitProxyId]
   );
 
-  if (!open || !proxy) return null;
+  if (!open || (!proxy && !vpnNode)) return null;
+  const activeLabel = proxy ? proxy.label : vpnNode ? vpnNode.name : '';
+  const activeType = proxy ? proxy.proxyType : vpnNode ? vpnNode.protocol : '';
 
   const toggleId = (dbId: string) => {
     setSelectedIds((prev) =>
@@ -130,14 +135,23 @@ export function BindProxyToEdgeModal({
         if (switchLegacyFirst) {
           await api.k30ProxyStop(hostId, dbId, true);
         }
-        await api.k30ProxySetFromXiya(
-          hostId,
-          dbId,
-          proxy.id,
-          transitProxyId || null,
-          bypassIpList,
-          []
-        );
+        if (vpnNode) {
+          await api.k30ProxySet(hostId, dbId, {
+            name: vpnNode.name,
+            proxyUrl: vpnNode.uri,
+            bypassIpList,
+            bypassDomainList: []
+          });
+        } else if (proxy) {
+          await api.k30ProxySetFromXiya(
+            hostId,
+            dbId,
+            proxy.id,
+            transitProxyId || null,
+            bypassIpList,
+            []
+          );
+        }
         okCount++;
       } catch (err) {
         const parsed = parseK30Error(err);
@@ -153,7 +167,7 @@ export function BindProxyToEdgeModal({
     setConflictIds(newConflicts);
 
     if (okCount > 0) {
-      onNotify(`已将代理「${proxy.label}」绑定至 ${okCount} 台云手机`, 'success');
+      onNotify(`已将节点「${activeLabel}」绑定至 ${okCount} 台云手机`, 'success');
       void loadInstances(hostId);
     }
     if (newConflicts.length > 0) {
@@ -175,8 +189,8 @@ export function BindProxyToEdgeModal({
               绑定代理到云手机
             </h3>
             <p className="text-[11px] text-[var(--muted)] mt-0.5">
-              当前出口节点：<span className="font-medium text-[var(--text-secondary)]">{proxy.label}</span>
-              （{proxy.proxyType.toUpperCase()}）· shared-mihomo TPROXY · Fail-close
+              当前出口节点：<span className="font-medium text-[var(--text-secondary)]">{activeLabel}</span>
+              （{activeType.toUpperCase()}）· shared-mihomo TPROXY · Fail-close
             </p>
           </div>
           <button type="button" className="xiya-btn xiya-btn-ghost p-1" onClick={onClose}>
@@ -211,24 +225,26 @@ export function BindProxyToEdgeModal({
                 </select>
               </label>
 
-              <label className="block space-y-1">
-                <span className="text-[var(--text-secondary)]">中转节点（可选 transit）</span>
-                <select
-                  value={transitProxyId}
-                  onChange={(e) => setTransitProxyId(e.target.value)}
-                  className="w-full rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-[var(--text)]"
-                >
-                  <option value="">无（单跳直连出口）</option>
-                  {transitOptions.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.label} ({p.proxyType.toUpperCase()})
-                    </option>
-                  ))}
-                </select>
-              </label>
+              {proxy && (
+                <label className="block space-y-1">
+                  <span className="text-[var(--text-secondary)]">中转节点（可选 transit）</span>
+                  <select
+                    value={transitProxyId}
+                    onChange={(e) => setTransitProxyId(e.target.value)}
+                    className="w-full rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-[var(--text)]"
+                  >
+                    <option value="">无（单跳直连出口）</option>
+                    {transitOptions.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.label} ({p.proxyType.toUpperCase()})
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
             </div>
 
-            {selectedTransit && (
+            {selectedTransit && proxy && (
               <div className="xiya-subtle rounded-lg px-3 py-1.5 text-[11px] font-mono text-[var(--text-secondary)] flex items-center gap-1.5 flex-wrap">
                 <Shield className="w-3.5 h-3.5 text-[var(--accent)] shrink-0" />
                 <span>云手机</span>

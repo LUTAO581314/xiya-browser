@@ -413,6 +413,7 @@ fn pull_payload_meets_local_merge_path() {
         relay: Default::default(),
         local_team_server: Default::default(),
         k30_hosts: vec![],
+        k30_vpn_nodes: vec![],
     };
     merge_profile_into(&mut state.profiles, &mut state.groups, profile);
     assert_eq!(state.profiles.len(), 1);

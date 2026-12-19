@@ -6,6 +6,7 @@ import {
   CloudUpload,
   FileUp,
   Globe,
+  Link2,
   Pencil,
   Plus,
   Search,
@@ -16,7 +17,10 @@ import {
   X,
   XCircle
 } from 'lucide-react';
+import { api } from '../api';
 import { BindProxyToEdgeModal } from './k30/BindProxyToEdgeModal';
+import { VpnSubscribeModal } from './k30/VpnSubscribeModal';
+import { maskVpnUri, type K30VpnNode } from '../utils/vpnParser';
 import type { CreateProxyInput, Profile, ProxyView, TeamStatus } from '../types';
 import {
   PROXY_FORMAT_OPTIONS,
@@ -96,6 +100,24 @@ export function ProxiesView({
   const [shareGroup, setShareGroup] = useState('');
   const [sharingBusy, setSharingBusy] = useState(false);
   const [bindingEdgeProxy, setBindingEdgeProxy] = useState<ProxyView | null>(null);
+  const [bindingVpnNode, setBindingVpnNode] = useState<K30VpnNode | null>(null);
+  const [vpnModalOpen, setVpnModalOpen] = useState(false);
+  const [vpnNodes, setVpnNodes] = useState<K30VpnNode[]>([]);
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .k30ListVpnNodes()
+      .then((list) => {
+        if (!cancelled) setVpnNodes(list);
+      })
+      .catch(() => {
+        if (!cancelled) setVpnNodes([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // Search & status filters
   const [search, setSearch] = useState('');
@@ -504,6 +526,14 @@ export function ProxiesView({
           >
             <Activity className="w-3.5 h-3.5 text-[var(--accent)]" />
             {testingAll ? '批量测活中…' : '全部一键测活'}
+          </button>
+          <button
+            type="button"
+            onClick={() => setVpnModalOpen(true)}
+            className="xiya-btn xiya-btn-secondary inline-flex items-center gap-1.5 px-3.5 py-1.5 font-medium cursor-pointer"
+          >
+            <Link2 className="w-3.5 h-3.5 text-[var(--accent)]" />
+            导入 VPN / 订阅
           </button>
           <button
             type="button"
@@ -1202,14 +1232,82 @@ export function ProxiesView({
         </div>
       )}
       <BindProxyToEdgeModal
-        open={bindingEdgeProxy !== null}
+        open={bindingEdgeProxy !== null || bindingVpnNode !== null}
         proxy={bindingEdgeProxy}
+        vpnNode={bindingVpnNode}
         proxies={proxies}
-        onClose={() => setBindingEdgeProxy(null)}
+        onClose={() => {
+          setBindingEdgeProxy(null);
+          setBindingVpnNode(null);
+        }}
         onNotify={(msg, tone) => {
           if (onNotify) onNotify(msg, tone);
         }}
       />
+      <VpnSubscribeModal
+        open={vpnModalOpen}
+        onClose={() => setVpnModalOpen(false)}
+        onSaved={(list) => setVpnNodes(list)}
+        onNotify={(msg, tone) => {
+          if (onNotify) onNotify(msg, tone);
+        }}
+      />
+      {vpnNodes.length > 0 && (
+        <div className="xiya-card-elevated p-4 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="text-sm font-semibold flex items-center gap-1.5">
+              <Link2 className="w-4 h-4 text-[var(--accent)]" />
+              VPN / 机场订阅节点（{vpnNodes.length}）
+            </div>
+            <span className="text-[11px] text-[var(--muted)]">
+              加密保存在本机，可直接一键绑定到云手机（shared-mihomo TPROXY）
+            </span>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2">
+            {vpnNodes.map((node) => (
+              <div
+                key={node.id}
+                className="xiya-subtle rounded-lg px-3 py-2 flex items-center justify-between gap-2"
+              >
+                <div className="min-w-0">
+                  <div className="text-xs font-medium text-[var(--text)] truncate">{node.name}</div>
+                  <div className="text-[10px] font-mono text-[var(--muted)] truncate">
+                    {node.protocol.toUpperCase()} · {maskVpnUri(node.uri)}
+                  </div>
+                </div>
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    className="xiya-btn xiya-btn-secondary py-1 px-2 text-[11px] cursor-pointer"
+                    onClick={() => setBindingVpnNode(node)}
+                  >
+                    <Smartphone className="w-3 h-3" />
+                    云手机
+                  </button>
+                  <button
+                    type="button"
+                    className="xiya-btn xiya-btn-ghost p-1 text-[var(--danger)] cursor-pointer"
+                    title="删除 VPN 节点"
+                    onClick={() => {
+                      void api
+                        .k30DeleteVpnNode(node.id)
+                        .then((next) => {
+                          setVpnNodes(next);
+                          if (onNotify) onNotify(`已删除 VPN 节点「${node.name}」`, 'success');
+                        })
+                        .catch((err) => {
+                          if (onNotify) onNotify(`删除失败：${String(err)}`, 'error');
+                        });
+                    }}
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

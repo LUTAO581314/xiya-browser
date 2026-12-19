@@ -333,6 +333,9 @@ pub struct PersistedState {
     /// VMOS Edge K30 边缘实机宿主机列表（默认空，由用户按需添加）。
     #[serde(default)]
     pub k30_hosts: Vec<crate::k30::models::K30HostConfig>,
+    /// 已导入的 VPN / 机场订阅节点列表（加密保存于本地）。
+    #[serde(default)]
+    pub k30_vpn_nodes: Vec<crate::k30::vpn::K30VpnNode>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

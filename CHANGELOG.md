@@ -11,6 +11,8 @@
 - **侧边栏与网络代理体验打通**：
   - 左侧栏入口由「K30 云机」统一简称为「**云手机**」；
   - 「网络代理」每一行新增「**云手机**」快捷绑定按钮（`BindProxyToEdgeModal.tsx`），支持一键批量绑定到多台云手机、可选 `transit` 中转链式代理及 `409` 旧版代理一键切换。
+- **VPN / 机场订阅导入**：
+  - 新增 `k30/vpn.rs`、`utils/vpnParser.ts` 与 `VpnSubscribeModal.tsx`，支持粘贴购买的 VPN 订阅链接（`http://`/`https://`，拒绝本地回环与 `file://`）或直接粘贴明文节点 URI / Base64 / Clash inline YAML；节点加密保存于本机并可一键绑定至云手机。
 - Team Server 仍为 **v0.7.1**，无需升级服务端。
 
 ## 0.3.7（2026-12-19）
