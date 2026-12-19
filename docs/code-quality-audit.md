@@ -6,8 +6,8 @@
 ## 1. 基线与门禁状态
 
 - 静态门禁：**通过**（0 个阻断项，21 个提示项）
-- 生产源码：**134** 个文件、**76,924** 行
-- 测试：**333** 个测试用例（Rust 322，Node 11），分布在 10 个独立测试文件（10,569 行）和 39 个含内联测试的 Rust 源文件
+- 生产源码：**134** 个文件、**77,081** 行
+- 测试：**335** 个测试用例（Rust 324，Node 11），分布在 10 个独立测试文件（10,569 行）和 40 个含内联测试的 Rust 源文件
 - 大型文件：32 个超过建议关注阈值 800 行，其中 14 个登记参考行数；行数仅作治理提示，不阻断正常修复
 - 跨文件重复：108 个 8 行重复窗口，覆盖约 1.0% 的规范化生产源码行
 - 高风险模式：`.ok()?` 静默丢弃 15 处，`unsafe` 20 处，TODO/FIXME/XXX/HACK 0 处
@@ -36,7 +36,7 @@
 | 1794 | `apps/team-server/src/relay.rs` | 1794 | 参考值 |
 | 1635 | `apps/desktop/src/components/TeamHubView.tsx` | 1635 | 参考值 |
 | 1627 | `apps/team-server/src/hub.rs` | 1627 | 参考值 |
-| 1555 | `apps/desktop/src/components/k30/EdgeDevicesView.tsx` | — | 超软阈值（提示） |
+| 1570 | `apps/desktop/src/components/k30/EdgeDevicesView.tsx` | — | 超软阈值（提示） |
 | 1529 | `apps/team-server/src/api.rs` | 1529 | 参考值 |
 | 1498 | `apps/desktop/src/components/ApiView.tsx` | 1498 | 参考值 |
 | 1471 | `apps/desktop/src-tauri/src/proxy_bridge.rs` | 1471 | 参考值 |
@@ -86,8 +86,8 @@
 | 221 | 34 | `apps/desktop/src-tauri/src/launcher.rs:998` `launch_profile_session` |
 | 210 | 45 | `apps/desktop/src-tauri/src/proxy_bridge.rs:539` `handle_client_connection` |
 | 210 | 19 | `apps/desktop/src-tauri/src/team_sync/snapshot.rs:787` `finalize_close_with_report` |
+| 209 | 29 | `apps/desktop/src-tauri/src/local_api/k30_mcp.rs:313` `dispatch_edge_tool` |
 | 207 | 33 | `apps/desktop/src-tauri/src/local_api/mcp.rs:547` `mcp_hub_tools` |
-| 199 | 11 | `apps/desktop/src-tauri/src/cdp/human.rs:286` `human_type_in_session` |
 
 ## 5. 重复代码热点
 
@@ -164,7 +164,7 @@ CI 在 `.github/workflows/ci.yml` 的 `quality-gate` 任务中执行静态门禁
 
 - apps/desktop/src/api.ts: 1306 lines is above advisory review threshold 1200 (non-blocking)
 - apps/desktop/src/App.tsx: 1200 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
-- apps/desktop/src/components/k30/EdgeDevicesView.tsx: 1555 lines is above advisory review threshold 1200 (non-blocking)
+- apps/desktop/src/components/k30/EdgeDevicesView.tsx: 1570 lines is above advisory review threshold 1200 (non-blocking)
 - apps/desktop/src/components/k30/EdgeProxyModal.tsx: 821 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
 - apps/desktop/src/components/k30/EdgeScreenPlayer.tsx: 915 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
 - apps/desktop/src/components/NewProfileModal.tsx: 879 lines exceeds advisory soft limit 800; consider a focused module split when touching this file

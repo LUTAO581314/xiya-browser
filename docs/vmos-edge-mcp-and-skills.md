@@ -1,0 +1,56 @@
+# VMOS Edge 原生 MCP SSE 与官方 Skills 轻量复用指南
+
+> Xiya Browser `v0.4.1` 采用**轻量双 MCP 协同架构**：不向桌面端打包重型 LangChain / `better-sqlite3` 依赖，而是让任意 AI Agent / `ai-huoke` 同时连接：
+> 1. **Xiya 40 工具 MCP**：负责宿主机管理、建机/克隆/一键新机、透明代理（`shared-mihomo TPROXY` + `transit` 链式）、PC 指纹浏览器与团队派单。
+> 2. **VMOS Edge 每台云机原生 Control MCP SSE**：直接暴露 Android 官方 UI 节点树检查、控件点击/输入、页面观察与自动化原语。
+
+---
+
+## 一、获取单台云手机的官方 MCP SSE 配置
+
+### 方式 1：桌面端一键复制
+在 Xiya Browser「**云手机**」页，点击任意运行中云机右侧 `...` → **「复制官方 MCP 配置 (SSE)」**，即可复制兼容 Cursor / Claude Code / Gemini / Antigravity 的 JSON 片段。
+
+### 方式 2：AI Agent 自动发现
+调用 Xiya MCP 的 `edge_list_instances` 或 `edge_adb_info` 时，返回 JSON 中已自动附带 `mcpSseUrl` 字段：
+- **Bridge / NAT 模式**：`http://{host_ip}:18182/android_api/v2/{db_id}/mcp/sse`
+- **Macvlan 模式**：`http://{device_ip}:18185/mcp/sse`
+
+### 客户端配置示例
+
+```json
+{
+  "mcpServers": {
+    "vmos-edge-phone-01": {
+      "type": "sse",
+      "url": "http://192.168.1.106:18182/android_api/v2/EDGENE2KN61NJZ6N/mcp/sse"
+    }
+  }
+}
+```
+
+> **安全红线**：`18182` 与 `18185` 端口仅限受信任局域网内访问，严禁直接暴露到公网。远程团队协作请通过 Xiya 反向中继（`/relay/<hostId>/remote`）。
+
+---
+
+## 二、复用 VMOS 官方开源 Skills（MIT）
+
+官方仓库：https://github.com/vmos-dev/vmos-edge-skills
+
+推荐安装以下 3 个最实用的官方 Skill（支持 Claude Code / Codex / Cursor / Gemini CLI / Antigravity）：
+
+```bash
+# 查看全部官方 Skill
+npx skills add https://github.com/vmos-dev/vmos-edge-skills --list
+
+# 1. 云机 UI 节点树与控件级操控
+npx skills add https://github.com/vmos-dev/vmos-edge-skills --skill vmos-edge-control-api
+
+# 2. 容器实例生命周期管理
+npx skills add https://github.com/vmos-dev/vmos-edge-skills --skill vmos-edge-container-api
+
+# 3. 编写并静态校验 YAML 自动化 Flow（内置 lint_flow.py）
+npx skills add https://github.com/vmos-dev/vmos-edge-skills --skill vmos-edge-flowsmith
+```
+
+若需要内置 LangGraph 任务规划与工作流生成，可在独立编排项目（如 `ai-huoke`）中按需安装官方 `@vmosedge/workflow-agent-sdk`（MIT），无需增大 Xiya 桌面端安装包体积。

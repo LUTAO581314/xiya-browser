@@ -46,6 +46,7 @@ import { EdgeStreamWorkbench } from './EdgeStreamWorkbench';
 import EdgeProxyModal from './EdgeProxyModal';
 import {
   buildK30ProxyRequestFromVpnNode,
+  buildVmosMcpConfigSnippet,
   enrichInstanceWithProxy,
   extractHostIp,
   formatMb,
@@ -1113,6 +1114,20 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
                                   <RowMenuItem label="一键新机" onClick={() => { setRowMenuId(null); void handleAction('replace_devinfo', [inst.dbId], '一键新机'); }} />
                                   <RowMenuItem label="克隆云机" onClick={() => openBatchOp('clone', [inst])} />
                                   <RowMenuItem label="执行命令 (Shell)" onClick={() => openBatchOp('shell', [inst])} />
+                                  <RowMenuItem
+                                    label="复制官方 MCP 配置 (SSE)"
+                                    onClick={() => {
+                                      setRowMenuId(null);
+                                      const snippet = buildVmosMcpConfigSnippet(
+                                        activeHost?.baseUrl ?? '',
+                                        inst
+                                      );
+                                      void copyText(
+                                        snippet,
+                                        `「${inst.userName}」VMOS 原生 MCP SSE 配置`
+                                      );
+                                    }}
+                                  />
                                   <RowMenuItem label="修改位置 (GPS)" onClick={() => openBatchOp('gps', [inst])} />
                                   <RowMenuItem label="修改系统属性" onClick={() => openBatchOp('prop', [inst])} />
                                   <RowMenuItem label="重置云机" onClick={() => { setRowMenuId(null); void handleAction('reset', [inst.dbId], '重置'); }} />
