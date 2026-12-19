@@ -484,3 +484,273 @@ test('readK30SwapStatus unwraps systeminfo envelopes and warns at >=85%', () => 
 
   assert.equal(edgeUtils.readK30SwapStatus(null).warning, null);
 });
+
+function deferred() {
+  let resolve;
+  const promise = new Promise((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
+}
+
+async function flushMicrotasks(rounds = 6) {
+  for (let i = 0; i < rounds; i++) {
+    await Promise.resolve();
+  }
+}
+
+test('BoundedProbeQueue caps batch probe concurrency at 2 across 8 tasks', async () => {
+  const queue = new edgeUtils.BoundedProbeQueue(2);
+  const gates = Array.from({ length: 8 }, () => deferred());
+  const started = [];
+  let active = 0;
+  let maxActive = 0;
+  const runs = gates.map((gate, index) =>
+    queue.enqueue(
+      `host-1\u0000db-${index}`,
+      async () => {
+        started.push(index);
+        active++;
+        maxActive = Math.max(maxActive, active);
+        await gate.promise;
+        active--;
+      },
+      { token: index + 1 }
+    )
+  );
+
+  await flushMicrotasks();
+  assert.deepEqual(started, [0, 1]);
+  assert.equal(active, 2);
+  assert.equal(queue.runningCount, 2);
+  assert.equal(queue.pendingCount, 6);
+
+  for (let i = 0; i < 8; i++) {
+    gates[i].resolve();
+    await flushMicrotasks();
+  }
+  await Promise.all(runs);
+  assert.equal(maxActive, 2);
+  assert.deepEqual(started, [0, 1, 2, 3, 4, 5, 6, 7]);
+  assert.equal(queue.runningCount, 0);
+  assert.equal(queue.pendingCount, 0);
+});
+
+test('BoundedProbeQueue starts pending tasks in FIFO order', async () => {
+  const queue = new edgeUtils.BoundedProbeQueue(2);
+  const gates = [deferred(), deferred(), deferred(), deferred()];
+  const started = [];
+  const runs = gates.map((gate, index) =>
+    queue.enqueue(`key-${index}`, async () => {
+      started.push(index);
+      await gate.promise;
+    })
+  );
+
+  await flushMicrotasks();
+  assert.deepEqual(started, [0, 1]);
+  // Finish the second task first; the next queued task (2) must still start next.
+  gates[1].resolve();
+  await flushMicrotasks();
+  assert.deepEqual(started, [0, 1, 2]);
+  gates[0].resolve();
+  await flushMicrotasks();
+  assert.deepEqual(started, [0, 1, 2, 3]);
+  gates[2].resolve();
+  gates[3].resolve();
+  await Promise.all(runs);
+  assert.deepEqual(started, [0, 1, 2, 3]);
+});
+
+test('BoundedProbeQueue dedupes same key/token and replaces pending on newer token', async () => {
+  const queue = new edgeUtils.BoundedProbeQueue(2);
+  const blockers = [deferred(), deferred()];
+  const started = [];
+  const blockerA = queue.enqueue('blocker-a', async () => {
+    await blockers[0].promise;
+  });
+  const blockerB = queue.enqueue('blocker-b', async () => {
+    await blockers[1].promise;
+  });
+  const first = queue.enqueue(
+    'same-key',
+    async () => {
+      started.push('first');
+    },
+    { token: 1 }
+  );
+  const duplicate = queue.enqueue(
+    'same-key',
+    async () => {
+      started.push('duplicate');
+    },
+    { token: 1 }
+  );
+  const replacement = queue.enqueue(
+    'same-key',
+    async () => {
+      started.push('replacement');
+    },
+    { token: 2 }
+  );
+
+  await flushMicrotasks();
+  assert.deepEqual(started, []);
+  blockers[0].resolve();
+  await flushMicrotasks();
+  assert.deepEqual(started, ['replacement']);
+  await Promise.all([first, duplicate, replacement]);
+  blockers[1].resolve();
+  await Promise.all([blockerA, blockerB]);
+});
+
+test('BoundedProbeQueue never runs two tasks for the same key concurrently', async () => {
+  const queue = new edgeUtils.BoundedProbeQueue(2);
+  const gates = [deferred(), deferred()];
+  let activeSameKey = 0;
+  let maxSameKey = 0;
+  const makeRun = (gate) => async () => {
+    activeSameKey++;
+    maxSameKey = Math.max(maxSameKey, activeSameKey);
+    await gate.promise;
+    activeSameKey--;
+  };
+  const first = queue.enqueue('same-key', makeRun(gates[0]), { token: 1 });
+  const second = queue.enqueue('same-key', makeRun(gates[1]), { token: 2 });
+
+  await flushMicrotasks();
+  assert.equal(activeSameKey, 1);
+  gates[0].resolve();
+  await flushMicrotasks();
+  gates[1].resolve();
+  await Promise.all([first, second]);
+  assert.equal(maxSameKey, 1);
+});
+
+test('ProbeSequenceGuard discards stale results after newer sequence', () => {
+  const guard = new edgeUtils.ProbeSequenceGuard();
+  guard.setActiveHost('host-1');
+  const first = guard.next('host-1', 'db-1');
+  const second = guard.next('host-1', 'db-1');
+  assert.ok(second > first);
+  assert.equal(guard.isCurrent('host-1', 'db-1', first), false);
+  assert.equal(guard.isCurrent('host-1', 'db-1', second), true);
+
+  const invalidated = guard.invalidate('host-1', 'db-1');
+  assert.ok(invalidated > second);
+  assert.equal(guard.isCurrent('host-1', 'db-1', second), false);
+  assert.equal(guard.isCurrent('host-1', 'db-1', invalidated), true);
+
+  const otherDb = guard.next('host-1', 'db-2');
+  assert.equal(guard.isCurrent('host-1', 'db-1', invalidated), true);
+  assert.equal(guard.isCurrent('host-1', 'db-2', otherDb), true);
+});
+
+test('ProbeSequenceGuard discards in-flight results on host switch, including switch back', () => {
+  const guard = new edgeUtils.ProbeSequenceGuard();
+  guard.setActiveHost('host-a');
+  const tokenA = guard.next('host-a', 'db-1');
+  assert.equal(guard.isCurrent('host-a', 'db-1', tokenA), true);
+
+  guard.setActiveHost('host-b');
+  assert.equal(guard.isCurrent('host-a', 'db-1', tokenA), false);
+  const tokenB = guard.next('host-b', 'db-1');
+  assert.equal(guard.isCurrent('host-b', 'db-1', tokenB), true);
+
+  guard.setActiveHost('host-a');
+  assert.equal(guard.isCurrent('host-a', 'db-1', tokenA), false);
+  const tokenA2 = guard.next('host-a', 'db-1');
+  assert.ok(tokenA2 > tokenA);
+  assert.equal(guard.isCurrent('host-a', 'db-1', tokenA), false);
+  assert.equal(guard.isCurrent('host-a', 'db-1', tokenA2), true);
+});
+
+test('queued probe results are discarded per stale seq and kept per dbId', async () => {
+  const guard = new edgeUtils.ProbeSequenceGuard();
+  guard.setActiveHost('host-1');
+  const queue = new edgeUtils.BoundedProbeQueue(2);
+  const results = {};
+  const gates = new Map();
+  const tasks = [];
+
+  for (let i = 0; i < 8; i++) {
+    const dbId = `db-${i}`;
+    const gate = deferred();
+    gates.set(dbId, gate);
+    const seq = guard.next('host-1', dbId);
+    tasks.push(
+      queue.enqueue(
+        edgeUtils.probeKey('host-1', dbId),
+        async () => {
+          if (!guard.isCurrent('host-1', dbId, seq)) return;
+          await gate.promise;
+          if (!guard.isCurrent('host-1', dbId, seq)) return;
+          results[dbId] = `ok-${dbId}`;
+        },
+        { token: seq }
+      )
+    );
+  }
+
+  // Simulate a newer bind/rebind/explicit probe for db-3 while the batch is queued.
+  guard.next('host-1', 'db-3');
+  for (const gate of gates.values()) gate.resolve();
+  await Promise.all(tasks);
+
+  assert.deepEqual(Object.keys(results).sort(), [
+    'db-0',
+    'db-1',
+    'db-2',
+    'db-4',
+    'db-5',
+    'db-6',
+    'db-7'
+  ]);
+});
+
+test('host switch cancels queued probes and discards in-flight results', async () => {
+  const guard = new edgeUtils.ProbeSequenceGuard();
+  const queue = new edgeUtils.BoundedProbeQueue(2);
+  guard.setActiveHost('host-a');
+  const results = [];
+  const gates = [deferred(), deferred(), deferred()];
+  const tasks = [];
+
+  for (let i = 0; i < 3; i++) {
+    const seq = guard.next('host-a', `db-${i}`);
+    tasks.push(
+      queue.enqueue(
+        edgeUtils.probeKey('host-a', `db-${i}`),
+        async () => {
+          if (!guard.isCurrent('host-a', `db-${i}`, seq)) return;
+          await gates[i].promise;
+          if (!guard.isCurrent('host-a', `db-${i}`, seq)) return;
+          results.push(i);
+        },
+        { token: seq }
+      )
+    );
+  }
+
+  await flushMicrotasks();
+  assert.equal(queue.runningCount, 2);
+  assert.equal(queue.pendingCount, 1);
+
+  guard.setActiveHost('host-b');
+  queue.clearPending();
+  for (const gate of gates) gate.resolve();
+  await Promise.all(tasks);
+  assert.deepEqual(results, []);
+
+  const seqB = guard.next('host-b', 'db-x');
+  let applied = false;
+  await queue.enqueue(
+    edgeUtils.probeKey('host-b', 'db-x'),
+    async () => {
+      if (!guard.isCurrent('host-b', 'db-x', seqB)) return;
+      applied = true;
+    },
+    { token: seqB }
+  );
+  assert.equal(applied, true);
+});

@@ -147,7 +147,7 @@ pub(super) fn edge_tools() -> Vec<Value> {
         ),
         edge_tool(
             "edge_proxy_probe_egress",
-            "探测指定 K30 实例经当前代理绑定的真实容器出口：通过异步 shell 执行 curl 并经本机一次性回调收集出口 IP、退出码与耗时，返回 controlPlaneHealthy / engineType / appliedRev / egressOk / exitIp / latencyMs / error。仅真实容器出口成功时 egressOk 才为 true；无代理绑定返回 NO_ACTIVE_PROXY；控制面不可用返回 CONTROL_PLANE_UNAVAILABLE；超时返回 EGRESS_TIMEOUT。",
+            "探测指定 K30 实例经当前代理绑定的真实容器出口：通过 K30 shell 端点同步执行 curl 并解析 stdout（`data.message` 中的 `XIYA_PROBE:<code>:<ip>` 标记，ipify 失败或为空时回退 icanhazip）收集出口 IP、退出码与耗时，返回 controlPlaneHealthy / engineType / appliedRev / egressOk / exitIp / latencyMs / error。仅真实容器出口成功并返回合法 IP 时 egressOk 才为 true；无代理绑定返回 NO_ACTIVE_PROXY；控制面不可用返回 CONTROL_PLANE_UNAVAILABLE；shell 提交失败返回 SHELL_SUBMIT_FAILED；stdout 缺失或无法解析返回 SHELL_OUTPUT_UNAVAILABLE；curl 非零退出返回 CURL_EXIT_<n>；IP 非法返回 INVALID_EXIT_IP。",
             json!({
                 "hostId": { "type": "string" },
                 "dbId": { "type": "string" }
@@ -156,7 +156,7 @@ pub(super) fn edge_tools() -> Vec<Value> {
         ),
         edge_tool(
             "edge_screenshot",
-            "获取指定 K30 实例的实时截图（返回 base64 dataUrl）。",
+            "获取指定 K30 实例的实时截图。MCP 返回标准 MCP image content block（`mimeType` 规范化为 `image/jpeg` 或 `image/png`，并剥离 `data:image/...;base64,` 前缀）以及一个精简的文本元数据块（mimeType / bytes / width / height）。",
             json!({
                 "hostId": { "type": "string" },
                 "dbId": { "type": "string" }

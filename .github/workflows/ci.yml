@@ -70,6 +70,8 @@ jobs:
           cache: pnpm
           cache-dependency-path: apps/desktop/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
+      - name: K30 pure-helper tests
+        run: node scripts/test-k30-pure-helpers.mjs
       - run: pnpm run build
 
   desktop-rust:

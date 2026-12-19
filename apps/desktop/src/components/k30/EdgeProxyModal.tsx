@@ -40,6 +40,8 @@ interface EdgeProxyModalProps {
   onClose: () => void;
   onUpdated: () => void;
   onProbeResult?: (dbId: string, result: K30ProxyProbeResult) => void;
+  /** 若返回 true，则由父组件通过共享有界队列/序号守卫接管本次拨测（不再直接调用 RPC）。 */
+  onProbeRequest?: (dbId: string, label: string) => boolean;
   onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }
 
@@ -77,6 +79,7 @@ export default function EdgeProxyModal({
   onClose,
   onUpdated,
   onProbeResult,
+  onProbeRequest,
   onNotify,
 }: EdgeProxyModalProps) {
   const dbId = instance?.dbId ?? '';
@@ -190,6 +193,7 @@ export default function EdgeProxyModal({
 
   const triggerProbe = (label: string) => {
     if (!hostId || !dbId) return;
+    if (onProbeRequest?.(dbId, label)) return;
     // 绑定 invoke 已成功；拨测结果异步回报，失败只提示、不回滚绑定
     void api
       .k30ProxyProbeEgress(hostId, dbId)

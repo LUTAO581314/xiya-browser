@@ -1514,9 +1514,8 @@
                 let jpeg_b64 = jpeg_b64.clone();
                 tokio::spawn(async move {
                     let mut peek = [0u8; 128];
-                    let mut n = 0usize;
                     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-                    loop {
+                    let n = loop {
                         let Ok(Ok(read)) = tokio::time::timeout_at(deadline, stream.peek(&mut peek)).await
                         else {
                             return;
@@ -1524,14 +1523,13 @@
                         if read == 0 {
                             return;
                         }
-                        n = read;
                         // A TCP read may return only part of the request line; wait
                         // until the CRLF delimiter is present before classifying it.
-                        if peek[..n].windows(2).any(|window| window == b"\r\n") {
-                            break;
+                        if peek[..read].windows(2).any(|window| window == b"\r\n") {
+                            break read;
                         }
                         tokio::time::sleep(Duration::from_millis(5)).await;
-                    }
+                    };
                     let head = String::from_utf8_lossy(&peek[..n]);
                     if head.starts_with("GET /json/list") {
                         let mut buf = [0u8; 2048];
@@ -1598,8 +1596,12 @@
             spawn_fake_cdp_server(png_b64.clone(), jpeg_b64.clone()).await;
 
         #[cfg(windows)]
-        let child = std::process::Command::new("cmd")
-            .args(["/C", "timeout", "/T", "60", "/NOBREAK"])
+        let child = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "Start-Sleep -Seconds 60",
+            ])
             .spawn()
             .unwrap();
         #[cfg(not(windows))]
@@ -1672,8 +1674,13 @@
             18801,
         )
         .await;
-        assert_eq!(rest_response.status(), StatusCode::OK);
+        let rest_status = rest_response.status();
         let body = json_body(rest_response).await;
+        assert_eq!(
+            rest_status,
+            StatusCode::OK,
+            "REST screenshot failed: {body}"
+        );
         assert_eq!(body["data"]["format"], "jpeg");
         assert_eq!(body["data"]["data"].as_str(), Some(jpeg_b64.as_str()));
 

@@ -23,6 +23,8 @@ import { BindProxyToEdgeModal } from './k30/BindProxyToEdgeModal';
 import { VpnNodesPanel } from './k30/VpnNodesPanel';
 import { VpnSubscribeModal } from './k30/VpnSubscribeModal';
 import {
+  BoundedProbeQueue,
+  ProbeSequenceGuard,
   buildK30ProxyRequestFromVpnNode,
   defaultBypassIpsForHost,
   enrichInstanceWithProxy,
@@ -30,6 +32,7 @@ import {
   normalizeInstanceRow,
   normalizeProxyProbeResult,
   parseK30Error,
+  probeKey,
   type K30InstanceView
 } from './k30/edgeUtils';
 import {
@@ -129,16 +132,27 @@ export function ProxiesView({
   const [edgeHostId, setEdgeHostId] = useState<string>('');
   const [edgeHostBaseUrl, setEdgeHostBaseUrl] = useState<string>('');
   const [edgeInstances, setEdgeInstances] = useState<K30InstanceView[]>([]);
+  const probeGuardRef = useRef<ProbeSequenceGuard | null>(null);
+  if (!probeGuardRef.current) probeGuardRef.current = new ProbeSequenceGuard();
+  const probeQueueRef = useRef<BoundedProbeQueue | null>(null);
+  if (!probeQueueRef.current) probeQueueRef.current = new BoundedProbeQueue(2);
 
   const reloadEdgeBindings = async () => {
     try {
       const hosts = await api.k30ListHosts();
       const target = hosts.find((h) => h.isDefault) ?? hosts[0];
       if (!target) {
+        probeQueueRef.current?.clearPending();
+        probeGuardRef.current?.setActiveHost('');
         setEdgeHostId('');
         setEdgeHostBaseUrl('');
         setEdgeInstances([]);
         return;
+      }
+      const guard = probeGuardRef.current;
+      if (guard && guard.getActiveHostId() !== target.id) {
+        probeQueueRef.current?.clearPending();
+        guard.setActiveHost(target.id);
       }
       setEdgeHostId(target.id);
       setEdgeHostBaseUrl(target.baseUrl || '');
@@ -175,6 +189,7 @@ export function ProxiesView({
     void reloadEdgeBindings();
     return () => {
       cancelled = true;
+      probeQueueRef.current?.clearPending();
     };
   }, []);
 
@@ -223,20 +238,39 @@ export function ProxiesView({
     }
   };
 
-  const triggerEdgeEgressProbe = async (hostId: string, dbId: string, label: string) => {
-    try {
-      const raw = await api.k30ProxyProbeEgress(hostId, dbId);
-      const result = normalizeProxyProbeResult(raw);
-      if (!result) {
-        if (onNotify) onNotify(`「${label}」出网拨测返回格式无法识别`, 'error');
-        return;
-      }
-      if (!result.egressOk) {
-        if (onNotify) onNotify(`「${label}」出网不通 (${result.error || 'EGRESS_FAILED'})`, 'error');
-      }
-    } catch (err) {
-      if (onNotify) onNotify(`「${label}」出网拨测失败：${parseK30Error(err).message}`, 'error');
-    }
+  const triggerEdgeEgressProbe = (
+    hostId: string,
+    dbId: string,
+    label: string,
+    seq?: number
+  ): void => {
+    const guard = probeGuardRef.current;
+    const queue = probeQueueRef.current;
+    if (!guard || !queue) return;
+    const token = seq ?? guard.next(hostId, dbId);
+    if (!guard.isCurrent(hostId, dbId, token)) return;
+    void queue.enqueue(
+      probeKey(hostId, dbId),
+      async () => {
+        if (!guard.isCurrent(hostId, dbId, token)) return;
+        try {
+          const raw = await api.k30ProxyProbeEgress(hostId, dbId);
+          if (!guard.isCurrent(hostId, dbId, token)) return;
+          const result = normalizeProxyProbeResult(raw);
+          if (!result) {
+            if (onNotify) onNotify(`「${label}」出网拨测返回格式无法识别`, 'error');
+            return;
+          }
+          if (!result.egressOk) {
+            if (onNotify) onNotify(`「${label}」出网不通 (${result.error || 'EGRESS_FAILED'})`, 'error');
+          }
+        } catch (err) {
+          if (!guard.isCurrent(hostId, dbId, token)) return;
+          if (onNotify) onNotify(`「${label}」出网拨测失败：${parseK30Error(err).message}`, 'error');
+        }
+      },
+      { token }
+    );
   };
 
   const handleApplyGlobalToAllPhones = async () => {
@@ -258,8 +292,10 @@ export function ProxiesView({
     let ok = 0;
     let fail = 0;
     let lastError = '';
-    const boundIds: string[] = [];
+    const bound: Array<{ dbId: string; seq: number }> = [];
+    const guard = probeGuardRef.current!;
     for (const inst of edgeInstances) {
+      const bindSeq = guard.next(hostId, inst.dbId);
       try {
         if (globalDefault.source === 'vpn') {
           const v = vpnNodes.find((n) => n.id === globalDefault.id);
@@ -286,7 +322,7 @@ export function ProxiesView({
           );
         }
         ok++;
-        boundIds.push(inst.dbId);
+        bound.push({ dbId: inst.dbId, seq: bindSeq });
       } catch (err) {
         fail++;
         if (!lastError) lastError = parseK30Error(err).message;
@@ -300,8 +336,8 @@ export function ProxiesView({
       );
     }
     // 绑定成功后再拨测；拨测失败只提示，不影响绑定成功计数
-    for (const dbId of boundIds) {
-      void triggerEdgeEgressProbe(hostId, dbId, globalDefault.label);
+    for (const item of bound) {
+      triggerEdgeEgressProbe(hostId, item.dbId, globalDefault.label, item.seq);
     }
   };
 
@@ -1475,6 +1511,7 @@ export function ProxiesView({
         proxy={bindingEdgeProxy}
         vpnNode={bindingVpnNode}
         proxies={proxies}
+        probeQueue={probeQueueRef.current}
         onClose={() => {
           setBindingEdgeProxy(null);
           setBindingVpnNode(null);

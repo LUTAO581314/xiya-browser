@@ -1,6 +1,6 @@
-# Xiya Browser 本地接口与 25-MCP 文档（v0.3.0）
+# Xiya Browser 本地接口与 41-MCP 文档（v0.4.2）
 
-Xiya 在桌面端进程内同时提供 **Local REST API (v1)** 与 **MCP (Model Context Protocol, JSON-RPC 2.0 over HTTP)**；成员、独占锁、团队加密同步与 Team Hub 媒体协同由 `Team Server v0.7.0`（或兼容 `v0.6.0`）提供。
+Xiya 在桌面端进程内同时提供 **Local REST API (v1)** 与 **MCP (Model Context Protocol, JSON-RPC 2.0 over HTTP)**；成员、独占锁、团队加密同步与 Team Hub 媒体协同由 `Team Server v0.7.1` 提供。
 
 ---
 
@@ -55,15 +55,16 @@ Xiya 在桌面端进程内同时提供 **Local REST API (v1)** 与 **MCP (Model 
 
 ---
 
-## 3. MCP 25 工具闭环清单（`POST /mcp`）
+## 3. MCP 41 工具闭环清单（`POST /mcp`）
 
-支持协议版本 `2025-11-25`、`2025-06-18`、`2025-03-26`。完整 **25 个内置 MCP 工具**：
+支持协议版本 `2025-11-25`、`2025-06-18`、`2025-03-26`。完整 **41 个内置 MCP 工具**（25 个浏览器/团队/护栏工具 + 16 个 `edge_*` 云手机工具）：
 
 1. **代理与环境编排 (7)**：`list_profiles`、`list_proxies`、`test_proxy`、`create_profile`、`bind_proxy`、`update_profile_tags`、`check_profile_consistency`
    - `list_profiles` / `create_profile` 返回的脱敏环境摘要包含：`id`、`name`、`group`、`platform`、`tags`、`proxyId`、`os`、`osVersion`、`brand`、`brandVersion`、`timezone`、`lang`、`acceptLang`、`autoTimezoneByIp`、`autoLangByIp`、`startUrl`、`defaultMode`、`webgpuPolicy`、`deviceScaleFactor`、`spoofFocusVisibility`、`guardrails`、`actionLedger`、`createdAt`、`lastLaunch`（不含 Cookie、账号密码、TOTP 与备注）。
 2. **会话与状态迁移 (7)**：`launch_profile`、`list_sessions`、`close_profile`、`inject_cookies`、`export_cookies`、`export_storage_state`、`import_storage_state`
 3. **零 `Runtime.enable` 隐身控页与拟人交互 (7)**：`page_navigate`、`page_snapshot`、`page_screenshot`、`human_click`、`human_type`、`human_scroll`、`page_upload_files`
 4. **防风控护栏与团队协同派单 (4)**：`manage_guardrails`、`list_team_posts`、`download_team_media`、`update_team_post_status`
+5. **云手机边缘实机控制 (16)**：`edge_list_hosts`、`edge_host_status`、`edge_list_instances`、`edge_create_instance`、`edge_instance_action`、`edge_proxy_get`、`edge_proxy_set`、`edge_proxy_stop`、`edge_proxy_probe_egress`、`edge_screenshot`、`edge_adb_info`、`edge_exec_shell`、`edge_gps_inject`、`edge_install_apk_batch`、`edge_upload_file_batch`、`edge_update_user_prop`
 
 ---
 

@@ -325,7 +325,8 @@ fn k30_error_response(err: K30Error) -> Response {
         K30ErrorCode::Network
         | K30ErrorCode::HttpStatus
         | K30ErrorCode::ApiBusinessError
-        | K30ErrorCode::InvalidResponse => StatusCode::BAD_GATEWAY,
+        | K30ErrorCode::InvalidResponse
+        | K30ErrorCode::ProxyClearedRebindFailed => StatusCode::BAD_GATEWAY,
         K30ErrorCode::Storage => StatusCode::INTERNAL_SERVER_ERROR,
     };
     json_response(status, json!({ "ok": false, "error": err.to_value() }))

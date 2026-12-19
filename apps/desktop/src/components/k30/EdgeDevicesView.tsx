@@ -5,7 +5,6 @@ import {
   ChevronDown,
   ClipboardCopy,
   Copy,
-  Cpu,
   HardDrive,
   LayoutGrid,
   List,
@@ -27,7 +26,6 @@ import {
   Square,
   Star,
   Terminal,
-  Thermometer,
   Trash2,
   Upload
 } from 'lucide-react';
@@ -45,19 +43,23 @@ import { EdgeBatchOpsModal, type BatchOpMode } from './EdgeBatchOpsModal';
 import { EdgeNodePicker } from './EdgeNodePicker';
 import { EdgeStreamWorkbench } from './EdgeStreamWorkbench';
 import EdgeProxyModal from './EdgeProxyModal';
+import { HostKpiGrid, SwapWarningBanner } from './EdgeHostSummary';
+import { ProxyEgressBadge } from './EdgeProxyStatusBar';
 import {
+  BoundedProbeQueue,
+  ProbeSequenceGuard,
   buildK30ProxyRequestFromVpnNode,
   buildVmosMcpConfigSnippet,
   computeK30ProxyStatus,
   defaultBypassIpsForHost,
   enrichInstanceWithProxy,
   extractHostIp,
-  formatMb,
   k30ProbeResultFromError,
   matchInstanceToNode,
   normalizeInstanceRow,
   normalizeProxyProbeResult,
   parseK30Error,
+  probeKey,
   readK30SwapStatus,
   statusTone,
   unwrapEnvelope,
@@ -76,6 +78,14 @@ interface EdgeDevicesViewProps {
 }
 
 type SortKey = 'userName' | 'createdAt' | 'status';
+const PROBE_CONCURRENCY = 2;
+
+interface ScheduleProbeOptions {
+  announce?: boolean;
+  force?: boolean;
+  label?: string;
+  seq?: number;
+}
 
 export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
   const notify = useCallback(
@@ -146,6 +156,13 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
     () => defaultBypassIpsForHost(activeHost?.baseUrl ?? ''),
     [activeHost?.baseUrl]
   );
+  const activeHostKey = activeHost?.id ?? '';
+  const activeHostIdRef = useRef<string>(activeHostKey);
+  activeHostIdRef.current = activeHostKey;
+  const probeGuardRef = useRef<ProbeSequenceGuard | null>(null);
+  if (!probeGuardRef.current) probeGuardRef.current = new ProbeSequenceGuard();
+  const probeQueueRef = useRef<BoundedProbeQueue | null>(null);
+  if (!probeQueueRef.current) probeQueueRef.current = new BoundedProbeQueue(PROBE_CONCURRENCY);
 
   const loadMeta = useCallback(async () => {
     try {
@@ -232,10 +249,18 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
   }, [activeHostId, loadOverview]);
 
   useEffect(() => {
-    // 切换宿主机时清空拨测结果，避免把上一台宿主机的状态显示到新宿主机
+    // 切换宿主机时清空拨测结果与排队任务，并使旧宿主机的在途拨测全部失效
+    probeQueueRef.current?.clearPending();
+    probeGuardRef.current?.setActiveHost(activeHostKey);
     setProxyProbes({});
     setProbingIds([]);
-  }, [activeHostId]);
+  }, [activeHostKey]);
+
+  useEffect(() => {
+    return () => {
+      probeQueueRef.current?.clearPending();
+    };
+  }, []);
 
   useEffect(() => {
     const onClickOutside = (e: MouseEvent) => {
@@ -331,20 +356,6 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
 
   const cbsVersion = String(sysInfo?.cbs_version ?? hbData?.version ?? '-');
   const kernelVersion = String(sysInfo?.kernel_version ?? '-');
-  const cpuPercent =
-    sysInfo?.cpu !== undefined && sysInfo?.cpu !== null ? `${sysInfo.cpu}%` : '-';
-  const memText =
-    sysInfo?.mem_total !== undefined && sysInfo?.mem_total !== null
-      ? `${sysInfo.mem_percent ?? 0}% · ${formatMb(sysInfo.mem_total)}`
-      : '-';
-  const mmcText =
-    sysInfo?.mmc_total !== undefined && sysInfo?.mmc_total !== null
-      ? `${sysInfo.mmc_percent ?? 0}% · ${formatMb(sysInfo.mmc_total)}`
-      : '-';
-  const tempText =
-    sysInfo?.temperatures !== undefined && sysInfo?.temperatures !== null
-      ? `${sysInfo.temperatures}°C`
-      : '-';
   const imagesEmpty = overview !== null && overview.images.length === 0;
   const ssdUnmounted = storageStatus !== null && storageStatus.mounted === false;
 
@@ -386,74 +397,158 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
     }
   };
 
-  const clearProbe = useCallback((dbId: string) => {
+  /** 清空指定云机当前显示的拨测结果（仅在调用方仍持有该 host 有效 token 时使用）。 */
+  const clearProbeDisplay = useCallback((hostId: string, dbId: string) => {
+    if (activeHostIdRef.current !== hostId) return;
     setProxyProbes((prev) => {
       if (!(dbId in prev)) return prev;
       const next = { ...prev };
       delete next[dbId];
       return next;
     });
+    setProbingIds((prev) => (prev.includes(dbId) ? prev.filter((id) => id !== dbId) : prev));
   }, []);
 
-  /** 调用 Tauri k30_proxy_probe_egress 执行真实出网拨测，并更新三态代理状态。 */
-  const probeProxyEgress = useCallback(
-    async (hostId: string, dbId: string, announce: boolean): Promise<K30ProxyProbeResult> => {
+  const isProbeCurrent = useCallback((hostId: string, dbId: string, seq: number): boolean => {
+    return (
+      activeHostIdRef.current === hostId &&
+      probeGuardRef.current?.isCurrent(hostId, dbId, seq) === true
+    );
+  }, []);
+
+  /** 绑定/重绑开始时推进序号：使该云机此前所有在途拨测失效，并清除旧的“拨测中”占位。 */
+  const beginBindProbe = useCallback((hostId: string, dbId: string): number => {
+    const seq = probeGuardRef.current!.next(hostId, dbId);
+    if (activeHostIdRef.current === hostId) {
+      setProbingIds((prev) => (prev.includes(dbId) ? prev.filter((id) => id !== dbId) : prev));
+    }
+    return seq;
+  }, []);
+
+  /** 停止/清空代理：推进序号并重置该云机拨测状态。 */
+  const resetProbe = useCallback(
+    (hostId: string, dbId: string) => {
+      probeGuardRef.current?.invalidate(hostId, dbId);
+      clearProbeDisplay(hostId, dbId);
+    },
+    [clearProbeDisplay]
+  );
+
+  /** 通过页内共享有界队列（并发 2）发起真实出网拨测，并按 (hostId, dbId) 序号丢弃过期结果。 */
+  const scheduleProbe = useCallback(
+    (hostId: string, dbId: string, options: ScheduleProbeOptions = {}): void => {
+      const { announce = false, force = false, label, seq: providedSeq } = options;
       if (!hostId || !dbId) {
         const invalid = k30ProbeResultFromError(
           JSON.stringify({ code: 'INVALID_INPUT', message: '宿主机或云机 ID 为空' })
         );
-        if (dbId) setProxyProbes((prev) => ({ ...prev, [dbId]: invalid }));
+        if (dbId && activeHostIdRef.current === hostId) {
+          setProxyProbes((prev) => ({ ...prev, [dbId]: invalid }));
+        }
         if (announce) notify('出网拨测失败：宿主机或云机 ID 为空', 'error');
-        return invalid;
+        return;
       }
-      setProbingIds((prev) => (prev.includes(dbId) ? prev : [...prev, dbId]));
-      let result: K30ProxyProbeResult;
-      let failureMessage: string | null = null;
-      try {
-        const raw = await api.k30ProxyProbeEgress(hostId, dbId);
-        const parsed = normalizeProxyProbeResult(raw);
-        if (!parsed) {
-          failureMessage = 'k30_proxy_probe_egress 返回格式无法识别';
-          result = k30ProbeResultFromError(
-            JSON.stringify({ code: 'INVALID_RESPONSE', message: failureMessage })
-          );
-        } else {
-          result = parsed;
-        }
-      } catch (err) {
-        const parsedErr = parseK30Error(err);
-        failureMessage = parsedErr.message;
-        result = k30ProbeResultFromError(err);
+      const guard = probeGuardRef.current;
+      const queue = probeQueueRef.current;
+      if (!guard || !queue) return;
+      // 显式拨测（未携带 bind token）先推进序号使旧在途结果失效；
+      // 绑定后的自动拨测复用 bind 已推进的 seq，避免自我失效。
+      const seq = providedSeq ?? guard.next(hostId, dbId);
+      if (!isProbeCurrent(hostId, dbId, seq)) return;
+      if (activeHostIdRef.current === hostId) {
+        setProbingIds((prev) => (prev.includes(dbId) ? prev : [...prev, dbId]));
       }
-      setProxyProbes((prev) => ({ ...prev, [dbId]: result }));
-      setProbingIds((prev) => prev.filter((id) => id !== dbId));
-      if (announce) {
-        if (result.egressOk) {
-          notify(`出网已通${result.exitIp ? ` · ${result.exitIp}` : ''}`, 'success');
-        } else {
-          notify(`出网拨测失败：${failureMessage || result.error || 'EGRESS_FAILED'}`, 'error');
-        }
-      }
-      return result;
+      void queue
+        .enqueue(
+          probeKey(hostId, dbId),
+          async () => {
+            // 排队期间若被更新的绑定/停止/拨测或宿主切换作废，排到队首后直接跳过 RPC
+            if (!isProbeCurrent(hostId, dbId, seq)) return;
+            let result: K30ProxyProbeResult;
+            let failureMessage: string | null = null;
+            try {
+              const raw = await api.k30ProxyProbeEgress(hostId, dbId);
+              const parsed = normalizeProxyProbeResult(raw);
+              if (!parsed) {
+                failureMessage = 'k30_proxy_probe_egress 返回格式无法识别';
+                result = k30ProbeResultFromError(
+                  JSON.stringify({ code: 'INVALID_RESPONSE', message: failureMessage })
+                );
+              } else {
+                result = parsed;
+              }
+            } catch (err) {
+              const parsedErr = parseK30Error(err);
+              failureMessage = parsedErr.message;
+              result = k30ProbeResultFromError(err);
+            }
+            // 响应返回后再次校验：序号已推进或宿主已切换则丢弃，防止旧结果覆盖新状态
+            if (!isProbeCurrent(hostId, dbId, seq)) return;
+            setProxyProbes((prev) => ({ ...prev, [dbId]: result }));
+            setProbingIds((prev) => prev.filter((id) => id !== dbId));
+            if (announce) {
+              if (result.egressOk) {
+                notify(
+                  `${label ? `「${label}」` : ''}出网已通${result.exitIp ? ` · ${result.exitIp}` : ''}`,
+                  'success'
+                );
+              } else if (label) {
+                if (failureMessage && result.error === 'INVALID_RESPONSE') {
+                  notify(`「${label}」出网拨测返回格式无法识别`, 'error');
+                } else if (failureMessage) {
+                  notify(`「${label}」出网拨测失败：${failureMessage}`, 'error');
+                } else {
+                  notify(`「${label}」出网不通 (${result.error || 'EGRESS_FAILED'})`, 'error');
+                }
+              } else {
+                notify(
+                  `出网拨测失败：${failureMessage || result.error || 'EGRESS_FAILED'}`,
+                  'error'
+                );
+              }
+            }
+          },
+          { token: seq, force }
+        )
+        .catch((err: unknown) => {
+          if (!isProbeCurrent(hostId, dbId, seq)) return;
+          const failure = k30ProbeResultFromError(err);
+          setProxyProbes((prev) => ({ ...prev, [dbId]: failure }));
+          setProbingIds((prev) => prev.filter((id) => id !== dbId));
+          if (announce) notify(`出网拨测失败：${parseK30Error(err).message}`, 'error');
+        });
     },
-    [notify]
+    [isProbeCurrent, notify]
   );
 
   const bindProxyToPhone = async (dbId: string, proxy: ProxyView) => {
     if (!activeHost) return;
     const hostId = activeHost.id;
     const bypass = defaultBypassIps;
+    const bindSeq = beginBindProbe(hostId, dbId);
     setBusyProxyIds((prev) => [...prev, dbId]);
     try {
       await api.k30ProxySetFromXiya(hostId, dbId, proxy.id, null, bypass, []);
-      clearProbe(dbId);
+      if (isProbeCurrent(hostId, dbId, bindSeq)) clearProbeDisplay(hostId, dbId);
       notify(`已绑定「${proxy.label}」，正在拨测出网…`, 'success');
       await loadOverview(hostId);
-      void probeProxyEgress(hostId, dbId, false);
+      scheduleProbe(hostId, dbId, { seq: bindSeq });
     } catch (err) {
       const parsed = parseK30Error(err);
       if (parsed.code === 'LEGACY_PROXY_CONFLICT') {
         notify('检测到旧版代理，请点击「更多/绑代理」一键切换', 'error');
+      } else if (parsed.code === 'PROXY_CLEARED_REBIND_FAILED') {
+        if (isProbeCurrent(hostId, dbId, bindSeq)) {
+          setProxyProbes((prev) => ({
+            ...prev,
+            [dbId]: k30ProbeResultFromError(
+              JSON.stringify({ code: parsed.code, message: parsed.message })
+            ),
+          }));
+          setProbingIds((prev) => prev.filter((id) => id !== dbId));
+        }
+        notify(`严重：${parsed.message}`, 'error');
+        await loadOverview(hostId);
       } else {
         notify(`绑定失败：${parsed.message}`, 'error');
       }
@@ -481,13 +576,14 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
     }
     const hostId = activeHost.id;
     const bypass = defaultBypassIps;
+    const bindSeq = beginBindProbe(hostId, dbId);
     setBusyProxyIds((prev) => [...prev, dbId]);
     try {
       await api.k30ProxySet(hostId, dbId, buildK30ProxyRequestFromVpnNode(node, null, bypass));
-      clearProbe(dbId);
+      if (isProbeCurrent(hostId, dbId, bindSeq)) clearProbeDisplay(hostId, dbId);
       notify(`已绑定「${node.name}」，正在拨测出网…`, 'success');
       await loadOverview(hostId);
-      void probeProxyEgress(hostId, dbId, false);
+      scheduleProbe(hostId, dbId, { seq: bindSeq });
     } catch (err) {
       notify(`绑定失败：${parseK30Error(err).message}`, 'error');
     } finally {
@@ -498,18 +594,19 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
   const handleStopProxyConfirmed = async (dbIds: string[]) => {
     if (!activeHost || dbIds.length === 0) return;
     setConfirmStopProxyIds(null);
+    const hostId = activeHost.id;
     let ok = 0;
     for (const dbId of dbIds) {
+      resetProbe(hostId, dbId);
       try {
-        await api.k30ProxyStop(activeHost.id, dbId, false);
+        await api.k30ProxyStop(hostId, dbId, false);
         ok++;
-        clearProbe(dbId);
       } catch (err) {
         notify(`${dbId} 停止代理失败：${parseK30Error(err).message}`, 'error');
       }
     }
     if (ok > 0) notify(`已停止 ${ok} 台云手机的代理（恢复宿主机直连）`, 'info');
-    await loadOverview(activeHost.id);
+    await loadOverview(hostId);
   };
 
   const handleApplyGlobal = async (targetIds: string[]) => {
@@ -518,8 +615,9 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
     const bypass = defaultBypassIps;
     let ok = 0;
     let fail = 0;
-    const boundIds: string[] = [];
+    const bound: Array<{ dbId: string; seq: number }> = [];
     for (const dbId of targetIds) {
+      const bindSeq = beginBindProbe(hostId, dbId);
       try {
         if (globalDefault.source === 'vpn') {
           const v = vpnNodes.find((n) => n.id === globalDefault.id);
@@ -545,8 +643,8 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
           );
         }
         ok++;
-        boundIds.push(dbId);
-        clearProbe(dbId);
+        bound.push({ dbId, seq: bindSeq });
+        if (isProbeCurrent(hostId, dbId, bindSeq)) clearProbeDisplay(hostId, dbId);
       } catch {
         fail++;
       }
@@ -556,7 +654,7 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
       fail > 0 ? 'error' : 'success'
     );
     await loadOverview(hostId);
-    for (const dbId of boundIds) void probeProxyEgress(hostId, dbId, false);
+    for (const item of bound) scheduleProbe(hostId, item.dbId, { seq: item.seq });
   };
 
   const handleRoundRobinAssign = async (targets: K30InstanceView[]) => {
@@ -585,10 +683,11 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
     setAssignAllOpen(false);
     let ok = 0;
     let fail = 0;
-    const boundIds: string[] = [];
+    const bound: Array<{ dbId: string; seq: number }> = [];
     for (let i = 0; i < targets.length; i++) {
       const inst = targets[i];
       const item = assignMode === 'single' ? compatPool[0] : compatPool[i % compatPool.length];
+      const bindSeq = beginBindProbe(hostId, inst.dbId);
       try {
         if (item.kind === 'proxy') {
           await api.k30ProxySetFromXiya(hostId, inst.dbId, item.p.id, null, bypass, []);
@@ -600,8 +699,8 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
           );
         }
         ok++;
-        boundIds.push(inst.dbId);
-        clearProbe(inst.dbId);
+        bound.push({ dbId: inst.dbId, seq: bindSeq });
+        if (isProbeCurrent(hostId, inst.dbId, bindSeq)) clearProbeDisplay(hostId, inst.dbId);
       } catch {
         fail++;
       }
@@ -611,7 +710,7 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
       fail > 0 ? 'error' : 'success'
     );
     await loadOverview(hostId);
-    for (const dbId of boundIds) void probeProxyEgress(hostId, dbId, false);
+    for (const item of bound) scheduleProbe(hostId, item.dbId, { seq: item.seq });
   };
 
   const copyText = async (text: string, label: string) => {
@@ -783,44 +882,9 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
         </div>
 
         {/* KPI 条（已修复 systemInfo.data 解包，附资源水位条） */}
-        <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
-          <KpiChip
-            icon={<Cpu className="w-3.5 h-3.5" />}
-            label="CPU"
-            value={cpuPercent}
-            percent={typeof sysInfo?.cpu === 'number' ? sysInfo.cpu : Number(sysInfo?.cpu)}
-          />
-          <KpiChip
-            icon={<Server className="w-3.5 h-3.5" />}
-            label="内存"
-            value={memText}
-            percent={typeof sysInfo?.mem_percent === 'number' ? sysInfo.mem_percent : Number(sysInfo?.mem_percent)}
-          />
-          <KpiChip
-            icon={<HardDrive className="w-3.5 h-3.5" />}
-            label="MMC"
-            value={mmcText}
-            percent={typeof sysInfo?.mmc_percent === 'number' ? sysInfo.mmc_percent : Number(sysInfo?.mmc_percent)}
-          />
-          <KpiChip icon={<Thermometer className="w-3.5 h-3.5" />} label="温度" value={tempText} />
-          <KpiChip
-            icon={<Smartphone className="w-3.5 h-3.5" />}
-            label="实例 / 已绑代理"
-            value={`${instances.length} / ${instances.filter((i) => Boolean(i.proxyLabel)).length}`}
-          />
-        </div>
+        <HostKpiGrid sysInfo={sysInfo} instances={instances} />
 
-        {swapStatus.warning && (
-          <div className="rounded-lg border border-[var(--danger)]/50 bg-[var(--danger-soft)] px-3 py-2 text-xs text-[var(--danger)] flex flex-wrap items-center gap-2">
-            <AlertTriangle className="w-4 h-4 shrink-0" />
-            <span className="font-semibold">{swapStatus.warning}</span>
-            {swapStatus.totalMb !== null && (
-              <span className="text-[10px] font-mono opacity-80">
-                Swap 总量 {formatMb(swapStatus.totalMb)}
-              </span>
-            )}
-          </div>
-        )}
+        <SwapWarningBanner warning={swapStatus.warning} totalMb={swapStatus.totalMb} />
 
         {/* 全局默认节点条 */}
         {globalDefault && (
@@ -1212,7 +1276,10 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
                                 probing={probingIds.includes(inst.dbId)}
                                 busy={busyProxyIds.includes(inst.dbId)}
                                 onProbe={() =>
-                                  void probeProxyEgress(activeHost?.id ?? '', inst.dbId, true)
+                                  scheduleProbe(activeHost?.id ?? '', inst.dbId, {
+                                    announce: true,
+                                    force: true
+                                  })
                                 }
                               />
                             )}
@@ -1358,7 +1425,12 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
                       })}
                       probing={probingIds.includes(inst.dbId)}
                       busy={busyProxyIds.includes(inst.dbId)}
-                      onProbe={() => void probeProxyEgress(activeHost?.id ?? '', inst.dbId, true)}
+                      onProbe={() =>
+                        scheduleProbe(activeHost?.id ?? '', inst.dbId, {
+                          announce: true,
+                          force: true
+                        })
+                      }
                     />
                   )}
                   <div className="flex items-center justify-between gap-1 pt-0.5">
@@ -1434,10 +1506,19 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
         proxies={proxies}
         onClose={() => setProxyModalTarget(null)}
         onUpdated={() => {
+          if (activeHost && proxyModalTarget) {
+            resetProbe(activeHost.id, proxyModalTarget.dbId);
+          }
           if (activeHost) void loadOverview(activeHost.id);
         }}
-        onProbeResult={(targetDbId, result) => {
-          setProxyProbes((prev) => ({ ...prev, [targetDbId]: result }));
+        onProbeRequest={(targetDbId, label) => {
+          if (!activeHost) return false;
+          scheduleProbe(activeHost.id, targetDbId, {
+            announce: true,
+            force: true,
+            label
+          });
+          return true;
         }}
         onNotify={notify}
       />
@@ -1571,101 +1652,6 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
               </button>
             </div>
           </div>
-        </div>
-      )}
-    </div>
-  );
-}
-
-function ProxyEgressBadge({
-  status,
-  probing,
-  busy,
-  onProbe
-}: {
-  status: K30ProxyStatusView;
-  probing: boolean;
-  busy?: boolean;
-  onProbe: () => void;
-}) {
-  const colorVar =
-    status.tone === 'success'
-      ? 'var(--success)'
-      : status.tone === 'danger'
-        ? 'var(--danger)'
-        : 'var(--warning)';
-  return (
-    <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
-      <span
-        className="inline-flex items-center gap-1 min-w-0"
-        style={{ color: colorVar }}
-        title={status.title}
-      >
-        <span
-          className={`xiya-status-dot shrink-0 ${status.state === 'egress_ok' ? 'xiya-status-dot-live' : ''}`}
-          style={{ background: colorVar }}
-        />
-        <span className="truncate">{status.label}</span>
-      </span>
-      {status.warning && (
-        <span
-          className="text-[10px] text-[var(--warning)]"
-          title={`${status.warning}（firmware 字段，不代表出网结果）`}
-        >
-          ⚠ {status.warning}
-        </span>
-      )}
-      <button
-        type="button"
-        className="xiya-btn xiya-btn-secondary py-0.5 px-1.5 text-[10px] cursor-pointer"
-        disabled={probing || busy}
-        onClick={onProbe}
-        title="调用 k30_proxy_probe_egress 向云机容器发起真实出网拨测（cbs_proxy_get.healthy 不代表外网已通）"
-      >
-        {probing ? '拨测中…' : '测出网'}
-      </button>
-    </div>
-  );
-}
-
-function KpiChip({
-  icon,
-  label,
-  value,
-  percent
-}: {
-  icon: React.ReactNode;
-  label: string;
-  value: string;
-  percent?: number;
-}) {
-  const clamped =
-    percent !== undefined && Number.isFinite(percent)
-      ? Math.max(0, Math.min(100, percent))
-      : null;
-  const barColor =
-    clamped === null
-      ? 'var(--accent)'
-      : clamped >= 85
-        ? 'var(--danger)'
-        : clamped >= 70
-          ? 'var(--warning)'
-          : 'var(--success)';
-  return (
-    <div className="xiya-subtle rounded-lg px-2.5 py-2 flex flex-col gap-1.5 min-w-0">
-      <div className="flex items-center gap-2 min-w-0">
-        <div className="text-[var(--muted)] shrink-0">{icon}</div>
-        <div className="min-w-0 flex-1">
-          <div className="text-[10px] text-[var(--muted)] truncate">{label}</div>
-          <div className="text-xs font-semibold font-mono tabular-nums text-[var(--text)] truncate">{value}</div>
-        </div>
-      </div>
-      {clamped !== null && (
-        <div className="h-1 w-full rounded-full bg-[var(--border)]/50 overflow-hidden">
-          <div
-            className="h-full rounded-full transition-all duration-300"
-            style={{ width: `${clamped}%`, background: barColor }}
-          />
         </div>
       )}
     </div>
