@@ -1,10 +1,12 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Check, Loader2, Shield, Smartphone, X } from 'lucide-react';
 import { api } from '../../api';
 import type { ProxyView } from '../../types';
 import type { K30GlobalDefaultProxy, K30VpnNode } from '../../utils/vpnParser';
 import { isK30SupportedProtocol, k30ProtocolWarning } from '../../utils/vpnParser';
 import {
+  BoundedProbeQueue,
+  ProbeSequenceGuard,
   type K30HostConfig,
   type K30InstanceView,
   buildK30ProxyRequestFromVpnNode,
@@ -13,6 +15,7 @@ import {
   normalizeProxyProbeResult,
   parseCommaLines,
   parseK30Error,
+  probeKey,
   statusTone
 } from './edgeUtils';
 
@@ -21,6 +24,8 @@ interface BindProxyToEdgeModalProps {
   proxy: ProxyView | null;
   vpnNode?: K30VpnNode | null;
   proxies: ProxyView[];
+  /** 可选的页内共享有界队列；缺省时使用本弹窗自己的并发 2 队列。 */
+  probeQueue?: BoundedProbeQueue;
   onClose: () => void;
   onGlobalDefaultChange?: (next: K30GlobalDefaultProxy | null) => void;
   onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
@@ -31,6 +36,7 @@ export function BindProxyToEdgeModal({
   proxy,
   vpnNode = null,
   proxies,
+  probeQueue: sharedProbeQueue,
   onClose,
   onGlobalDefaultChange,
   onNotify
@@ -46,6 +52,23 @@ export function BindProxyToEdgeModal({
   const [error, setError] = useState<string | null>(null);
   const [conflictIds, setConflictIds] = useState<string[]>([]);
   const [setAsGlobal, setSetAsGlobal] = useState(false);
+  const probeGuardRef = useRef<ProbeSequenceGuard | null>(null);
+  if (!probeGuardRef.current) probeGuardRef.current = new ProbeSequenceGuard();
+  const localProbeQueueRef = useRef<BoundedProbeQueue | null>(null);
+  if (!localProbeQueueRef.current) localProbeQueueRef.current = new BoundedProbeQueue(2);
+  const probeQueue = sharedProbeQueue ?? localProbeQueueRef.current;
+
+  useEffect(() => {
+    const guard = probeGuardRef.current;
+    if (!guard) return;
+    guard.setActiveHost(open ? hostId : '');
+  }, [open, hostId]);
+
+  useEffect(() => {
+    return () => {
+      if (!sharedProbeQueue) localProbeQueueRef.current?.clearPending();
+    };
+  }, [sharedProbeQueue]);
 
   const loadInstances = useCallback(async (targetHostId: string) => {
     if (!targetHostId) {
@@ -121,23 +144,39 @@ export function BindProxyToEdgeModal({
   const protocolWarning = k30ProtocolWarning(activeType);
   const protocolBlocked = protocolWarning?.level === 'unsupported';
 
-  const triggerEgressProbe = (targetHostId: string, dbId: string, label: string) => {
+  const triggerEgressProbe = (
+    targetHostId: string,
+    dbId: string,
+    label: string,
+    seq?: number
+  ) => {
+    const guard = probeGuardRef.current;
+    if (!guard) return;
+    const token = seq ?? guard.next(targetHostId, dbId);
+    if (!guard.isCurrent(targetHostId, dbId, token)) return;
     // 绑定 invoke 已 resolve（Rust 侧会先 stop legacy/cbs 再 set），随后触发真实出网拨测
-    void api
-      .k30ProxyProbeEgress(targetHostId, dbId)
-      .then((raw) => {
-        const result = normalizeProxyProbeResult(raw);
-        if (!result) {
-          onNotify(`「${label}」出网拨测返回格式无法识别`, 'error');
-          return;
+    void probeQueue.enqueue(
+      probeKey(targetHostId, dbId),
+      async () => {
+        if (!guard.isCurrent(targetHostId, dbId, token)) return;
+        try {
+          const raw = await api.k30ProxyProbeEgress(targetHostId, dbId);
+          if (!guard.isCurrent(targetHostId, dbId, token)) return;
+          const result = normalizeProxyProbeResult(raw);
+          if (!result) {
+            onNotify(`「${label}」出网拨测返回格式无法识别`, 'error');
+            return;
+          }
+          if (!result.egressOk) {
+            onNotify(`「${label}」出网不通 (${result.error || 'EGRESS_FAILED'})`, 'error');
+          }
+        } catch (err) {
+          if (!guard.isCurrent(targetHostId, dbId, token)) return;
+          onNotify(`「${label}」出网拨测失败：${parseK30Error(err).message}`, 'error');
         }
-        if (!result.egressOk) {
-          onNotify(`「${label}」出网不通 (${result.error || 'EGRESS_FAILED'})`, 'error');
-        }
-      })
-      .catch((err) => {
-        onNotify(`「${label}」出网拨测失败：${parseK30Error(err).message}`, 'error');
-      });
+      },
+      { token }
+    );
   };
 
   const toggleId = (dbId: string) => {
@@ -160,11 +199,14 @@ export function BindProxyToEdgeModal({
     setError(null);
     const bypassIpList = parseCommaLines(bypassIps);
     let okCount = 0;
-    const boundIds: string[] = [];
+    const bound: Array<{ dbId: string; seq: number }> = [];
     const newConflicts: string[] = [];
     const failed: string[] = [];
+    const guard = probeGuardRef.current!;
+    guard.setActiveHost(hostId);
 
     for (const dbId of targetIds) {
+      const bindSeq = guard.next(hostId, dbId);
       try {
         if (switchLegacyFirst) {
           await api.k30ProxyStop(hostId, dbId, true);
@@ -186,7 +228,7 @@ export function BindProxyToEdgeModal({
           );
         }
         okCount++;
-        boundIds.push(dbId);
+        bound.push({ dbId, seq: bindSeq });
       } catch (err) {
         const parsed = parseK30Error(err);
         if (parsed.code === 'LEGACY_PROXY_CONFLICT') {
@@ -215,7 +257,7 @@ export function BindProxyToEdgeModal({
         }
       }
       onNotify(`已将节点「${activeLabel}」绑定至 ${okCount} 台云手机`, 'success');
-      for (const dbId of boundIds) triggerEgressProbe(hostId, dbId, activeLabel);
+      for (const item of bound) triggerEgressProbe(hostId, item.dbId, activeLabel, item.seq);
       void loadInstances(hostId);
     }
     if (newConflicts.length > 0) {

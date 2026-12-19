@@ -33,6 +33,7 @@ mod tools;
 use tools::{parse_arguments, args_optional_string};
 mod mcp;
 use mcp::mcp;
+mod mcp_media;
 mod rest;
 use rest::rest;
 mod k30_routes;

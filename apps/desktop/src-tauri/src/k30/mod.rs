@@ -2,7 +2,10 @@
 pub mod client;
 pub mod commands;
 pub mod models;
+pub mod probe;
+pub mod proxy_payload;
 pub mod stream_bridge;
+pub mod validation;
 pub mod vpn;
 
 #[cfg(test)]

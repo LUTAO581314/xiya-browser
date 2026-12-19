@@ -1,0 +1,52 @@
+import type { K30ProxyStatusView } from './edgeUtils';
+
+export function ProxyEgressBadge({
+  status,
+  probing,
+  busy,
+  onProbe
+}: {
+  status: K30ProxyStatusView;
+  probing: boolean;
+  busy?: boolean;
+  onProbe: () => void;
+}) {
+  const colorVar =
+    status.tone === 'success'
+      ? 'var(--success)'
+      : status.tone === 'danger'
+        ? 'var(--danger)'
+        : 'var(--warning)';
+  return (
+    <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+      <span
+        className="inline-flex items-center gap-1 min-w-0"
+        style={{ color: colorVar }}
+        title={status.title}
+      >
+        <span
+          className={`xiya-status-dot shrink-0 ${status.state === 'egress_ok' ? 'xiya-status-dot-live' : ''}`}
+          style={{ background: colorVar }}
+        />
+        <span className="truncate">{status.label}</span>
+      </span>
+      {status.warning && (
+        <span
+          className="text-[10px] text-[var(--warning)]"
+          title={`${status.warning}（firmware 字段，不代表出网结果）`}
+        >
+          ⚠ {status.warning}
+        </span>
+      )}
+      <button
+        type="button"
+        className="xiya-btn xiya-btn-secondary py-0.5 px-1.5 text-[10px] cursor-pointer"
+        disabled={probing || busy}
+        onClick={onProbe}
+        title="调用 k30_proxy_probe_egress 向云机容器发起真实出网拨测（cbs_proxy_get.healthy 不代表外网已通）"
+      >
+        {probing ? '拨测中…' : '测出网'}
+      </button>
+    </div>
+  );
+}

@@ -59,4 +59,4 @@ npx skills add https://github.com/vmos-dev/vmos-edge-skills --skill vmos-edge-fl
 
 ## 四、代理是否可用：以真实出网拨测为准
 
-`edge_proxy_get` 返回的 `healthy` 只是 K30 控制面记录（实测 K30 CBS `1.1.9.3.1` 在 SOCKS5/VLESS/Hysteria2 正常出网时仍可能返回 `engineType: 1`、`applied_rev: 0`、`healthy: true`）。判断代理可用**必须**调用 `edge_proxy_probe_egress`，由容器内以 root 身份执行 `curl -sS --max-time 8 https://api.ipify.org` 并通过本地回调取回真实出口 IP 与退出码；只有 `egressOk: true` 且 `exitIp` 合法才算「已通」。`edge_exec_shell` 以 `uid=0(root)` 运行，`adb shell` 为 `uid=2000(shell)`，权限口径不同。
+`edge_proxy_get` 返回的 `healthy` 只是 K30 控制面记录（实测 K30 CBS `1.1.9.3.1` 在 SOCKS5/VLESS/Hysteria2 正常出网时仍可能返回 `engineType: 1`、`applied_rev: 0`、`healthy: true`）。判断代理可用**必须**调用 `edge_proxy_probe_egress`：由容器内以 root 身份执行 `curl https://api.ipify.org`（失败回退 `icanhazip.com`），解析 K30 shell 接口同步 stdout（`data.message` 中的 `XIYA_PROBE:<code>:<ip>`）获取真实出口 IP 与退出码，不绑定或暴露任何本机监听端口；只有 `egressOk: true` 且 `exitIp` 合法才算「已通」。`edge_exec_shell` 以 `uid=0(root)` 运行，`adb shell` 为 `uid=2000(shell)`，权限口径不同。
