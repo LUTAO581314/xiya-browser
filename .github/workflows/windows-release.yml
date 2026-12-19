@@ -1,0 +1,81 @@
+name: Windows desktop release
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref or tag to build (default: main)"
+        required: false
+        default: "main"
+
+permissions:
+  contents: read
+
+jobs:
+  windows-msi:
+    name: Build Windows x64 MSI
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri
+      - name: Prepare bundled Windows kernel
+        shell: pwsh
+        run: |
+          $manifest = Get-Content -Raw -LiteralPath 'kernel/manifest.json' | ConvertFrom-Json
+          $version = $manifest.defaultVersion
+          $kernel = $manifest.versions | Where-Object version -eq $version
+          $asset = $kernel.platforms.'windows-x64'
+          $archive = Join-Path $env:RUNNER_TEMP $asset.filename
+          $destination = Join-Path 'kernel' $version
+
+          Invoke-WebRequest -Uri $asset.url -OutFile $archive
+          $hash = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
+          if ($hash -ne $asset.sha256) {
+            throw "Chromium $version archive checksum did not match kernel/manifest.json"
+          }
+          Expand-Archive -LiteralPath $archive -DestinationPath $destination
+          if (-not (Test-Path -LiteralPath (Join-Path $destination $asset.executableRelativePath) -PathType Leaf)) {
+            throw "Chromium $version executable is missing after extracting the verified archive"
+          }
+      - name: Install desktop frontend dependencies
+        run: pnpm --dir apps/desktop install --frozen-lockfile
+      - name: Build Tauri Windows MSI
+        run: pnpm --dir apps/desktop tauri build --bundles msi
+      - name: Collect MSI and SHA-256 checksum
+        shell: pwsh
+        run: |
+          $pkg = Get-Content -Raw -LiteralPath 'apps/desktop/package.json' | ConvertFrom-Json
+          $ver = $pkg.version
+          $outDir = Join-Path $PWD 'release-out'
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          $msi = Get-ChildItem -Path 'apps/desktop/src-tauri/target/release/bundle/msi' -Filter '*.msi' | Select-Object -First 1
+          if (-not $msi) {
+            throw "No .msi bundle produced"
+          }
+          $targetName = "Xiya-Browser-$ver-windows-x64.msi"
+          $dest = Join-Path $outDir $targetName
+          Copy-Item -LiteralPath $msi.FullName -Destination $dest -Force
+          $sha = (Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash.ToLower()
+          "$sha  $targetName" | Out-File -FilePath (Join-Path $outDir 'SHA256SUMS-windows.txt') -Encoding ascii -NoNewline
+          Write-Host "Prepared $targetName ($sha)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Xiya-windows-x64
+          path: release-out/*
+          compression-level: 0
+          if-no-files-found: error
