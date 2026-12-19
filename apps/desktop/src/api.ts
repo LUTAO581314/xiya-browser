@@ -1277,5 +1277,30 @@ export const api = {
       userProp,
       isRestart: Boolean(isRestart)
     });
+  },
+
+  async k30OpenStreamSession(
+    hostId: string | null | undefined,
+    dbId: string,
+    touchOnly = false
+  ): Promise<import('./components/k30/edgeUtils').K30StreamSessionInfo> {
+    if (!isTauriRuntime()) throw new Error('建立 K30 实时投屏会话需要在 Tauri 桌面端中执行');
+    return invoke('k30_open_stream_session', {
+      hostId: hostId ?? null,
+      dbId,
+      touchOnly
+    });
+  },
+
+  async k30CloseStreamSession(sessionId: string): Promise<boolean> {
+    if (!isTauriRuntime()) return false;
+    return invoke('k30_close_stream_session', { sessionId });
+  },
+
+  async k30ListStreamSessions(): Promise<
+    import('./components/k30/edgeUtils').K30StreamSessionInfo[]
+  > {
+    if (!isTauriRuntime()) return [];
+    return invoke('k30_list_stream_sessions');
   }
 };

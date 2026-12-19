@@ -166,6 +166,84 @@ struct ProxyStopBody {
     holder: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EdgeInputBody {
+    host_id: Option<String>,
+    holder: Option<String>,
+    kind: String,
+    x: Option<i32>,
+    y: Option<i32>,
+    x2: Option<i32>,
+    y2: Option<i32>,
+    duration_ms: Option<u32>,
+    key_code: Option<u32>,
+    text: Option<String>,
+}
+
+fn build_remote_input_shell_cmd(body: &EdgeInputBody) -> Result<String, K30Error> {
+    let kind = body.kind.trim().to_ascii_lowercase();
+    match kind.as_str() {
+        "tap" => {
+            let x = body
+                .x
+                .ok_or_else(|| K30Error::invalid_input("tap 缺少 x 坐标"))?
+                .clamp(0, 10000);
+            let y = body
+                .y
+                .ok_or_else(|| K30Error::invalid_input("tap 缺少 y 坐标"))?
+                .clamp(0, 10000);
+            Ok(format!("input tap {x} {y}"))
+        }
+        "swipe" => {
+            let x1 = body
+                .x
+                .ok_or_else(|| K30Error::invalid_input("swipe 缺少起点 x"))?
+                .clamp(0, 10000);
+            let y1 = body
+                .y
+                .ok_or_else(|| K30Error::invalid_input("swipe 缺少起点 y"))?
+                .clamp(0, 10000);
+            let x2 = body
+                .x2
+                .ok_or_else(|| K30Error::invalid_input("swipe 缺少终点 x2"))?
+                .clamp(0, 10000);
+            let y2 = body
+                .y2
+                .ok_or_else(|| K30Error::invalid_input("swipe 缺少终点 y2"))?
+                .clamp(0, 10000);
+            let dur = body.duration_ms.unwrap_or(280).clamp(50, 3000);
+            Ok(format!("input swipe {x1} {y1} {x2} {y2} {dur}"))
+        }
+        "keyevent" => {
+            let code = body
+                .key_code
+                .ok_or_else(|| K30Error::invalid_input("keyevent 缺少 keyCode"))?;
+            if code > 500 {
+                return Err(K30Error::invalid_input("keyCode 超出有效范围"));
+            }
+            Ok(format!("input keyevent {code}"))
+        }
+        "text" => {
+            let raw = body
+                .text
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| K30Error::invalid_input("text 不能为空"))?;
+            if raw.len() > 512 {
+                return Err(K30Error::invalid_input("单次发送文本不能超过 512 字节"));
+            }
+            let escaped = raw.replace('\'', "'\\''").replace(' ', "%s");
+            Ok(format!("input text '{escaped}'"))
+        }
+        _ => Err(K30Error::invalid_input(format!(
+            "不支持的远程输入类型: {}",
+            body.kind
+        ))),
+    }
+}
+
 /// 挂载 GET 路由（仅需登录鉴权）。
 pub(super) fn edge_get_router() -> Router<Arc<ServerState>> {
     Router::new()
@@ -206,6 +284,10 @@ pub(super) fn edge_post_router() -> Router<Arc<ServerState>> {
         .route(
             "/remote/api/edge/instances/{db_id}/unlock",
             post(api_edge_unlock),
+        )
+        .route(
+            "/remote/api/edge/instances/{db_id}/input",
+            post(api_edge_input),
         )
 }
 
@@ -719,6 +801,49 @@ async fn api_edge_proxy_stop(
     }
 }
 
+async fn api_edge_input(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Path(db_id): Path<String>,
+    body: Bytes,
+) -> Response {
+    if let Err(response) = check_auth(&state, &headers) {
+        return response;
+    }
+    if let Err(response) = require_write_permission(&state.ctx) {
+        return response;
+    }
+    let payload: EdgeInputBody = match parse_body(&body) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+    let shell_cmd = match build_remote_input_shell_cmd(&payload) {
+        Ok(cmd) => cmd,
+        Err(err) => return k30_error_response(err),
+    };
+    let (host_id, client) = match resolve_client(&state.ctx, payload.host_id.as_deref()) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    if let Err(owner) =
+        state
+            .k30_leases
+            .check_allowed(&host_id, &db_id, payload.holder.as_deref(), Instant::now())
+    {
+        return lock_conflict_response(&owner);
+    }
+    match client.exec_shell(&db_id, &shell_cmd).await {
+        Ok(data) => {
+            audit_edge_op("input", &host_id, &db_id, payload.holder.as_deref(), true);
+            json_response(StatusCode::OK, json!({ "ok": true, "data": data }))
+        }
+        Err(err) => {
+            audit_edge_op("input", &host_id, &db_id, payload.holder.as_deref(), false);
+            k30_error_response(err)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -761,5 +886,53 @@ mod tests {
         assert!(!serialized.contains("hidden"));
         assert!(clean.get("adi_pass").is_none());
         assert_eq!(clean["db_id"], "EDGE1");
+    }
+
+    #[test]
+    fn remote_input_shell_builder_validates_and_escapes() {
+        let tap = build_remote_input_shell_cmd(&EdgeInputBody {
+            host_id: None,
+            holder: None,
+            kind: "tap".to_string(),
+            x: Some(360),
+            y: Some(640),
+            x2: None,
+            y2: None,
+            duration_ms: None,
+            key_code: None,
+            text: None,
+        })
+        .expect("tap cmd");
+        assert_eq!(tap, "input tap 360 640");
+
+        let text = build_remote_input_shell_cmd(&EdgeInputBody {
+            host_id: None,
+            holder: None,
+            kind: "text".to_string(),
+            x: None,
+            y: None,
+            x2: None,
+            y2: None,
+            duration_ms: None,
+            key_code: None,
+            text: Some("hello 'world'".to_string()),
+        })
+        .expect("text cmd");
+        assert_eq!(text, "input text 'hello%s'\\''world'\\'''");
+
+        let bad = build_remote_input_shell_cmd(&EdgeInputBody {
+            host_id: None,
+            holder: None,
+            kind: "rm".to_string(),
+            x: None,
+            y: None,
+            x2: None,
+            y2: None,
+            duration_ms: None,
+            key_code: None,
+            text: None,
+        })
+        .expect_err("reject unsupported kind");
+        assert_eq!(bad.code, K30ErrorCode::InvalidInput);
     }
 }
