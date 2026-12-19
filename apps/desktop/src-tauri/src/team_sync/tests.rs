@@ -412,6 +412,7 @@ fn pull_payload_meets_local_merge_path() {
         webhook: Default::default(),
         relay: Default::default(),
         local_team_server: Default::default(),
+        k30_hosts: vec![],
     };
     merge_profile_into(&mut state.profiles, &mut state.groups, profile);
     assert_eq!(state.profiles.len(), 1);

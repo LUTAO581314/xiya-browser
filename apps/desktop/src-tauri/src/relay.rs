@@ -157,7 +157,13 @@ pub fn relay_base_url(server_url: &str, host_id: &str) -> Option<String> {
     if !server.starts_with("https://") && !server.starts_with("http://") {
         return None;
     }
-    let host_id = validate_host_id(host_id).ok()?;
+    let host_id = match validate_host_id(host_id) {
+        Ok(valid) => valid,
+        Err(err) => {
+            eprintln!("[relay] 无效的 host_id，跳过生成中继地址: {err}");
+            return None;
+        }
+    };
     Some(format!("{server}/relay/{host_id}/remote"))
 }
 
@@ -545,7 +551,11 @@ fn decode_binary_tunnel(bytes: &[u8]) -> Option<(u8, u64, &[u8])> {
         return None;
     }
     let kind = bytes[0];
-    let id = u64::from_be_bytes(bytes[1..BIN_HEADER_LEN].try_into().ok()?);
+    let id_bytes: [u8; 8] = match bytes[1..BIN_HEADER_LEN].try_into() {
+        Ok(buf) => buf,
+        Err(_) => return None,
+    };
+    let id = u64::from_be_bytes(id_bytes);
     Some((kind, id, &bytes[BIN_HEADER_LEN..]))
 }
 
@@ -556,7 +566,11 @@ fn transcode_xyf1_to_legacy_json(bytes: &[u8]) -> Option<Value> {
     let flags = bytes[4];
     let width = u16::from_be_bytes([bytes[8], bytes[9]]);
     let height = u16::from_be_bytes([bytes[10], bytes[11]]);
-    let ts_ms = u64::from_be_bytes(bytes[12..20].try_into().ok()?);
+    let ts_bytes: [u8; 8] = match bytes[12..20].try_into() {
+        Ok(buf) => buf,
+        Err(_) => return None,
+    };
+    let ts_ms = u64::from_be_bytes(ts_bytes);
     let jpeg = &bytes[XYF1_HEADER_LEN..];
     Some(json!({
         "type": "frame",

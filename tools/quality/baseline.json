@@ -21,15 +21,11 @@
   },
   "silent_discard_baselines": {
     "apps/desktop/src-tauri/src/kernel.rs": 1,
-    "apps/desktop/src-tauri/src/relay.rs": 3,
     "apps/desktop/src-tauri/src/session_tabs.rs": 2,
     "apps/desktop/src-tauri/src/updates.rs": 3,
-    "apps/desktop/src-tauri/src/cdp/cookies.rs": 3,
     "apps/desktop/src-tauri/src/local_api/rest.rs": 1,
     "apps/desktop/src-tauri/src/remote_console/auth.rs": 2,
     "apps/desktop/src-tauri/src/remote_console/controller.rs": 1,
-    "apps/desktop/src-tauri/src/remote_console/http_api.rs": 3,
-    "apps/desktop/src-tauri/src/team_sync/session_pack.rs": 4,
     "apps/desktop/src-tauri/src/team_sync/snapshot.rs": 2,
     "apps/team-server/src/hub.rs": 3
   },

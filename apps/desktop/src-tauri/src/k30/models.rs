@@ -1,0 +1,587 @@
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::fmt;
+
+use crate::models::ProxyConfig;
+
+// ============================================================
+// K30 Host 配置
+// ============================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct K30HostConfig {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub is_default: bool,
+}
+
+// ============================================================
+// 错误码 / 错误结构
+// ============================================================
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum K30ErrorCode {
+    InvalidInput,
+    HostNotFound,
+    Network,
+    HttpStatus,
+    ApiBusinessError,
+    LegacyProxyConflict,
+    InvalidResponse,
+    Storage,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct K30Error {
+    pub code: K30ErrorCode,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_code: Option<i64>,
+}
+
+impl K30Error {
+    pub fn new(code: K30ErrorCode, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            http_status: None,
+            api_code: None,
+        }
+    }
+
+    pub fn invalid_input(message: impl Into<String>) -> Self {
+        Self::new(K30ErrorCode::InvalidInput, message)
+    }
+
+    pub fn host_not_found(message: impl Into<String>) -> Self {
+        Self::new(K30ErrorCode::HostNotFound, message)
+    }
+
+    pub fn network(message: impl Into<String>) -> Self {
+        Self::new(K30ErrorCode::Network, message)
+    }
+
+    pub fn http_status(status: u16, message: impl Into<String>) -> Self {
+        Self {
+            code: K30ErrorCode::HttpStatus,
+            message: message.into(),
+            http_status: Some(status),
+            api_code: None,
+        }
+    }
+
+    pub fn business(api_code: i64, message: impl Into<String>) -> Self {
+        Self {
+            code: K30ErrorCode::ApiBusinessError,
+            message: message.into(),
+            http_status: None,
+            api_code: Some(api_code),
+        }
+    }
+
+    pub fn legacy_conflict(message: impl Into<String>) -> Self {
+        Self::new(K30ErrorCode::LegacyProxyConflict, message)
+    }
+
+    pub fn invalid_response(message: impl Into<String>) -> Self {
+        Self::new(K30ErrorCode::InvalidResponse, message)
+    }
+
+    pub fn storage(message: impl Into<String>) -> Self {
+        Self::new(K30ErrorCode::Storage, message)
+    }
+
+    /// 返回稳定的错误字符串 `"SCREAMING_SNAKE_CASE: message"`，便于日志与持久化。
+    pub fn to_string_code(&self) -> String {
+        let code_str = match serde_json::to_value(self.code) {
+            Ok(Value::String(s)) => s,
+            Ok(other) => other.to_string(),
+            Err(_) => format!("{:?}", self.code),
+        };
+        format!("{}: {}", code_str, self.message)
+    }
+
+    /// 序列化为前端可消费的 JSON 值。
+    pub fn to_value(&self) -> Value {
+        match serde_json::to_value(self) {
+            Ok(v) => v,
+            Err(_) => serde_json::json!({
+                "code": "STORAGE",
+                "message": self.message.clone(),
+            }),
+        }
+    }
+}
+
+impl fmt::Display for K30Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.to_string_code())
+    }
+}
+
+impl std::error::Error for K30Error {}
+
+// ============================================================
+// K30 代理请求 DTO
+// 对应 POST /android_api/v1/cbs_proxy_set/{db_id}
+// ============================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct K30ProxyTransit {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub proxy_type: String,
+    pub server: String,
+    pub port: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extra: Option<Map<String, Value>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct K30ProxyRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extra: Option<Map<String, Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transit: Option<K30ProxyTransit>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bypass_ip_list: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bypass_domain_list: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub udp_disabled: Option<bool>,
+}
+
+// ============================================================
+// K30 实例操作枚举
+// ============================================================
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum K30InstanceAction {
+    Run,
+    Stop,
+    Reboot,
+    Reset,
+    Delete,
+    ReplaceDevinfo,
+}
+
+impl K30InstanceAction {
+    pub fn endpoint(&self) -> &'static str {
+        match self {
+            K30InstanceAction::Run => "/container_api/v1/run",
+            K30InstanceAction::Stop => "/container_api/v1/stop",
+            K30InstanceAction::Reboot => "/container_api/v1/reboot",
+            K30InstanceAction::Reset => "/container_api/v1/reset",
+            K30InstanceAction::Delete => "/container_api/v1/delete",
+            K30InstanceAction::ReplaceDevinfo => "/container_api/v1/replace_devinfo",
+        }
+    }
+}
+
+// ============================================================
+// K30 创建实例输入
+// 前置：Tauri 前端使用 camelCase；K30 body 由 to_api_body 输出
+// ============================================================
+
+fn default_count() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct K30CreateInstanceInput {
+    pub user_name: String,
+    pub image_repository: String,
+    #[serde(default)]
+    pub adi_id: Option<u64>,
+    #[serde(default = "default_count")]
+    pub count: u32,
+    #[serde(default)]
+    pub bool_start: bool,
+    #[serde(default)]
+    pub bool_macvlan: bool,
+    #[serde(default)]
+    pub country: Option<String>,
+    #[serde(default)]
+    pub locale: Option<String>,
+    #[serde(default)]
+    pub timezone: Option<String>,
+    #[serde(default)]
+    pub resolution: Option<Value>,
+    #[serde(default)]
+    pub user_prop: Option<String>,
+}
+
+impl K30CreateInstanceInput {
+    /// 输出 K30 `/container_api/v1/create` 请求体。
+    /// 注意 K30 对 `adi_id` 使用 `adiID`，对 `user_prop` 使用 `userProp`，其余为 snake_case。
+    pub fn to_api_body(&self) -> Value {
+        let mut map = Map::new();
+        map.insert("user_name".into(), Value::String(self.user_name.clone()));
+        map.insert(
+            "image_repository".into(),
+            Value::String(self.image_repository.clone()),
+        );
+        if let Some(adi) = self.adi_id {
+            map.insert("adiID".into(), Value::from(adi));
+        }
+        map.insert("count".into(), Value::from(self.count));
+        map.insert("bool_start".into(), Value::Bool(self.bool_start));
+        map.insert("bool_macvlan".into(), Value::Bool(self.bool_macvlan));
+        if let Some(ref v) = self.country {
+            map.insert("country".into(), Value::String(v.clone()));
+        }
+        if let Some(ref v) = self.locale {
+            map.insert("locale".into(), Value::String(v.clone()));
+        }
+        if let Some(ref v) = self.timezone {
+            map.insert("timezone".into(), Value::String(v.clone()));
+        }
+        if let Some(ref v) = self.resolution {
+            map.insert("resolution".into(), v.clone());
+        }
+        if let Some(ref v) = self.user_prop {
+            map.insert("userProp".into(), Value::String(v.clone()));
+        }
+        Value::Object(map)
+    }
+}
+
+// ============================================================
+// K30 克隆实例输入
+// ============================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct K30CloneInstanceInput {
+    pub db_id: String,
+    pub user_name: String,
+    #[serde(default = "default_count")]
+    pub count: u32,
+    #[serde(default)]
+    pub update_prop: bool,
+}
+
+impl K30CloneInstanceInput {
+    /// 输出 K30 `clone` 请求体（snake_case，与主 API 约定一致）。
+    pub fn to_api_body(&self) -> Value {
+        let mut map = Map::new();
+        map.insert("user_name".into(), Value::String(self.user_name.clone()));
+        map.insert("count".into(), Value::from(self.count));
+        map.insert("update_prop".into(), Value::Bool(self.update_prop));
+        Value::Object(map)
+    }
+
+    /// 若 K30 使用 `/clone/{db_id}` 路径可由调用方取用。
+    pub fn db_id_segment(&self) -> &str {
+        &self.db_id
+    }
+}
+
+// ============================================================
+// 纯函数：URL / db_id 校验
+// ============================================================
+
+/// 规范化 K30 Host 的 Base URL：
+/// - 仅接受 `http://` 或 `https://`
+/// - 去尾部 `/`
+/// - 拒绝空值、非 http(s)、以及 authority 中含 `@`（userinfo）
+pub fn normalize_base_url(raw: &str) -> Result<String, K30Error> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(K30Error::invalid_input("Base URL 不能为空"));
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = if lower.starts_with("http://") {
+        &trimmed[7..]
+    } else if lower.starts_with("https://") {
+        &trimmed[8..]
+    } else {
+        return Err(K30Error::invalid_input("Base URL 必须以 http:// 或 https:// 开头"));
+    };
+
+    // 提取 authority（第一个 / ? # 之前的部分）
+    let authority = rest
+        .split(|c| c == '/' || c == '?' || c == '#')
+        .next()
+        .unwrap_or("");
+    if authority.is_empty() {
+        return Err(K30Error::invalid_input("Base URL 缺少主机地址"));
+    }
+    if authority.contains('@') {
+        return Err(K30Error::invalid_input("Base URL 不允许内嵌凭据"));
+    }
+
+    let cleaned = trimmed.trim_end_matches('/').to_string();
+    if cleaned.ends_with("://") {
+        return Err(K30Error::invalid_input("Base URL 缺少主机地址"));
+    }
+    Ok(cleaned)
+}
+
+/// 校验 K30 实例 `db_id`：非空、≤128 字符、仅允许字母数字与 `_ - .`、禁止 `/` 与 `..`。
+pub fn validate_db_id(raw: &str) -> Result<String, K30Error> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(K30Error::invalid_input("实例 db_id 不能为空"));
+    }
+    if trimmed.len() > 128 {
+        return Err(K30Error::invalid_input("实例 db_id 长度超过上限"));
+    }
+    if trimmed.contains('/') || trimmed.contains("..") {
+        return Err(K30Error::invalid_input("实例 db_id 含非法路径字符"));
+    }
+    let ok = trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.');
+    if !ok {
+        return Err(K30Error::invalid_input("实例 db_id 仅允许字母数字与 _ - ."));
+    }
+    Ok(trimmed.to_string())
+}
+
+// ============================================================
+// 纯函数：脱敏
+// ============================================================
+
+/// 对代理 URI 中的口令进行脱敏：
+/// - `scheme://user:pass@host:port` -> `scheme://user:***@host:port`
+/// - `vmess://` / `ss://` / `vless://` / `trojan://`（通常为 base64 编码） -> `scheme://***REDACTED***`
+/// - 其他情况原样返回
+pub fn redact_proxy_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    for scheme in ["vmess://", "ss://", "vless://", "trojan://"] {
+        if lower.starts_with(scheme) {
+            return format!("{}***REDACTED***", scheme);
+        }
+    }
+
+    if let Some(scheme_idx) = trimmed.find("://") {
+        let scheme_end = scheme_idx + 3;
+        let scheme = &trimmed[..scheme_end];
+        let rest = &trimmed[scheme_end..];
+        if let Some(at_pos) = rest.find('@') {
+            let userinfo = &rest[..at_pos];
+            let host_part = &rest[at_pos..];
+            let user = match userinfo.find(':') {
+                Some(colon) => &userinfo[..colon],
+                None => userinfo,
+            };
+            return format!("{}{}:***{}", scheme, user, host_part);
+        }
+    }
+
+    trimmed.to_string()
+}
+
+/// 递归脱敏 JSON 中的敏感字段（password/uuid/secret/token/key/auth/proxyUrl）。
+pub fn redact_json_secrets(val: &Value) -> Value {
+    match val {
+        Value::Object(map) => {
+            let mut out = Map::new();
+            for (k, v) in map {
+                let lower = k.to_ascii_lowercase();
+                if lower == "proxyurl" {
+                    match v {
+                        Value::String(s) => {
+                            out.insert(k.clone(), Value::String(redact_proxy_url(s)));
+                        }
+                        _ => {
+                            out.insert(k.clone(), Value::String("***REDACTED***".into()));
+                        }
+                    }
+                    continue;
+                }
+                let is_secret = lower.contains("password")
+                    || lower.contains("passwd")
+                    || lower.contains("pwd")
+                    || lower.contains("uuid")
+                    || lower.contains("secret")
+                    || lower.contains("token")
+                    || lower.contains("auth")
+                    || lower.contains("key");
+                if is_secret {
+                    out.insert(k.clone(), Value::String("***REDACTED***".into()));
+                } else {
+                    out.insert(k.clone(), redact_json_secrets(v));
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(redact_json_secrets).collect()),
+        other => other.clone(),
+    }
+}
+
+/// 返回一份脱敏后的 `K30ProxyRequest` JSON 视图，用于日志与 UI 回显。
+pub fn redact_proxy_request(req: &K30ProxyRequest) -> Value {
+    match serde_json::to_value(req) {
+        Ok(v) => redact_json_secrets(&v),
+        Err(_) => Value::Null,
+    }
+}
+
+// ============================================================
+// 纯函数：ProxyConfig -> K30ProxyRequest
+// ============================================================
+
+fn map_proxy_type(raw: &str) -> Result<String, K30Error> {
+    let lower = raw.trim().to_ascii_lowercase();
+    let mapped = match lower.as_str() {
+        "http" | "https" => "http",
+        "socks5" | "socks" => "socks5",
+        "ss" | "shadowsocks" => "ss",
+        "vmess" => "vmess",
+        "vless" => "vless",
+        _ => {
+            return Err(K30Error::invalid_input(format!(
+                "不支持的代理类型：{}",
+                raw
+            )));
+        }
+    };
+    Ok(mapped.to_string())
+}
+
+fn build_extra(username: Option<&str>, password: Option<&str>) -> Option<Map<String, Value>> {
+    let mut extra = Map::new();
+    if let Some(u) = username {
+        if !u.is_empty() {
+            extra.insert("username".into(), Value::String(u.to_string()));
+        }
+    }
+    if let Some(p) = password {
+        if !p.is_empty() {
+            extra.insert("password".into(), Value::String(p.to_string()));
+        }
+    }
+    if extra.is_empty() {
+        None
+    } else {
+        Some(extra)
+    }
+}
+
+/// 将仓库内的 `ProxyConfig` 转换为 K30 `cbs_proxy_set` 请求。
+/// - 出口：`exit`
+/// - 中继：`transit`（可为 None）
+/// - `username` / `password` 非空时写入 `extra`
+pub fn proxy_config_to_k30_request(
+    exit: &ProxyConfig,
+    transit: Option<&ProxyConfig>,
+    bypass_ip_list: Vec<String>,
+    bypass_domain_list: Vec<String>,
+) -> Result<K30ProxyRequest, K30Error> {
+    let proxy_type = map_proxy_type(&exit.proxy_type)?;
+
+    let server = exit.host.trim();
+    if server.is_empty() {
+        return Err(K30Error::invalid_input("出口代理 host 不能为空"));
+    }
+    if exit.port == 0 {
+        return Err(K30Error::invalid_input("出口代理 port 无效"));
+    }
+
+    let extra = build_extra(Some(exit.username.as_str()), Some(exit.password.as_str()));
+
+    let transit_req = match transit {
+        Some(t) => {
+            let t_type = map_proxy_type(&t.proxy_type)?;
+            let t_server = t.host.trim();
+            if t_server.is_empty() {
+                return Err(K30Error::invalid_input("中转代理 host 不能为空"));
+            }
+            if t.port == 0 {
+                return Err(K30Error::invalid_input("中转代理 port 无效"));
+            }
+            let t_extra = build_extra(Some(t.username.as_str()), Some(t.password.as_str()));
+            Some(K30ProxyTransit {
+                name: Some(t.label.clone()),
+                proxy_type: t_type,
+                server: t_server.to_string(),
+                port: t.port,
+                extra: t_extra,
+            })
+        }
+        None => None,
+    };
+
+    Ok(K30ProxyRequest {
+        name: Some(exit.label.clone()),
+        proxy_type: Some(proxy_type),
+        server: Some(server.to_string()),
+        port: Some(exit.port),
+        proxy_url: None,
+        extra,
+        transit: transit_req,
+        bypass_ip_list,
+        bypass_domain_list,
+        rules: Vec::new(),
+        udp_disabled: None,
+    })
+}
+
+// ============================================================
+// 纯函数：代理 URI -> K30ProxyRequest
+// ============================================================
+
+const ALLOWED_URI_SCHEMES: [&str; 6] = [
+    "socks5://",
+    "http://",
+    "https://",
+    "ss://",
+    "vmess://",
+    "vless://",
+];
+
+/// 解析单条代理 URI，返回直通模式的 `K30ProxyRequest`（仅填 `proxyUrl`）。
+pub fn parse_proxy_uri_to_request(
+    uri: &str,
+    name: Option<String>,
+) -> Result<K30ProxyRequest, K30Error> {
+    let trimmed = uri.trim();
+    if trimmed.is_empty() {
+        return Err(K30Error::invalid_input("代理 URI 不能为空"));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !ALLOWED_URI_SCHEMES.iter().any(|s| lower.starts_with(s)) {
+        return Err(K30Error::invalid_input(
+            "代理 URI 必须以 socks5/http/https/ss/vmess/vless 开头",
+        ));
+    }
+    Ok(K30ProxyRequest {
+        name,
+        proxy_url: Some(trimmed.to_string()),
+        ..Default::default()
+    })
+}

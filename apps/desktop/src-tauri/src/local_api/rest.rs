@@ -374,6 +374,12 @@ pub(super) async fn rest(
     body: Value,
 ) -> HttpResponse {
     let parts: Vec<_> = path.split('/').collect();
+    if let Some(edge_response) =
+        super::k30_routes::handle_edge_rest(ctx, method.as_str(), &parts, query.unwrap_or(""), &body)
+            .await
+    {
+        return edge_response;
+    }
     let result = match (method, parts.as_slice()) {
         (&Method::GET, ["", "api", "v1", "profiles"]) => profiles(ctx),
         (&Method::GET, ["", "api", "v1", "sessions"]) => Ok(sessions(ctx).await),

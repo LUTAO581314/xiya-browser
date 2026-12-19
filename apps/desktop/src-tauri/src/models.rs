@@ -330,6 +330,9 @@ pub struct PersistedState {
     /// 本机内嵌 Team Server 配置（默认关闭，支持在桌面端一键运行本机团队服务）。
     #[serde(default)]
     pub local_team_server: crate::local_team_server::LocalTeamServerConfig,
+    /// VMOS Edge K30 边缘实机宿主机列表（默认空，由用户按需添加）。
+    #[serde(default)]
+    pub k30_hosts: Vec<crate::k30::models::K30HostConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

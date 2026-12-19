@@ -6,6 +6,7 @@ mod folder_picker;
 pub mod guardrails;
 pub mod humanizer;
 pub mod hygiene;
+pub mod k30;
 pub mod kernel;
 pub mod launcher;
 pub mod local_api;
@@ -1614,6 +1615,24 @@ pub fn run() {
             get_profile_guardrails,
             save_profile_guardrails,
             reset_profile_cooldown,
+            k30::commands::k30_list_hosts,
+            k30::commands::k30_save_host,
+            k30::commands::k30_delete_host,
+            k30::commands::k30_host_overview,
+            k30::commands::k30_list_images,
+            k30::commands::k30_list_adi,
+            k30::commands::k30_list_instances,
+            k30::commands::k30_create_instance,
+            k30::commands::k30_clone_instance,
+            k30::commands::k30_instance_action,
+            k30::commands::k30_adb_info,
+            k30::commands::k30_screenshot,
+            k30::commands::k30_proxy_get,
+            k30::commands::k30_proxy_set,
+            k30::commands::k30_proxy_set_from_xiya,
+            k30::commands::k30_proxy_stop,
+            k30::commands::k30_proxy_switch_from_legacy,
+            k30::commands::k30_control_forward,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Xiya Browser tauri application");

@@ -802,12 +802,17 @@ pub(super) async fn mcp(
             json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":{"name":SERVICE_NAME,"version":VERSION}})
         }
         Some("ping") => json!({}),
-        Some("tools/list") => json!({"tools": tools()}),
+        Some("tools/list") => {
+            let mut list = tools();
+            list.extend(super::k30_mcp::edge_tools());
+            json!({"tools": list})
+        }
         Some("tools/call") => {
             let Some(name) = message.pointer("/params/name").and_then(Value::as_str) else {
                 return rpc_error(id, -32602, "Unknown tool");
             };
-            if !TOOL_NAMES.contains(&name) {
+            let is_edge_tool = super::k30_mcp::EDGE_TOOL_NAMES.contains(&name);
+            if !TOOL_NAMES.contains(&name) && !is_edge_tool {
                 return rpc_error(id, -32602, "Unknown tool");
             }
             let args = match parse_arguments(message.pointer("/params/arguments")) {
@@ -833,6 +838,10 @@ pub(super) async fn mcp(
                         Err(response) => return response,
                     }
                 }
+                _ if is_edge_tool => match super::k30_mcp::dispatch_edge_tool(ctx, name, &args).await {
+                    Some(inner) => inner,
+                    None => return rpc_error(id, -32602, "Unknown tool"),
+                },
                 _ => return rpc_error(id, -32602, "Unknown tool"),
             };
             match result {

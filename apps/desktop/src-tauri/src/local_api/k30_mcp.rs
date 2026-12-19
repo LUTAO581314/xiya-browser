@@ -1,0 +1,317 @@
+// K30 边缘实机（edge_*）MCP 工具定义与分发
+use serde_json::{json, Map, Value};
+
+use crate::k30::client::K30Client;
+use crate::k30::commands::{build_xiya_proxy_request_in, list_hosts_in, resolve_host_in};
+use crate::k30::models::{
+    K30CreateInstanceInput, K30Error, K30InstanceAction, K30ProxyRequest,
+};
+use crate::AppContext;
+
+pub(super) const EDGE_TOOL_NAMES: [&str; 10] = [
+    "edge_list_hosts",
+    "edge_host_status",
+    "edge_list_instances",
+    "edge_create_instance",
+    "edge_instance_action",
+    "edge_proxy_get",
+    "edge_proxy_set",
+    "edge_proxy_stop",
+    "edge_screenshot",
+    "edge_adb_info",
+];
+
+fn edge_tool(name: &str, description: &str, properties: Value, required: Value) -> Value {
+    json!({
+        "name": name,
+        "description": description,
+        "inputSchema": {
+            "type": "object",
+            "properties": properties,
+            "required": required,
+            "additionalProperties": false
+        }
+    })
+}
+
+pub(super) fn edge_tools() -> Vec<Value> {
+    vec![
+        edge_tool(
+            "edge_list_hosts",
+            "列出已在 Xiya 中配置的 VMOS Edge K30 边缘实机宿主机列表。",
+            json!({}),
+            json!([]),
+        ),
+        edge_tool(
+            "edge_host_status",
+            "查询指定或默认 K30 宿主机的心跳、系统资源、网络、存储、镜像、ADI 与实例概览。",
+            json!({
+                "hostId": { "type": "string", "description": "可选，K30 宿主机 ID；省略时取默认宿主机。" }
+            }),
+            json!([]),
+        ),
+        edge_tool(
+            "edge_list_instances",
+            "列出指定或默认 K30 宿主机上的虚拟 Android 实例详情。",
+            json!({
+                "hostId": { "type": "string" }
+            }),
+            json!([]),
+        ),
+        edge_tool(
+            "edge_create_instance",
+            "在 K30 宿主机上创建一个或多个虚拟 Android 实例（异步任务）。",
+            json!({
+                "hostId": { "type": "string" },
+                "userName": { "type": "string" },
+                "imageRepository": { "type": "string" },
+                "adiId": { "type": "integer" },
+                "count": { "type": "integer", "minimum": 1, "maximum": 12 },
+                "boolStart": { "type": "boolean" },
+                "boolMacvlan": { "type": "boolean" },
+                "country": { "type": "string" },
+                "locale": { "type": "string" },
+                "timezone": { "type": "string" },
+                "resolution": { "type": "object" },
+                "userProp": { "type": "string" }
+            }),
+            json!(["userName", "imageRepository"]),
+        ),
+        edge_tool(
+            "edge_instance_action",
+            "对 K30 实例批量执行 run / stop / reboot / reset / delete / replace_devinfo（一键新机）。",
+            json!({
+                "hostId": { "type": "string" },
+                "action": {
+                    "type": "string",
+                    "enum": ["run", "stop", "reboot", "reset", "delete", "replace_devinfo"]
+                },
+                "dbIds": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "minItems": 1
+                }
+            }),
+            json!(["action", "dbIds"]),
+        ),
+        edge_tool(
+            "edge_proxy_get",
+            "查询指定 K30 实例在 shared-mihomo TPROXY 路径下的脱敏代理状态。",
+            json!({
+                "hostId": { "type": "string" },
+                "dbId": { "type": "string" }
+            }),
+            json!(["dbId"]),
+        ),
+        edge_tool(
+            "edge_proxy_set",
+            "通过 shared-mihomo TPROXY (cbs_proxy_set) 为 K30 实例绑定或覆盖代理，支持 Xiya 代理库、proxyUrl 与 transit 链式代理。",
+            json!({
+                "hostId": { "type": "string" },
+                "dbId": { "type": "string" },
+                "proxyId": { "type": "string", "description": "可选，引用 Xiya 已保存的出口代理 ID。" },
+                "transitProxyId": { "type": "string", "description": "可选，引用 Xiya 已保存的中转节点 ID。" },
+                "proxyUrl": { "type": "string" },
+                "name": { "type": "string" },
+                "proxyType": { "type": "string", "enum": ["socks5", "http", "shadowsocks", "vmess", "vless"] },
+                "server": { "type": "string" },
+                "port": { "type": "integer" },
+                "extra": { "type": "object" },
+                "transit": { "type": "object" },
+                "bypassIpList": { "type": "array", "items": { "type": "string" } },
+                "bypassDomainList": { "type": "array", "items": { "type": "string" } },
+                "switchFromLegacy": { "type": "boolean", "description": "若为 true，先停止旧版 legacy 代理再切换至 shared-mihomo。" }
+            }),
+            json!(["dbId"]),
+        ),
+        edge_tool(
+            "edge_proxy_stop",
+            "停止指定 K30 实例代理（注意：fail-open 语义，停止后回退宿主机直连）。",
+            json!({
+                "hostId": { "type": "string" },
+                "dbId": { "type": "string" },
+                "legacy": { "type": "boolean" }
+            }),
+            json!(["dbId"]),
+        ),
+        edge_tool(
+            "edge_screenshot",
+            "获取指定 K30 实例的实时截图（返回 base64 dataUrl）。",
+            json!({
+                "hostId": { "type": "string" },
+                "dbId": { "type": "string" }
+            }),
+            json!(["dbId"]),
+        ),
+        edge_tool(
+            "edge_adb_info",
+            "获取指定 K30 实例的 ADB 连接命令。",
+            json!({
+                "hostId": { "type": "string" },
+                "dbId": { "type": "string" }
+            }),
+            json!(["dbId"]),
+        ),
+    ]
+}
+
+fn err_str(err: K30Error) -> String {
+    serde_json::to_string(&err.to_value()).unwrap_or_else(|_| err.message)
+}
+
+fn opt_str(args: &Map<String, Value>, key: &str) -> Option<String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn req_str(args: &Map<String, Value>, key: &str) -> Result<String, String> {
+    opt_str(args, key)
+        .ok_or_else(|| err_str(K30Error::invalid_input(format!("缺少必填参数: {key}"))))
+}
+
+fn opt_str_list(args: &Map<String, Value>, key: &str) -> Vec<String> {
+    args.get(key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn client_for(ctx: &AppContext, args: &Map<String, Value>) -> Result<K30Client, String> {
+    let host_id = opt_str(args, "hostId");
+    let host = resolve_host_in(ctx, host_id.as_deref()).map_err(err_str)?;
+    K30Client::new(&host.base_url).map_err(err_str)
+}
+
+pub(super) async fn dispatch_edge_tool(
+    ctx: &AppContext,
+    name: &str,
+    args: &Map<String, Value>,
+) -> Option<Result<Value, String>> {
+    if !EDGE_TOOL_NAMES.contains(&name) {
+        return None;
+    }
+    let result = match name {
+        "edge_list_hosts" => list_hosts_in(ctx).map(|h| json!(h)).map_err(err_str),
+        "edge_host_status" => match client_for(ctx, args) {
+            Ok(client) => client.host_overview().await.map_err(err_str),
+            Err(e) => Err(e),
+        },
+        "edge_list_instances" => match client_for(ctx, args) {
+            Ok(client) => client.list_instances().await.map(|v| json!(v)).map_err(err_str),
+            Err(e) => Err(e),
+        },
+        "edge_create_instance" => {
+            let mut body = Value::Object(args.clone());
+            if let Some(obj) = body.as_object_mut() {
+                obj.remove("hostId");
+            }
+            let input: K30CreateInstanceInput = match serde_json::from_value(body) {
+                Ok(v) => v,
+                Err(err) => {
+                    return Some(Err(err_str(K30Error::invalid_input(format!(
+                        "创建实例参数无效: {err}"
+                    )))));
+                }
+            };
+            match client_for(ctx, args) {
+                Ok(client) => client.create_instance(&input).await.map_err(err_str),
+                Err(e) => Err(e),
+            }
+        }
+        "edge_instance_action" => {
+            let action_val = match args.get("action") {
+                Some(v) => v.clone(),
+                None => {
+                    return Some(Err(err_str(K30Error::invalid_input(
+                        "缺少必填参数: action",
+                    ))));
+                }
+            };
+            let action: K30InstanceAction = match serde_json::from_value(action_val) {
+                Ok(a) => a,
+                Err(err) => {
+                    return Some(Err(err_str(K30Error::invalid_input(format!(
+                        "无效的 action 参数: {err}"
+                    )))));
+                }
+            };
+            let db_ids = opt_str_list(args, "dbIds");
+            match client_for(ctx, args) {
+                Ok(client) => client.instance_action(action, &db_ids).await.map_err(err_str),
+                Err(e) => Err(e),
+            }
+        }
+        "edge_proxy_get" => match (req_str(args, "dbId"), client_for(ctx, args)) {
+            (Ok(db_id), Ok(client)) => client.proxy_get(&db_id).await.map_err(err_str),
+            (Err(e), _) | (_, Err(e)) => Err(e),
+        },
+        "edge_proxy_set" => {
+            let db_id = match req_str(args, "dbId") {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            let switch_legacy = args
+                .get("switchFromLegacy")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let req_res = if let Some(proxy_id) = opt_str(args, "proxyId") {
+                let transit_id = opt_str(args, "transitProxyId");
+                build_xiya_proxy_request_in(
+                    ctx,
+                    &proxy_id,
+                    transit_id.as_deref(),
+                    opt_str_list(args, "bypassIpList"),
+                    opt_str_list(args, "bypassDomainList"),
+                )
+                .map_err(err_str)
+            } else {
+                let mut body = Value::Object(args.clone());
+                if let Some(obj) = body.as_object_mut() {
+                    obj.remove("hostId");
+                    obj.remove("dbId");
+                    obj.remove("switchFromLegacy");
+                }
+                serde_json::from_value::<K30ProxyRequest>(body).map_err(|err| {
+                    err_str(K30Error::invalid_input(format!("代理参数无效: {err}")))
+                })
+            };
+            match (req_res, client_for(ctx, args)) {
+                (Ok(req), Ok(client)) => {
+                    if switch_legacy {
+                        client.switch_from_legacy_proxy(&db_id, &req).await.map_err(err_str)
+                    } else {
+                        client.proxy_set(&db_id, &req).await.map_err(err_str)
+                    }
+                }
+                (Err(e), _) | (_, Err(e)) => Err(e),
+            }
+        }
+        "edge_proxy_stop" => {
+            let legacy = args.get("legacy").and_then(Value::as_bool).unwrap_or(false);
+            match (req_str(args, "dbId"), client_for(ctx, args)) {
+                (Ok(db_id), Ok(client)) => client.proxy_stop(&db_id, legacy).await.map_err(err_str),
+                (Err(e), _) | (_, Err(e)) => Err(e),
+            }
+        }
+        "edge_screenshot" => match (req_str(args, "dbId"), client_for(ctx, args)) {
+            (Ok(db_id), Ok(client)) => client.screenshot_data_url(&db_id).await.map_err(err_str),
+            (Err(e), _) | (_, Err(e)) => Err(e),
+        },
+        "edge_adb_info" => match (req_str(args, "dbId"), client_for(ctx, args)) {
+            (Ok(db_id), Ok(client)) => client.adb_info(&db_id).await.map_err(err_str),
+            (Err(e), _) | (_, Err(e)) => Err(e),
+        },
+        _ => return None,
+    };
+    Some(result)
+}

@@ -1,7 +1,7 @@
 export type ThemeId = 'darkA' | 'lightD';
 export type AccentId = 'indigo' | 'emerald' | 'sky' | 'amber';
 export type DensityMode = 'table' | 'card';
-export type MainTabId = 'profiles' | 'proxies' | 'extensions' | 'api' | 'team' | 'team-hub' | 'settings';
+export type MainTabId = 'profiles' | 'edge' | 'proxies' | 'extensions' | 'api' | 'team' | 'team-hub' | 'settings';
 
 export interface AppUpdateStatus {
   currentVersion: string;

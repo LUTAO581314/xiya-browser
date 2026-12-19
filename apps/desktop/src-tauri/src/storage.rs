@@ -90,6 +90,7 @@ pub fn default_state() -> PersistedState {
         webhook: crate::webhook::WebhookConfig::default(),
         relay: crate::relay::RelayConfig::default(),
         local_team_server: crate::local_team_server::LocalTeamServerConfig::default(),
+        k30_hosts: vec![],
     }
 }
 
