@@ -382,3 +382,69 @@ pub async fn k30_control_forward(
         .await
         .map_err(ipc_err)
 }
+
+#[tauri::command]
+pub async fn k30_exec_shell(
+    ctx: State<'_, AppContext>,
+    host_id: Option<String>,
+    db_id: String,
+    cmd: String,
+) -> Result<Value, String> {
+    let client = client_for(&ctx, host_id.as_deref()).map_err(ipc_err)?;
+    client.exec_shell(&db_id, &cmd).await.map_err(ipc_err)
+}
+
+#[tauri::command]
+pub async fn k30_gps_inject(
+    ctx: State<'_, AppContext>,
+    host_id: Option<String>,
+    db_id: String,
+    payload: Value,
+) -> Result<Value, String> {
+    let client = client_for(&ctx, host_id.as_deref()).map_err(ipc_err)?;
+    client.gps_inject(&db_id, &payload).await.map_err(ipc_err)
+}
+
+#[tauri::command]
+pub async fn k30_install_apk_batch(
+    ctx: State<'_, AppContext>,
+    host_id: Option<String>,
+    db_ids: Vec<String>,
+    url: String,
+) -> Result<Value, String> {
+    let client = client_for(&ctx, host_id.as_deref()).map_err(ipc_err)?;
+    client
+        .install_apk_from_url_batch(&db_ids, &url)
+        .await
+        .map_err(ipc_err)
+}
+
+#[tauri::command]
+pub async fn k30_upload_file_batch(
+    ctx: State<'_, AppContext>,
+    host_id: Option<String>,
+    db_ids: Vec<String>,
+    url: String,
+    path: Option<String>,
+) -> Result<Value, String> {
+    let client = client_for(&ctx, host_id.as_deref()).map_err(ipc_err)?;
+    client
+        .upload_file_from_url_batch(&db_ids, &url, path.as_deref())
+        .await
+        .map_err(ipc_err)
+}
+
+#[tauri::command]
+pub async fn k30_update_user_prop(
+    ctx: State<'_, AppContext>,
+    host_id: Option<String>,
+    db_ids: Vec<String>,
+    user_prop: Value,
+    is_restart: Option<bool>,
+) -> Result<Value, String> {
+    let client = client_for(&ctx, host_id.as_deref()).map_err(ipc_err)?;
+    client
+        .update_user_prop(&db_ids, &user_prop, is_restart.unwrap_or(false))
+        .await
+        .map_err(ipc_err)
+}

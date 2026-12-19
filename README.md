@@ -1,17 +1,17 @@
 # Xiya Browser（希雅浏览器）
 
 <p>
-  <img src="https://img.shields.io/badge/version-v0.3.8-4f8cff?style=flat-square" alt="Version v0.3.8" />
+  <img src="https://img.shields.io/badge/version-v0.3.9-4f8cff?style=flat-square" alt="Version v0.3.9" />
   <img src="https://img.shields.io/badge/license-AGPL--3.0-22c55e?style=flat-square" alt="License AGPL-3.0" />
   <img src="https://img.shields.io/badge/platform-Windows%20x64%20%2B%20Linux%20x64%20%2B%20macOS%20ARM64-0078d4?style=flat-square" alt="Windows x64, Linux x64, macOS ARM64" />
   <img src="https://img.shields.io/badge/stack-Tauri%202%20%2B%20Rust%20%2B%20React-f59e0b?style=flat-square" alt="Tauri 2 + Rust + React" />
   <img src="https://img.shields.io/badge/kernel-FingerprintChromium%20148-38bdf8?style=flat-square" alt="FingerprintChromium 148" />
-  <img src="https://img.shields.io/badge/MCP-35%20Tools-a855f7?style=flat-square" alt="MCP 35 Tools" />
+  <img src="https://img.shields.io/badge/MCP-40%20Tools-a855f7?style=flat-square" alt="MCP 40 Tools" />
 </p>
 
 **Xiya Browser** 是一套开源、免费、可商用的 **PC 多账号指纹浏览器 + 云手机（VMOS Edge K30）统一控制台**，基于 **Tauri 2 + Rust + React** 构建，底层浏览器内核锁定通过 M0 全项实测的 **FingerprintChromium `148.0.7778.215`**。
 
-单机形态提供隔离指纹环境、**35 工具闭环 Local REST API / MCP**、物理级 AI 拟人化护栏、**云手机实例与透明代理管理**以及 **VPN / 机场订阅导入**；团队形态提供 **自托管 E2EE 团队协作**与**零公网端口**的 PC / 云手机远程监工台反向中继（**Team Server v0.7.1，`v0.3.8` 无需升级服务端**）。
+单机形态提供隔离指纹环境、**40 工具闭环 Local REST API / MCP**、物理级 AI 拟人化护栏、**云手机实例与透明代理控制台**以及 **多订阅 VPN / 机场订阅导入与 TCP 测速**；团队形态提供 **自托管 E2EE 团队协作**与**零公网端口**的 PC / 云手机远程监工台反向中继（**Team Server v0.7.1，`v0.3.9` 无需升级服务端**）。
 
 ## 核心能力总览
 
@@ -20,7 +20,7 @@
 | **PC 指纹浏览器（M1）** | 双主题 UI（暗夜 / 日照）、自定义分组、独立用户目录与 `--fingerprint` 种子、6 源 GeoIP 多数投票对齐、硬代理熔断转发桥（Kill-Switch 阻断回退直连）、MV3 扩展挂载、本机加密存储（Windows DPAPI / Linux Secret Service / macOS `--use-mock-keychain`） |
 | **云手机（VMOS Edge K30）** | 多宿主机管理与实时 KPI、实例生命周期（创建 / 启停 / 重启 / 重置 / 克隆 / 一键新机）、实时截图与 ADB 命令；一机一 IP `shared-mihomo TPROXY`（fail-close + 容器禁 IPv6 + 可选链式 `transit` 中转 + `409` 旧版冲突一键切换） |
 | **网络代理 & VPN 订阅** | 「网络代理」行内一键批量绑定到多台云手机；支持粘贴 VPN / 机场订阅链接（仅 `http://` / `https://`，拒绝 `file://` 与回环地址）、明文 URI、Base64、Clash inline YAML；节点加密保存在本机（**当前 VPN 节点用于云手机内置 mihomo，PC Chromium 仍走 HTTP / SOCKS5 代理桥**） |
-| **35 工具 MCP / Local API（M2+）** | 25 个浏览器 / 团队 / AI 拟人化工具 + 10 个 `edge_*` 云手机控制工具；`xiya-agent-sdk.mjs` 提供浏览器与物理拟人化自动化（WindMouse / 高斯采样 / 对数正态打字 / 惯性滚轮），云手机经 `/api/v1/edge/*` 与 MCP `edge_*` 调用 |
+| **40 工具 MCP / Local API（M2+）** | 25 个浏览器 / 团队 / AI 拟人化工具 + 15 个 `edge_*` 云手机控制工具（含 Shell / GPS / 批量 APK / 批量上传 / 系统属性）；`xiya-agent-sdk.mjs` 提供浏览器与物理拟人化自动化，云手机经 `/api/v1/edge/*` 与 MCP `edge_*` 调用 |
 | **E2EE 团队协作（M3+）** | 自托管 Team Server（Argon2id + 4 角色 RBAC、环境独占锁、29 类责任审计 + CSV 导出、微信一键接入码）；团队会话快照**只同步 Cookies 与站点存储白名单，不同步 `Login Data`（已保存密码）和 `Web Data`** |
 | **远程监工台 3.0 & 反向中继（M4 · M5）** | `/remote` 提供 PC 浏览器缩略图巡检墙 + `XYF1` 二进制接管，并新增「**云手机（边缘实机）**」远程面板（`/remote/api/edge/*`：`check_auth` + CSRF + `viewer` 只读 `403` + TTL 90s 独占锁、自动剔除 `adi_pass` 与脱敏凭据）；经 Team Server `ws_bin_v1` 主动外连中继，**无需暴露 K30 的 `18182`/`18185` 到公网** |
 
@@ -32,7 +32,7 @@ flowchart LR
   Desktop --> Kernel["FingerprintChromium 148 (独立环境 + MV3)"]
   Desktop --> Proxy["Rust 本地代理桥 (HTTP / SOCKS5)"]
   Desktop --> Edge["局域网 VMOS Edge K30 (:18182 云手机 + mihomo)"]
-  Desktop --> LocalAPI["Local REST API / MCP (127.0.0.1 · 35 工具)"]
+  Desktop --> LocalAPI["Local REST API / MCP (127.0.0.1 · 40 工具)"]
   Desktop <-->|"E2EE 同步 / 独占锁 / ws_bin_v1"| TeamServer["自托管 Team Server (Axum + SQLite)"]
   Mobile["手机 / 出差笔记本 (浏览器直连)"] <-->|"HTTPS / WSS · /relay/{hostId}/remote"| TeamServer
   Mobile -.->|"局域网 / Tailscale 直连 · :18950/remote"| Desktop
@@ -40,15 +40,15 @@ flowchart LR
 
 ## 快速下载与安装
 
-前往 [GitHub Releases 最新版本](https://github.com/LUTAO581314/xiya-browser/releases/latest) 下载桌面端安装包（当前桌面端版本 **v0.3.8**，配套 **Team Server v0.7.1** 独立发版）。
+前往 [GitHub Releases 最新版本](https://github.com/LUTAO581314/xiya-browser/releases/latest) 下载桌面端安装包（当前桌面端版本 **v0.3.9**，配套 **Team Server v0.7.1** 独立发版）。
 
-### 桌面端 v0.3.8 安装包
+### 桌面端 v0.3.9 安装包
 
 | 文件 | 平台 | 说明 |
 |---|---|---|
-| `Xiya-Browser-0.3.8-windows-x64.msi` | Windows x64 | 一体化桌面安装包，内置 `FingerprintChromium 148.0.7778.215` 与许可证声明，安装后从开始菜单启动 |
-| `Xiya-Browser-0.3.8-macos-arm64.dmg` | macOS 12+ Apple Silicon | 临时签名，尚未通过 Apple 公证；**不支持 Intel** |
-| `Xiya-Browser-0.3.8-linux-x64.deb` | Ubuntu 24.04 x64 | 安装、依赖、备份与安全边界见 [docs/unix-desktop.md](docs/unix-desktop.md) |
+| `Xiya-Browser-0.3.9-windows-x64.msi` | Windows x64 | 一体化桌面安装包，内置 `FingerprintChromium 148.0.7778.215` 与许可证声明，安装后从开始菜单启动 |
+| `Xiya-Browser-0.3.9-macos-arm64.dmg` | macOS 12+ Apple Silicon | 临时签名，尚未通过 Apple 公证；**不支持 Intel** |
+| `Xiya-Browser-0.3.9-linux-x64.deb` | Ubuntu 24.04 x64 | 安装、依赖、备份与安全边界见 [docs/unix-desktop.md](docs/unix-desktop.md) |
 | `SHA256SUMS.txt` | 全平台 | 统一 SHA-256 校验文件，可用 `Get-FileHash -Algorithm SHA256` 或 `sha256sum -c` 核对 |
 
 内置的 `canvas-text-fix` 扩展会校准 Chromium 148 上被指纹噪声缩小的 `measureText` 文本宽度，保留 Canvas 指纹伪装的同时保证文字排版正常。
@@ -75,12 +75,12 @@ flowchart LR
 - **Chrome 扩展库 & 内核清单**：导入已解压 MV3 扩展并按平台自动挂载；`kernel/manifest.json` 记录推荐版本与下载 SHA-256。
 - **本机加密存储与自检清洗**：Windows 走 DPAPI，Linux 走 Secret Service，macOS 走 `--use-mock-keychain`；内置六项环境自检与保留 Cookie / 登录态的无损一键清洗。
 
-### M2+ 35 工具 Local REST API / MCP & 物理级 AI 拟人化
+### M2+ 40 工具 Local REST API / MCP & 物理级 AI 拟人化
 
 详见 [docs/local-api.md](docs/local-api.md)。
 
 - **25 个浏览器 / 团队 / AI 拟人化 MCP 工具**：`list_profiles`、`list_proxies`、`test_proxy`、`create_profile`、`bind_proxy`、`update_profile_tags`、`check_profile_consistency`、`launch_profile`、`close_profile`、`list_sessions`、`inject_cookies`、`export_cookies`、`export_storage_state`、`import_storage_state`（含 IndexedDB）、`page_navigate`、`page_snapshot`（AXTree）、`page_screenshot`、`human_click`、`human_type`、`human_scroll`、`manage_guardrails`、`list_team_posts`、`download_team_media`、`update_team_post_status`、`page_upload_files`。
-- **10 个云手机 MCP 工具（`edge_*`，对应 Local REST `/api/v1/edge/*`）**：`edge_list_hosts`、`edge_host_status`、`edge_list_instances`、`edge_create_instance`、`edge_instance_action`、`edge_proxy_get`、`edge_proxy_set`、`edge_proxy_stop`、`edge_screenshot`、`edge_adb_info`。
+- **15 个云手机 MCP 工具（`edge_*`，对应 Local REST `/api/v1/edge/*`）**：`edge_list_hosts`、`edge_host_status`、`edge_list_instances`、`edge_create_instance`、`edge_instance_action`、`edge_proxy_get`、`edge_proxy_set`、`edge_proxy_stop`、`edge_screenshot`、`edge_adb_info`、`edge_exec_shell`、`edge_gps_inject`、`edge_install_apk_batch`、`edge_upload_file_batch`、`edge_update_user_prop`。
 - **官方零依赖浏览器 Agent SDK（`tools/local-api/xiya-agent-sdk.mjs`）**：提供 `createXiyaAgentClient` 与独立物理拟人化工具（`generateWindMousePath`、`gaussianPointInBox`、`logNormalTypingPlan`、`inertialWheelFrames`、`attachHumanizerToCdpSession`），支持端口漂移恢复、`NEEDS_HUMAN_TAKEOVER` / `RATE_LIMIT_COOLDOWN` 透传与团队派单闭环。（*注：SDK 辅助方法目前覆盖浏览器与团队派单；云手机请通过 `/api/v1/edge/*` 或 MCP `edge_*` 调用。*）
 - **AI 频控护栏与风控接管**：按环境配置每小时/每日动作上限、每日启动上限、静默时段与自动冷却；遇到掉线、2FA/SMS、CAPTCHA/Turnstile 或限流弹窗时立即触发 `NEEDS_HUMAN_TAKEOVER` 并推送 Webhook。
 

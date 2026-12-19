@@ -336,6 +336,12 @@ pub struct PersistedState {
     /// 已导入的 VPN / 机场订阅节点列表（加密保存于本地）。
     #[serde(default)]
     pub k30_vpn_nodes: Vec<crate::k30::vpn::K30VpnNode>,
+    /// VPN / 机场订阅分组元数据列表（支持多订阅独立刷新与删除）。
+    #[serde(default)]
+    pub k30_vpn_subscriptions: Vec<crate::k30::vpn::K30VpnSubscription>,
+    /// 云手机全局默认出口节点（支持从 Xiya 代理池或 VPN 节点库指定）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub k30_default_edge_proxy: Option<crate::k30::vpn::K30GlobalDefaultProxy>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

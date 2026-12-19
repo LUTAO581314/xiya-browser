@@ -4547,7 +4547,8 @@
         var ov = (pair[0] && pair[0].data) || {};
         k30State.proxies = Array.isArray(pair[1] && pair[1].data) ? pair[1].data : [];
         k30State.instances = Array.isArray(ov.instances) ? ov.instances : [];
-        var sys = ov.systemInfo || {};
+        var sysRaw = ov.systemInfo || {};
+        var sys = (sysRaw.data && typeof sysRaw.data === 'object') ? sysRaw.data : sysRaw;
         var meta = (ov.online ? '在线' : '离线') +
           (sys.cpu !== undefined ? ' · CPU ' + sys.cpu + '%' : '') +
           (sys.mem_percent !== undefined ? ' · 内存 ' + sys.mem_percent + '%' : '') +

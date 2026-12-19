@@ -92,6 +92,8 @@ pub fn default_state() -> PersistedState {
         local_team_server: crate::local_team_server::LocalTeamServerConfig::default(),
         k30_hosts: vec![],
         k30_vpn_nodes: vec![],
+        k30_vpn_subscriptions: vec![],
+        k30_default_edge_proxy: None,
     }
 }
 

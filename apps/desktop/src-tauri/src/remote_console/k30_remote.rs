@@ -598,7 +598,10 @@ async fn api_edge_action(
     {
         Ok(data) => {
             audit_edge_op(&op, &host_id, &db_id, payload.holder.as_deref(), true);
-            json_response(StatusCode::OK, json!({ "ok": true, "data": data }))
+            json_response(
+                StatusCode::OK,
+                json!({ "ok": true, "data": redact_json_secrets(&data) }),
+            )
         }
         Err(err) => {
             audit_edge_op(&op, &host_id, &db_id, payload.holder.as_deref(), false);
@@ -664,7 +667,10 @@ async fn api_edge_proxy_set(
     match out {
         Ok(data) => {
             audit_edge_op("proxy_set", &host_id, &db_id, holder_opt, true);
-            json_response(StatusCode::OK, json!({ "ok": true, "data": data }))
+            json_response(
+                StatusCode::OK,
+                json!({ "ok": true, "data": redact_json_secrets(&data) }),
+            )
         }
         Err(err) => {
             audit_edge_op("proxy_set", &host_id, &db_id, holder_opt, false);

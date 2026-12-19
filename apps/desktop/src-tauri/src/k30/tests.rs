@@ -383,3 +383,129 @@ async fn screenshot_data_url_encodes_png() {
         &b64_part[..b64_part.len().min(16)]
     );
 }
+
+#[tokio::test]
+async fn batch_ops_validate_inputs_and_hit_expected_endpoints() {
+    use axum::routing::post;
+    use axum::Json;
+
+    let router = Router::new()
+        .route(
+            "/android_api/v1/shell/{db_id}",
+            post(|Json(body): Json<serde_json::Value>| async move {
+                assert!(body.get("cmd").and_then(|v| v.as_str()).is_some());
+                Json(serde_json::json!({ "code": 200, "msg": "ok" }))
+            }),
+        )
+        .route(
+            "/android_api/v1/gps_inject/{db_id}",
+            post(|Json(body): Json<serde_json::Value>| async move {
+                assert!(body.get("latitude").is_some() && body.get("longitude").is_some());
+                Json(serde_json::json!({ "code": 200, "msg": "ok" }))
+            }),
+        )
+        .route(
+            "/android_api/v1/install_apk_from_url_batch",
+            post(|Json(body): Json<serde_json::Value>| async move {
+                assert_eq!(body["db_ids"], "ID1,ID2");
+                Json(serde_json::json!({ "code": 200, "data": { "list": [] } }))
+            }),
+        )
+        .route(
+            "/android_api/v1/upload_file_from_url_batch",
+            post(|Json(body): Json<serde_json::Value>| async move {
+                assert_eq!(body["path"], "/storage/emulated/0/Download");
+                Json(serde_json::json!({ "code": 200, "data": { "list": [] } }))
+            }),
+        )
+        .route(
+            "/container_api/v1/update_user_prop",
+            post(|Json(body): Json<serde_json::Value>| async move {
+                assert!(body.get("user_prop").and_then(|v| v.as_str()).is_some());
+                Json(serde_json::json!({ "code": 200, "msg": "ok" }))
+            }),
+        );
+
+    let base_url = spawn_mock(router).await;
+    let client = K30Client::new(&base_url).expect("构建 client");
+    let ids = vec!["ID1".to_string(), "ID2".to_string()];
+
+    assert!(client.exec_shell("ID1", "pm list packages -3").await.is_ok());
+    assert!(client.exec_shell("ID1", "  ").await.is_err());
+
+    assert!(client
+        .gps_inject("ID1", &serde_json::json!({ "latitude": 1.35, "longitude": 103.82 }))
+        .await
+        .is_ok());
+    assert!(client
+        .gps_inject("ID1", &serde_json::json!({ "latitude": 1.35 }))
+        .await
+        .is_err());
+
+    assert!(client
+        .install_apk_from_url_batch(&ids, "https://example.com/app.apk")
+        .await
+        .is_ok());
+    assert!(client
+        .install_apk_from_url_batch(&ids, "file:///tmp/a.apk")
+        .await
+        .is_err());
+
+    assert!(client
+        .upload_file_from_url_batch(&ids, "https://example.com/file.zip", None)
+        .await
+        .is_ok());
+    assert!(client
+        .update_user_prop(
+            &ids,
+            &serde_json::json!({ "persist.sys.timezone": "Asia/Singapore" }),
+            false,
+        )
+        .await
+        .is_ok());
+}
+
+#[test]
+fn sanitize_instance_and_proxy_url_cover_new_schemes_and_adi_pass() {
+    use super::models::sanitize_instance_json;
+
+    assert_eq!(redact_proxy_url("ssr://c2VjcmV0"), "ssr://***REDACTED***");
+    assert_eq!(
+        redact_proxy_url("hysteria2://secret@example.com:443#JP"),
+        "hysteria2://***REDACTED***"
+    );
+    assert_eq!(
+        redact_proxy_url("hy2://secret@example.com:443#JP"),
+        "hy2://***REDACTED***"
+    );
+    assert_eq!(
+        redact_proxy_url("anytls://secret@example.com:7001#JP"),
+        "anytls://***REDACTED***"
+    );
+
+    let raw = serde_json::json!({
+        "db_id": "EDGE1",
+        "adi_pass": "should-strip",
+        "adiPass": "should-strip-2",
+        "s5_text": "socks5://u:p@1.2.3.4:1080",
+        "proxy_config": { "password": "secret" }
+    });
+    let cleaned = sanitize_instance_json(&raw);
+    assert!(cleaned.get("adi_pass").is_none());
+    assert!(cleaned.get("adiPass").is_none());
+    assert!(cleaned.get("s5_text").is_none());
+    assert_eq!(cleaned["proxy_config"]["password"], "***REDACTED***");
+}
+
+#[tokio::test]
+async fn control_forward_rejects_encoded_traversal() {
+    let client = K30Client::new("http://127.0.0.1:1").expect("构建 client");
+    assert!(client
+        .control_forward("EDGE1", "GET", "base/%2e%2e/secret", None)
+        .await
+        .is_err());
+    assert!(client
+        .control_forward("EDGE1", "GET", "base/%5c/secret", None)
+        .await
+        .is_err());
+}

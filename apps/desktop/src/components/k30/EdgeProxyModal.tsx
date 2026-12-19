@@ -144,30 +144,26 @@ export default function EdgeProxyModal({
     return p ? proxyLabel(p) : '未选择';
   };
 
-  const buildXiyaPayload = () => ({
-    exitProxyId: exitId || undefined,
-    relayProxyId: relayId || undefined,
-    bypassIpList: parseCommaLines(xiyaBypassIps),
-    bypassDomainList: parseCommaLines(xiyaBypassDomains),
-  });
-
-  const buildUriPayload = () => ({
-    uri: uriText.trim(),
+  const buildUriPayload = (): K30ProxyRequest => ({
+    proxyUrl: uriText.trim(),
     name: uriName.trim() || undefined,
   });
 
-  const buildAdvancedRequest = (): K30ProxyRequest =>
-    ({
+  const buildAdvancedRequest = (): K30ProxyRequest => {
+    const extra: Record<string, unknown> = {};
+    if (advUsername.trim()) extra.username = advUsername.trim();
+    if (advPassword) extra.password = advPassword;
+    if (advUuid.trim()) extra.uuid = advUuid.trim();
+    if (advCipher.trim()) extra.cipher = advCipher.trim();
+    return {
       proxyType,
       server: advServer.trim(),
       port: Number(advPort) || 0,
-      username: advUsername.trim() || undefined,
-      password: advPassword || undefined,
-      uuid: advUuid.trim() || undefined,
-      cipher: advCipher.trim() || undefined,
+      extra: Object.keys(extra).length > 0 ? extra : undefined,
       bypassIpList: parseCommaLines(advBypassIps),
       bypassDomainList: parseCommaLines(advBypassDomains),
-    }) as unknown as K30ProxyRequest;
+    };
+  };
 
   const submit = async (kind: Tab) => {
     if (!hostId || !dbId || busy) return;
@@ -175,9 +171,17 @@ export default function EdgeProxyModal({
       setError('请先选择出口节点');
       return;
     }
-    if (kind === 'uri' && !uriText.trim()) {
-      setError('请粘贴代理 URI');
-      return;
+    if (kind === 'uri') {
+      const trimmedUri = uriText.trim();
+      if (!trimmedUri) {
+        setError('请粘贴代理 URI');
+        return;
+      }
+      const scheme = trimmedUri.split('://')[0]?.toLowerCase() ?? '';
+      if (scheme && !['ss', 'shadowsocks', 'vmess', 'vless', 'socks5', 'http', 'https'].includes(scheme)) {
+        setError(`K30 CBS shared-mihomo 暂不支持 ${scheme.toUpperCase()} 协议，仅支持 ss / vmess / vless / socks5 / http`);
+        return;
+      }
     }
     if (kind === 'advanced') {
       if (!advServer.trim() || !advPort) {
@@ -191,11 +195,18 @@ export default function EdgeProxyModal({
     setConflict(null);
     try {
       if (kind === 'xiya') {
-        await (api.k30ProxySetFromXiya as any)(hostId, dbId, buildXiyaPayload());
+        await api.k30ProxySetFromXiya(
+          hostId,
+          dbId,
+          exitId,
+          relayId || null,
+          parseCommaLines(xiyaBypassIps),
+          parseCommaLines(xiyaBypassDomains)
+        );
       } else if (kind === 'uri') {
-        await (api.k30ProxySet as any)(hostId, dbId, buildUriPayload());
+        await api.k30ProxySet(hostId, dbId, buildUriPayload());
       } else {
-        await (api.k30ProxySet as any)(hostId, dbId, buildAdvancedRequest());
+        await api.k30ProxySet(hostId, dbId, buildAdvancedRequest());
       }
       onNotify('代理配置已保存并生效', 'success');
       onUpdated();
@@ -219,12 +230,19 @@ export default function EdgeProxyModal({
     setError(null);
     try {
       if (conflict.tab === 'xiya') {
-        await (api.k30ProxyStop as any)(hostId, dbId, true);
-        await (api.k30ProxySetFromXiya as any)(hostId, dbId, buildXiyaPayload());
+        await api.k30ProxyStop(hostId, dbId, true);
+        await api.k30ProxySetFromXiya(
+          hostId,
+          dbId,
+          exitId,
+          relayId || null,
+          parseCommaLines(xiyaBypassIps),
+          parseCommaLines(xiyaBypassDomains)
+        );
       } else if (conflict.tab === 'uri') {
-        await (api.k30ProxySwitchFromLegacy as any)(hostId, dbId, buildUriPayload());
+        await api.k30ProxySwitchFromLegacy(hostId, dbId, buildUriPayload());
       } else {
-        await (api.k30ProxySwitchFromLegacy as any)(hostId, dbId, buildAdvancedRequest());
+        await api.k30ProxySwitchFromLegacy(hostId, dbId, buildAdvancedRequest());
       }
       setConflict(null);
       onNotify('已清理旧版代理并切换到新配置', 'success');
@@ -248,7 +266,7 @@ export default function EdgeProxyModal({
     setBusy(true);
     setError(null);
     try {
-      await (api.k30ProxyStop as any)(hostId, dbId, false);
+      await api.k30ProxyStop(hostId, dbId, false);
       setConfirmStop(false);
       setConflict(null);
       onNotify('代理已停止，回落到局域网直连', 'success');

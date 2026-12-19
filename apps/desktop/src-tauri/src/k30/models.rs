@@ -380,7 +380,16 @@ pub fn redact_proxy_url(raw: &str) -> String {
     }
 
     let lower = trimmed.to_ascii_lowercase();
-    for scheme in ["vmess://", "ss://", "vless://", "trojan://"] {
+    for scheme in [
+        "vmess://",
+        "ss://",
+        "ssr://",
+        "vless://",
+        "trojan://",
+        "hysteria2://",
+        "hy2://",
+        "anytls://",
+    ] {
         if lower.starts_with(scheme) {
             return format!("{}***REDACTED***", scheme);
         }
@@ -429,7 +438,11 @@ pub fn redact_json_secrets(val: &Value) -> Value {
                     || lower.contains("secret")
                     || lower.contains("token")
                     || lower.contains("auth")
-                    || lower.contains("key");
+                    || lower.contains("key")
+                    || lower == "adi_pass"
+                    || lower == "adipass"
+                    || lower == "s5_text"
+                    || lower == "s5text";
                 if is_secret {
                     out.insert(k.clone(), Value::String("***REDACTED***".into()));
                 } else {
@@ -440,6 +453,20 @@ pub fn redact_json_secrets(val: &Value) -> Value {
         }
         Value::Array(arr) => Value::Array(arr.iter().map(redact_json_secrets).collect()),
         other => other.clone(),
+    }
+}
+
+/// 对 K30 实例 JSON 进行脱敏，并移除内部机型包解压口令 `adi_pass` 与旧代理明文 `s5_text`。
+pub fn sanitize_instance_json(val: &Value) -> Value {
+    let redacted = redact_json_secrets(val);
+    if let Value::Object(mut obj) = redacted {
+        obj.remove("adi_pass");
+        obj.remove("adiPass");
+        obj.remove("s5_text");
+        obj.remove("s5Text");
+        Value::Object(obj)
+    } else {
+        redacted
     }
 }
 

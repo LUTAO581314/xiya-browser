@@ -2,7 +2,8 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, Check, Loader2, Shield, Smartphone, X } from 'lucide-react';
 import { api } from '../../api';
 import type { ProxyView } from '../../types';
-import type { K30VpnNode } from '../../utils/vpnParser';
+import type { K30GlobalDefaultProxy, K30VpnNode } from '../../utils/vpnParser';
+import { isK30SupportedProtocol } from '../../utils/vpnParser';
 import {
   type K30HostConfig,
   type K30InstanceView,
@@ -18,6 +19,7 @@ interface BindProxyToEdgeModalProps {
   vpnNode?: K30VpnNode | null;
   proxies: ProxyView[];
   onClose: () => void;
+  onGlobalDefaultChange?: (next: K30GlobalDefaultProxy | null) => void;
   onNotify: (msg: string, tone?: 'info' | 'success' | 'error') => void;
 }
 
@@ -27,6 +29,7 @@ export function BindProxyToEdgeModal({
   vpnNode = null,
   proxies,
   onClose,
+  onGlobalDefaultChange,
   onNotify
 }: BindProxyToEdgeModalProps) {
   const [hosts, setHosts] = useState<K30HostConfig[]>([]);
@@ -39,6 +42,7 @@ export function BindProxyToEdgeModal({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [conflictIds, setConflictIds] = useState<string[]>([]);
+  const [setAsGlobal, setSetAsGlobal] = useState(false);
 
   const loadInstances = useCallback(async (targetHostId: string) => {
     if (!targetHostId) {
@@ -66,6 +70,7 @@ export function BindProxyToEdgeModal({
     setSelectedIds([]);
     setConflictIds([]);
     setError(null);
+    setSetAsGlobal(false);
     let cancelled = false;
     (async () => {
       setLoading(true);
@@ -106,6 +111,7 @@ export function BindProxyToEdgeModal({
   if (!open || (!proxy && !vpnNode)) return null;
   const activeLabel = proxy ? proxy.label : vpnNode ? vpnNode.name : '';
   const activeType = proxy ? proxy.proxyType : vpnNode ? vpnNode.protocol : '';
+  const k30Compat = isK30SupportedProtocol(activeType);
 
   const toggleId = (dbId: string) => {
     setSelectedIds((prev) =>
@@ -167,6 +173,19 @@ export function BindProxyToEdgeModal({
     setConflictIds(newConflicts);
 
     if (okCount > 0) {
+      if (setAsGlobal) {
+        try {
+          const def = await api.k30SetGlobalDefaultProxy({
+            source: proxy ? 'proxy' : 'vpn',
+            id: proxy ? proxy.id : vpnNode!.id,
+            label: activeLabel,
+            transitProxyId: proxy ? transitProxyId || null : null
+          });
+          onGlobalDefaultChange?.(def);
+        } catch {
+          // 忽略默认设置失败，主绑定已成功
+        }
+      }
       onNotify(`已将节点「${activeLabel}」绑定至 ${okCount} 台云手机`, 'success');
       void loadInstances(hostId);
     }
@@ -197,6 +216,16 @@ export function BindProxyToEdgeModal({
             <X className="w-4 h-4" />
           </button>
         </div>
+
+        {!k30Compat && (
+          <div className="rounded-lg border border-[var(--warning)]/40 bg-[var(--warning-soft)] px-3 py-2 text-xs text-[var(--warning)] flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span>
+              K30 CBS shared-mihomo 目前仅支持 <code>ss / vmess / vless / socks5 / http</code>，暂不支持{' '}
+              <b>{activeType.toUpperCase()}</b>，绑定将会被宿主机拒绝。建议切换至兼容节点或 SOCKS5/HTTP 代理。
+            </span>
+          </div>
+        )}
 
         {hosts.length === 0 && !loading ? (
           <div className="xiya-subtle rounded-lg p-4 text-xs text-[var(--text-secondary)] space-y-1.5">
@@ -330,6 +359,15 @@ export function BindProxyToEdgeModal({
                 )}
               </div>
             </div>
+            <label className="flex items-center gap-2 text-[11px] text-[var(--text-secondary)] cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={setAsGlobal}
+                onChange={(e) => setSetAsGlobal(e.target.checked)}
+                className="rounded border-[var(--border)]"
+              />
+              同时将「{activeLabel}」设为云手机全局默认节点
+            </label>
           </div>
         )}
 
@@ -359,7 +397,7 @@ export function BindProxyToEdgeModal({
           <button
             type="button"
             className="xiya-btn xiya-btn-primary"
-            disabled={submitting || selectedIds.length === 0 || !hostId}
+            disabled={submitting || selectedIds.length === 0 || !hostId || !k30Compat}
             onClick={() => void applyBind(selectedIds, false)}
           >
             {submitting ? '绑定中…' : `绑定到所选云手机（${selectedIds.length}）`}
