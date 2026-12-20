@@ -12,7 +12,7 @@ use std::net::{IpAddr, SocketAddr};
 #[cfg(all(test, windows))]
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
@@ -39,6 +39,7 @@ mod http_api;
 use http_api::serve;
 mod k30_remote;
 use k30_remote::K30LeaseStore;
+mod k30_stream_relay;
 #[cfg(test)]
 use http_api::fetch_targets_json;
 mod screencast;
@@ -61,6 +62,7 @@ mod auth;
 pub(crate) use auth::{
     authorize_headers, extract_client_limiter_key, verify_post_csrf, verify_ws_origin, AuthError, LoginLimiter, SessionStore,
 };
+pub(crate) use auth::{resolve_team_identity, TeamIdentity};
 #[cfg(test)]
 pub(crate) use auth::LimiterKey;
 use auth::{session_cookie, tokens_match};
@@ -83,6 +85,16 @@ const LOGIN_FAIL_WINDOW: Duration = Duration::from_secs(60);
 const LOGIN_LOCK: Duration = Duration::from_secs(60);
 /// 内嵌到二进制里的移动端单页应用，不依赖 Node/Nginx 或任何 CDN。
 const REMOTE_UI: &str = include_str!("../remote_ui.html");
+static RELAY_INTERNAL_TOKEN: OnceLock<String> = OnceLock::new();
+
+/// Per-process secret injected only by `relay.rs` when it forwards a tunneled
+/// request to this loopback remote console. External/LAN callers cannot forge
+/// the trusted `x-xiya-team-*` identity headers without it.
+pub(crate) fn relay_internal_token() -> &'static str {
+    RELAY_INTERNAL_TOKEN.get_or_init(|| {
+        format!("xiya-relay-{}", uuid::Uuid::new_v4().simple())
+    })
+}
 
 // ---------------------------------------------------------------------------
 // 配置持久化
@@ -732,4 +744,3 @@ fn parse_body<T: for<'de> Deserialize<'de>>(body: &Bytes) -> Result<T, Response>
 
 #[cfg(test)]
 mod tests;
-

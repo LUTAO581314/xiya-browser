@@ -9,7 +9,7 @@
 //! 连接带心跳与指数退避重连（1s → 60s），所有状态通过 `get_relay_status` 暴露给前端。
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -26,6 +26,7 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use crate::models::PersistedState;
+use crate::k30::client::K30Client;
 use crate::AppContext;
 
 const HEARTBEAT_SECS: u64 = 20;
@@ -36,6 +37,18 @@ const RECONNECT_MAX_MS: u64 = 60_000;
 const REQUEST_TIMEOUT_SECS: u64 = 30;
 const MAX_RELAY_BODY: usize = 2 * 1024 * 1024;
 const EVENT_NAME: &str = "relay-state-changed";
+const BIN_CAP_V1: &str = "ws_bin_v1";
+const BIN_CAP_V2: &str = "ws_bin_v2";
+const BIN_KIND_SERVER_TO_HOST_BINARY: u8 = 0x01;
+const BIN_KIND_HOST_TO_SERVER_BINARY: u8 = 0x02;
+const BIN_KIND_SERVER_TO_HOST_TEXT: u8 = 0x03;
+const BIN_KIND_HOST_TO_SERVER_TEXT: u8 = 0x04;
+const BIN_KIND_SERVER_TO_HOST_ORDERED_BIN: u8 = 0x05;
+const BIN_KIND_HOST_TO_SERVER_ORDERED_BIN: u8 = 0x06;
+const BIN_HEADER_LEN: usize = 9;
+const ORDERED_MAX_FRAMES: usize = 256;
+const ORDERED_MAX_BYTES: usize = 16 * 1024 * 1024;
+const ORDERED_SLOW_TIMEOUT: Duration = Duration::from_secs(5);
 
 type WsStream = tokio_tungstenite::WebSocketStream<
     tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
@@ -442,19 +455,89 @@ where
         .map_err(|error| format!("写入中继连接失败：{error}"))
 }
 
-const BIN_KIND_SERVER_TO_HOST_BINARY: u8 = 0x01;
-const BIN_KIND_HOST_TO_SERVER_BINARY: u8 = 0x02;
-const BIN_KIND_SERVER_TO_HOST_TEXT: u8 = 0x03;
-const BIN_KIND_HOST_TO_SERVER_TEXT: u8 = 0x04;
-const BIN_HEADER_LEN: usize = 9;
 const XYF1_MAGIC: &[u8; 4] = b"XYF1";
 const XYF1_HEADER_LEN: usize = 20;
+
+#[derive(Default)]
+struct HostOrderedQueue {
+    state: Mutex<HostOrderedState>,
+    drain: Notify,
+    space: Notify,
+}
+
+#[derive(Default)]
+struct HostOrderedState {
+    frames: VecDeque<(u64, Vec<u8>)>,
+    bytes: usize,
+}
+
+impl HostOrderedQueue {
+    fn try_push(&self, id: u64, payload: &[u8]) -> bool {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.frames.len() >= ORDERED_MAX_FRAMES
+            || guard.bytes.saturating_add(payload.len()) > ORDERED_MAX_BYTES
+        {
+            return false;
+        }
+        guard.bytes = guard.bytes.saturating_add(payload.len());
+        guard.frames.push_back((id, payload.to_vec()));
+        drop(guard);
+        self.drain.notify_one();
+        true
+    }
+
+    async fn push(&self, id: u64, payload: &[u8], timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if self.try_push(id, payload) {
+                return true;
+            }
+            let notified = self.space.notified();
+            tokio::pin!(notified);
+            if self.try_push(id, payload) {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            if tokio::time::timeout(remaining, notified).await.is_err() {
+                return false;
+            }
+        }
+    }
+
+    fn try_pop(&self) -> Option<(u64, Vec<u8>)> {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let (id, payload) = guard.frames.pop_front()?;
+        guard.bytes = guard.bytes.saturating_sub(payload.len());
+        let has_space = guard.frames.len() < ORDERED_MAX_FRAMES
+            && guard.bytes < ORDERED_MAX_BYTES;
+        drop(guard);
+        if has_space {
+            self.space.notify_waiters();
+        }
+        Some((id, payload))
+    }
+
+    async fn next_frame(&self) -> (u64, Vec<u8>) {
+        loop {
+            let notified = self.drain.notified();
+            tokio::pin!(notified);
+            if let Some(frame) = self.try_pop() {
+                return frame;
+            }
+            notified.await;
+        }
+    }
+}
 
 #[derive(Clone)]
 struct OutboundSender {
     ctrl: mpsc::UnboundedSender<WsMessage>,
     media: Arc<Mutex<MediaCoalescer>>,
     notify: Arc<Notify>,
+    ordered: Arc<HostOrderedQueue>,
 }
 
 #[derive(Default)]
@@ -471,21 +554,25 @@ struct MediaReceiver {
 struct OutboundReceiver {
     ctrl: mpsc::UnboundedReceiver<WsMessage>,
     media: MediaReceiver,
+    ordered: Arc<HostOrderedQueue>,
 }
 
 fn outbound_channel() -> (OutboundSender, OutboundReceiver) {
     let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
     let media = Arc::new(Mutex::new(MediaCoalescer::default()));
     let notify = Arc::new(Notify::new());
+    let ordered = Arc::new(HostOrderedQueue::default());
     (
         OutboundSender {
             ctrl: ctrl_tx,
             media: media.clone(),
             notify: notify.clone(),
+            ordered: ordered.clone(),
         },
         OutboundReceiver {
             ctrl: ctrl_rx,
             media: MediaReceiver { media, notify },
+            ordered,
         },
     )
 }
@@ -507,6 +594,10 @@ impl OutboundSender {
         coalescer.frames.insert(id, msg);
         drop(coalescer);
         self.notify.notify_one();
+    }
+
+    async fn send_ordered(&self, id: u64, payload: &[u8], timeout: Duration) -> bool {
+        self.ordered.push(id, payload, timeout).await
     }
 }
 
@@ -536,6 +627,51 @@ enum LocalWsCmd {
     Text(String),
     Binary(Vec<u8>),
     Close,
+}
+
+struct OrderedLocalSender {
+    tx: mpsc::Sender<LocalWsCmd>,
+    bytes: Arc<AtomicUsize>,
+}
+
+struct OrderedLocalReceiver {
+    rx: mpsc::Receiver<LocalWsCmd>,
+    bytes: Arc<AtomicUsize>,
+}
+
+enum LocalWsSender {
+    Legacy(mpsc::UnboundedSender<LocalWsCmd>),
+    Ordered(OrderedLocalSender),
+}
+
+enum LocalWsReceiver {
+    Legacy(mpsc::UnboundedReceiver<LocalWsCmd>),
+    Ordered(OrderedLocalReceiver),
+}
+
+impl LocalWsSender {
+    fn is_closed(&self) -> bool {
+        match self {
+            Self::Legacy(sender) => sender.is_closed(),
+            Self::Ordered(sender) => sender.tx.is_closed(),
+        }
+    }
+}
+
+async fn recv_local_ws(receiver: &mut LocalWsReceiver) -> Option<LocalWsCmd> {
+    match receiver {
+        LocalWsReceiver::Legacy(receiver) => receiver.recv().await,
+        LocalWsReceiver::Ordered(receiver) => {
+            let command = receiver.rx.recv().await?;
+            let len = local_ws_cmd_len(&command);
+            let _ = receiver.bytes.try_update(
+                Ordering::AcqRel,
+                Ordering::Acquire,
+                |current| Some(current.saturating_sub(len)),
+            );
+            Some(command)
+        }
+    }
 }
 
 fn encode_binary_tunnel(kind: u8, id: u64, payload: &[u8]) -> Vec<u8> {
@@ -590,6 +726,99 @@ fn hello_ack_supports_binary(value: &Value) -> bool {
         .is_some_and(|caps| caps.iter().any(|cap| cap.as_str() == Some("ws_bin_v1")))
 }
 
+fn hello_ack_supports_binary_v2(value: &Value) -> bool {
+    value
+        .get("caps")
+        .and_then(Value::as_array)
+        .is_some_and(|caps| caps.iter().any(|cap| cap.as_str() == Some(BIN_CAP_V2)))
+}
+
+fn send_local_ws(sender: &LocalWsSender, cmd: LocalWsCmd) -> bool {
+    match sender {
+        LocalWsSender::Legacy(sender) => sender.send(cmd).is_ok(),
+        LocalWsSender::Ordered(sender) => {
+            let len = local_ws_cmd_len(&cmd);
+            if !reserve_ordered_local_bytes(&sender.bytes, len) {
+                return false;
+            }
+            if sender.tx.try_send(cmd).is_ok() {
+                true
+            } else {
+                let _ = sender.bytes.try_update(
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                    |current| Some(current.saturating_sub(len)),
+                );
+                false
+            }
+        }
+    }
+}
+
+fn local_ws_cmd_len(cmd: &LocalWsCmd) -> usize {
+    match cmd {
+        LocalWsCmd::Text(text) => text.len(),
+        LocalWsCmd::Binary(bytes) => bytes.len(),
+        LocalWsCmd::Close => 0,
+    }
+}
+
+fn reserve_ordered_local_bytes(bytes: &AtomicUsize, len: usize) -> bool {
+    let mut current = bytes.load(Ordering::Acquire);
+    loop {
+        let Some(next) = current.checked_add(len) else {
+            return false;
+        };
+        if next > ORDERED_MAX_BYTES {
+            return false;
+        }
+        match bytes.compare_exchange_weak(
+            current,
+            next,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(observed) => current = observed,
+        }
+    }
+}
+
+async fn shared_edge_hosts_for_hello(app: &AppHandle) -> Vec<Value> {
+    let hosts = app
+        .try_state::<AppContext>()
+        .and_then(|ctx| {
+            ctx.read(|state| {
+                Ok(state
+                    .k30_hosts
+                    .iter()
+                    .filter(|host| host.share_via_relay)
+                    .cloned()
+                    .collect::<Vec<_>>())
+            })
+            .ok()
+        })
+        .unwrap_or_default();
+    let mut summaries = Vec::new();
+    for host in hosts {
+        let count = match K30Client::new(&host.base_url) {
+            Ok(client) => tokio::time::timeout(Duration::from_secs(2), client.list_instances())
+                .await
+                .ok()
+                .and_then(|result| result.ok())
+                .map(|instances| instances.len() as u32)
+                .unwrap_or(0),
+            Err(_) => 0,
+        };
+        summaries.push(json!({
+            "id": host.id,
+            "name": host.name,
+            "instanceCount": count,
+        }));
+    }
+    summaries
+}
+
 async fn serve(
     app: AppHandle,
     runtime: Arc<Mutex<Runtime>>,
@@ -599,8 +828,15 @@ async fn serve(
 ) {
     let (mut sink, mut incoming) = stream.split();
     let mut last_seen = Instant::now();
+    let shared_edge_hosts = shared_edge_hosts_for_hello(&app).await;
     let hello = WsMessage::Text(
-        json!({ "type": "hello", "hostId": host_id, "caps": ["ws_bin_v1"] }).to_string(),
+        json!({
+            "type": "hello",
+            "hostId": host_id,
+            "caps": [BIN_CAP_V1, BIN_CAP_V2],
+            "sharedEdgeHosts": shared_edge_hosts,
+        })
+        .to_string(),
     );
     if let Err(error) = send_before_idle(&mut sink, hello, idle_deadline(last_seen)).await {
         set_error(&runtime, error);
@@ -608,7 +844,8 @@ async fn serve(
     }
     let (out_tx, mut out_rx) = outbound_channel();
     let binary_mode = Arc::new(AtomicBool::new(false));
-    let mut ws_channels: HashMap<u64, mpsc::UnboundedSender<LocalWsCmd>> = HashMap::new();
+    let binary_v2_mode = Arc::new(AtomicBool::new(false));
+    let mut ws_channels: HashMap<u64, LocalWsSender> = HashMap::new();
     let mut heartbeat = tokio::time::interval(Duration::from_secs(HEARTBEAT_SECS));
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -639,6 +876,7 @@ async fn serve(
                             &app,
                             &runtime,
                             &binary_mode,
+                            &binary_v2_mode,
                             &out_tx,
                             &mut ws_channels,
                             &text,
@@ -646,7 +884,9 @@ async fn serve(
                         .await;
                     }
                     Some(Ok(WsMessage::Binary(bytes))) => {
-                        handle_binary_tunnel_frame(&bytes, &mut ws_channels);
+                        if let Some(closed_id) = handle_binary_tunnel_frame(&bytes, &mut ws_channels) {
+                            out_tx.send_ctrl_json(json!({ "type": "ws_close", "id": closed_id }));
+                        }
                     }
                     Some(Ok(WsMessage::Ping(payload))) => {
                         if let Err(error) = send_before_idle(&mut sink, WsMessage::Pong(payload), idle_deadline(last_seen)).await {
@@ -671,42 +911,68 @@ async fn serve(
                     break;
                 }
             }
+            (id, payload) = out_rx.ordered.next_frame() => {
+                let packet = encode_binary_tunnel(BIN_KIND_HOST_TO_SERVER_ORDERED_BIN, id, &payload);
+                if let Err(error) = send_before_idle(&mut sink, WsMessage::Binary(packet), idle_deadline(last_seen)).await {
+                    set_error(&runtime, error);
+                    break;
+                }
+            }
         }
     }
     for (_, sender) in ws_channels.drain() {
-        let _ = sender.send(LocalWsCmd::Close);
+        let _ = send_local_ws(&sender, LocalWsCmd::Close);
     }
 }
 
 fn handle_binary_tunnel_frame(
     bytes: &[u8],
-    ws_channels: &mut HashMap<u64, mpsc::UnboundedSender<LocalWsCmd>>,
-) {
+    ws_channels: &mut HashMap<u64, LocalWsSender>,
+) -> Option<u64> {
     let Some((kind, id, payload)) = decode_binary_tunnel(bytes) else {
-        return;
+        return None;
     };
     let Some(sender) = ws_channels.get(&id) else {
-        return;
+        return None;
     };
     match kind {
         BIN_KIND_SERVER_TO_HOST_BINARY => {
-            let _ = sender.send(LocalWsCmd::Binary(payload.to_vec()));
+            if matches!(sender, LocalWsSender::Legacy(_))
+                && !send_local_ws(sender, LocalWsCmd::Binary(payload.to_vec()))
+            {
+                ws_channels.remove(&id);
+                return Some(id);
+            }
+        }
+        BIN_KIND_SERVER_TO_HOST_ORDERED_BIN => {
+            if matches!(sender, LocalWsSender::Ordered(_))
+                && !send_local_ws(sender, LocalWsCmd::Binary(payload.to_vec()))
+            {
+                eprintln!("[relay] ordered downstream queue full id={id}; closing stream");
+                ws_channels.remove(&id);
+                return Some(id);
+            }
         }
         BIN_KIND_SERVER_TO_HOST_TEXT => {
             if let Ok(text) = std::str::from_utf8(payload) {
-                let _ = sender.send(LocalWsCmd::Text(text.to_string()));
+                if !send_local_ws(sender, LocalWsCmd::Text(text.to_string())) {
+                    ws_channels.remove(&id);
+                    return Some(id);
+                }
             }
         }
         _ => {}
     }
+    None
 }
 
 async fn handle_host_frame(
     app: &AppHandle,
     runtime: &Arc<Mutex<Runtime>>,
     binary_mode: &Arc<AtomicBool>,
+    binary_v2_mode: &Arc<AtomicBool>,
     out_tx: &OutboundSender,
-    ws_channels: &mut HashMap<u64, mpsc::UnboundedSender<LocalWsCmd>>,
+    ws_channels: &mut HashMap<u64, LocalWsSender>,
     text: &str,
 ) {
     let value: Value = match serde_json::from_str(text) {
@@ -720,6 +986,10 @@ async fn handle_host_frame(
         Some("hello_ack") => {
             if hello_ack_supports_binary(&value) {
                 binary_mode.store(true, Ordering::Release);
+                binary_v2_mode.store(
+                    hello_ack_supports_binary_v2(&value),
+                    Ordering::Release,
+                );
                 set_binary_mode(runtime, true);
                 let _ = app.emit(EVENT_NAME, ());
             }
@@ -742,13 +1012,37 @@ async fn handle_host_frame(
             };
             // 回收已经断开的本机 WS 通道，避免长期运行后通道表无限增长。
             ws_channels.retain(|_, tx| !tx.is_closed());
-            let (tx, rx) = mpsc::unbounded_channel();
+            let ordered = value.get("ordered").and_then(Value::as_bool).unwrap_or(false);
+            if ordered && !binary_v2_mode.load(Ordering::Acquire) {
+                out_tx.send_ctrl_json(json!({
+                    "type": "ws_open_result",
+                    "id": id,
+                    "ok": false,
+                    "error": "ordered stream requires ws_bin_v2",
+                }));
+                return;
+            }
+            let (tx, rx) = if ordered {
+                let (tx, rx) = mpsc::channel(ORDERED_MAX_FRAMES);
+                let bytes = Arc::new(AtomicUsize::new(0));
+                (
+                    LocalWsSender::Ordered(OrderedLocalSender {
+                        tx,
+                        bytes: bytes.clone(),
+                    }),
+                    LocalWsReceiver::Ordered(OrderedLocalReceiver { rx, bytes }),
+                )
+            } else {
+                let (tx, rx) = mpsc::unbounded_channel();
+                (LocalWsSender::Legacy(tx), LocalWsReceiver::Legacy(rx))
+            };
             ws_channels.insert(id, tx);
             let app = app.clone();
             let out = out_tx.clone();
             let bin = binary_mode.clone();
+            let v2 = binary_v2_mode.clone();
             tauri::async_runtime::spawn(async move {
-                open_local_ws(app, id, value, rx, out, bin).await;
+                open_local_ws(app, id, value, rx, out, bin, v2, ordered).await;
             });
         }
         Some("ws_frame") => {
@@ -759,14 +1053,18 @@ async fn handle_host_frame(
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_string();
-                    let _ = sender.send(LocalWsCmd::Text(text));
+                    if !send_local_ws(sender, LocalWsCmd::Text(text)) {
+                        eprintln!("[relay] local websocket queue full id={id}; closing stream");
+                        ws_channels.remove(&id);
+                        out_tx.send_ctrl_json(json!({ "type": "ws_close", "id": id }));
+                    }
                 }
             }
         }
         Some("ws_close") => {
             if let Some(id) = value.get("id").and_then(Value::as_u64) {
                 if let Some(sender) = ws_channels.remove(&id) {
-                    let _ = sender.send(LocalWsCmd::Close);
+                    let _ = send_local_ws(&sender, LocalWsCmd::Close);
                 }
             }
         }
@@ -779,6 +1077,9 @@ async fn handle_host_frame(
 // ---------------------------------------------------------------------------
 
 fn forwarded_request_header(name: &str) -> bool {
+    if name.to_ascii_lowercase().starts_with("x-xiya-team-") {
+        return true;
+    }
     matches!(
         name,
         "cookie"
@@ -853,7 +1154,11 @@ async fn proxy_http(app: &AppHandle, frame: &Value) -> Value {
     let method = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET);
     let mut request = client
         .request(method, format!("http://{target}{path}"))
-        .header("x-xiya-relay-via", "1");
+        .header("x-xiya-relay-via", "1")
+        .header(
+            "x-xiya-relay-internal",
+            crate::remote_console::relay_internal_token(),
+        );
     if let Some(client_ip) = frame
         .get("clientIp")
         .and_then(Value::as_str)
@@ -924,9 +1229,11 @@ async fn open_local_ws(
     app: AppHandle,
     id: u64,
     frame: Value,
-    mut inbound: mpsc::UnboundedReceiver<LocalWsCmd>,
+    mut inbound: LocalWsReceiver,
     out: OutboundSender,
     binary_mode: Arc<AtomicBool>,
+    binary_v2_mode: Arc<AtomicBool>,
+    ordered: bool,
 ) {
     let path = frame
         .get("path")
@@ -951,7 +1258,33 @@ async fn open_local_ws(
     request
         .headers_mut()
         .insert("x-xiya-relay-via", HeaderValue::from_static("1"));
-    if let Some(headers) = frame.get("headers").and_then(Value::as_object) {
+    if let Ok(value) = HeaderValue::from_str(crate::remote_console::relay_internal_token()) {
+        request
+            .headers_mut()
+            .insert("x-xiya-relay-internal", value);
+    }
+    let team_identity = frame.get("teamIdentity").and_then(Value::as_object);
+    if team_identity.is_some() {
+        for (field, header_name) in [
+            ("userId", "x-xiya-team-user-id"),
+            ("username", "x-xiya-team-username"),
+            ("role", "x-xiya-team-role"),
+        ] {
+            if let Some(raw) = team_identity
+                .and_then(|object| object.get(field))
+                .and_then(Value::as_str)
+            {
+                if let (Ok(name), Ok(value)) = (
+                    axum::http::HeaderName::from_bytes(header_name.as_bytes()),
+                    HeaderValue::from_str(raw),
+                ) {
+                    request.headers_mut().insert(name, value);
+                }
+            }
+        }
+    } else if let Some(headers) = frame.get("headers").and_then(Value::as_object) {
+        // Legacy remote-console browser uses cookie/Bearer auth. Team-relayed
+        // edge requests never copy member tokens into the host console.
         for (src_name, dst_name) in [
             ("cookie", "cookie"),
             ("authorization", "authorization"),
@@ -974,7 +1307,7 @@ async fn open_local_ws(
             let (mut sink, mut incoming) = stream.split();
             loop {
                 tokio::select! {
-                    command = inbound.recv() => {
+                    command = recv_local_ws(&mut inbound) => {
                         match command {
                             Some(LocalWsCmd::Text(text)) => {
                                 if sink.send(WsMessage::Text(text)).await.is_err() {
@@ -1009,12 +1342,29 @@ async fn open_local_ws(
                             }
                             Some(Ok(WsMessage::Binary(bytes))) => {
                                 if binary_mode.load(Ordering::Acquire) {
-                                    let packet = encode_binary_tunnel(
-                                        BIN_KIND_HOST_TO_SERVER_BINARY,
-                                        id,
-                                        &bytes,
-                                    );
-                                    out.send_media(id, WsMessage::Binary(packet));
+                                    if ordered && binary_v2_mode.load(Ordering::Acquire) {
+                                        if !out
+                                            .send_ordered(id, &bytes, ORDERED_SLOW_TIMEOUT)
+                                            .await
+                                        {
+                                            eprintln!(
+                                                "[relay] ordered upstream queue full id={id}; closing stream"
+                                            );
+                                            out.send_ctrl_json(json!({
+                                                "type": "ws_close",
+                                                "id": id,
+                                                "reason": "ordered_stream_slow",
+                                            }));
+                                            break;
+                                        }
+                                    } else {
+                                        let packet = encode_binary_tunnel(
+                                            BIN_KIND_HOST_TO_SERVER_BINARY,
+                                            id,
+                                            &bytes,
+                                        );
+                                        out.send_media(id, WsMessage::Binary(packet));
+                                    }
                                 } else if let Some(frame_json) = transcode_xyf1_to_legacy_json(&bytes) {
                                     let wrapped = json!({
                                         "type": "ws_frame",

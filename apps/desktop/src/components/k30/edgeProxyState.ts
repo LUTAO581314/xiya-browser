@@ -24,7 +24,10 @@ export type K30ErrorCode =
   | 'LEGACY_PROXY_CONFLICT'
   | 'PROXY_CLEARED_REBIND_FAILED'
   | 'INVALID_RESPONSE'
-  | 'STORAGE';
+  | 'STORAGE'
+  | 'TEAM_RELAY_UPGRADE_REQUIRED'
+  | 'REMOTE_ROLE_FORBIDDEN'
+  | 'EDGE_LOCK_CONFLICT';
 
 export interface ParsedK30Error {
   code: K30ErrorCode | 'UNKNOWN';
@@ -39,6 +42,21 @@ export interface K30HostConfig {
   baseUrl: string;
   note: string;
   isDefault: boolean;
+  shareViaRelay?: boolean;
+  mode?: 'direct' | 'team_relay' | string;
+  ownerUsername?: string;
+  supportsOrderedStream?: boolean;
+  relayHostId?: string;
+  edgeHostId?: string;
+}
+
+export interface TeamRelayHostsResult {
+  loggedIn: boolean;
+  hosts: K30HostConfig[];
+  upgradeRequired: boolean;
+  serverVersion?: string | null;
+  requiredVersion: string;
+  message?: string | null;
 }
 
 export interface K30ProxyTransit {
@@ -145,6 +163,10 @@ export interface K30StreamSessionInfo {
   upstreamVideoPort?: number;
   upstreamTouchPort?: number;
   touchOnly: boolean;
+  relayMode?: boolean;
+  readOnly?: boolean;
+  readOnlyReason?: string | null;
+  lockHolder?: string | null;
 }
 
 export interface K30InstanceView {
@@ -186,7 +208,10 @@ const KNOWN_ERROR_CODES = new Set<K30ErrorCode>([
   'LEGACY_PROXY_CONFLICT',
   'PROXY_CLEARED_REBIND_FAILED',
   'INVALID_RESPONSE',
-  'STORAGE'
+  'STORAGE',
+  'TEAM_RELAY_UPGRADE_REQUIRED',
+  'REMOTE_ROLE_FORBIDDEN',
+  'EDGE_LOCK_CONFLICT'
 ]);
 
 /** 解析 Rust IPC 返回的结构化 JSON 错误字符串。 */

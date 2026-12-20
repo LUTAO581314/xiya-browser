@@ -63,6 +63,7 @@ export const GUIDE_STEPS: GuideStep[] = [
     points: [
       '在左侧栏「云手机」添加局域网内的 VMOS Edge K30（示例：http://192.168.1.106:18182），即可查看在线心跳、CPU / 内存 / 主存储（/userdata）/ 温度 / 实例数，创建、启停、重启、克隆、一键新机、重置与复制 ADB 命令。',
       'H.264 实时投屏工作台支持 1~4 路并排、原生多指触控与一键群控，经本地 Loopback WS 桥安全透传；无需把 K30 的 18182 / 18185 暴露到公网。',
+      '团队共享云手机（v0.5.0 新增，需 Team Server v0.8.0）：在宿主机配里勾选「通过 Team Server 反向中继共享给团队成员」并连接反向中继后，成员在自己桌面端的「云手机」页选择「团队中继共享（经 Team Server）」宿主即可零配置使用 H.264 实时投屏与触控；`viewer` 默认只读观看且触控被拒 403，`operator` 通过 90s 独占锁防撞车，断开自动释放。1 路 H.264 建议带宽 ≥2 Mbps，小带宽或慢消费者断开时自动提示一键切换低带宽截图模式。',
       '一机一 IP 的 K30 内置 mihomo TPROXY 透明代理（每实例独立 FFI mihomo，fail-close、容器禁 IPv6），在「代理节点（点击快选）」中切换单跳或双跳代理：先用「VPN 订阅节点」作为 transit 高速中转，再用静态住宅 SOCKS5 作为落地出口；批量绑定时可一键应用到多台。',
       '通过 `k30_proxy_probe_egress` 做真实出网拨测，结果显示出口 IP、归属国家/地区/城市、延迟与失败原因；工具栏「批量测出网」按队列并发 2 自动轮询，区分「已下发(未拨测) / 正常 / 失败」，并把固件 `engineType=1 / appliedRev=0` 的 legacy 回读保留为黄色诊断提示（以真实拨测为准）。',
       '宿主机运维提示：CBS 的 `mmc_*` 字段在主存储卡片上展示，标注为「主存储 (/userdata)」，可能是系统 NVMe SSD 或板载 eMMC；未挂载额外扩展盘时显示 trial 提示，挂载后显示扩展数据盘状态。Swap 满时按内存水位分级提示：zram 场景优先停掉闲置云机，不建议盲目扩容 zram。'
@@ -93,7 +94,7 @@ export const GUIDE_STEPS: GuideStep[] = [
     image: '/guide/guide-team.png',
     imageAlt: 'Xiya Browser 本机 Team 服务与团队管理界面截图',
     points: [
-      '零门槛开服：在「团队管理 → 连接与同步」点击「在本机运行 Team 服务」即可拉起内置 Team Server（v0.7.1，默认 18900 端口），也支持通过 install-linux-1c1g.sh 在 1核1G Linux VPS 一键部署静态二进制服务端。',
+      '零门槛开服：在「团队管理 → 连接与同步」点击「在本机运行 Team 服务」即可拉起内置 Team Server（v0.8.0，默认 18900 端口），也支持通过 install-linux-1c1g.sh 在 1核1G Linux VPS 一键部署静态二进制服务端。',
       '管理员创建成员后自动生成微信 1-Click 邀请消息（xiya-team://v1/...），同事整段粘贴即可自动登录、写入零知识 Team Vault Key 并拉取授权分组资源。',
       `有状态同步涵盖 Cookies、历史记录（History）、书签、站点存储、绑定代理与扩展：关闭浏览器（含窗口 [X]、删除环境或退出应用）自动回传会话快照，另一台设备下次启动时拉起。每 ${METADATA_SYNC_INTERVAL_SEC} 秒后台同步的是环境配置、代理与扩展，不包含正在打开的 Cookie/历史快照。环境档案中的账号会随配置加密同步；浏览器里保存的密码数据库（Login Data / Web Data）不会进入团队快照，并保留在本机。Linux Cookie 密钥由桌面 Secret Service 保护；服务不可用时不会降级到 basic 密码存储。配合环境独占锁（TTL ${LEASE_TTL_SEC}s / ${LEASE_HEARTBEAT_INTERVAL_SEC}s 心跳续租）与 29 类责任追踪审计表（含 UTF-8 BOM CSV 报表导出），减少多人撞号与操作扯皮。`
     ],

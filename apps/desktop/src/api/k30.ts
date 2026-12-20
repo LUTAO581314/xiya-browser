@@ -8,6 +8,21 @@ export async function k30ListHosts(): Promise<import('../components/k30/edgeUtil
   return invoke('k30_list_hosts');
 }
 
+export async function k30ListRelayHosts(): Promise<
+  import('../components/k30/edgeUtils').TeamRelayHostsResult
+> {
+  if (!isTauriRuntime()) {
+    return {
+      loggedIn: false,
+      hosts: [],
+      upgradeRequired: false,
+      requiredVersion: '0.8.0',
+      message: null
+    };
+  }
+  return invoke('k30_list_relay_hosts');
+}
+
 export async function k30SaveHost(
   input: import('../components/k30/edgeUtils').K30HostConfig
 ): Promise<import('../components/k30/edgeUtils').K30HostConfig[]> {

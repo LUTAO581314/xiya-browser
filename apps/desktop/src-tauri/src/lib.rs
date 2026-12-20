@@ -1616,6 +1616,7 @@ pub fn run() {
             save_profile_guardrails,
             reset_profile_cooldown,
             k30::commands::k30_list_hosts,
+            k30::commands::k30_list_relay_hosts,
             k30::commands::k30_save_host,
             k30::commands::k30_delete_host,
             k30::commands::k30_host_overview,

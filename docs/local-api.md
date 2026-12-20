@@ -1,6 +1,8 @@
-# Xiya Browser 本地接口与 41-MCP 文档（v0.4.3）
+# Xiya Browser 本地接口与 41-MCP 文档（v0.5.0）
 
-Xiya 在桌面端进程内同时提供 **Local REST API (v1)** 与 **MCP (Model Context Protocol, JSON-RPC 2.0 over HTTP)**；成员、独占锁、团队加密同步与 Team Hub 媒体协同由 `Team Server v0.7.1` 提供。
+Xiya 在桌面端进程内同时提供 **Local REST API (v1)** 与 **MCP (Model Context Protocol, JSON-RPC 2.0 over HTTP)**；成员、独占锁、团队加密同步、Team Hub 媒体协同与团队中继云手机由 `Team Server v0.8.0` 提供（旧版 v0.7.1 不包含 `/api/v1/relay/edge/*` 云手机中继接口）。
+
+团队共享云手机（v0.5.0 新增，需 Team Server v0.8.0）：`GET /api/v1/relay/edge/hosts`、`ANY /api/v1/relay/edge/{relay_host_id}/{*rest}`、`GET /api/v1/relay/edge/{relay_host_id}/ws/*rest` 均走 `Authorization: Bearer`；video/touch 使用 `ws_bin_v2` 有序无损通道，1 路 H.264 建议带宽 ≥2 Mbps，小带宽/慢消费者可降级低带宽截图操控；`viewer` 只读且 `touch` 返回 `403 REMOTE_ROLE_FORBIDDEN`，`operator` 持 90s TTL 独占锁；老 Team Server v0.7.1 返回 `requires Team Server v0.8.0` 升级提示。
 
 ---
 

@@ -14,7 +14,7 @@ pub use super::proxy_payload::{
 // K30 Host 配置
 // ============================================================
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct K30HostConfig {
     pub id: String,
@@ -24,6 +24,22 @@ pub struct K30HostConfig {
     pub note: String,
     #[serde(default)]
     pub is_default: bool,
+    /// Explicit opt-in: allow team members to reach this K30 host through the
+    /// local relay tunnel. Defaults to false and is never inferred.
+    #[serde(default)]
+    pub share_via_relay: bool,
+    /// View-only fields for relay hosts returned by `k30_list_hosts`. They are
+    /// cleared before persisting a direct host configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_ordered_stream: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_host_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge_host_id: Option<String>,
 }
 
 // ============================================================
@@ -42,6 +58,9 @@ pub enum K30ErrorCode {
     ProxyClearedRebindFailed,
     InvalidResponse,
     Storage,
+    TeamRelayUpgradeRequired,
+    RemoteRoleForbidden,
+    EdgeLockConflict,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

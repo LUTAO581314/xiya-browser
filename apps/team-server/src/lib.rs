@@ -11,6 +11,7 @@ pub mod hub;
 pub mod locks;
 pub mod rbac;
 pub mod relay;
+pub mod relay_edge;
 mod resources;
 pub mod state;
 pub mod sync;

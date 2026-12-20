@@ -1,5 +1,28 @@
 # 更新记录
 
+## 0.5.0（2026-12-20）
+
+> **服务端升级要求：本版「团队共享云手机中继 + H.264 实时投屏」需要将 Team Server 同步升级到 v0.8.0。** 老版 Team Server v0.7.1 仍可继续使用既有 PC 反向中继与团队协作功能，但成员端会收到 `requires Team Server v0.8.0` 的结构化升级提示。1 路 H.264 投屏建议带宽 **≥2 Mbps**，小带宽可一键切换截图操控模式。
+
+- **Team Server v0.8.0 `ws_bin_v2` 有序无损二进制通道**：
+  - `hello` / `hello_ack` 同时协商 `ws_bin_v1` 与 `ws_bin_v2`（老客户端/老服务端自动按 v1 或 JSON 兼容，不崩）；`ws_open` 新增可选 `"ordered": true`，仅云手机 video/touch 等需保序通道启用。
+  - 新增二进制帧类型 `0x05`（viewer→host ordered bin）与 `0x06`（host→viewer ordered bin）；有序流使用严格保序、绝不覆盖中间帧的有界 FIFO（256 帧 / 16 MiB），慢消费者持续打满 5s 以 `1013 ordered_stream_slow` 明确关闭该流并写 `[relay]` 日志，不拖垮主机隧道、不 OOM；既有 PC 截屏继续走 `XYF1` 合并丢帧模式，零回归。
+  - 新增成员鉴权发现与转发接口：`GET /api/v1/relay/edge/hosts`、`ANY /api/v1/relay/edge/{relay_host_id}/{*rest}`、`GET /api/v1/relay/edge/{relay_host_id}/ws/*rest`。全部使用 `AuthedUser` Bearer 头鉴权（Token 严禁进 URL），Team Server 校验共享宿主机与目标 `hostId`，剥离任意外部 `x-xiya-team-*` 伪造头并注入可信 `teamUserId/teamUsername/teamRole`；关键写操作复用团队审计记录操作成员，响应不包含局域网 IP、代理凭据或 `adi_pass`。
+- **宿主机侧：K30 实时投屏/触控中继与成员独占锁**：
+  - `K30HostConfig` 新增 `shareViaRelay`（默认 `false`，仅显式开启才在 `hello.sharedEdgeHosts` 上报 `{id,name,instanceCount}` 脱敏摘要，不上报 IP/URL/代理密码）；宿主机「云手机」页新增共享开关、连接状态徽章与未连中继时跳转 `API → 远程监工/反向中继` 的一键引导。
+  - 新增独立模块 `remote_console/k30_stream_relay.rs`：`/remote/ws/edge/{db_id}/video` 与 `/touch`（仅 `127.0.0.1` loopback 由中继隧道/既有远程鉴权访问）；实时调用 K30 `get_db` 解析 `tcp_port` / `tcp_control_port`，通过 `tokio-tungstenite` 连接 K30 WebSocket 并双向无损转发二进制/文本帧。
+  - 独占锁：`touch` 按真实 `teamUserId` 持有 90s TTL 锁（30s 自动续租、断开自动释放），同机仅 1 名成员可写；其余成员只读旁观并看到占用者 `@username`；`owner/admin` 可强制接管解锁并关闭旧流；`viewer` 可看 `video` 但 `touch` 返回 `403 REMOTE_ROLE_FORBIDDEN`（宿主机在主动建立 K30 touch 前先做冲突预检，连接成功后正式持锁）。
+  - 新增宿主远程 HTTP 缺口：`POST /remote/api/edge/instances/{db_id}/proxy/probe`（真实出网拨测与国家/城市）、`POST /remote/api/edge/instances/{db_id}/proxy/from-xiya`（宿主共享代理，绝不回传密码/账号）、`GET /remote/api/edge/host/hardware`、`GET /remote/api/edge/host/status`（含存储/Swap）；统一 `db_id` 校验、共享开关检查、角色写权限与独占锁校验，并补齐受控 `/shell` 供低带宽截图操控使用。
+- **成员桌面端：云手机页无线接入团队中继宿主机 + 原生 H.264 工作台**：
+  - 新增 `k30/relay_client.rs` 与 `k30_list_relay_hosts` IPC：成员登录 Team Server 后动态拉取共享云手机宿主机，逻辑 ID 为 `relay::<relayHostId>::<edgeHostId>`，`mode: "team_relay"`；宿主机下拉框分组展示「本机直连宿主机 / 团队中继共享（经 Team Server）」并带 `中继 · @owner` 标识；Team Server < v0.8.0 返回结构化升级提示。
+  - `k30/stream_bridge.rs` 扩展中继上游模式：本地仍绑定 `127.0.0.1:<ephemeral_port>` 复用前端 `@vmosedge/web-sdk` 与 CSP；上游使用 `tokio-tungstenite` 携带 `Authorization: Bearer` 连接 Team Server 的 `/api/v1/relay/edge/{relay_host_id}/ws/edge/{db_id}/(video|touch)?hostId=...`，无损双向转发 WS 消息；支持 `touch_only`、`video_only` 与只读旁观。
+  - `viewer` / 被他人持锁的成员默认只读：视频正常播放，触控端口为本地丢弃 sink（绝不向宿主/K30 建立写通道）；`EdgeScreenPlayer` 展示「中继投屏」「你正在操控」「只读观看 · 正被 @xxx 使用」徽章，保留并突出「一键切换低带宽截图模式」，中继慢消费者断开时自动提示降级。
+  - 保持既有 41 工具 MCP / Local API 行为不变；未授权成员无法访问本机未鉴权接口；代理密码/Token/UUID 不进 URL、日志、错误信息或成员端。
+- **测试与真机验收**：
+  - Team Server：新增 `ws_bin_v2` 50/50 零丢帧严格保序、与 v1 丢帧通道互不干扰、慢消费者 5s 关闭、未登录 401、外部伪造 `x-xiya-team-*` 剥离、viewer 写/`touch` 403、跨宿主隔离与成员审计测试。
+  - Desktop Rust：新增独占锁 A/B 抢占与管理员接管、mock K30 WS 连接、成员端中继 `ws://127.0.0.1` 二进制帧转发、`v0.7.1` Team Server 结构化升级提示测试；新增忽略式真机 E2E `live_team_relay_edge_video_touch_and_lock_release`。
+  - 本地全量单测/质量门禁/前端构建与 PR CI 全绿后合并；真机实测经真实 Team Server + 真实宿主机桌面端 + 真实 K30 `phone-01` 收到 H.264 首帧/连续多帧、member 触控锁、viewer 只读观看与 touch 403，断开后锁释放且宿主上游连接归零。
+
 ## 0.4.3（2026-12-20）
 
 - **K30 云手机代理出网根治（基于 CBS 1.1.9.3.1 真机抓包与 mihomo.json 对照）**：

@@ -125,6 +125,8 @@ interface DeleteConfirmation {
 export default function App() {
   const [appState, setAppState] = useState<AppStateResponse | null>(null);
   const [activeTab, setActiveTab] = useState<MainTabId>('profiles');
+  const [apiInitialTab, setApiInitialTab] = useState<'api' | 'sessions' | 'remote' | null>(null);
+  const [apiTabRequest, setApiTabRequest] = useState(0);
   const [activeGroup, setActiveGroup] = useState<string>('ALL');
   const [showNewProfile, setShowNewProfile] = useState(false);
   const [showHygiene, setShowHygiene] = useState(false);
@@ -1034,6 +1036,8 @@ export default function App() {
               soundAlert={settings.soundCaptchaAlert}
               onCloseProfile={handleCloseProfile}
               onTakeoverChange={handleTakeoverChange}
+              initialTab={apiInitialTab}
+              tabRequest={apiTabRequest}
             />
           )}
 
@@ -1069,6 +1073,11 @@ export default function App() {
             <EdgeDevicesView
               proxies={proxies}
               onNotify={(msg, tone) => notify(msg, tone === 'error' ? 'err' : 'ok')}
+              onOpenRelay={() => {
+                setApiInitialTab('remote');
+                setApiTabRequest((value) => value + 1);
+                setActiveTab('api');
+              }}
             />
           )}
 

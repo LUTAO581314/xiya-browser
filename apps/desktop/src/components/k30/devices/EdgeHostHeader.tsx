@@ -7,7 +7,8 @@ import {
   unwrapK30SystemInfo,
   type K30HostConfig,
   type K30HostOverview,
-  type K30InstanceView
+  type K30InstanceView,
+  type TeamRelayHostsResult
 } from '../edgeUtils';
 import { HostKpiGrid, SwapWarningBanner } from './EdgeHostSummary';
 
@@ -21,11 +22,15 @@ interface EdgeHostHeaderProps {
   selectedIds: string[];
   busyKey: string | null;
   hostError: string | null;
+  relayHostsInfo: TeamRelayHostsResult | null;
+  relayStatus: { enabled: boolean; connected: boolean; hostId: string } | null;
   onSelectHost: (hostId: string) => void;
   onAddHost: () => void;
   onEditHost: (host: K30HostConfig) => void;
   onDeleteHost: () => void;
   onApplyGlobal: (targetIds: string[]) => void | Promise<void>;
+  onToggleShare: (share: boolean) => void;
+  onOpenRelay?: () => void;
 }
 
 export function EdgeHostHeader({
@@ -38,11 +43,15 @@ export function EdgeHostHeader({
   selectedIds,
   busyKey,
   hostError,
+  relayHostsInfo,
+  relayStatus,
   onSelectHost,
   onAddHost,
   onEditHost,
   onDeleteHost,
-  onApplyGlobal
+  onApplyGlobal,
+  onToggleShare,
+  onOpenRelay
 }: EdgeHostHeaderProps) {
   // 解包 { code, data } —— 修复此前 KPI 全显示 `-` 的 Bug
   const sysInfo = unwrapK30SystemInfo(overview?.systemInfo);
@@ -57,6 +66,10 @@ export function EdgeHostHeader({
   const cbsVersion = String(sysInfo?.cbs_version ?? hbData?.version ?? '-');
   const kernelVersion = String(sysInfo?.kernel_version ?? '-');
   const imagesEmpty = overview !== null && overview.images.length === 0;
+  const isRelayHost = activeHost?.mode === 'team_relay';
+  const localHosts = hosts.filter((host) => host.mode !== 'team_relay');
+  const relayHosts = hosts.filter((host) => host.mode === 'team_relay');
+  const relayConnected = Boolean(relayStatus?.enabled && relayStatus?.connected);
 
   return (
     <div className="xiya-card-elevated p-3.5 space-y-3">
@@ -68,11 +81,24 @@ export function EdgeHostHeader({
             onChange={(e) => onSelectHost(e.target.value)}
             className="rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs font-medium text-[var(--text)]"
           >
-            {hosts.map((h) => (
-              <option key={h.id} value={h.id}>
-                {h.name} ({h.baseUrl})
-              </option>
-            ))}
+            {localHosts.length > 0 && (
+              <optgroup label="本机直连宿主机">
+                {localHosts.map((h) => (
+                  <option key={h.id} value={h.id}>
+                    {h.name} ({h.baseUrl})
+                  </option>
+                ))}
+              </optgroup>
+            )}
+            {relayHosts.length > 0 && (
+              <optgroup label="团队中继共享（经 Team Server）">
+                {relayHosts.map((h) => (
+                  <option key={h.id} value={h.id}>
+                    {h.name} · 中继 · @{h.ownerUsername || 'team'}
+                  </option>
+                ))}
+              </optgroup>
+            )}
           </select>
           <span className="xiya-badge inline-flex items-center gap-1.5 text-[11px]">
             <span
@@ -86,13 +112,23 @@ export function EdgeHostHeader({
               CBS {cbsVersion} · Kernel {kernelVersion}
             </span>
           )}
+          {isRelayHost && (
+            <span className="xiya-badge inline-flex items-center gap-1 text-[11px] border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent)]">
+              中继 · @{activeHost?.ownerUsername || 'team'}
+            </span>
+          )}
+          {isRelayHost && activeHost?.supportsOrderedStream === false && (
+            <span className="xiya-badge inline-flex items-center gap-1 text-[11px] border-[var(--warning)]/40 bg-[var(--warning-soft)] text-[var(--warning)]">
+              宿主机需升级（ws_bin_v2）
+            </span>
+          )}
         </div>
         <div className="flex items-center gap-1.5">
           <button type="button" className="xiya-btn xiya-btn-secondary text-xs cursor-pointer" onClick={onAddHost}>
             <Plus className="w-3.5 h-3.5" />
             添加宿主机
           </button>
-          {activeHost && (
+          {activeHost && !isRelayHost && (
             <>
               <button
                 type="button"
@@ -116,13 +152,71 @@ export function EdgeHostHeader({
         </div>
       </div>
 
+      {activeHost && !isRelayHost && (
+        <div className="flex flex-wrap items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] px-3 py-2 text-[11px]">
+          <label className="inline-flex items-center gap-2 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={Boolean(activeHost.shareViaRelay)}
+              disabled={busyKey === `share-${activeHost.id}`}
+              onChange={(e) => onToggleShare(e.target.checked)}
+            />
+            <span className="font-medium text-[var(--text)]">
+              通过 Team Server 反向中继共享给团队成员
+            </span>
+          </label>
+          {activeHost.shareViaRelay ? (
+            relayConnected ? (
+              <span className="xiya-badge inline-flex items-center gap-1 border-[var(--success)]/35 bg-[var(--success-soft)] text-[var(--success)]">
+                中继已连接 · {relayStatus?.hostId || 'host'}
+              </span>
+            ) : (
+              <>
+                <span className="xiya-badge inline-flex items-center gap-1 border-[var(--warning)]/40 bg-[var(--warning-soft)] text-[var(--warning)]">
+                  中继未连接（依赖本机在线与反向中继）
+                </span>
+                {onOpenRelay && (
+                  <button
+                    type="button"
+                    className="xiya-btn xiya-btn-secondary py-0.5 px-2 text-[11px] cursor-pointer"
+                    onClick={onOpenRelay}
+                  >
+                    前往 API → 远程监工/反向中继
+                  </button>
+                )}
+              </>
+            )
+          ) : (
+            <span className="text-[var(--muted)]">
+              未开启时团队成员看不到此宿主机
+            </span>
+          )}
+        </div>
+      )}
+
+      {relayHostsInfo?.upgradeRequired && relayHostsInfo.message && (
+        <div className="rounded-lg border border-[var(--warning)]/40 bg-[var(--warning-soft)] px-3 py-2 text-xs text-[var(--warning)] flex items-start gap-2">
+          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+          <span>{relayHostsInfo.message}</span>
+        </div>
+      )}
+
+      {isRelayHost && activeHost?.supportsOrderedStream === false && (
+        <div className="rounded-lg border border-[var(--warning)]/40 bg-[var(--warning-soft)] px-3 py-2 text-xs text-[var(--warning)] flex items-start gap-2">
+          <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+          <span>
+            该宿主机尚未协商 ws_bin_v2 有序流，无法使用 H.264 实时投屏；请将宿主机 Xiya Browser 升级到支持有序云手机中继的版本（配套 Team Server v0.8.0）。
+          </span>
+        </div>
+      )}
+
       {/* KPI 条（已修复 systemInfo.data 解包，附资源水位条） */}
       <HostKpiGrid sysInfo={sysInfo} hardwareCfg={hardwareCfg} instances={instances} />
 
       <SwapWarningBanner warning={swapStatus.warning} level={swapStatus.level} />
 
       {/* 全局默认节点条 */}
-      {globalDefault && (
+      {globalDefault && !isRelayHost && (
         <div className="rounded-lg border border-[var(--accent)]/35 bg-[var(--accent)]/10 px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 text-xs">
           <div className="flex items-center gap-1.5">
             <Star className="w-3.5 h-3.5 text-[var(--accent)] fill-[var(--accent)]" />

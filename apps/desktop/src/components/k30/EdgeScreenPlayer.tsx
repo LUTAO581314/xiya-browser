@@ -83,6 +83,12 @@ export function EdgeScreenPlayer({
   const [adbCmd, setAdbCmd] = useState<string>('');
   const [copiedAdb, setCopiedAdb] = useState(false);
   const [syncedSlaves, setSyncedSlaves] = useState<string[]>([]);
+  const [relayMeta, setRelayMeta] = useState<{
+    relayMode: boolean;
+    readOnly: boolean;
+    readOnlyReason: string | null;
+    lockHolder: string | null;
+  } | null>(null);
 
   // 降级截图模式状态
   const [fallbackImg, setFallbackImg] = useState<string>('');
@@ -162,6 +168,7 @@ export function EdgeScreenPlayer({
     setErrorText('');
     setFailureStage(null);
     setStats(null);
+    setRelayMeta(null);
 
     const boot = async () => {
       try {
@@ -189,6 +196,12 @@ export function EdgeScreenPlayer({
           setConnStatus('error');
           return;
         }
+        setRelayMeta({
+          relayMode: Boolean(session.relayMode),
+          readOnly: Boolean(session.readOnly),
+          readOnlyReason: session.readOnlyReason ?? null,
+          lockHolder: session.lockHolder ?? null
+        });
         masterSessionRef.current = session;
 
         const container = stageRef.current;
@@ -355,6 +368,16 @@ export function EdgeScreenPlayer({
       return;
     }
 
+    if (relayMeta?.readOnly) {
+      try {
+        client.setGroupControlMode(false);
+      } catch {
+        // ignore
+      }
+      void closeAllSlaveSessions();
+      return;
+    }
+
     if (!isMaster) {
       try {
         client.setGroupControlMode(false);
@@ -439,7 +462,7 @@ export function EdgeScreenPlayer({
     return () => {
       cancelled = true;
     };
-  }, [hostId, dbId, mode, connStatus, isMaster, slaveIdsKey, closeAllSlaveSessions]);
+  }, [hostId, dbId, mode, connStatus, isMaster, slaveIdsKey, closeAllSlaveSessions, relayMeta?.readOnly]);
 
   // 降级截图模式轮询
   const fetchFallbackShot = useCallback(async () => {
@@ -623,6 +646,7 @@ export function EdgeScreenPlayer({
     }
     return { text: '建链中…', color: 'var(--muted)' };
   })();
+  const readOnly = Boolean(relayMeta?.readOnly);
 
   return (
     <div
@@ -680,6 +704,58 @@ export function EdgeScreenPlayer({
                   }}
                 >
                   <Radio size={10} /> 主控 · 同步 {syncedSlaves.length} 台
+                </span>
+              )}
+              {relayMeta?.relayMode && (
+                <span
+                  style={{
+                    fontSize: 10,
+                    padding: '1px 6px',
+                    borderRadius: 999,
+                    background: 'rgba(34,197,94,0.16)',
+                    color: 'var(--success)',
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 3,
+                    flexShrink: 0
+                  }}
+                >
+                  中继投屏
+                </span>
+              )}
+              {relayMeta?.relayMode && !readOnly && (
+                <span
+                  style={{
+                    fontSize: 10,
+                    padding: '1px 6px',
+                    borderRadius: 999,
+                    background: 'rgba(99,102,241,0.18)',
+                    color: 'var(--accent)',
+                    flexShrink: 0
+                  }}
+                >
+                  你正在操控
+                </span>
+              )}
+              {relayMeta?.relayMode && readOnly && (
+                <span
+                  style={{
+                    fontSize: 10,
+                    padding: '1px 6px',
+                    borderRadius: 999,
+                    background: 'rgba(245,158,11,0.18)',
+                    color: 'var(--warning)',
+                    flexShrink: 0
+                  }}
+                  title={
+                    relayMeta.readOnlyReason === 'viewer'
+                      ? '当前角色仅可观看画面'
+                      : `该云机正被 @${relayMeta.lockHolder || '其他成员'} 使用`
+                  }
+                >
+                  {relayMeta.readOnlyReason === 'viewer'
+                    ? '只读观看 · 当前角色仅可观看画面'
+                    : `只读观看 · 正被 @${relayMeta.lockHolder || '其他成员'} 使用`}
                 </span>
               )}
             </div>
@@ -769,7 +845,8 @@ export function EdgeScreenPlayer({
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'center',
-                cursor: 'pointer'
+                cursor: readOnly ? 'default' : 'pointer',
+                pointerEvents: readOnly ? 'none' : 'auto'
               }}
             />
             {connStatus === 'connecting' && (
@@ -819,6 +896,11 @@ export function EdgeScreenPlayer({
                     </div>
                   )}
                 </div>
+                {relayMeta?.relayMode && (
+                  <div style={{ color: 'var(--warning)', maxWidth: 280, fontSize: 11 }}>
+                    中继链路可能带宽不足或触发了慢消费者保护；可一键切换低带宽截图模式继续操作。
+                  </div>
+                )}
                 <div style={{ display: 'flex', gap: 8 }}>
                   <button
                     type="button"
@@ -834,7 +916,7 @@ export function EdgeScreenPlayer({
                     style={{ fontSize: 12, padding: '5px 12px' }}
                     onClick={() => setMode('fallback')}
                   >
-                    一键切换截图兜底模式
+                    一键切换低带宽截图模式
                   </button>
                 </div>
               </div>
@@ -863,7 +945,8 @@ export function EdgeScreenPlayer({
                   maxWidth: '100%',
                   maxHeight: '100%',
                   objectFit: 'contain',
-                  cursor: 'crosshair',
+                  cursor: readOnly ? 'default' : 'crosshair',
+                  pointerEvents: readOnly ? 'none' : 'auto',
                   userSelect: 'none'
                 }}
               />
@@ -887,7 +970,14 @@ export function EdgeScreenPlayer({
           gap: 7
         }}
       >
-        <div style={{ display: 'flex', gap: 6 }}>
+        <div
+          style={{
+            display: 'flex',
+            gap: 6,
+            pointerEvents: readOnly ? 'none' : 'auto',
+            opacity: readOnly ? 0.5 : 1
+          }}
+        >
           <input
             type="text"
             value={textInput}
@@ -920,7 +1010,15 @@ export function EdgeScreenPlayer({
         </div>
 
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 4 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 3 }}>
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: 3,
+              pointerEvents: readOnly ? 'none' : 'auto',
+              opacity: readOnly ? 0.5 : 1
+            }}
+          >
             <button type="button" className="btn-ghost" title="返回" style={{ padding: 5 }} onClick={() => void sendNavKey('back')}>
               <ArrowLeft size={13} />
             </button>
@@ -955,7 +1053,8 @@ export function EdgeScreenPlayer({
               type="button"
               className="btn-ghost"
               title="配置代理"
-              style={{ padding: 5 }}
+              disabled={readOnly}
+              style={{ padding: 5, opacity: readOnly ? 0.4 : 1 }}
               onClick={() => onOpenProxy(instance)}
             >
               <Wifi size={13} />
@@ -964,7 +1063,7 @@ export function EdgeScreenPlayer({
               type="button"
               className="btn-ghost"
               title="一键新机"
-              disabled={busyAction !== null}
+              disabled={busyAction !== null || readOnly}
               style={{ padding: 5 }}
               onClick={() => void handleQuickAction('replace_devinfo')}
             >

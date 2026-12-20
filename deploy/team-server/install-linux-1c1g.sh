@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="0.7.1"
+VERSION="0.8.0"
 BINARY_NAME="Xiya-Team-Server-${VERSION}-linux-x86_64"
 RELEASE_BASE="https://github.com/LUTAO581314/xiya-browser/releases/latest/download"
 INSTALL_BIN="/usr/local/bin/xiya-team-server"

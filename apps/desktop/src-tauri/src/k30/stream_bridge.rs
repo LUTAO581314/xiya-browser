@@ -11,15 +11,24 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::copy_bidirectional;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
 use uuid::Uuid;
 
 use super::client::K30Client;
-use super::models::{K30Error, K30HostConfig};
+use super::models::{K30Error, K30ErrorCode, K30HostConfig};
+use super::relay_client::{
+    relay_host_supports_ordered, relay_lock_holder, relay_unlock, relay_ws_url, team_session,
+    RelayHostRef,
+};
+use crate::AppContext;
 
 pub const MACVLAN_VIDEO_PORT: u16 = 9999;
 pub const MACVLAN_TOUCH_PORT: u16 = 9997;
@@ -55,6 +64,17 @@ pub struct K30StreamSessionInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub upstream_touch_port: Option<u16>,
     pub touch_only: bool,
+    /// True when the stream is carried through Team Server's ordered relay.
+    #[serde(default)]
+    pub relay_mode: bool,
+    /// Viewer / lock-conflict sessions are video-only; touch goes to a local
+    /// discard sink so `@vmosedge/web-sdk` can still render the read-only feed.
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_holder: Option<String>,
 }
 
 struct ActiveBridgeSession {
@@ -257,6 +277,321 @@ async fn spawn_tcp_forwarder(
     Ok(local_port)
 }
 
+async fn reject_local_ws(local: tokio_tungstenite::WebSocketStream<TcpStream>, reason: &str) {
+    let (mut sink, _stream) = local.split();
+    let _ = sink
+        .send(WsMessage::Close(Some(
+            tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Again,
+                reason: reason.to_string().into(),
+            },
+        )))
+        .await;
+}
+
+async fn bridge_local_and_upstream<L, U>(
+    local: L,
+    upstream: U,
+    mut shutdown: watch::Receiver<bool>,
+) where
+    L: futures_util::Stream<Item = Result<WsMessage, tokio_tungstenite::tungstenite::Error>>
+        + futures_util::Sink<WsMessage, Error = tokio_tungstenite::tungstenite::Error>
+        + Unpin,
+    U: futures_util::Stream<Item = Result<WsMessage, tokio_tungstenite::tungstenite::Error>>
+        + futures_util::Sink<WsMessage, Error = tokio_tungstenite::tungstenite::Error>
+        + Unpin,
+{
+    let (mut local_sink, mut local_stream) = local.split();
+    let (mut upstream_sink, mut upstream_stream) = upstream.split();
+    loop {
+        tokio::select! {
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    break;
+                }
+            }
+            message = local_stream.next() => {
+                match message {
+                    Some(Ok(WsMessage::Text(text))) => {
+                        if upstream_sink.send(WsMessage::Text(text)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(WsMessage::Binary(bytes))) => {
+                        if upstream_sink.send(WsMessage::Binary(bytes)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(WsMessage::Ping(payload))) => {
+                        if upstream_sink.send(WsMessage::Ping(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(WsMessage::Pong(payload))) => {
+                        if upstream_sink.send(WsMessage::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(WsMessage::Close(_))) | None => {
+                        let _ = upstream_sink.send(WsMessage::Close(None)).await;
+                        break;
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(_)) => break,
+                }
+            }
+            message = upstream_stream.next() => {
+                match message {
+                    Some(Ok(WsMessage::Text(text))) => {
+                        if local_sink.send(WsMessage::Text(text)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(WsMessage::Binary(bytes))) => {
+                        if local_sink.send(WsMessage::Binary(bytes)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(WsMessage::Ping(payload))) => {
+                        if local_sink.send(WsMessage::Ping(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(WsMessage::Pong(payload))) => {
+                        if local_sink.send(WsMessage::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(WsMessage::Close(_))) | None => {
+                        let _ = local_sink.send(WsMessage::Close(None)).await;
+                        break;
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(_)) => break,
+                }
+            }
+        }
+    }
+    let _ = local_sink.send(WsMessage::Close(None)).await;
+    let _ = upstream_sink.send(WsMessage::Close(None)).await;
+}
+
+/// Local loopback listener that accepts `@vmosedge/web-sdk` WebSockets and
+/// bridges each one to a Team Server ordered stream with `Authorization:
+/// Bearer <team token>` (never in the URL).
+async fn spawn_relay_ws_forwarder(
+    upstream_url: String,
+    team_token: String,
+    mut shutdown_rx: watch::Receiver<bool>,
+    release: Option<(AppContext, RelayHostRef, String, String)>,
+) -> Result<u16, K30Error> {
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let listener = TcpListener::bind(bind_addr)
+        .await
+        .map_err(|err| K30Error::network(format!("绑定本地中继投屏端口失败: {err}")))?;
+    let local_port = listener
+        .local_addr()
+        .map_err(|err| K30Error::network(format!("读取本地中继投屏端口失败: {err}")))?
+        .port();
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                accepted = listener.accept() => {
+                    let (tcp, _) = match accepted {
+                        Ok(pair) => pair,
+                        Err(_) => break,
+                    };
+                    let url = upstream_url.clone();
+                    let token = team_token.clone();
+                    let conn_shutdown = shutdown_rx.clone();
+                    let release_for_conn = release.clone();
+                    tokio::spawn(async move {
+                        let _ = tcp.set_nodelay(true);
+                        let touch_mode = release_for_conn.is_some();
+                        let mut tcp = Some(tcp);
+                        let mut early_local = None;
+                        if !touch_mode {
+                            let stream = match tcp.take() {
+                                Some(stream) => stream,
+                                None => return,
+                            };
+                            early_local = match tokio_tungstenite::accept_async(stream).await {
+                                Ok(ws) => Some(ws),
+                                Err(_) => return,
+                            };
+                        }
+                        let mut request = match url.into_client_request() {
+                            Ok(request) => request,
+                            Err(_) => {
+                                if let Some(local_ws) = early_local {
+                                    reject_local_ws(local_ws, "relay_bad_upstream_url").await;
+                                }
+                                return;
+                            }
+                        };
+                        match HeaderValue::from_str(&format!("Bearer {token}")) {
+                            Ok(value) => {
+                                request.headers_mut().insert("authorization", value);
+                            }
+                            Err(_) => {
+                                if let Some(local_ws) = early_local {
+                                    reject_local_ws(local_ws, "relay_invalid_token").await;
+                                }
+                                return;
+                            }
+                        }
+                        let upstream = match tokio::time::timeout(
+                            UPSTREAM_CONNECT_TIMEOUT,
+                            tokio_tungstenite::connect_async_with_config(request, None, true),
+                        )
+                        .await
+                        {
+                            Ok(Ok((stream, _response))) => stream,
+                            Ok(Err(error)) => {
+                                let reason = match &error {
+                                    tokio_tungstenite::tungstenite::Error::Http(response) => {
+                                        match response.status().as_u16() {
+                                            403 => "relay_role_or_origin_forbidden",
+                                            404 => "relay_host_offline",
+                                            409 => "relay_lock_conflict",
+                                            _ => "relay_upstream_rejected",
+                                        }
+                                    }
+                                    _ => "relay_upstream_error",
+                                };
+                                eprintln!("[k30_stream_bridge] relay upstream rejected: {reason}");
+                                if let Some(local_ws) = early_local {
+                                    reject_local_ws(local_ws, reason).await;
+                                }
+                                return;
+                            }
+                            Err(_) => {
+                                eprintln!("[k30_stream_bridge] relay upstream connect timeout");
+                                if let Some(local_ws) = early_local {
+                                    reject_local_ws(local_ws, "relay_upstream_timeout").await;
+                                }
+                                return;
+                            }
+                        };
+                        let local_ws = if let Some(local_ws) = early_local {
+                            local_ws
+                        } else {
+                            // Touch mode: wait until the host-side lease is
+                            // visible (acquired after K30 touch is connected)
+                            // before completing the local web-sdk handshake.
+                            // This guarantees the touch channel is live before
+                            // the SDK opens video.
+                            let Some((ctx, target, db_id, expected_holder)) =
+                                release_for_conn.as_ref()
+                            else {
+                                return;
+                            };
+                            let mut ready = false;
+                            for _ in 0..60 {
+                                match relay_lock_holder(ctx, target, db_id).await {
+                                    Ok(Some(holder)) if holder == *expected_holder => {
+                                        ready = true;
+                                        break;
+                                    }
+                                    _ => tokio::time::sleep(Duration::from_millis(100)).await,
+                                }
+                            }
+                            if !ready {
+                                eprintln!(
+                                    "[k30_stream_bridge] relay touch lock not acquired within 6s"
+                                );
+                                return;
+                            }
+                            let Some(stream) = tcp.take() else {
+                                return;
+                            };
+                            match tokio_tungstenite::accept_async(stream).await {
+                                Ok(ws) => ws,
+                                Err(_) => return,
+                            }
+                        };
+                        bridge_local_and_upstream(local_ws, upstream, conn_shutdown).await;
+                    });
+                }
+            }
+        }
+        // Session closed: actively release the host-side touch lease as well as
+        // closing the upstream WebSockets.
+        if let Some((ctx, target, db_id, _)) = release {
+            if let Err(error) = relay_unlock(&ctx, &target, &db_id).await {
+                eprintln!(
+                    "[k30_stream_bridge] relay unlock after session close failed: {}",
+                    error.message
+                );
+            }
+        }
+    });
+
+    Ok(local_port)
+}
+
+/// Read-only touch sink for viewer/lock-conflict sessions. The SDK still opens
+/// a touch channel during its handshake; messages are discarded locally and no
+/// host touch connection is ever created.
+async fn spawn_relay_ws_sink(mut shutdown_rx: watch::Receiver<bool>) -> Result<u16, K30Error> {
+    let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+    let listener = TcpListener::bind(bind_addr)
+        .await
+        .map_err(|err| K30Error::network(format!("绑定只读触控端口失败: {err}")))?;
+    let local_port = listener
+        .local_addr()
+        .map_err(|err| K30Error::network(format!("读取只读触控端口失败: {err}")))?
+        .port();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                accepted = listener.accept() => {
+                    let (tcp, _) = match accepted {
+                        Ok(pair) => pair,
+                        Err(_) => break,
+                    };
+                    let mut conn_shutdown = shutdown_rx.clone();
+                    tokio::spawn(async move {
+                        let mut ws = match tokio_tungstenite::accept_async(tcp).await {
+                            Ok(ws) => ws,
+                            Err(_) => return,
+                        };
+                        loop {
+                            tokio::select! {
+                                changed = conn_shutdown.changed() => {
+                                    if changed.is_err() || *conn_shutdown.borrow() {
+                                        break;
+                                    }
+                                }
+                                message = ws.next() => {
+                                    match message {
+                                        Some(Ok(WsMessage::Close(_))) | None => break,
+                                        Some(Ok(_)) => {}
+                                        Some(Err(_)) => break,
+                                    }
+                                }
+                            }
+                        }
+                        let _ = ws.close(None).await;
+                    });
+                }
+            }
+        }
+    });
+    Ok(local_port)
+}
+
 impl K30StreamBridgeManager {
     /// 打开指定上游端点的本地桥接（便于单元测试与真实连接复用）。
     pub async fn open_with_endpoints(
@@ -321,13 +656,25 @@ impl K30StreamBridgeManager {
             upstream_video_port: upstream_video,
             upstream_touch_port: Some(upstream_touch),
             touch_only,
+            relay_mode: false,
+            read_only: false,
+            read_only_reason: None,
+            lock_holder: None,
         };
 
+        self.insert_session(info.clone(), shutdown_tx)?;
+        Ok(info)
+    }
+
+    fn insert_session(
+        &self,
+        info: K30StreamSessionInfo,
+        shutdown_tx: watch::Sender<bool>,
+    ) -> Result<(), K30Error> {
         let mut map = self
             .sessions
             .lock()
             .map_err(|_| K30Error::storage("投屏桥接会话锁不可用"))?;
-
         // 超过上限时优先回收最早建立的会话，防止文件描述符泄露
         while map.len() >= MAX_ACTIVE_SESSIONS {
             let oldest_id = map
@@ -343,16 +690,15 @@ impl K30StreamBridgeManager {
                 None => break,
             }
         }
-
         map.insert(
-            session_id,
+            info.session_id.clone(),
             ActiveBridgeSession {
-                info: info.clone(),
+                info,
                 shutdown_tx,
                 created_at: Instant::now(),
             },
         );
-        Ok(info)
+        Ok(())
     }
 
     /// 根据宿主机配置与 `db_id` 动态查询 `get_db` 并建立本地投屏桥接。
@@ -369,6 +715,153 @@ impl K30StreamBridgeManager {
         let endpoints = resolve_stream_endpoints(&host.base_url, db_id, &db_val)?;
         self.open_with_endpoints(&host.id, endpoints, touch_only)
             .await
+    }
+
+    /// Open a stream session whose upstream is Team Server's ordered relay
+    /// (`ws_bin_v2`). The frontend keeps connecting to `ws://127.0.0.1:<port>`
+    /// exactly like direct mode; only the member-side bridge speaks to Team
+    /// Server with the team Bearer token.
+    pub async fn open_for_relay(
+        &self,
+        ctx: &AppContext,
+        target: RelayHostRef,
+        db_id: &str,
+        touch_only: bool,
+    ) -> Result<K30StreamSessionInfo, K30Error> {
+        let db_id = db_id.trim();
+        if db_id.is_empty()
+            || db_id.len() > 64
+            || !db_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+        {
+            return Err(K30Error::invalid_input("云手机 db_id 无效"));
+        }
+        let Some(session) = team_session(ctx)? else {
+            return Err(K30Error::new(
+                K30ErrorCode::Network,
+                "请先在团队管理中连接 Team Server 并登录",
+            ));
+        };
+        if !relay_host_supports_ordered(ctx, &target).await? {
+            return Err(K30Error::new(
+                K30ErrorCode::TeamRelayUpgradeRequired,
+                "宿主机尚不支持 ws_bin_v2 有序云手机中继流，请升级宿主机桌面端并确认 Team Server ≥ v0.8.0",
+            ));
+        }
+        let lock_holder = relay_lock_holder(ctx, &target, db_id).await?;
+        let is_viewer = session.role.eq_ignore_ascii_case("viewer");
+        let is_admin = matches!(session.role.as_str(), "owner" | "admin");
+        let held_by_other = lock_holder
+            .as_deref()
+            .is_some_and(|holder| !holder.eq_ignore_ascii_case(&session.username));
+        let read_only_reason = if is_viewer {
+            Some("viewer".to_string())
+        } else if held_by_other && !is_admin {
+            Some("lock_held".to_string())
+        } else {
+            None
+        };
+        let read_only = read_only_reason.is_some();
+        if touch_only && read_only {
+            return Err(if is_viewer {
+                K30Error::new(
+                    K30ErrorCode::RemoteRoleForbidden,
+                    "当前角色仅可观看画面，不能加入群控写通道",
+                )
+            } else {
+                K30Error::new(
+                    K30ErrorCode::EdgeLockConflict,
+                    format!(
+                        "该云机正被 @{} 使用，只读模式无法加入群控，请稍后重试",
+                        lock_holder.as_deref().unwrap_or("其他成员")
+                    ),
+                )
+            });
+        }
+
+        let logical_host_id = format!("relay::{}::{}", target.relay_host_id, target.edge_host_id);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let video_url = if touch_only {
+            None
+        } else {
+            Some(relay_ws_url(&session, &target, db_id, "video")?)
+        };
+        let touch_url = if read_only {
+            None
+        } else {
+            Some(relay_ws_url(&session, &target, db_id, "touch")?)
+        };
+
+        let local_video_port = match video_url {
+            Some(url) => Some(
+                spawn_relay_ws_forwarder(
+                    url,
+                    session.token.clone(),
+                    shutdown_rx.clone(),
+                    None,
+                )
+                .await?,
+            ),
+            None => None,
+        };
+        let local_touch_port = if read_only {
+            match spawn_relay_ws_sink(shutdown_rx).await {
+                Ok(port) => Some(port),
+                Err(err) => {
+                    let _ = shutdown_tx.send(true);
+                    return Err(err);
+                }
+            }
+        } else {
+            let url = match touch_url {
+                Some(url) => url,
+                None => {
+                    let _ = shutdown_tx.send(true);
+                    return Err(K30Error::invalid_input("缺少触控中继地址"));
+                }
+            };
+            match spawn_relay_ws_forwarder(
+                url,
+                session.token.clone(),
+                shutdown_rx,
+                Some((
+                    ctx.clone(),
+                    target.clone(),
+                    db_id.to_string(),
+                    session.username.clone(),
+                )),
+            )
+            .await
+            {
+                Ok(port) => Some(port),
+                Err(err) => {
+                    let _ = shutdown_tx.send(true);
+                    return Err(err);
+                }
+            }
+        };
+
+        let session_id = format!("k30r-{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let info = K30StreamSessionInfo {
+            session_id,
+            host_id: logical_host_id,
+            device_id: db_id.to_string(),
+            ip: "127.0.0.1".to_string(),
+            video_port: local_video_port,
+            touch_port: local_touch_port,
+            network_mode: "team_relay".to_string(),
+            upstream_host: "team-relay".to_string(),
+            upstream_video_port: None,
+            upstream_touch_port: None,
+            touch_only,
+            relay_mode: true,
+            read_only,
+            read_only_reason,
+            lock_holder,
+        };
+        self.insert_session(info.clone(), shutdown_tx)?;
+        Ok(info)
     }
 
     pub fn close_session(&self, session_id: &str) -> Result<bool, K30Error> {
@@ -400,6 +893,7 @@ impl K30StreamBridgeManager {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
@@ -408,7 +902,7 @@ mod tests {
             "code": 200,
             "data": {
                 "list": [{
-                    "db_id": "EDGENE2KN61NJZ6N",
+                    "db_id": "EDGE_TEST_01",
                     "network_mode": "bridge",
                     "is_macvlan": false,
                     "ip": "172.17.0.3",
@@ -417,7 +911,7 @@ mod tests {
                 }]
             }
         });
-        let ep = resolve_stream_endpoints("http://192.168.1.106:18182", "EDGENE2KN61NJZ6N", &payload)
+        let ep = resolve_stream_endpoints("http://192.168.1.106:18182", "EDGE_TEST_01", &payload)
             .expect("resolve bridge endpoints");
         assert_eq!(ep.network_mode, "bridge");
         assert_eq!(ep.upstream_host, "192.168.1.106");
@@ -538,6 +1032,82 @@ mod tests {
         let _ = mgr.close_session(&session.session_id);
     }
 
+    #[tokio::test]
+    async fn relay_ws_bridge_forwards_binary_frames_and_uses_auth_header() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::sync::watch;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let upstream = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock team server");
+        let upstream_addr = upstream.local_addr().expect("mock addr");
+        let seen = Arc::new(Mutex::new(None::<(String, String)>));
+        let seen_for_server = seen.clone();
+        let server_task = tokio::spawn(async move {
+            let (tcp, _) = upstream.accept().await.expect("accept mock ws");
+            let seen_capture = seen_for_server.clone();
+            let ws = tokio_tungstenite::accept_hdr_async(tcp, move |request: &tokio_tungstenite::tungstenite::handshake::server::Request, response: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                let auth = request
+                    .headers()
+                    .get("authorization")
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or_default()
+                    .to_string();
+                *seen_capture.lock().unwrap() = Some((request.uri().to_string(), auth));
+                Ok(response)
+            })
+            .await
+            .expect("accept_hdr_async");
+            let (mut sink, mut incoming) = ws.split();
+            while let Some(message) = incoming.next().await {
+                match message {
+                    Ok(Message::Binary(bytes)) => {
+                        if sink.send(Message::Binary(bytes)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(Message::Close(_)) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        });
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let local_port = spawn_relay_ws_forwarder(
+            format!("ws://{upstream_addr}/team-relay-test"),
+            "team-secret-token".to_string(),
+            shutdown_rx,
+            None,
+        )
+        .await
+        .expect("start relay forwarder");
+        let (mut local_ws, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{local_port}"))
+            .await
+            .expect("connect local relay bridge");
+        for sequence in 1..=50u8 {
+            local_ws
+                .send(Message::Binary(vec![sequence; 3]))
+                .await
+                .expect("send binary");
+            let echoed = tokio::time::timeout(Duration::from_secs(5), local_ws.next())
+                .await
+                .expect("echo timeout")
+                .expect("echo stream closed")
+                .expect("echo error");
+            assert_eq!(echoed, Message::Binary(vec![sequence; 3]));
+        }
+        let (uri, auth) = seen.lock().unwrap().clone().expect("captured upstream request");
+        assert_eq!(auth, "Bearer team-secret-token");
+        assert!(
+            !uri.contains("team-secret-token"),
+            "token must not be in URL: {uri}"
+        );
+        let _ = local_ws.close(None).await;
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    }
+
     /// 真机桥接首帧验证（不随普通单测运行）：
     /// 必需：`XIYA_K30_E2E_BASE_URL`、`XIYA_K30_E2E_DB_ID`
     /// 通过 Rust 本地 loopback 桥接连接 K30 实时视频/触控通道，并断言收到首帧二进制视频数据。
@@ -557,6 +1127,7 @@ mod tests {
             base_url,
             note: String::new(),
             is_default: false,
+            ..K30HostConfig::default()
         };
         let manager = K30StreamBridgeManager::default();
         let session = manager
@@ -610,6 +1181,255 @@ mod tests {
             .expect("close live bridge session"));
         println!(
             "k30 stream bridge first video frame: {frame_len} bytes (binary={binary}), touch handshake=101"
+        );
+    }
+
+    /// Full member-side live E2E: real Team Server + real host desktop app +
+    /// real K30. Env vars:
+    /// XIYA_E2E_TEAM_URL, XIYA_E2E_MEMBER_TOKEN, XIYA_E2E_VIEWER_TOKEN,
+    /// XIYA_E2E_RELAY_HOST_ID, XIYA_E2E_EDGE_HOST_ID, XIYA_E2E_DB_ID.
+    #[tokio::test]
+    #[ignore = "requires live Team Server, shared K30 host, and member/viewer tokens"]
+    async fn live_team_relay_edge_video_touch_and_lock_release() {
+        use crate::k30::relay_client::{list_relay_hosts, parse_relay_host_id, relay_lock_holder};
+        use std::sync::{Arc, Mutex};
+        use tokio::time::{timeout, Instant};
+
+        let team_url = std::env::var("XIYA_E2E_TEAM_URL").expect("XIYA_E2E_TEAM_URL");
+        let member_token =
+            std::env::var("XIYA_E2E_MEMBER_TOKEN").expect("XIYA_E2E_MEMBER_TOKEN");
+        let viewer_token =
+            std::env::var("XIYA_E2E_VIEWER_TOKEN").expect("XIYA_E2E_VIEWER_TOKEN");
+        let relay_host_id =
+            std::env::var("XIYA_E2E_RELAY_HOST_ID").expect("XIYA_E2E_RELAY_HOST_ID");
+        let edge_host_id =
+            std::env::var("XIYA_E2E_EDGE_HOST_ID").expect("XIYA_E2E_EDGE_HOST_ID");
+        let db_id = std::env::var("XIYA_E2E_DB_ID").expect("XIYA_E2E_DB_ID");
+
+        let make_ctx = |token: &str, username: &str, role: &str| {
+            let mut state = crate::storage::default_state();
+            state.team.enabled = true;
+            state.team.server_url = team_url.clone();
+            state.team.session_token = token.to_string();
+            state.team.username = username.to_string();
+            state.team.role = role.to_string();
+            crate::AppContext {
+                data_dir: std::env::temp_dir().join(format!(
+                    "xiya-relay-e2e-{}",
+                    uuid::Uuid::new_v4()
+                )),
+                persisted: Arc::new(Mutex::new(Ok(state))),
+                sessions: Default::default(),
+                profile_lifecycle: Default::default(),
+                local_api: Default::default(),
+                remote_console: Default::default(),
+                relay: Default::default(),
+                local_team_server: Default::default(),
+                team: Default::default(),
+            }
+        };
+
+        let member_ctx = make_ctx(&member_token, "e2e-member", "operator");
+        let discovered = list_relay_hosts(&member_ctx)
+            .await
+            .expect("member discovery");
+        assert!(!discovered.upgrade_required);
+        let logical = format!("relay::{relay_host_id}::{edge_host_id}");
+        let host = discovered
+            .hosts
+            .iter()
+            .find(|host| host.id == logical)
+            .expect("shared edge host not discovered");
+        assert_eq!(host.supports_ordered_stream, Some(true));
+        let target = parse_relay_host_id(&host.id).expect("parse relay target");
+
+        let manager = K30StreamBridgeManager::default();
+        let session = timeout(
+            Duration::from_secs(20),
+            manager.open_for_relay(&member_ctx, target.clone(), &db_id, false),
+        )
+        .await
+        .expect("open relay session timeout")
+        .expect("open relay session");
+        assert!(session.relay_mode);
+        assert!(!session.read_only);
+        assert!(session.video_port.is_some());
+        assert!(session.touch_port.is_some());
+
+        // Touch: local loopback WebSocket → relay touch → host lease.
+        // Open touch first, matching @vmosedge/web-sdk startup order: K30's
+        // video encoder starts emitting H.264 once the touch channel is live.
+        let touch_url = format!("ws://127.0.0.1:{}", session.touch_port.expect("touch port"));
+        let (mut touch_ws, touch_resp) = timeout(
+            Duration::from_secs(12),
+            tokio_tungstenite::connect_async(&touch_url),
+        )
+        .await
+        .expect("touch ws connect timeout")
+        .expect("touch ws connect");
+        assert_eq!(touch_resp.status().as_u16(), 101);
+        let mut holder = None;
+        for _ in 0..80 {
+            holder = relay_lock_holder(&member_ctx, &target, &db_id)
+                .await
+                .expect("lock holder query");
+            if holder.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(holder.as_deref(), Some("e2e-member"));
+
+        // Video: local loopback WebSocket → member stream_bridge → Team Server
+        // ws_bin_v2 → host k30_stream_relay → K30 tcp_port.
+        let video_url = format!("ws://127.0.0.1:{}", session.video_port.expect("video port"));
+        let started = Instant::now();
+        let (mut video_ws, video_resp) = timeout(
+            Duration::from_secs(12),
+            tokio_tungstenite::connect_async(&video_url),
+        )
+        .await
+        .expect("video ws connect timeout")
+        .expect("video ws connect");
+        assert_eq!(video_resp.status().as_u16(), 101);
+        let mut frames = 0usize;
+        let mut large_frames = 0usize;
+        let mut first_frame_ms = 0u128;
+        let mut first_frame_len = 0usize;
+        let mut first_large_ms = 0u128;
+        let mut total_bytes = 0usize;
+        while frames < 10 {
+            let message = timeout(Duration::from_secs(15), video_ws.next())
+                .await
+                .expect("video frame timeout")
+                .expect("video ws closed early")
+                .expect("video ws error");
+            match message {
+                WsMessage::Binary(bytes) => {
+                    if frames == 0 {
+                        first_frame_ms = started.elapsed().as_millis();
+                        first_frame_len = bytes.len();
+                    }
+                    if bytes.len() > 1024 {
+                        if large_frames == 0 {
+                            first_large_ms = started.elapsed().as_millis();
+                        }
+                        large_frames += 1;
+                    }
+                    frames += 1;
+                    total_bytes += bytes.len();
+                }
+                WsMessage::Text(_) | WsMessage::Ping(_) | WsMessage::Pong(_) => {}
+                WsMessage::Close(_) => panic!("video stream closed before 10 frames"),
+                WsMessage::Frame(_) => {}
+            }
+        }
+        assert_eq!(frames, 10);
+        assert!(first_frame_len > 0);
+        assert!(large_frames > 0, "no H.264-sized frame received");
+        assert!(total_bytes > 0);
+
+        // Viewer touch WS must be rejected with 403 by Team Server.
+        let viewer_ws_url = format!(
+            "{}/api/v1/relay/edge/{relay_host_id}/ws/edge/{db_id}/touch?hostId={edge_host_id}",
+            team_url.trim_end_matches('/').replacen("http://", "ws://", 1)
+        );
+        let mut request = viewer_ws_url
+            .into_client_request()
+            .expect("viewer ws request");
+        request.headers_mut().insert(
+            "authorization",
+            HeaderValue::from_str(&format!("Bearer {viewer_token}")).expect("viewer auth"),
+        );
+        let viewer_reject = tokio_tungstenite::connect_async(request)
+            .await
+            .expect_err("viewer touch must be rejected");
+        match viewer_reject {
+            tokio_tungstenite::tungstenite::Error::Http(response) => {
+                assert_eq!(response.status().as_u16(), 403);
+            }
+            other => panic!("expected 403 handshake rejection, got {other:?}"),
+        }
+
+        let _ = touch_ws.close(None).await;
+        let _ = video_ws.close(None).await;
+        let _ = manager.close_session(&session.session_id);
+        let mut released = false;
+        for _ in 0..80 {
+            let current = relay_lock_holder(&member_ctx, &target, &db_id)
+                .await
+                .expect("lock holder after release");
+            if current.is_none() {
+                released = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(released, "touch lease was not released after session close");
+
+        // Viewer: read-only session (video works, touch is a local discard
+        // sink; host touch WS remains 403 as asserted above).
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let viewer_ctx = make_ctx(&viewer_token, "e2e-viewer", "viewer");
+        let viewer_session = timeout(
+            Duration::from_secs(20),
+            manager.open_for_relay(&viewer_ctx, target.clone(), &db_id, false),
+        )
+        .await
+        .expect("open viewer relay session timeout")
+        .expect("open viewer relay session");
+        assert!(viewer_session.relay_mode);
+        assert!(viewer_session.read_only);
+        assert_eq!(viewer_session.read_only_reason.as_deref(), Some("viewer"));
+        assert!(viewer_session.video_port.is_some());
+        assert!(viewer_session.touch_port.is_some());
+        let viewer_touch_url = format!(
+            "ws://127.0.0.1:{}",
+            viewer_session.touch_port.expect("viewer sink port")
+        );
+        let (mut viewer_touch_sink, _) = timeout(
+            Duration::from_secs(8),
+            tokio_tungstenite::connect_async(&viewer_touch_url),
+        )
+        .await
+        .expect("viewer local sink connect timeout")
+        .expect("viewer local sink connect");
+        // Sending touch data to the local sink must not reach the host/K30.
+        let _ = viewer_touch_sink
+            .send(WsMessage::Binary(vec![17]))
+            .await;
+        let viewer_video_url = format!(
+            "ws://127.0.0.1:{}",
+            viewer_session.video_port.expect("viewer video port")
+        );
+        let (mut viewer_video_ws, _) = timeout(
+            Duration::from_secs(12),
+            tokio_tungstenite::connect_async(&viewer_video_url),
+        )
+        .await
+        .expect("viewer video connect timeout")
+        .expect("viewer video connect");
+        let mut viewer_frames = 0usize;
+        let mut viewer_large = 0usize;
+        while viewer_frames < 4 {
+            let message = timeout(Duration::from_secs(15), viewer_video_ws.next())
+                .await
+                .expect("viewer video frame timeout")
+                .expect("viewer video closed early")
+                .expect("viewer video error");
+            if let WsMessage::Binary(bytes) = message {
+                viewer_frames += 1;
+                if bytes.len() > 1024 {
+                    viewer_large += 1;
+                }
+            }
+        }
+        assert!(viewer_large > 0, "viewer read-only video received no H.264 frame");
+        let _ = viewer_video_ws.close(None).await;
+        let _ = viewer_touch_sink.close(None).await;
+        let _ = manager.close_session(&viewer_session.session_id);
+        println!(
+            "relay E2E OK: first_frame_ms={first_frame_ms}, first_frame_len={first_frame_len}, first_large_ms={first_large_ms}, large_frames={large_frames}, frames={frames}, total_bytes={total_bytes}, member_lock=held->released, viewer_touch=403, viewer_readonly_frames={viewer_frames}, viewer_large={viewer_large}"
         );
     }
 }
