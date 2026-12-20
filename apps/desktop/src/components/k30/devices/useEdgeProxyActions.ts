@@ -74,7 +74,7 @@ export function useEdgeProxyActions({
     } catch (err) {
       const parsed = parseK30Error(err);
       if (parsed.code === 'LEGACY_PROXY_CONFLICT') {
-        notify('检测到旧版代理，请点击「更多/绑代理」一键切换', 'error');
+        notify('检测到旧版代理占用（409 legacy proxy in use），请打开「更多/绑代理」确认清理旧版代理后再切换', 'error');
       } else if (parsed.code === 'PROXY_CLEARED_REBIND_FAILED') {
         if (isProbeCurrent(hostId, dbId, bindSeq)) {
           setProxyProbes((prev) => ({

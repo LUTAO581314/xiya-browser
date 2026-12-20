@@ -191,6 +191,24 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
     if (activeHost) void loadOverview(activeHost.id);
   };
 
+  const handleBatchProbe = (dbIds: string[]) => {
+    if (!activeHost) {
+      notify('请先选择 K30 宿主机', 'info');
+      return;
+    }
+    const targets = dbIds.filter((dbId) =>
+      instances.some((inst) => inst.dbId === dbId && Boolean(inst.proxyLabel))
+    );
+    if (targets.length === 0) {
+      notify('没有已绑定代理的云机可拨测', 'info');
+      return;
+    }
+    for (const dbId of targets) {
+      scheduleProbe(activeHost.id, dbId, { force: true });
+    }
+    notify(`已加入批量出网拨测队列（${targets.length} 台，最大并发 2）`, 'info');
+  };
+
   const openBatchOp = (mode: BatchOpMode, targets: K30InstanceView[]) => {
     setBatchMenuOpen(false);
     setRowMenuId(null);
@@ -315,6 +333,7 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
         onCopyText={copyText}
         notify={notify}
         onOpenWorkbench={openWorkbench}
+        onBatchProbe={handleBatchProbe}
       />
 
       {/* 列表视图（对齐 VMOS 完整列 + 行内节点下拉选择） */}

@@ -6,12 +6,14 @@ function KpiChip({
   icon,
   label,
   value,
-  percent
+  percent,
+  title
 }: {
   icon: ReactNode;
   label: string;
   value: string;
   percent?: number;
+  title?: string;
 }) {
   const clamped =
     percent !== undefined && Number.isFinite(percent)
@@ -26,7 +28,7 @@ function KpiChip({
           ? 'var(--warning)'
           : 'var(--success)';
   return (
-    <div className="xiya-subtle rounded-lg px-2.5 py-2 flex flex-col gap-1.5 min-w-0">
+    <div className="xiya-subtle rounded-lg px-2.5 py-2 flex flex-col gap-1.5 min-w-0" title={title}>
       <div className="flex items-center gap-2 min-w-0">
         <div className="text-[var(--muted)] shrink-0">{icon}</div>
         <div className="min-w-0 flex-1">
@@ -48,17 +50,46 @@ function KpiChip({
 
 export function HostKpiGrid({
   sysInfo,
+  hardwareCfg,
   instances
 }: {
   sysInfo: Record<string, unknown> | null;
+  hardwareCfg?: Record<string, unknown> | null;
   instances: K30InstanceView[];
 }) {
+  const readNumber = (value: unknown): number | null => {
+    if (typeof value === 'number' && Number.isFinite(value)) return value;
+    if (typeof value === 'string' && value.trim()) {
+      const parsed = Number(value.trim());
+      if (Number.isFinite(parsed)) return parsed;
+    }
+    return null;
+  };
   const cpuPercent =
     sysInfo?.cpu !== undefined && sysInfo?.cpu !== null ? `${sysInfo.cpu}%` : '-';
   const memText =
     sysInfo?.mem_total !== undefined && sysInfo?.mem_total !== null
       ? `${sysInfo.mem_percent ?? 0}% · ${formatMb(sysInfo.mem_total)}`
       : '-';
+  const memUseMb = readNumber(hardwareCfg?.mem_use);
+  const memTotalMb = readNumber(hardwareCfg?.mem_total ?? sysInfo?.mem_total);
+  const memTitle =
+    sysInfo?.mem_percent !== undefined && sysInfo?.mem_percent !== null
+      ? `CBS mem_percent ${sysInfo.mem_percent}%${
+          memUseMb !== null && memTotalMb !== null
+            ? ` · mem_use ${formatMb(memUseMb)} / mem_total ${formatMb(memTotalMb)}`
+            : ''
+        }`
+      : undefined;
+  const cpuLoad =
+    typeof hardwareCfg?.cpuload === 'string' && hardwareCfg.cpuload.trim()
+      ? hardwareCfg.cpuload.trim()
+      : null;
+  const cpuTemp = readNumber(hardwareCfg?.cputemp);
+  const cpuTitle =
+    cpuLoad || cpuTemp !== null
+      ? `硬件配置${cpuLoad ? ` · cpuload ${cpuLoad}` : ''}${cpuTemp !== null ? ` · cputemp ${cpuTemp}°C` : ''}`
+      : undefined;
   const mmcText =
     sysInfo?.mmc_total !== undefined && sysInfo?.mmc_total !== null
       ? `${sysInfo.mmc_percent ?? 0}% · ${formatMb(sysInfo.mmc_total)}`
@@ -74,18 +105,21 @@ export function HostKpiGrid({
         label="CPU"
         value={cpuPercent}
         percent={typeof sysInfo?.cpu === 'number' ? sysInfo.cpu : Number(sysInfo?.cpu)}
+        title={cpuTitle}
       />
       <KpiChip
         icon={<Server className="w-3.5 h-3.5" />}
         label="内存"
         value={memText}
         percent={typeof sysInfo?.mem_percent === 'number' ? sysInfo.mem_percent : Number(sysInfo?.mem_percent)}
+        title={memTitle}
       />
       <KpiChip
         icon={<HardDrive className="w-3.5 h-3.5" />}
-        label="MMC"
+        label="主存储 (/userdata)"
         value={mmcText}
         percent={typeof sysInfo?.mmc_percent === 'number' ? sysInfo.mmc_percent : Number(sysInfo?.mmc_percent)}
+        title="数据来自 CBS mmc_* 字段；K30 上可能是已作为系统盘使用的 NVMe SSD 或板载 eMMC"
       />
       <KpiChip icon={<Thermometer className="w-3.5 h-3.5" />} label="温度" value={tempText} />
       <KpiChip
@@ -99,21 +133,23 @@ export function HostKpiGrid({
 
 export function SwapWarningBanner({
   warning,
-  totalMb
+  level
 }: {
   warning: string | null;
-  totalMb: number | null;
+  level: 'none' | 'warning' | 'danger';
 }) {
   if (!warning) return null;
+  const danger = level === 'danger';
   return (
-    <div className="rounded-lg border border-[var(--danger)]/50 bg-[var(--danger-soft)] px-3 py-2 text-xs text-[var(--danger)] flex flex-wrap items-center gap-2">
+    <div
+      className={`rounded-lg border px-3 py-2 text-xs flex flex-wrap items-center gap-2 ${
+        danger
+          ? 'border-[var(--danger)]/50 bg-[var(--danger-soft)] text-[var(--danger)]'
+          : 'border-[var(--warning)]/50 bg-[var(--warning-soft)] text-[var(--warning)]'
+      }`}
+    >
       <AlertTriangle className="w-4 h-4 shrink-0" />
       <span className="font-semibold">{warning}</span>
-      {totalMb !== null && (
-        <span className="text-[10px] font-mono opacity-80">
-          Swap 总量 {formatMb(totalMb)}
-        </span>
-      )}
     </div>
   );
 }

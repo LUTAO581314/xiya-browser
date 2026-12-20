@@ -80,7 +80,7 @@ export function EdgeInstanceTable({
   return (
     <div className="xiya-card-elevated overflow-hidden">
       <div className="overflow-x-auto">
-        <table className="xiya-table w-full text-left border-collapse text-xs">
+        <table className="xiya-table w-full min-w-[1480px] text-left border-collapse text-xs">
           <thead>
             <tr className="border-b border-[var(--border)] bg-[var(--bg-elevated)] text-[var(--muted)]">
               <th className="py-2.5 px-3 w-8">
@@ -103,8 +103,8 @@ export function EdgeInstanceTable({
                 状态
               </th>
               <th className="py-2.5 px-2 font-medium">机型 / Android</th>
-              <th className="py-2.5 px-2 font-medium min-w-[180px]">代理节点（点击快选）</th>
-              <th className="py-2.5 px-2 font-medium">镜像版本</th>
+              <th className="py-2.5 px-2 font-medium min-w-[280px] whitespace-nowrap">代理节点（点击快选）</th>
+              <th className="py-2.5 px-2 font-medium min-w-[220px] whitespace-nowrap">镜像版本</th>
               <th className="py-2.5 px-2 font-medium cursor-pointer" onClick={() => onToggleSort('createdAt')}>
                 创建时间
               </th>
@@ -172,7 +172,7 @@ export function EdgeInstanceTable({
                       <div className="text-[var(--text)]">{inst.adiName}</div>
                       <div className="text-[10px] text-[var(--muted)]">Android {inst.aospVersion}</div>
                     </td>
-                    <td className="py-2 px-2">
+                    <td className="py-2 px-2 min-w-[280px]">
                       <div className="flex flex-col gap-1">
                         <div className="flex items-center gap-1.5">
                           <EdgeNodePicker
@@ -209,7 +209,7 @@ export function EdgeInstanceTable({
                         )}
                       </div>
                     </td>
-                    <td className="py-2 px-2 max-w-[160px] truncate font-mono text-[10px] text-[var(--muted)]" title={inst.image}>
+                    <td className="py-2 px-2 whitespace-nowrap font-mono text-[10px] text-[var(--muted)]" title={inst.image}>
                       {inst.image || '-'}
                     </td>
                     <td className="py-2 px-2 whitespace-nowrap font-mono text-[10px] text-[var(--muted)]">

@@ -117,7 +117,7 @@ const GUIDE_STEPS: GuideStep[] = [
   {
     id: 'remote',
     badge: '06',
-    navLabel: '06 · 25-MCP与远控',
+    navLabel: '06 · 41-MCP与远控',
     title: '41 工具闭环 MCP、隐身拟人 SDK 与远程监工台 3.0',
     subtitle: '无 Runtime.enable 隐身控页、Webhook 告警直达与双端零边框反向中继接管',
     image: '/guide/guide-remote.png',
@@ -205,7 +205,7 @@ export function HelpGuideModal({ onClose }: Props) {
                 希雅指纹浏览器（Xiya Browser v0.3.5）· 使用说明与实战指南
               </h2>
               <p className="text-[var(--muted)]">
-                卢涛团队自主研发 · 专为外贸多账号防关联、团队协同派单与 25-MCP AI 自动化打造
+                卢涛团队自主研发 · 专为外贸多账号防关联、团队协同派单与 41-MCP AI 自动化打造
               </p>
             </div>
           </div>

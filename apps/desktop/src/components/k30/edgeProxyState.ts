@@ -1,6 +1,7 @@
 // K30 边缘实机 UI 类型定义与纯函数工具
 
 import type { K30VpnNode } from '../../utils/vpnUriParser';
+import { readK30ExitGeo } from './edgeHostMetrics';
 import {
   detectK30ProxyConfigProblem,
   normalizeK30VpnNodeExtra,
@@ -95,6 +96,7 @@ export interface K30HostOverview {
   baseUrl: string;
   heartbeat?: Record<string, unknown> | null;
   systemInfo?: Record<string, unknown> | null;
+  hardwareCfg?: Record<string, unknown> | null;
   netInfo?: Record<string, unknown> | null;
   networkConfig?: Record<string, unknown> | null;
   storageStatus?: Record<string, unknown> | null;
@@ -116,6 +118,9 @@ export interface K30ProxyProbeResult {
   activeProtocol?: string | null;
   protocolWarning?: string | null;
   diagnostic?: string | null;
+  exitCountry?: string | null;
+  exitRegion?: string | null;
+  exitCity?: string | null;
 }
 
 export type K30ProxyStatusState = 'egress_ok' | 'unprobed' | 'egress_failed';
@@ -126,12 +131,6 @@ export interface K30ProxyStatusView {
   label: string;
   warning: string | null;
   title: string;
-}
-
-export interface K30SwapStatus {
-  percent: number | null;
-  totalMb: number | null;
-  warning: string | null;
 }
 
 export interface K30StreamSessionInfo {
@@ -904,183 +903,6 @@ function pickLooseBoolean(value: unknown): boolean | null {
   return null;
 }
 
-/** 生成拨测队列/序号表的复合 key，避免 hostId 与 dbId 拼接歧义。 */
-export function probeKey(hostId: string, dbId: string): string {
-  return `${hostId}\u0000${dbId}`;
-}
-
-/**
- * 拨测序号守卫：按 (hostId, dbId) 单调递增分配 token，并记录当前活动宿主机。
- * - 每次绑定/重绑/停止/显式拨测调用 next()/invalidate() 生成新 token，旧 token 立即失效；
- * - 切换宿主机时清空 token 表，即使之后切回旧宿主机，旧请求也无法重新命中；
- * - isCurrent 同时校验宿主机仍为当前活动宿主机且 token 未被更新。
- */
-export class ProbeSequenceGuard {
-  private activeHostId = '';
-  private seqCounter = 0;
-  private readonly latest = new Map<string, number>();
-
-  setActiveHost(hostId: string): void {
-    if (this.activeHostId === hostId) return;
-    this.activeHostId = hostId;
-    this.latest.clear();
-  }
-
-  getActiveHostId(): string {
-    return this.activeHostId;
-  }
-
-  /** 推进 (hostId, dbId) 的序号并返回新 token，旧 token 立即失效。 */
-  next(hostId: string, dbId: string): number {
-    const seq = ++this.seqCounter;
-    this.latest.set(probeKey(hostId, dbId), seq);
-    return seq;
-  }
-
-  /** 仅使旧 token 失效（清空/停止代理等）。 */
-  invalidate(hostId: string, dbId: string): number {
-    return this.next(hostId, dbId);
-  }
-
-  isCurrent(hostId: string, dbId: string, seq: number): boolean {
-    if (!hostId || !dbId || !Number.isFinite(seq)) return false;
-    if (this.activeHostId !== hostId) return false;
-    return this.latest.get(probeKey(hostId, dbId)) === seq;
-  }
-}
-
-interface ProbeQueueEntry {
-  key: string;
-  token: string | number | null;
-  run: () => Promise<void>;
-  resolve: () => void;
-  reject: (err: unknown) => void;
-  promise: Promise<void>;
-  cancelled: boolean;
-}
-
-export interface ProbeQueueEnqueueOptions {
-  /** 相同 key+token 的重复入队是否可复用已有任务；force=true 时总是排新任务（显式点击）。 */
-  force?: boolean;
-  /** 任务标识（通常为拨测序号）；相同 key 下新 token 会取消尚未执行的旧排队任务。 */
-  token?: string | number | null;
-}
-
-/**
- * K30 拨测有界并发队列：
- * - 最大并发数默认 2，避免批量绑定后同时向 K30 宿主机发起大量 shell/curl；
- * - 不同 key 的排队任务按 FIFO 启动，同一 key 不会同时执行两个任务；
- * - 同一 key 出现更新的 token 时取消旧排队任务，正在运行的旧任务仍会结束但由序号守卫丢弃结果；
- * - 相同 key + token 的重复入队会复用已有任务（除非 force=true）。
- */
-export class BoundedProbeQueue {
-  private readonly maxConcurrency: number;
-  private running = 0;
-  private readonly pending: ProbeQueueEntry[] = [];
-  private readonly pendingByKey = new Map<string, ProbeQueueEntry>();
-  private readonly runningByKey = new Map<string, ProbeQueueEntry>();
-
-  constructor(maxConcurrency = 2) {
-    this.maxConcurrency = Math.max(1, Math.floor(maxConcurrency));
-  }
-
-  get runningCount(): number {
-    return this.running;
-  }
-
-  get pendingCount(): number {
-    return this.pending.length;
-  }
-
-  hasPendingOrRunning(key: string): boolean {
-    return this.pendingByKey.has(key) || this.runningByKey.has(key);
-  }
-
-  enqueue(
-    key: string,
-    run: () => Promise<void>,
-    options: ProbeQueueEnqueueOptions = {}
-  ): Promise<void> {
-    const token = options.token ?? null;
-    const force = options.force === true;
-    const pendingEntry = this.pendingByKey.get(key);
-    if (pendingEntry) {
-      if (!force && pendingEntry.token === token) return pendingEntry.promise;
-      this.cancelEntry(pendingEntry);
-    }
-    const runningEntry = this.runningByKey.get(key);
-    if (runningEntry && !force && runningEntry.token === token) {
-      return runningEntry.promise;
-    }
-    let resolveFn!: () => void;
-    let rejectFn!: (err: unknown) => void;
-    const promise = new Promise<void>((resolve, reject) => {
-      resolveFn = resolve;
-      rejectFn = reject;
-    });
-    const entry: ProbeQueueEntry = {
-      key,
-      token,
-      run,
-      resolve: resolveFn,
-      reject: rejectFn,
-      promise,
-      cancelled: false
-    };
-    this.pending.push(entry);
-    this.pendingByKey.set(key, entry);
-    this.pump();
-    return promise;
-  }
-
-  /** 取消所有尚未执行的任务（切换宿主机/卸载时调用）；正在运行的任务不中断。 */
-  clearPending(): void {
-    const entries = [...this.pending];
-    this.pending.length = 0;
-    this.pendingByKey.clear();
-    for (const entry of entries) {
-      if (entry.cancelled) continue;
-      entry.cancelled = true;
-      entry.resolve();
-    }
-  }
-
-  private cancelEntry(entry: ProbeQueueEntry): void {
-    if (entry.cancelled) return;
-    entry.cancelled = true;
-    const index = this.pending.indexOf(entry);
-    if (index >= 0) this.pending.splice(index, 1);
-    if (this.pendingByKey.get(entry.key) === entry) this.pendingByKey.delete(entry.key);
-    entry.resolve();
-  }
-
-  private pump(): void {
-    while (this.running < this.maxConcurrency) {
-      const index = this.pending.findIndex((entry) => !this.runningByKey.has(entry.key));
-      if (index < 0) return;
-      const [entry] = this.pending.splice(index, 1);
-      if (this.pendingByKey.get(entry.key) === entry) this.pendingByKey.delete(entry.key);
-      if (entry.cancelled) continue;
-      this.running++;
-      this.runningByKey.set(entry.key, entry);
-      void this.execute(entry);
-    }
-  }
-
-  private async execute(entry: ProbeQueueEntry): Promise<void> {
-    try {
-      await entry.run();
-      entry.resolve();
-    } catch (err) {
-      entry.reject(err);
-    } finally {
-      this.running--;
-      if (this.runningByKey.get(entry.key) === entry) this.runningByKey.delete(entry.key);
-      this.pump();
-    }
-  }
-}
-
 /**
  * 归一化 k30_proxy_probe_egress 返回值（期望 camelCase，兼容 snake_case 与 {code, data} 信封）。
  * 无法识别 egressOk 时返回 null，由调用方按结构化错误处理。
@@ -1116,6 +938,7 @@ export function normalizeProxyProbeResult(raw: unknown): K30ProxyProbeResult | n
   const protocolRaw = obj.activeProtocol ?? obj.active_protocol;
   const protocolWarningRaw = obj.protocolWarning ?? obj.protocol_warning;
   const diagnosticRaw = obj.diagnostic;
+  const exitGeo = readK30ExitGeo(obj);
   return {
     controlPlaneHealthy,
     engineType: parseOptionalNumber(obj.engineType ?? obj.engine_type) ?? -1,
@@ -1135,7 +958,10 @@ export function normalizeProxyProbeResult(raw: unknown): K30ProxyProbeResult | n
     diagnostic:
       typeof diagnosticRaw === 'string' && diagnosticRaw.trim()
         ? diagnosticRaw.trim()
-        : null
+        : null,
+    exitCountry: exitGeo.exitCountry,
+    exitRegion: exitGeo.exitRegion,
+    exitCity: exitGeo.exitCity
   };
 }
 
@@ -1187,20 +1013,30 @@ export function computeK30ProxyStatus(
   const firmwareParts: string[] = [];
   if (engineType === 1) firmwareParts.push('engineType=1');
   if (appliedRev === 0) firmwareParts.push('appliedRev=0');
-  const warning = firmwareParts.length > 0 ? `固件上报 ${firmwareParts.join(' / ')}` : null;
+  const warning =
+    firmwareParts.length > 0
+      ? `legacy 引擎回读（${firmwareParts.join(' / ')}）`
+      : null;
 
   if (probe && probe.egressOk === true) {
     const exitIp = typeof probe.exitIp === 'string' ? probe.exitIp.trim() : '';
-    const latency =
+    const country =
+      typeof probe.exitCountry === 'string' ? probe.exitCountry.trim() : '';
+    const latencyMs =
       Number.isFinite(probe.latencyMs) && probe.latencyMs > 0
-        ? ` · ${Math.round(probe.latencyMs)}ms`
-        : '';
+        ? Math.round(probe.latencyMs)
+        : null;
+    const latencyText = latencyMs !== null ? ` · ${latencyMs}ms` : '';
+    const labelParts = ['已通'];
+    if (exitIp) labelParts.push(exitIp);
+    if (country) labelParts.push(country);
+    if (latencyMs !== null) labelParts.push(`${latencyMs}ms`);
     return {
       state: 'egress_ok',
       tone: 'success',
-      label: exitIp ? `已通 · ${exitIp}` : '已通',
+      label: labelParts.join(' · '),
       warning,
-      title: `真实出网拨测通过${exitIp ? `，出口 IP ${exitIp}` : ''}${latency}${warning ? `；${warning}（不影响出网）` : ''}`
+      title: `真实出网拨测通过${exitIp ? `，出口 IP ${exitIp}` : ''}${country ? `（${country}）` : ''}${latencyText}${warning ? `；${warning}（固件控制面口径，不影响出网结论）` : ''}`
     };
   }
   const configProblem = detectK30ProxyConfigProblem(
@@ -1224,10 +1060,14 @@ export function computeK30ProxyStatus(
       typeof probe.error === 'string' && probe.error.trim()
         ? probe.error.trim()
         : 'EGRESS_FAILED';
+    const latencyMs =
+      Number.isFinite(probe.latencyMs) && probe.latencyMs > 0
+        ? Math.round(probe.latencyMs)
+        : null;
     return {
       state: 'egress_failed',
       tone: 'danger',
-      label: `出网不通 (${code})`,
+      label: `出网不通 (${code}${latencyMs !== null ? ` · ${latencyMs}ms` : ''})`,
       warning,
       title: `真实出网拨测失败：${code}${probe.diagnostic ? `（${probe.diagnostic}）` : ''}${warning ? `；${warning}` : ''}`
     };
@@ -1239,49 +1079,4 @@ export function computeK30ProxyStatus(
     warning,
     title: `cbs_proxy_set 已返回成功，但尚未执行真实出网拨测；cbs_proxy_get.healthy=true 不能证明外网已通${warning ? `；${warning}` : ''}`
   };
-}
-
-/** 兼容 systemInfo 直接对象 / {code,data} / 多层 data 信封，返回实际指标对象。 */
-export function unwrapK30SystemInfo(raw: unknown): Record<string, unknown> | null {
-  let current: unknown = raw;
-  for (let depth = 0; depth < 4; depth++) {
-    if (!current || typeof current !== 'object' || Array.isArray(current)) return null;
-    const obj = current as Record<string, unknown>;
-    const hasMetrics = [
-      'swap_percent',
-      'swap_total',
-      'swapPercent',
-      'swapTotal',
-      'cpu',
-      'mem_percent',
-      'mem_total',
-      'mmc_percent',
-      'mmc_total',
-      'kernel_version',
-      'cbs_version'
-    ].some((key) => key in obj);
-    if (hasMetrics) return obj;
-    const nested = obj.data;
-    if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
-      current = nested;
-      continue;
-    }
-    return obj;
-  }
-  return current && typeof current === 'object' && !Array.isArray(current)
-    ? (current as Record<string, unknown>)
-    : null;
-}
-
-/** 读取 /v1/systeminfo 的 swap 指标；swap_percent >= 85 时给出醒目警告文案。 */
-export function readK30SwapStatus(systemInfo: unknown): K30SwapStatus {
-  const info = unwrapK30SystemInfo(systemInfo);
-  const percent = parseOptionalNumber(info?.swap_percent ?? info?.swapPercent);
-  const totalMb = parseOptionalNumber(info?.swap_total ?? info?.swapTotal);
-  let warning: string | null = null;
-  if (percent !== null && percent >= 85) {
-    const percentText = Number.isInteger(percent) ? String(percent) : percent.toFixed(1);
-    warning = `Swap ${percentText}% · 建议停掉闲置云机或扩容`;
-  }
-  return { percent, totalMb, warning };
 }

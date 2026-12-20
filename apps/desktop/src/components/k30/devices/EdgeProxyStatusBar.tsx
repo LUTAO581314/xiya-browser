@@ -18,7 +18,7 @@ export function ProxyEgressBadge({
         ? 'var(--danger)'
         : 'var(--warning)';
   return (
-    <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+    <div className="flex items-center gap-1.5 text-[10px] whitespace-nowrap">
       <span
         className="inline-flex items-center gap-1 min-w-0"
         style={{ color: colorVar }}
@@ -32,10 +32,10 @@ export function ProxyEgressBadge({
       </span>
       {status.warning && (
         <span
-          className="text-[10px] text-[var(--warning)]"
-          title={`${status.warning}（firmware 字段，不代表出网结果）`}
+          className="shrink-0 cursor-help text-[10px] text-[var(--warning)]"
+          title={`${status.warning}（固件控制面口径，不代表出网结果；以真实拨测为准）`}
         >
-          ⚠ {status.warning}
+          ⚠ legacy
         </span>
       )}
       <button

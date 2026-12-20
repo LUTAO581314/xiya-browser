@@ -234,9 +234,10 @@ impl K30Client {
 
     /// 并行拉取总览所需的所有接口
     pub async fn host_overview(&self) -> Result<Value, K30Error> {
-        let (hb, sys, net, netcfg, stor, imgs, adi, inst) = tokio::join!(
+        let (hb, sys, hw, net, netcfg, stor, imgs, adi, inst) = tokio::join!(
             self.heartbeat(),
             self.system_info(),
+            self.hardware_cfg(),
             self.net_info(),
             self.network_config(),
             self.storage_status(),
@@ -259,6 +260,13 @@ impl K30Client {
             Ok(v) => v,
             Err(e) => {
                 warnings.push(format!("system_info: {e}"));
+                Value::Null
+            }
+        };
+        let hardware_cfg = match hw {
+            Ok(v) => v,
+            Err(e) => {
+                warnings.push(format!("hardware_cfg: {e}"));
                 Value::Null
             }
         };
@@ -310,6 +318,7 @@ impl K30Client {
             "baseUrl": self.base_url,
             "heartbeat": heartbeat,
             "systemInfo": system_info,
+            "hardwareCfg": hardware_cfg,
             "netInfo": net_info,
             "networkConfig": network_cfg,
             "storageStatus": storage,
@@ -426,6 +435,21 @@ impl K30Client {
         Ok(redact_json_secrets(&v))
     }
 
+    /// 查询出口 IP 归属地（K30 `ip_geo`，可显式指定出口 IP，避免使用旧 ProxyIP 缓存）。
+    pub async fn ip_geo(&self, db_id: &str, ip: Option<&str>) -> Result<Value, K30Error> {
+        validate_db_id(db_id)?;
+        let mut path = format!("/android_api/v1/ip_geo/{db_id}");
+        if let Some(raw) = ip {
+            let parsed = raw
+                .trim()
+                .parse::<std::net::IpAddr>()
+                .map_err(|_| K30Error::invalid_input("出口 IP 格式无效"))?;
+            path.push_str("?ip=");
+            path.push_str(&parsed.to_string());
+        }
+        self.get_json(&path).await
+    }
+
     pub async fn proxy_set(
         &self,
         db_id: &str,
@@ -489,12 +513,12 @@ impl K30Client {
         }
     }
 
-    /// 替换实例代理绑定：先校验请求，再清理两套旧绑定，最后设置新代理。
-    ///
-    /// K30 固件在已有生效绑定时热重绑不会自动应用（返回 code 200 但容器出口回退直连），
-    /// 因此 Tauri / MCP / REST / Remote 的代理设置入口统一走本方法。
-    /// - 输入校验在清理旧绑定之前执行，非法请求不会清除现有绑定；
-    /// - 清理成功后若设置新代理失败，会保留结构化错误码并在消息中附带 fail-open 状态提示。
+    /// 替换实例代理绑定（按固件引擎能力选择安全路径）：
+    /// - 校验在一切网络操作之前执行，非法请求不会清除现有绑定；
+    /// - `engineType=2`（shared-mihomo）：支持原子覆盖，直接 `POST cbs_proxy_set`，不先 stop；
+    /// - `engineType=1/0`（legacy / K30 CBS 1.1.9.3.1 回读口径）：实机验证直接覆盖会返回
+    ///   code 200 但容器出口回退宿主机直连（fail-open 泄露真实 IP），因此保留先清理两套绑定
+    ///   再设置的安全路径；清理成功后设置失败返回 `PROXY_CLEARED_REBIND_FAILED` + fail-open 提示。
     pub async fn proxy_replace(
         &self,
         db_id: &str,
@@ -502,6 +526,21 @@ impl K30Client {
     ) -> Result<Value, K30Error> {
         validate_db_id(db_id)?;
         validate_k30_proxy_request(req)?;
+        let current = self.proxy_get(db_id).await?;
+        let engine_type = current
+            .pointer("/data/engineType")
+            .or_else(|| current.pointer("/data/engine_type"))
+            .and_then(|value| {
+                value.as_i64().or_else(|| {
+                    value
+                        .as_str()
+                        .and_then(|text| text.trim().parse::<i64>().ok())
+                })
+            })
+            .unwrap_or(0);
+        if engine_type == 2 {
+            return self.proxy_set(db_id, req).await;
+        }
         self.clear_proxy_bindings(db_id).await?;
         match self.proxy_set(db_id, req).await {
             Ok(value) => Ok(value),
@@ -519,8 +558,19 @@ impl K30Client {
         db_id: &str,
         req: &K30ProxyRequest,
     ) -> Result<Value, K30Error> {
-        // 先清理 legacy 与 shared-mihomo 两套旧绑定，再设置新代理
-        self.proxy_replace(db_id, req).await
+        validate_db_id(db_id)?;
+        validate_k30_proxy_request(req)?;
+        // 仅在用户确认 409 legacy 冲突后调用：先停 legacy，再切到 cbs shared-mihomo。
+        self.stop_binding_ignoring_no_binding(db_id, true).await?;
+        match self.proxy_set(db_id, req).await {
+            Ok(value) => Ok(value),
+            Err(err) => Err(K30Error {
+                code: K30ErrorCode::ProxyClearedRebindFailed,
+                message: format!("{}；{}", err.message, PROXY_REPLACE_FAIL_OPEN_WARNING),
+                http_status: err.http_status,
+                api_code: err.api_code,
+            }),
+        }
     }
 
     // ---- 控制转发 ----
