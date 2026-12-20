@@ -9,115 +9,141 @@
   <img src="https://img.shields.io/badge/MCP-41%20Tools-a855f7?style=flat-square" alt="MCP 41 Tools" />
 </p>
 
-**Xiya Browser** 是一套开源、免费、可商用的 **PC 多账号指纹浏览器 + 云手机（VMOS Edge K30）统一控制台**，基于 **Tauri 2 + Rust + React** 构建，底层浏览器内核锁定通过 M0 全项实测的 **FingerprintChromium `148.0.7778.215`**。
+**把 PC 多账号指纹浏览器、物理云手机（VMOS Edge K30）、双跳纯净代理与 AI 自动化，装进同一个外贸工作台。**
 
-单机形态提供隔离指纹环境、**41 工具闭环 Local REST API / MCP**、物理级 AI 拟人化护栏、**云手机实时 H.264/WebCodecs 投屏与一键群控控制台**以及 **多订阅 VPN / 机场订阅导入与 TCP 测速**；团队形态提供 **自托管 E2EE 团队协作**与**零公网端口**的 PC / 云手机远程监工台反向中继（**Team Server v0.7.1，`v0.4.3` 无需升级服务端**）。
+Xiya Browser 是**开源、免费、可商用**（AGPL-3.0）的 **「PC 多账号指纹浏览器 + 物理云手机（VMOS Edge K30）+ AI 自动化」一体化外贸工作台**。数据 100% 留在你的电脑或自有服务器里：不把账号 Cookie 存到第三方云端，不按窗口/按台收月租，也不用再分别购买「指纹浏览器 + 云手机 + 自动化脚本」三套工具。
 
-## 核心能力总览
+<p align="center">
+  <img src="apps/desktop/public/guide/guide-profiles.png" alt="Xiya Browser 环境配置与指纹防关联工作台" width="49%" />
+  <img src="apps/desktop/public/guide/guide-cloud-phone.png" alt="Xiya Browser 云手机 K30 监控、投屏群控与双跳代理" width="49%" />
+</p>
+<p align="center">
+  <img src="apps/desktop/public/guide/guide-proxies.png" alt="Xiya Browser 网络代理、VPN 订阅与国别测活" width="76%" />
+</p>
 
-| 模块 | 核心能力摘要 |
-|---|---|
-| **PC 指纹浏览器（M1）** | 双主题 UI（暗夜 / 日照）、自定义分组、独立用户目录与 `--fingerprint` 种子、6 源 GeoIP 多数投票对齐、硬代理熔断转发桥（Kill-Switch 阻断回退直连）、MV3 扩展挂载、本机加密存储（Windows DPAPI / Linux Secret Service / macOS `--use-mock-keychain`） |
-| **云手机（VMOS Edge K30）** | 多宿主机管理与实时 KPI（含 Swap 水位告警）、实例生命周期（创建 / 启停 / 重启 / 重置 / 克隆 / 一键新机）、**`@vmosedge/web-sdk` 实时 H.264/WebCodecs 投屏工作台（1~4 路并排 + 原生多指触控 + 一键群控，经 Rust 本地 Loopback WS 桥安全透传）** 与 ADB 命令；一机一 IP `shared-mihomo TPROXY`（fail-close + 容器禁 IPv6 + 真实出网拨测 + 可选链式 `transit` 中转 + `409` 旧版冲突一键切换） |
-| **网络代理 & VPN 订阅** | 「网络代理」行内一键批量绑定到多台云手机并默认附带局域网直连白名单；支持粘贴 VPN / 机场订阅链接（仅 `http://` / `https://`，拒绝 `file://` 与回环地址）、明文 URI、Base64、Clash 单行/多行块级 YAML；节点加密保存在本机（**当前 VPN 节点用于云手机内置 mihomo，PC Chromium 仍走 HTTP / SOCKS5 代理桥**） |
-| **41 工具 MCP / Local API（M2+）** | 25 个浏览器 / 团队 / AI 拟人化工具 + 16 个 `edge_*` 云手机控制工具（自动附带官方 VMOS 原生 Control MCP SSE 地址，详见 [vmos-edge-mcp-and-skills.md](docs/vmos-edge-mcp-and-skills.md)）；`xiya-agent-sdk.mjs` 提供浏览器与物理拟人化自动化 |
-| **E2EE 团队协作（M3+）** | 自托管 Team Server（Argon2id + 4 角色 RBAC、环境独占锁、29 类责任审计 + CSV 导出、微信一键接入码）；团队会话快照**只同步 Cookies 与站点存储白名单，不同步 `Login Data`（已保存密码）和 `Web Data`** |
-| **远程监工台 3.0 & 反向中继（M4 · M5）** | `/remote` 提供 PC 浏览器缩略图巡检墙 + `XYF1` 二进制接管，并新增「**云手机（边缘实机）**」远程面板（`/remote/api/edge/*`：`check_auth` + CSRF + `viewer` 只读 `403` + TTL 90s 独占锁、自动剔除 `adi_pass` 与脱敏凭据）；经 Team Server `ws_bin_v1` 主动外连中继，**无需暴露 K30 的 `18182`/`18185` 到公网** |
+> 截图中的 IP、节点名、账号与宿主机地址均为脱敏演示数据（RFC 5737 示例地址与虚构示例节点）。
+> 面向老板、种子客户与渠道合作方的 3 分钟非技术版说明：[**产品定位与商业价值说明（docs/product-overview.md）**](docs/product-overview.md)。
 
-## 系统架构
+**快捷导航**
+[为什么做它](#why) · [核心能力](#capabilities) · [客户价值与竞品对比](#value) · [典型场景](#scenarios) · [快速下载](#download) · [云手机与双跳代理上手](#edge-quickstart) · [AI 41-MCP 接入](#mcp) · [自托管团队协作](#team) · [技术架构与开发](#architecture)
 
-```mermaid
-flowchart LR
-  Desktop["Xiya 桌面端 (Tauri 2 + Rust + React)"]
-  Desktop --> Kernel["FingerprintChromium 148 (独立环境 + MV3)"]
-  Desktop --> Proxy["Rust 本地代理桥 (HTTP / SOCKS5)"]
-  Desktop --> Edge["局域网 VMOS Edge K30 (:18182 云手机 + mihomo)"]
-  Desktop --> LocalAPI["Local REST API / MCP (127.0.0.1 · 41 工具)"]
-  Desktop <-->|"E2EE 同步 / 独占锁 / ws_bin_v1"| TeamServer["自托管 Team Server (Axum + SQLite)"]
-  Mobile["手机 / 出差笔记本 (浏览器直连)"] <-->|"HTTPS / WSS · /relay/{hostId}/remote"| TeamServer
-  Mobile -.->|"局域网 / Tailscale 直连 · :18950/remote"| Desktop
-```
+<a id="why"></a>
+## 为什么做 Xiya Browser？
 
-## 快速下载与安装
+做外贸和跨境矩阵的人，真正卡住的通常不是「有没有浏览器」，而是下面四笔账：
 
-前往 [GitHub Releases 最新版本](https://github.com/LUTAO581314/xiya-browser/releases/latest) 下载桌面端安装包（当前桌面端版本 **v0.4.3**，配套 **Team Server v0.7.1** 独立发版）。
+1. **商业软件 + 云手机按月烧钱太贵**：商业指纹浏览器通常按窗口数 × 月付费，商业云手机按台 × 月租赁；账号越多、矩阵越大，固定月费越高，而且往往还要再叠加代理、脚本和自动化工具。
+2. **账号 Cookie 存在第三方云端不安全**：很多 SaaS 方案会把登录态、Cookie 甚至账号资料托管在服务商云端；一旦服务商风控、跑路或出现数据泄露，账号资产跟着受牵连。
+3. **PC、手机、代理和 AI 各自割裂**：PC 指纹浏览器、物理安卓云手机、住宅代理和自动化脚本来自不同厂商；普通 Playwright 脚本缺指纹隔离、缺防漏真 IP、没有频控与人工接管，遇到验证码/风控很容易封号。
+4. **团队协作容易撞号、难交接**：多人共用账号时，谁在操作、谁锁了环境、Cookie 最新版本在哪台电脑上，往往靠群聊口头同步，既容易撞号，也很难追溯责任。
 
-### 桌面端 v0.4.3 安装包
+Xiya Browser 的选择是：**把执行底座做成开源、免费、可商用，把数据主权留在客户手里，把 PC + 手机 + 代理 + AI + 团队协作收进一个工作台。**
+
+<a id="capabilities"></a>
+## 核心能力与服务
+
+### 1. PC + 物理云手机统一防关联阵地
+
+- **PC 指纹浏览器**：内置 **FingerprintChromium 148**（`148.0.7778.215`），为每个环境生成独立用户目录、独立 `--fingerprint` 种子、6 源 GeoIP 多数投票时区/语言对齐，以及本地代理硬熔断（Proxy Kill-Switch）——代理失效时直接阻断，绝不回退真实本地 IP。
+- **VMOS Edge K30 物理云手机**：把局域网内的 K30 边缘实机接入同一个控制台，统一管理实例生命周期（创建/启停/重启/克隆/重置/一键新机/ADB）、**H.264 实时投屏（1~4 路并排）、原生多指触控与一键群控**。
+- **一机一双跳纯净 IP**：云手机实例使用 K30 内置 mihomo TPROXY 透明代理（每实例独立 FFI mihomo；fail-close、容器禁 IPv6）；支持「VPN 订阅节点作为高速中转 `transit` + 静态住宅 SOCKS5 作为落地出口」双跳链路，并可通过真实出网拨测显示**出口 IP、归属国家/地区/城市、延迟与失败原因**。
+- **宿主机运维可视化**：K30 的 CPU / 内存 / **主存储 `/userdata`** / 温度 / Swap 水位 / 实例数一屏可见；Swap 按压力分级提示（zram 场景优先停闲置云机，不建议盲目扩容）；内置「批量测出网」。
+
+### 2. 原生 AI 自动化“机械手”（41 工具 MCP）
+
+- **41 工具闭环 MCP**：`25 个浏览器 / 团队 / 拟人化工具 + 16 个云手机 edge_* 工具`，覆盖环境管理、代理测活、Cookie 注入/导出、页面导航/快照/上传、拟人点击/输入/滚动、团队派单、以及云手机截图/启停/Shell/GPS/批量安装 APK/真实出网拨测等。
+- **无 `Runtime.enable` 隐身感知**：通过 AXTree 读取页面，不暴露明显自动化特征；WindMouse/Gaussian/LogNormal/Inertial 物理拟人轨迹，支持官方零依赖 SDK（`tools/local-api/xiya-agent-sdk.mjs`）。
+- **频控护栏与人工接管**：按环境配置每小时/每日动作上限、每日启动上限、静默休息时段与自动冷却；遇到验证码/风控/掉线立即标记 `NEEDS_HUMAN_TAKEOVER`，经飞书 / 企业微信 / Telegram / Bark Webhook 推送并转人工接管，不在 AI 里硬绕过。
+- **官方 VMOS 原生云机 MCP SSE**：自动附带官方 Control MCP SSE 地址，详见 [docs/vmos-edge-mcp-and-skills.md](docs/vmos-edge-mcp-and-skills.md)。
+
+### 3. 数据私有的低成本团队协作
+
+- **1 核 1G 自托管**：Team Server 纯 Rust 单二进制 + SQLite，1 核 1G Linux VPS 一键安装；桌面端也可本机一键开服。
+- **端到端加密（E2EE）**：服务端不接收 Vault Key 或明文 Cookie；桌面端以 AES-256-GCM 加密白名单会话文件；**团队快照只同步会话白名单数据（Cookies、历史记录 History、书签 Bookmarks、Visited Links、Local Storage / Session Storage / IndexedDB、扩展设置与 Preferences），不同步浏览器保存的密码数据库 `Login Data` 与 `Web Data`**。
+- **防撞号与可追溯**：环境独占锁（TTL 90s + 心跳续租）、4 角色 RBAC、29 类责任追踪审计 + CSV 导出、微信一键邀请码接入。
+- **零公网端口远程监工台 3.0**：PC 与云手机远程面板（`/remote/api/edge/*`），优先经 Team Server `ws_bin_v1` 反向中继让主机主动外连；**无需把 K30 的 `18182` / `18185` 暴露到公网**。
+
+<a id="value"></a>
+## 客户价值与竞品对比
+
+### 三笔账：省钱、安全、人效
+
+- **经济账（省钱）**：商业方案常见计费方式是「指纹浏览器按窗口数 × 月费」+「云手机按台 × 月租」+ 代理/自动化工具订阅；Xiya Browser 桌面端开源免费、可商用，硬件与带宽由自己掌握（自备 K30，团队服务只需一台 1 核 1G 小服务器）。**具体能省多少取决于账号数量、租期与硬件采购价，可按下方公式按自己的报价测算**：
+  `年度成本 ≈ 自备硬件/带宽 + 服务器（可选 1H1G）− 商业窗口月费×12×窗口数 − 云手机月租×12×台数 − 自动化工具订阅`
+- **安全账（数据私有）**：账号 Cookie 与配置在本机加密（Windows DPAPI / Linux Secret Service / macOS 本地密钥）；代理异常时硬熔断/ fail-close，防止真实 IP 泄露；团队协作走 E2EE，服务端不掌握明文 Cookie 与 Vault Key；密码数据库不进入团队快照。
+- **人效账（效率与可控）**：PC 浏览器与 K30 物理云手机统一在一个工作台；AI 通过 41 工具 MCP 自动执行重复操作，遇风控转人工接管；团队用独占锁、审计、协同派单减少撞号与扯皮。
+
+### 为什么要选 Xiya？竞品对比
+
+| 对比维度 | 商业指纹浏览器（按窗口月付） | 商业租赁云手机 | 普通开源脚本（Playwright 等） | **Xiya Browser** |
+|---|---|---|---|---|
+| **费用模式** | 按窗口数 × 月订阅，矩阵越大越贵 | 按台 × 月租赁，长期持续计费 | 软件免费，但需自行维护脚本与基础设施 | **桌面端开源免费、可商用；自备硬件/1H1G 服务器，无按窗口/按台软件月租** |
+| **账号 Cookie 归属** | 多数在服务商云端或需额外方案 | 在服务商 Android 环境/云端 | 自管，但缺少加密与快照治理 | **本机加密存储；团队自托管 E2EE，服务端不持明文 Vault Key/Cookie** |
+| **PC + 手机一体化** | 通常只覆盖 PC 浏览器 | 通常只覆盖手机 | 需自己分别拼接两套方案 | **同一控制台统一 PC 指纹环境 + K30 物理云手机 + H.264 投屏群控** |
+| **AI 原生防封接入** | 少有原生 MCP/拟人化操作 | 接口分散或需另购 | 有页面自动化，但缺指纹隔离、频控与人工接管 | **41 工具 MCP + 无 Runtime.enable AXTree + 物理拟人轨迹 + 频控护栏 + 人工接管闭环** |
+| **断网防漏真 IP** | 部分产品有代理检测，能力不一 | 多数靠云端网络策略 | 需自己实现代理校验与失败阻断 | **PC 端 Rust 代理桥硬熔断（Kill-Switch）+ 云手机 TPROXY fail-close + 真实出网拨测** |
+| **团队私有化协作** | 多数为 SaaS 协作，数据在第三方 | 多数绑定服务商平台 | 基本没有团队锁/审计/派单 | **自托管 Team Server（1H1G）+ E2EE 同步 + 90s 独占锁 + 29 类责任追踪审计 + 零公网端口反向中继** |
+
+> 注：以上为产品能力/架构层面的客观对比，不构成对任何具体商业产品的报价或法律评价；实际选型请以各厂商最新报价与条款为准。
+
+<a id="scenarios"></a>
+## 典型适用场景
+
+- **外贸社媒矩阵养号发帖**：LinkedIn / Facebook / WhatsApp / TikTok / Instagram 多账号一环境一代理隔离，配合静默时段与频控降低关联风险。
+- **跨境多店铺隔离运营**：每个店铺/账号独立指纹、独立代理、独立 Cookie 与本地加密存储，高价值账号可用住宅双跳落地 IP。
+- **AI Agent 自动化获客与人工接管**：AI 通过 41 工具 MCP 自动巡检、发帖、回填结果；遇到验证码/风控自动转人工接管并推送 Webhook。
+- **剪辑与运营协同派单**：剪辑上传成片到 1H1G 媒体池，运营或 AI 按派单指令下载、发布、回填链接，团队频道实时同步。
+
+<a id="download"></a>
+## 快速下载与安装（v0.4.3）
+
+前往 [GitHub Releases 最新版本](https://github.com/LUTAO581314/xiya-browser/releases/tag/v0.4.3) 下载桌面端安装包（桌面端 **v0.4.3**，配套 **Team Server v0.7.1** 独立发版）。
 
 | 文件 | 平台 | 说明 |
 |---|---|---|
 | [`Xiya-Browser-0.4.3-windows-x64.msi`](https://github.com/LUTAO581314/xiya-browser/releases/download/v0.4.3/Xiya-Browser-0.4.3-windows-x64.msi) | Windows x64 | 一体化桌面安装包，内置 `FingerprintChromium 148.0.7778.215` 与许可证声明，安装后从开始菜单启动 |
-| [`Xiya-Browser-0.4.3-macos-arm64.dmg`](https://github.com/LUTAO581314/xiya-browser/releases/download/v0.4.3/Xiya-Browser-0.4.3-macos-arm64.dmg) | macOS 12+ Apple Silicon | 临时签名，尚未通过 Apple 公证；**不支持 Intel** |
+| [`Xiya-Browser-0.4.3-macos-arm64.dmg`](https://github.com/LUTAO581314/xiya-browser/releases/download/v0.4.3/Xiya-Browser-0.4.3-macos-arm64.dmg) | macOS 12+ Apple Silicon | 临时签名，**尚未通过 Apple 公证；不支持 Intel** |
 | [`Xiya-Browser-0.4.3-linux-x64.deb`](https://github.com/LUTAO581314/xiya-browser/releases/download/v0.4.3/Xiya-Browser-0.4.3-linux-x64.deb) | Ubuntu 24.04 x64 | 安装、依赖、备份与安全边界见 [docs/unix-desktop.md](docs/unix-desktop.md) |
 | [`SHA256SUMS.txt`](https://github.com/LUTAO581314/xiya-browser/releases/download/v0.4.3/SHA256SUMS.txt) | 全平台 | 统一 SHA-256 校验文件，可用 `Get-FileHash -Algorithm SHA256` 或 `sha256sum -c` 核对 |
 
-> K30 云手机代理实测说明：CBS `1.1.9.3.1` 的 bridge 实例实际由 `engineType=1` 的 FFI 单实例 mihomo 承载；`cbs_proxy_get` 恒报 `engineType=1 / applied_rev=0` 仅作诊断。真实生效字段是请求中的 `nodes`（单跳 `[exit]`，双跳 `[transit, exit]`，K30 自动为 exit 注入 `dialer-proxy`）；本版已修复 `ws-opts` / `skip-cert-verify` / SOCKS5 `username` 等字段透传，并支持「VPN 订阅节点中转 → 静态 SOCKS5 落地」双跳链路。
+<a id="edge-quickstart"></a>
+## 云手机与双跳中转 5 步上手
 
-内置的 `canvas-text-fix` 扩展会校准 Chromium 148 上被指纹噪声缩小的 `measureText` 文本宽度，保留 Canvas 指纹伪装的同时保证文字排版正常。
+把 K30 和「高速中转 + 静态住宅落地 IP」拼起来，本质上是两步：
 
-## 云手机快速上手（5 步）
+> **先让流量走“快且稳”的中转节点（`transit`），再让平台看到“干净”的静态住宅落地 IP（`exit`）。**
+> 示例中：`SG-Transit-VLESS`（订阅节点，作为中转）→ `TH-Residential-SOCKS5`（静态住宅 SOCKS5，作为落地出口，示例 IP `203.0.113.42`）。
+> K30 会在下发时自动为 exit 注入 `dialer-proxy` 指向 transit；实机直接出网的是落地 IP，而不是你的真实网络或中转节点 IP。
 
-1. **添加宿主机**：打开左侧栏「**云手机**」，添加局域网内的 VMOS Edge K30 地址（如 `http://192.168.1.106:18182`），查看心跳、CPU/内存/存储/温度、镜像与机型（ADI）。
-2. **创建或管理实例**：点击「+ 创建云机」拉取镜像与 ADI 机型列表，或对已有实例执行启停、重启、重置、克隆、一键新机、实时截图预览与复制 ADB 命令。
-3. **准备代理或 VPN 订阅**：在「**网络代理**」中管理 HTTP / SOCKS5 代理，或点击「VPN 订阅导入」粘贴购买的订阅链接 / 明文节点 URI / Base64 / Clash inline YAML（本机加密存储）。
-4. **绑定一机一 IP 透明代理**：在「网络代理」行内点击「**云手机**」批量绑定，或在云手机详情中配置，默认使用 `shared-mihomo TPROXY`（fail-close、容器禁 IPv6、支持勾选 `transit` 链式代理中转；遇到旧版 `409` 冲突可一键切换）。
-5. **团队远程接管（可选）**：启用「远程监工台」与「Team Server 反向中继」后，成员可在 `/relay/<hostId>/remote` 的「云手机（边缘实机）」面板中查看状态、截图、启停与绑定代理。
+1. **添加宿主机**：打开左侧栏「**云手机**」，添加局域网内的 VMOS Edge K30 地址（示例 `http://192.168.1.106:18182`），即可看到心跳、CPU / 内存 / 主存储（`/userdata`）/ 温度、镜像与机型（ADI）。
+2. **创建或管理实例**：点击「+ 创建云机」拉取镜像与 ADI 机型列表；对已有实例可启停、重启、重置、克隆、一键新机、实时截图预览、复制 ADB 命令，以及打开 H.264 投屏/群控工作台。
+3. **准备节点**：在「**网络代理**」管理中导入 HTTP / SOCKS5 静态代理，或打开「VPN 订阅导入」粘贴订阅链接 / 明文节点 URI / Base64 / Clash YAML（支持明文 URI、Base64、Clash 单行/多行块级 YAML；仅允许 `http://` / `https://`，拒绝 `file://` 与回环地址，节点加密保存在本机）。
+4. **绑定一机一双跳代理**：在「网络代理」行内点击「**云手机**」批量绑定，或在云手机行内「代理节点（点击快选）」选择：先把 VPN 订阅节点作为 `transit`，再选择静态住宅 SOCKS5 作为 `exit`（示例 `SG-Transit-VLESS` → `TH-Residential-SOCKS5`），默认附带局域网直连白名单；遇到旧版 `409 legacy proxy in use` 时界面会提示确认后再清理旧版代理并切换。
+5. **拨测与远程（可选）**：点击「**测出网**」或工具栏「**批量测出网**」，确认真实出口 IP、国家/地区/城市与延迟；切到「API → 远程监工」或启用 Team Server 反向中继，即可在手机浏览器远程查看云手机截图、启停与代理状态。
 
-> **安全提示**
-> - **切勿将 K30 的 `18182` / `18185` 端口映射到公网**；远程操作请走 Tailscale 私有网络或 Team Server 反向中继。
-> - `cbs_proxy_stop` 为 **fail-open**（停止代理后实例将恢复宿主机直连）。**切换节点时请直接覆盖绑定，不要先点击停止**。
+> **实操与安全提示**
+> - `anytls` / `trojan` 在当前 K30 CBS `1.1.9.3.1` 上不兼容，配置后界面会红标提示，请换成 `vless` / `hysteria2` / `shadowsocks` / `vmess` / `socks5` / `http`。
+> - **切勿将 K30 的 `18182` / `18185` 端口映射到公网**；远程查看请走 Tailscale 私有网络或 Team Server 反向中继。
+> - `cbs_proxy_get` 恒报 `engineType=1 / applied_rev=0` 仅作固件诊断；真实生效字段是请求中的 `nodes`（单跳 `[exit]`，双跳 `[transit, exit]`）。当前版本已修复 `ws-opts` / `skip-cert-verify` / SOCKS5 `username` 等字段透传。
+> - **不要手动点击「停止代理」来切换节点**：停止代理是 fail-open，会把实例恢复宿主机直连；直接选新节点即可。客户端会按固件引擎能力安全重绑（`engineType=2` 原子覆盖；`engineType=1` 固件先清理旧绑定再下发，避免直接覆盖造成直连回落）。
+> - 宿主机运维：主存储 `/userdata` 由 CBS `mmc_*` 字段展示（可能是系统 NVMe SSD 或板载 eMMC）；只有挂载额外扩展数据盘时才显示扩展盘。Swap 满时先看内存水位，zram 场景优先停闲置云机，不建议盲目扩容 zram。
 
-## 核心特性
+<a id="mcp"></a>
+## AI 41-MCP 接入
 
-### M1 单机指纹浏览器
-
-- **双主题设计系统**：Obsidian Precision（暗夜）↔ Frosted Aura Daylight（日照）一键切换、4 种品牌主色、紧凑表格 / 卡片双密度。
-- **环境与分组**：无限本地隔离环境、动态自定义分组、固定 `--fingerprint` 种子、7 标签详情抽屉（概览 / 指纹 / 网络 / 启动 / 数据 / 安全 / 活动）。
-- **Rust 本地代理桥**：每环境分配动态无密码本地端口，透明转发至带账密的上游 HTTP / SOCKS5 代理；启动前并发比对 6 家地理库（`ipwho.is` / `ip-api.com` / `ipinfo.io` / `geojs.io` / `ipquery.io` / `country.is`）按多数投票对齐时区/语言；代理连通性失败即阻断启动，启用硬代理熔断后转发桥返回 `502 X-Xiya-Kill-Switch: engaged`，绝不回退直连。
-- **Chrome 扩展库 & 内核清单**：导入已解压 MV3 扩展并按平台自动挂载；`kernel/manifest.json` 记录推荐版本与下载 SHA-256。
-- **本机加密存储与自检清洗**：Windows 走 DPAPI，Linux 走 Secret Service，macOS 走 `--use-mock-keychain`；内置六项环境自检与保留 Cookie / 登录态的无损一键清洗。
-
-### M2+ 41 工具 Local REST API / MCP & 物理级 AI 拟人化
-
-详见 [docs/local-api.md](docs/local-api.md)。
-
-- **25 个浏览器 / 团队 / AI 拟人化 MCP 工具**：`list_profiles`、`list_proxies`、`test_proxy`、`create_profile`、`bind_proxy`、`update_profile_tags`、`check_profile_consistency`、`launch_profile`、`close_profile`、`list_sessions`、`inject_cookies`、`export_cookies`、`export_storage_state`、`import_storage_state`（含 IndexedDB）、`page_navigate`、`page_snapshot`（AXTree）、`page_screenshot`、`human_click`、`human_type`、`human_scroll`、`manage_guardrails`、`list_team_posts`、`download_team_media`、`update_team_post_status`、`page_upload_files`。
+- **Local REST API / MCP**（默认仅监听 `127.0.0.1`，可配置允许的 Host/Origin）：详见 [docs/local-api.md](docs/local-api.md)。
+- **25 个浏览器 / 团队 / 拟人化工具**：`list_profiles`、`list_proxies`、`test_proxy`、`create_profile`、`bind_proxy`、`update_profile_tags`、`check_profile_consistency`、`launch_profile`、`close_profile`、`list_sessions`、`inject_cookies`、`export_cookies`、`export_storage_state`、`import_storage_state`（含 IndexedDB）、`page_navigate`、`page_snapshot`（AXTree）、`page_screenshot`、`human_click`、`human_type`、`human_scroll`、`manage_guardrails`、`list_team_posts`、`download_team_media`、`update_team_post_status`、`page_upload_files`。
 - **16 个云手机 MCP 工具（`edge_*`，对应 Local REST `/api/v1/edge/*`）**：`edge_list_hosts`、`edge_host_status`、`edge_list_instances`、`edge_create_instance`、`edge_instance_action`、`edge_proxy_get`、`edge_proxy_set`、`edge_proxy_stop`、`edge_proxy_probe_egress`、`edge_screenshot`、`edge_adb_info`、`edge_exec_shell`、`edge_gps_inject`、`edge_install_apk_batch`、`edge_upload_file_batch`、`edge_update_user_prop`。
-- **官方零依赖浏览器 Agent SDK（`tools/local-api/xiya-agent-sdk.mjs`）**：提供 `createXiyaAgentClient` 与独立物理拟人化工具（`generateWindMousePath`、`gaussianPointInBox`、`logNormalTypingPlan`、`inertialWheelFrames`、`attachHumanizerToCdpSession`），支持端口漂移恢复、`NEEDS_HUMAN_TAKEOVER` / `RATE_LIMIT_COOLDOWN` 透传与团队派单闭环。（*注：SDK 辅助方法目前覆盖浏览器与团队派单；云手机请通过 `/api/v1/edge/*` 或 MCP `edge_*` 调用。*）
-- **AI 频控护栏与风控接管**：按环境配置每小时/每日动作上限、每日启动上限、静默时段与自动冷却；遇到掉线、2FA/SMS、CAPTCHA/Turnstile 或限流弹窗时立即触发 `NEEDS_HUMAN_TAKEOVER` 并推送 Webhook。
+- **官方零依赖 SDK** `tools/local-api/xiya-agent-sdk.mjs`：提供 `createXiyaAgentClient` 与物理拟人化工具（`generateWindMousePath`、`gaussianPointInBox`、`logNormalTypingPlan`、`inertialWheelFrames`、`attachHumanizerToCdpSession`），支持端口漂移恢复、`NEEDS_HUMAN_TAKEOVER` / `RATE_LIMIT_COOLDOWN` 透传与团队派单闭环。（*注：SDK 辅助方法目前覆盖浏览器与团队派单；云手机请通过 `/api/v1/edge/*` 或 MCP `edge_*` 调用。*）
+- **官方 VMOS Control MCP SSE**：云手机工具与配置会自动附带官方 SSE 地址，见 [docs/vmos-edge-mcp-and-skills.md](docs/vmos-edge-mcp-and-skills.md)。
 
-### M3 自托管 E2EE 团队协作（Team Server v0.7.1）
+<a id="team"></a>
+## 自托管团队协作（Team Server v0.7.1）
 
-- **Team Server**（`apps/team-server`，纯 Rust 单二进制 + 内嵌 SQLite，AGPL-3.0）：4 角色 RBAC（服务端强制）、Argon2id 密码、Session Token 仅存 SHA-256、环境独占锁（TTL 90s + 心跳续租 + 管理员强制解锁）、乐观锁（`expectedRevision`）、全链路 29 类责任审计 + CSV 导出。
-- **端到端加密与明确同步边界**：服务端绝不接收 Vault Key 或明文 Cookie；桌面端使用 AES-256-GCM 加密白名单会话文件（Cookies / Local Storage / Session Storage / IndexedDB / Preferences）。**浏览器「保存的密码」（`Login Data`）与 `Web Data` 不属于团队会话快照，始终保留在各设备本机**。
+- **Team Server**（`apps/team-server`，纯 Rust 单二进制 + 内嵌 SQLite，AGPL-3.0）：4 角色 RBAC（服务端强制）、Argon2id 密码、Session Token 仅存 SHA-256、环境独占锁（TTL 90s + 心跳续租 + 管理员强制解锁）、乐观锁（`expectedRevision`）、29 类责任追踪审计 + CSV 导出。
+- **明确同步边界**：服务端绝不接收 Vault Key 或明文 Cookie；桌面端使用 AES-256-GCM 加密白名单会话文件（Cookies / History / Bookmarks / Visited Links / Local Storage / Session Storage / IndexedDB / Preferences 等）。**浏览器「保存的密码」（`Login Data`）与 `Web Data` 不属于团队会话快照，始终保留在各设备本机**。
 - **跨平台 Cookie 便携传输**：Cookies 上传前在内存 SQLite 副本中转换为便携格式，解包时先在内存中按目标系统重新加密再原子暂存；Linux 使用桌面 Secret Service（服务不可用时拒绝启动，不降级 basic store），旧 `v10` Cookie 仅用于兼容迁移读取并保留原数据。
-- **单机零回归与一键开服**：默认 `team.enabled = false`；「团队管理 → 连接与同步」内置免命令行一键启停内嵌 Team 服务。
-
-### M4 远程监工台 3.0 & M5 反向中继（PC + 云手机）
-
-- **主机内置远程监工服务**（默认关闭）：仅监听本机 / 局域网 / Tailscale，常量时间口令比对 + IP 限流 + `HttpOnly; SameSite=Strict` 会话 Cookie；单文件内嵌 HTML（`remote_ui.html`），零外部 CDN。
-- **PC 浏览器接管**：实时缩略图巡检墙、`XYF1` 二进制帧推送、触屏/键鼠/中文输入透传、标签页切换、清晰度调节与 5 渠道手机 Webhook 告警（飞书 / 企业微信 / Telegram / Bark / 自定义）。
-- **云手机远程接管（v0.3.8 新增）**：挂载 `/remote/api/edge/*`，复用 `check_auth` 与写操作 CSRF 校验；`viewer` 角色写操作返回 `403`；内存级设备独占锁（TTL 90s）；`/instances` 自动剔除 `adi_pass` 并脱敏代理凭据，`/proxies` 仅返回不含账密的节点摘要。
-- **Team Server 反向中继（`ws_bin_v1`）**：主机仅监听 `127.0.0.1:18950`，通过团队 Token 主动外连 `/api/v1/relay/host`，公网零端口暴露；直连 `/remote` 与中继 `/relay/<hostId>/remote` 复用同一份前端页面。
-
-### 应用更新与多语言字体兼容
-
-- **检查更新**（「设置 › 关于与更新」）：对照 GitHub Releases 最新版本；Windows x64 支持下载并校验 SHA-256 后一键打开安装器。
-- **多语言字体兼容**（默认开启）：使用系统字体回退，避免字体过滤导致中日韩及南亚/东南亚文字方框。
-
-## 本地开发与构建
-
-```powershell
-cd apps/desktop
-pnpm install
-pnpm run dev      # 仅启动前端预览
-pnpm tauri dev    # 启动完整 Tauri 2 桌面应用
-pnpm tauri build  # 构建 Windows x64 MSI，输出至 src-tauri/target/release/bundle/msi
-```
-
-Windows x64 构建使用仓库 `kernel/148.0.7778.215` 下已解压的内核；开发时可用 `XIYA_KERNEL_DIR` 指定内核根目录。
-
-## 自托管 Team Server 部署（v0.7.1）
+- **默认关闭与一键开服**：默认 `team.enabled = false`；「团队管理 → 连接与同步」内置免命令行一键启停内嵌 Team 服务。
 
 ### 方式一：1 核 1G Linux 一键安装（推荐）
 
@@ -141,7 +167,7 @@ curl http://127.0.0.1:18900/health
 ```
 
 - 数据卷：Docker 命名卷 `xiya-team-data`（`team.db` + `blobs/` 密文快照），建议定期备份；改用宿主机目录 `./data:/data` 时需先在 Linux 上执行 `mkdir -p ./data && sudo chown -R 10001:10001 ./data`。
-- 环境变量：`XIYA_TEAM_BIND`（默认 `0.0.0.0:18900`）、`XIYA_TEAM_DATA_DIR`（默认 `/data`）、`XIYA_LOCK_TTL_SECS`（默认 `90`）、`XIYA_MAX_SNAPSHOT_MB`（默认 `50`）。
+- 环境变量：`XIYA_TEAM_BIND`（默认 `0.0.0.0:18900`）、`XIYA_TEAM_DATA_DIR`（默认 `/data`）、`XIYA_LOCK_TTL_SECS`（默认 `90`）、`XIYA_MAX_SNAPSHOT_MB`（服务端默认 `50`；1C1G 安装脚本写入 `32`）。
 - 源码直跑：`cargo run --release --manifest-path apps/team-server/Cargo.toml`。
 
 ## 远程监工与反向中继启用步骤
@@ -149,18 +175,64 @@ curl http://127.0.0.1:18900/health
 1. **开启本地远程监工**：「本地 API 与 MCP → 远程监工」开启服务并设置访问口令；仅走反向中继时监听 `127.0.0.1:18950` 即可，局域网/Tailscale 直连则选择对应内网 IP。
 2. **启用反向中继（推荐）**：先在「团队管理」登录 Team Server，再开启「经 Team Server 反向中继」并填写唯一 `hostId`（如 `my-pc`）。状态变为「已连接」后，复制 `https://<team-server>/relay/<hostId>/remote` 给手机或团队成员访问。
 3. **排障**：主机离线返回 `404 host_offline`，隧道超时返回 `504 relay_timeout`；可在桌面端查看「最近错误」与「累计重连次数」。
+4. **远程云手机面板**：`/remote/api/edge/*` 复用 `check_auth` 与写操作 CSRF 校验；`viewer` 角色写操作返回 `403`；内存级独占锁 TTL 90s；自动剔除 `adi_pass` 并脱敏代理凭据。
 
-## 测试与质量门禁
+<a id="architecture"></a>
+## 技术架构、本地开发与质量门禁
+
+```mermaid
+flowchart LR
+  Desktop["Xiya 桌面端 (Tauri 2 + Rust + React)"]
+  Desktop --> Kernel["FingerprintChromium 148 (独立环境 + MV3)"]
+  Desktop --> Proxy["Rust 本地代理桥 (HTTP / SOCKS5 · Kill-Switch)"]
+  Desktop --> Edge["局域网 VMOS Edge K30 (:18182 云手机 + mihomo · H.264 投屏)"]
+  Desktop --> LocalAPI["Local REST API / MCP (127.0.0.1 · 41 工具)"]
+  Desktop <-->|"E2EE 同步 / 独占锁 / ws_bin_v1"| TeamServer["自托管 Team Server (Axum + SQLite)"]
+  Mobile["手机 / 出差笔记本 (浏览器直连)"] <-->|"HTTPS / WSS · /relay/{hostId}/remote"| TeamServer
+  Mobile -.->|"局域网 / Tailscale 直连 · :18950/remote"| Desktop
+```
+
+### 本地开发与构建
+
+```powershell
+cd apps/desktop
+pnpm install
+pnpm run dev      # 仅启动前端预览
+pnpm tauri dev    # 启动完整 Tauri 2 桌面应用
+pnpm tauri build  # 构建 Windows x64 MSI，输出至 src-tauri/target/release/bundle/msi
+```
+
+Windows x64 构建使用仓库 `kernel/148.0.7778.215` 下已解压的内核；开发时可用 `XIYA_KERNEL_DIR` 指定内核根目录。
+
+### 测试与质量门禁
 
 ```powershell
 python tools/quality/check_quality.py                # 代码质量与基线门禁（含审计报告）
+python -m unittest discover -s tools/quality -p "test_*.py" -v
 cd apps/team-server; cargo test --locked             # 服务端 RBAC / 锁 / 流式快照 / 审计 / 中继
 cd apps/desktop/src-tauri; cargo test --locked       # 桌面端单测（含 K30 / VPN / 远程云手机 / Kill-Switch）
 cd apps/desktop; pnpm run build                      # tsc + vite build
 node --test tools/local-api/xiya-client.test.mjs tools/local-api/xiya-agent-sdk.test.mjs
+node --test apps/desktop/scripts/test-k30-pure-helpers.mjs
 ```
 
-更多说明见 [CHANGELOG.md](CHANGELOG.md)、[docs/code-quality-audit.md](docs/code-quality-audit.md)、[docs/local-api.md](docs/local-api.md) 与 [docs/unix-desktop.md](docs/unix-desktop.md)。
+### 更多技术细节（展开查看）
+
+<details>
+<summary><strong>底层能力明细与安全边界</strong></summary>
+
+- **单机指纹浏览器**：双主题 UI（暗夜 / 日照）、无限本地隔离环境、动态自定义分组、固定 `--fingerprint` 种子、7 标签详情抽屉；Rust 本地代理桥为每环境分配动态无密码本地端口，透明转发至带账密的上游 HTTP / SOCKS5 代理；启动前并发比对 6 家地理库（`ipwho.is` / `ip-api.com` / `ipinfo.io` / `geojs.io` / `ipquery.io` / `country.is`）按多数投票对齐时区/语言；代理连通性失败即阻断启动，启用硬代理熔断后转发桥返回 `502 X-Xiya-Kill-Switch: engaged`，绝不回退直连。Chrome 扩展库 & 内核清单：导入已解压 MV3 扩展并按平台自动挂载；`kernel/manifest.json` 记录推荐版本与下载 SHA-256。本机加密存储：Windows 走 DPAPI，Linux 走 Secret Service，macOS 走 `--use-mock-keychain`；内置六项环境自检与保留 Cookie / 登录态的无损清洗；内置 `canvas-text-fix` 扩展校准 Chromium 148 上被指纹噪声缩小的 `measureText` 文本宽度。
+- **Local REST API / MCP & 物理级 AI 拟人化**：41 工具 MCP（25 浏览器/团队 + 16 云手机 `edge_*`）；AI 频控护栏按环境配置每小时/每日动作上限、每日启动上限、静默时段与自动冷却；遇到掉线、2FA/SMS、CAPTCHA/Turnstile 或限流弹窗时立即触发 `NEEDS_HUMAN_TAKEOVER` 并推送 Webhook。详见 [docs/local-api.md](docs/local-api.md)。
+- **自托管 E2EE 团队协作**：见上方「自托管团队协作」；服务端不接收 Vault Key 或明文 Cookie；`Login Data` / `Web Data` 不在团队快照范围内。
+- **远程监工台 3.0**：主机内置远程监工服务默认关闭，仅监听本机 / 局域网 / Tailscale；常量时间口令比对 + IP 限流 + `HttpOnly; SameSite=Strict` 会话 Cookie；单文件内嵌 HTML（`remote_ui.html`），零外部 CDN；PC 浏览器缩略图巡检墙、`XYF1` 二进制帧推送、触屏/键鼠/中文输入透传、标签页切换、清晰度调节与 5 渠道手机 Webhook 告警（飞书 / 企业微信 / Telegram / Bark / 自定义）。
+- **反向中继（PC + 云手机）**：主机仅监听 `127.0.0.1:18950`，通过团队 Token 主动外连 `/api/v1/relay/host`，公网零端口暴露；直连 `/remote` 与中继 `/relay/<hostId>/remote` 复用同一份前端页面；云手机远程接管挂载 `/remote/api/edge/*`，自动剔除 `adi_pass` 并脱敏代理凭据，`/proxies` 仅返回不含账密的节点摘要。
+- **K30 云手机代理口径**：CBS `1.1.9.3.1` bridge 实例实际由 `engineType=1` 的 FFI 单实例 mihomo 承载（并非 `shared-mihomo`，每实例独立 `mihomo.json`）；`cbs_proxy_get` 恒报 `engineType=1 / applied_rev=0` 仅作诊断；真实生效字段是请求中的 `nodes`（单跳 `[exit]`，双跳 `[transit, exit]`，K30 自动为 exit 注入 `dialer-proxy`）；已修复 `ws-opts` / `skip-cert-verify` / SOCKS5 `username` 等字段透传，并支持「VPN 订阅节点中转 → 静态 SOCKS5 落地」双跳链路。
+- **应用更新与多语言字体兼容**：检查更新对照 GitHub Releases 最新版本；Windows x64 支持下载并校验 SHA-256；多语言字体兼容默认开启，使用系统字体回退，避免字体过滤导致中日韩及南亚/东南亚文字方框。
+- **诚实限制声明**：macOS 包临时签名、未通过 Apple 公证、不支持 Intel；Linux Cookie 依赖 Secret Service；当前 VPN 节点用于云手机内置 mihomo，PC Chromium 仍走 HTTP / SOCKS5 代理桥；不要将 K30 的 `18182` / `18185` 暴露公网。
+
+</details>
+
+更多说明见 [CHANGELOG.md](CHANGELOG.md)、[产品定位与商业价值说明](docs/product-overview.md)、[docs/code-quality-audit.md](docs/code-quality-audit.md)、[docs/local-api.md](docs/local-api.md)、[docs/vmos-edge-mcp-and-skills.md](docs/vmos-edge-mcp-and-skills.md) 与 [docs/unix-desktop.md](docs/unix-desktop.md)。
 
 ## 开源协议
 
