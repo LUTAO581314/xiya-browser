@@ -2,6 +2,10 @@
 
 export * from './edgeProxyState';
 
+export * from './edgeHostMetrics';
+
+export * from './edgeProbeQueue';
+
 export * from './edgeFormatters';
 
 export * from './edgeFilters';

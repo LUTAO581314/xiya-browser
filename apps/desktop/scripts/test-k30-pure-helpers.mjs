@@ -43,6 +43,8 @@ function transpileToTemp(relSource, outName) {
 transpileToTemp('src/utils/vpnUriParser.ts', 'vpnUriParser.mjs');
 transpileToTemp('src/utils/vpnClashYaml.ts', 'vpnClashYaml.mjs');
 transpileToTemp('src/components/k30/edgeProxyPayload.ts', 'edgeProxyPayload.mjs');
+transpileToTemp('src/components/k30/edgeHostMetrics.ts', 'edgeHostMetrics.mjs');
+transpileToTemp('src/components/k30/edgeProbeQueue.ts', 'edgeProbeQueue.mjs');
 transpileToTemp('src/components/k30/edgeProxyState.ts', 'edgeProxyState.mjs');
 transpileToTemp('src/components/k30/edgeFormatters.ts', 'edgeFormatters.mjs');
 transpileToTemp('src/components/k30/edgeFilters.ts', 'edgeFilters.mjs');

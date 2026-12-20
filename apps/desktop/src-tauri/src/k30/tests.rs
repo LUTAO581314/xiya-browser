@@ -2656,9 +2656,24 @@ async fn live_k30_proxy_replace_and_egress_probe() {
         .get("diagnostic")
         .and_then(Value::as_str)
         .unwrap_or("-");
+    let exit_country = probe
+        .get("exitCountry")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let exit_region = probe
+        .get("exitRegion")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let exit_city = probe
+        .get("exitCity")
+        .and_then(Value::as_str)
+        .map(str::to_string);
     println!(
-        "k30 egress probe: status={status} egressOk={egress_ok} egressIp={egress_ip} exitIp={} latencyMs={latency_ms} protocol={active_protocol} diagnostic={diagnostic:?} error={error:?}",
+        "k30 egress probe: status={status} egressOk={egress_ok} egressIp={egress_ip} exitIp={} latencyMs={latency_ms} protocol={active_protocol} country={} region={} city={} diagnostic={diagnostic:?} error={error:?}",
         exit_ip.as_deref().unwrap_or("-"),
+        exit_country.as_deref().unwrap_or("-"),
+        exit_region.as_deref().unwrap_or("-"),
+        exit_city.as_deref().unwrap_or("-"),
     );
     assert_eq!(status, "egress_verified");
     assert_eq!(egress_ip, exit_ip.as_deref().unwrap_or("-"));
@@ -2666,4 +2681,27 @@ async fn live_k30_proxy_replace_and_egress_probe() {
     assert!(exit_ip
         .as_deref()
         .is_some_and(|ip| ip.parse::<std::net::IpAddr>().is_ok()));
+    if let Some(expected_ip) = std::env::var("XIYA_K30_E2E_EXPECT_EXIT_IP")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+    {
+        assert_eq!(
+            exit_ip.as_deref(),
+            Some(expected_ip.as_str()),
+            "probe exitIp must match XIYA_K30_E2E_EXPECT_EXIT_IP"
+        );
+    }
+    assert!(
+        exit_country
+            .as_deref()
+            .is_some_and(|country| !country.trim().is_empty()),
+        "live probe must include exitCountry from ip_geo"
+    );
+    assert!(
+        exit_city
+            .as_deref()
+            .is_some_and(|city| !city.trim().is_empty()),
+        "live probe must include exitCity from ip_geo"
+    );
 }
