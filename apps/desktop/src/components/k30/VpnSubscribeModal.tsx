@@ -12,6 +12,8 @@ import {
   parseSubscriptionUserinfo,
   parseVpnInput
 } from '../../utils/vpnParser';
+import { formatReadableError } from '../../utils/readableError';
+import { useEscapeToClose } from '../../hooks/useEscapeToClose';
 
 interface VpnSubscribeModalProps {
   open: boolean;
@@ -28,6 +30,7 @@ export function VpnSubscribeModal({ open, onClose, onSaved, onNotify }: VpnSubsc
   const [fetching, setFetching] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  useEscapeToClose(open, fetching || saving, onClose);
 
   const parsedNodes = useMemo(() => {
     if (!rawText.trim()) return [];
@@ -73,7 +76,7 @@ export function VpnSubscribeModal({ open, onClose, onSaved, onNotify }: VpnSubsc
         onNotify(`已拉取订阅，识别出 ${real.length} 个有效节点`, 'success');
       }
     } catch (err) {
-      setError(String(err));
+      setError(formatReadableError(err));
     } finally {
       setFetching(false);
     }
@@ -118,7 +121,7 @@ export function VpnSubscribeModal({ open, onClose, onSaved, onNotify }: VpnSubsc
       setTrafficInfo('');
       onClose();
     } catch (err) {
-      setError(String(err));
+      setError(formatReadableError(err));
     } finally {
       setSaving(false);
     }
@@ -134,7 +137,7 @@ export function VpnSubscribeModal({ open, onClose, onSaved, onNotify }: VpnSubsc
               导入 VPN / 机场订阅（支持多订阅管理）
             </h3>
             <p className="text-[11px] text-[var(--muted)] mt-0.5">
-              支持订阅链接、明文节点 URI、Base64 与 Clash YAML（含多行 proxies 段）。每个订阅独立分组，可随时测速、刷新与删除。
+              支持订阅链接、明文节点 URI、Base64 与 Clash YAML（含多行 proxies 段）。每个订阅独立分组，可随时测速与删除；带远端链接的订阅支持刷新。
             </p>
           </div>
           <button type="button" className="xiya-btn xiya-btn-ghost p-1 cursor-pointer" onClick={onClose}>

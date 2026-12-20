@@ -364,6 +364,7 @@ export function parseUriLines(text: string, group: string): K30VpnNode[] {
     const rawProto = matchedScheme.slice(0, -3);
     const name = extractNodeNameFromUri(line, out.length);
     const { server, port } = extractServerPort(line);
+    const rawConfig = buildVpnRawConfigFromUri(line);
     out.push({
       id: `vpn-${simpleHash(line)}`,
       name,
@@ -372,10 +373,231 @@ export function parseUriLines(text: string, group: string): K30VpnNode[] {
       group: group.trim(),
       server,
       port,
+      ...(rawConfig ? { rawConfig } : {}),
       isInfo: isInfoNode(name)
     });
   }
   return out;
+}
+
+function decodeUriPart(raw: string): string {
+  try {
+    return decodeURIComponent(raw || '');
+  } catch {
+    return raw || '';
+  }
+}
+
+function firstQueryValue(params: URLSearchParams, names: string[]): string {
+  for (const name of names) {
+    const value = params.get(name);
+    if (value && value.trim()) return value.trim();
+  }
+  return '';
+}
+
+function splitAlpn(raw: string): string[] {
+  return raw
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+function parseShadowsocksRawConfig(uri: string): Record<string, unknown> | null {
+  const withoutScheme = uri.slice('ss://'.length);
+  const hashIdx = withoutScheme.indexOf('#');
+  const beforeHash = hashIdx >= 0 ? withoutScheme.slice(0, hashIdx) : withoutScheme;
+  const [mainPart, queryPart = ''] = beforeHash.split('?');
+  let userInfo = '';
+  let hostPort = '';
+  const atIdx = mainPart.lastIndexOf('@');
+  if (atIdx >= 0) {
+    userInfo = mainPart.slice(0, atIdx);
+    hostPort = mainPart.slice(atIdx + 1);
+  } else {
+    const decoded = safeDecodeBase64(mainPart);
+    if (!decoded) return null;
+    const decodedAt = decoded.lastIndexOf('@');
+    if (decodedAt >= 0) {
+      userInfo = decoded.slice(0, decodedAt);
+      hostPort = decoded.slice(decodedAt + 1);
+    }
+  }
+  hostPort = hostPort.split('/')[0] || '';
+  let decodedUser = decodeUriPart(userInfo);
+  if (!decodedUser.includes(':')) {
+    const decoded = safeDecodeBase64(decodedUser);
+    if (decoded) decodedUser = decoded;
+  }
+  const colonIdx = decodedUser.indexOf(':');
+  if (colonIdx <= 0) return null;
+  const cipher = decodedUser.slice(0, colonIdx);
+  const password = decodeUriPart(decodedUser.slice(colonIdx + 1));
+  const hostMatch = hostPort.match(/^(\[[^\]]+\]|[^:]+):(\d+)$/);
+  if (!hostMatch) return null;
+  const server = hostMatch[1].replace(/^\[|\]$/g, '');
+  const port = Number(hostMatch[2]);
+  if (!server || !Number.isInteger(port) || port < 1 || port > 65535) return null;
+  const raw: Record<string, unknown> = { type: 'ss', server, port, cipher, password };
+  const query = new URLSearchParams(queryPart);
+  const plugin = query.get('plugin');
+  if (plugin) raw.plugin = plugin;
+  return raw;
+}
+
+function parseVmessRawConfig(uri: string): Record<string, unknown> | null {
+  const withoutScheme = uri.slice('vmess://'.length);
+  const hashIdx = withoutScheme.indexOf('#');
+  const beforeHash = hashIdx >= 0 ? withoutScheme.slice(0, hashIdx) : withoutScheme;
+  const beforeQuery = beforeHash.split('?')[0] ?? beforeHash;
+  const decoded = safeDecodeBase64(beforeQuery);
+  if (!decoded) return null;
+  try {
+    const obj = JSON.parse(decoded) as Record<string, unknown>;
+    const server = String(obj.add ?? '').trim();
+    const port = Number(obj.port ?? 0);
+    const uuid = String(obj.id ?? '').trim();
+    if (!server || !Number.isInteger(port) || port < 1 || port > 65535 || !uuid) return null;
+    const raw: Record<string, unknown> = { type: 'vmess', server, port, uuid };
+    const cipher = String(obj.scy ?? obj.security ?? '').trim();
+    if (cipher) raw.cipher = cipher;
+    const alterId = Number(obj.aid ?? obj.alterId ?? 0);
+    if (Number.isFinite(alterId)) raw.alterId = alterId;
+    const network = String(obj.net ?? obj.network ?? '').trim().toLowerCase();
+    if (network) raw.network = network;
+    const tlsRaw = obj.tls;
+    if (tlsRaw === true || ['tls', 'true'].includes(String(tlsRaw ?? '').toLowerCase())) {
+      raw.tls = true;
+    }
+    const host = String(obj.host ?? '').trim();
+    const sni = String(obj.sni ?? '').trim() || host;
+    if (sni) raw.servername = sni;
+    const path = String(obj.path ?? '').trim();
+    const alpnRaw = obj.alpn;
+    const alpn = Array.isArray(alpnRaw)
+      ? alpnRaw.map(String).map((item) => item.trim()).filter(Boolean)
+      : splitAlpn(String(alpnRaw ?? ''));
+    if (alpn.length > 0) raw.alpn = alpn;
+    const fp = String(obj.fp ?? obj.fingerprint ?? '').trim();
+    if (fp) raw['client-fingerprint'] = fp;
+    if (network === 'ws' && (path || host)) {
+      raw['ws-opts'] = {
+        ...(path ? { path } : {}),
+        ...(host ? { headers: { Host: host } } : {})
+      };
+    }
+    return raw;
+  } catch {
+    return null;
+  }
+}
+
+/** Build the structured Clash-style rawConfig from a plain URI. */
+export function buildVpnRawConfigFromUri(uri: string): Record<string, unknown> | null {
+  const trimmed = (uri || '').trim();
+  const schemeEnd = trimmed.indexOf('://');
+  if (schemeEnd <= 0) return null;
+  const scheme = trimmed.slice(0, schemeEnd).toLowerCase();
+  if (scheme === 'ss') return parseShadowsocksRawConfig(trimmed);
+  if (scheme === 'vmess') return parseVmessRawConfig(trimmed);
+  if (scheme === 'ssr') return null;
+
+  let url: URL;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  const server = url.hostname.replace(/^\[|\]$/g, '').trim();
+  const schemeDefaultPort = scheme === 'https' ? 443 : scheme === 'http' ? 80 : 0;
+  const port = Number(url.port || schemeDefaultPort);
+  if (!server || !Number.isInteger(port) || port < 1 || port > 65535) return null;
+  const normalized = normalizeProtocol(scheme);
+  const user = decodeUriPart(url.username || '');
+  const pass = decodeUriPart(url.password || '');
+  const query = url.searchParams;
+
+  if (normalized === 'socks5' || normalized === 'http') {
+    const raw: Record<string, unknown> = { type: normalized, server, port };
+    if (user) {
+      raw.username = user;
+      raw.account = user;
+      if (pass) raw.password = pass;
+    } else {
+      raw.account = '';
+    }
+    if (scheme === 'https') raw.tls = true;
+    return raw;
+  }
+
+  if (normalized === 'vless') {
+    if (!user) return null;
+    const raw: Record<string, unknown> = { type: 'vless', server, port, uuid: user };
+    const network = firstQueryValue(query, ['type', 'network']).toLowerCase();
+    const security = firstQueryValue(query, ['security']).toLowerCase();
+    const sni = firstQueryValue(query, ['sni', 'peer', 'servername']);
+    const flow = firstQueryValue(query, ['flow']);
+    const fingerprint = firstQueryValue(query, ['fp', 'fingerprint']);
+    const publicKey = firstQueryValue(query, ['pbk']);
+    const shortId = firstQueryValue(query, ['sid']);
+    const wsPath = firstQueryValue(query, ['path']);
+    const wsHost = firstQueryValue(query, ['host']);
+    const grpcService = firstQueryValue(query, ['serviceName', 'grpc-service-name']);
+    const alpn = firstQueryValue(query, ['alpn']);
+    const insecure = firstQueryValue(query, ['insecure', 'allowInsecure']).toLowerCase();
+    if (network) raw.network = network;
+    if (security === 'tls' || security === 'reality') raw.tls = true;
+    if (sni) raw.servername = sni;
+    if (flow) raw.flow = flow;
+    if (fingerprint) raw['client-fingerprint'] = fingerprint;
+    if (insecure === '1' || insecure === 'true') raw['skip-cert-verify'] = true;
+    if (alpn) {
+      const list = splitAlpn(alpn);
+      if (list.length > 0) raw.alpn = list;
+    }
+    if (publicKey) {
+      raw['reality-opts'] = {
+        'public-key': publicKey,
+        ...(shortId ? { 'short-id': shortId } : {})
+      };
+    }
+    if (network === 'grpc' && grpcService) {
+      raw['grpc-opts'] = { 'grpc-service-name': grpcService };
+    }
+    if (network === 'ws' && (wsPath || wsHost)) {
+      raw['ws-opts'] = {
+        ...(wsPath ? { path: wsPath } : {}),
+        ...(wsHost ? { headers: { Host: wsHost } } : {})
+      };
+    }
+    return raw;
+  }
+
+  if (normalized === 'hysteria2' || normalized === 'anytls' || normalized === 'trojan') {
+    const raw: Record<string, unknown> = { type: normalized, server, port };
+    const secret = pass ? `${user}:${pass}` : user;
+    if (secret) raw.password = secret;
+    const sni = firstQueryValue(query, ['sni', 'peer', 'servername']);
+    const insecure = firstQueryValue(query, ['insecure', 'allowInsecure']).toLowerCase();
+    const fingerprint = firstQueryValue(query, ['fp', 'fingerprint']);
+    const alpn = firstQueryValue(query, ['alpn']);
+    if (sni) raw.sni = sni;
+    if (insecure === '1' || insecure === 'true') raw['skip-cert-verify'] = true;
+    if (fingerprint) raw['client-fingerprint'] = fingerprint;
+    if (alpn) {
+      const list = splitAlpn(alpn);
+      if (list.length > 0) raw.alpn = list;
+    }
+    if (normalized === 'hysteria2') {
+      const obfs = firstQueryValue(query, ['obfs']);
+      const obfsPassword = firstQueryValue(query, ['obfs-password']);
+      if (obfs) raw.obfs = obfs;
+      if (obfsPassword) raw['obfs-password'] = obfsPassword;
+    }
+    return raw;
+  }
+
+  return null;
 }
 
 /** 脱敏展示 VPN URI，避免在界面或日志中回显密码 / UUID / 密钥。 */

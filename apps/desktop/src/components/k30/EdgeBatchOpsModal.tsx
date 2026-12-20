@@ -1,6 +1,7 @@
 import { type ReactNode, useEffect, useState } from 'react';
 import { api } from '../../api';
 import { type K30InstanceView, parseK30Error } from './edgeUtils';
+import { useEscapeToClose } from '../../hooks/useEscapeToClose';
 
 export type BatchOpMode = 'shell' | 'gps' | 'prop' | 'apk' | 'upload' | 'clone';
 
@@ -92,6 +93,7 @@ export function EdgeBatchOpsModal({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [results, setResults] = useState<Res[]>([]);
+  useEscapeToClose(Boolean(mode), busy, onClose);
 
   useEffect(() => {
     setError('');

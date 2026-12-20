@@ -577,8 +577,8 @@ mod tests {
     #[test]
     fn builds_vmos_mcp_sse_url_for_bridge_and_macvlan() {
         assert_eq!(
-            build_vmos_mcp_sse_url("http://192.168.1.106:18182/", "EDGENE2KN61NJZ6N", None),
-            "http://192.168.1.106:18182/android_api/v2/EDGENE2KN61NJZ6N/mcp/sse"
+            build_vmos_mcp_sse_url("http://192.168.1.106:18182/", "EDGE_TEST_01", None),
+            "http://192.168.1.106:18182/android_api/v2/EDGE_TEST_01/mcp/sse"
         );
         assert_eq!(
             build_vmos_mcp_sse_url("http://192.168.1.106:18182", "EDGE1", Some("192.168.1.210")),

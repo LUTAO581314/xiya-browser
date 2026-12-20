@@ -22,6 +22,7 @@ import {
   probeKey,
   statusTone
 } from './edgeUtils';
+import { useEscapeToClose } from '../../hooks/useEscapeToClose';
 
 interface BindProxyToEdgeModalProps {
   open: boolean;
@@ -58,6 +59,7 @@ export function BindProxyToEdgeModal({
   const [error, setError] = useState<string | null>(null);
   const [conflictIds, setConflictIds] = useState<string[]>([]);
   const [setAsGlobal, setSetAsGlobal] = useState(false);
+  useEscapeToClose(open, submitting, onClose);
   const probeGuardRef = useRef<ProbeSequenceGuard | null>(null);
   if (!probeGuardRef.current) probeGuardRef.current = new ProbeSequenceGuard();
   const localProbeQueueRef = useRef<BoundedProbeQueue | null>(null);

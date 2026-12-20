@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue};
 use tokio_tungstenite::tungstenite::Message;
 use xiya_team_server::{build_router, AppState, Config};
 
@@ -757,4 +757,660 @@ async fn relay_high_priority_text_not_blocked_by_queued_binary_frames() {
 
     drop(browser_sink);
     drop(host_ws);
+}
+
+type TurboWs = tokio_tungstenite::WebSocketStream<
+    tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+>;
+
+async fn connect_ws_with_token(
+    addr: &str,
+    path: &str,
+    token: &str,
+) -> Result<TurboWs, u16> {
+    let mut request = format!("ws://{addr}{path}")
+        .into_client_request()
+        .expect("build ws request");
+    request.headers_mut().insert(
+        "authorization",
+        HeaderValue::from_str(&format!("Bearer {token}")).expect("auth header"),
+    );
+    match tokio_tungstenite::connect_async(request).await {
+        Ok((stream, _)) => Ok(stream),
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            Err(response.status().as_u16())
+        }
+        Err(_) => Err(0),
+    }
+}
+
+async fn connect_ws_with_headers(
+    addr: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+) -> Result<TurboWs, u16> {
+    let mut request = format!("ws://{addr}{path}")
+        .into_client_request()
+        .expect("build ws request");
+    for (name, value) in headers {
+        request.headers_mut().insert(
+            HeaderName::from_bytes(name.as_bytes()).expect("header name"),
+            HeaderValue::from_str(value).expect("header value"),
+        );
+    }
+    match tokio_tungstenite::connect_async(request).await {
+        Ok((stream, _)) => Ok(stream),
+        Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+            Err(response.status().as_u16())
+        }
+        Err(_) => Err(0),
+    }
+}
+
+fn edge_bin(kind: u8, stream_id: u64, payload: &[u8]) -> Message {
+    Message::Binary(encode_bin_frame(kind, stream_id, payload))
+}
+
+async fn spawn_shared_edge_host(
+    addr: &str,
+    token: &str,
+    relay_host_id: &str,
+    recorded: Arc<Mutex<Vec<Value>>>,
+    ws_frames: Arc<Mutex<Vec<Value>>>,
+    up_bin: Arc<Mutex<Vec<Vec<u8>>>>,
+    send_ordered_count: usize,
+    ordered_big_frame_bytes: usize,
+) -> tokio::task::JoinHandle<()> {
+    let addr = addr.to_string();
+    let token = token.to_string();
+    let relay_host_id = relay_host_id.to_string();
+    tokio::spawn(async move {
+        let url = format!("ws://{addr}/api/v1/relay/host?hostId={relay_host_id}");
+        let mut request = url.into_client_request().expect("host request");
+        request.headers_mut().insert(
+            "authorization",
+            HeaderValue::from_str(&format!("Bearer {token}")).expect("host auth"),
+        );
+        let (stream, _) = tokio_tungstenite::connect_async(request)
+            .await
+            .expect("edge host connect");
+        let (mut sink, mut incoming) = stream.split();
+        let hello = json!({
+            "type": "hello",
+            "hostId": relay_host_id,
+            "caps": ["ws_bin_v1", "ws_bin_v2"],
+            "sharedEdgeHosts": [
+                {
+                    "id": "edge-a",
+                    "name": "K30 A",
+                    "instanceCount": 4,
+                    "baseUrl": "http://192.168.1.106:18182",
+                    "password": "must-not-leak"
+                },
+                { "id": "edge-b", "name": "K30 B", "instanceCount": 2 }
+            ]
+        });
+        if sink.send(Message::Text(hello.to_string())).await.is_err() {
+            return;
+        }
+        while let Some(message) = incoming.next().await {
+            let Ok(message) = message else { break };
+            match message {
+                Message::Text(text) => {
+                    let Ok(frame) = serde_json::from_str::<Value>(&text) else {
+                        continue;
+                    };
+                    match frame["type"].as_str().unwrap_or_default() {
+                        "ping" => {
+                            let _ = sink
+                                .send(Message::Text(json!({"type":"pong"}).to_string()))
+                                .await;
+                        }
+                        "req" => {
+                            recorded.lock().unwrap().push(frame.clone());
+                            let reply = json!({
+                                "type": "resp",
+                                "id": frame["id"],
+                                "status": 200,
+                                "headers": { "content-type": "application/json" },
+                                "body": BASE64.encode(br#"{"ok":true,"data":{"relay":"ok"}}"#),
+                            });
+                            if sink.send(Message::Text(reply.to_string())).await.is_err() {
+                                break;
+                            }
+                        }
+                        "ws_open" => {
+                            ws_frames.lock().unwrap().push(frame.clone());
+                            let id = frame["id"].as_u64().unwrap_or(0);
+                            let ordered = frame["ordered"].as_bool().unwrap_or(false);
+                            let path = frame["path"].as_str().unwrap_or_default();
+                            if sink
+                                .send(Message::Text(
+                                    json!({"type":"ws_open_result","id":id,"ok":true})
+                                        .to_string(),
+                                ))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                            if ordered {
+                                for sequence in 1..=send_ordered_count {
+                                    let payload = if ordered_big_frame_bytes > 0 {
+                                        let mut frame = vec![0u8; ordered_big_frame_bytes];
+                                        frame[..8].copy_from_slice(&(sequence as u64).to_be_bytes());
+                                        frame
+                                    } else {
+                                        format!("ordered-{sequence}").into_bytes()
+                                    };
+                                    if sink
+                                        .send(edge_bin(0x06, id, &payload))
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                            } else if path.contains("/screencast/") {
+                                // Exercise the legacy coalescing channel at the
+                                // same time as the ordered stream.
+                                for sequence in 1..=5 {
+                                    if sink
+                                        .send(edge_bin(
+                                            0x02,
+                                            id,
+                                            format!("legacy-{sequence}").as_bytes(),
+                                        ))
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Message::Binary(data) => {
+                    if let Some((kind, _id, payload)) = decode_bin_opt(&data) {
+                        if kind == 0x05 {
+                            up_bin.lock().unwrap().push(payload.to_vec());
+                        }
+                    }
+                }
+                Message::Close(_) => break,
+                _ => {}
+            }
+        }
+    })
+}
+
+fn decode_bin_opt(data: &[u8]) -> Option<(u8, u64, &[u8])> {
+    if data.len() < 9 {
+        return None;
+    }
+    let id_bytes: [u8; 8] = match data[1..9].try_into() {
+        Ok(bytes) => bytes,
+        Err(_) => return None,
+    };
+    let id = u64::from_be_bytes(id_bytes);
+    Some((data[0], id, &data[9..]))
+}
+
+#[tokio::test]
+async fn relay_edge_discovery_auth_headers_rbac_and_audit() {
+    let server = TestServer::start().await;
+    let owner = server.login_owner().await;
+    let operator = create_member_token(&server, &owner, "edge-op", "operator").await;
+    let viewer = create_member_token(&server, &owner, "edge-viewer", "viewer").await;
+    let operator_id: String = server
+        .client
+        .get(format!("{}/api/v1/auth/me", server.base))
+        .bearer_auth(&operator)
+        .send()
+        .await
+        .expect("me")
+        .json::<Value>()
+        .await
+        .expect("me json")["id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let ws_frames = Arc::new(Mutex::new(Vec::new()));
+    let up_bin = Arc::new(Mutex::new(Vec::new()));
+    let host = spawn_shared_edge_host(
+        &server.addr,
+        &owner,
+        "k30-host",
+        recorded.clone(),
+        ws_frames.clone(),
+        up_bin.clone(),
+        0,
+        0,
+    )
+    .await;
+
+    let discovery_url = format!("{}/api/v1/relay/edge/hosts", server.base);
+    for _ in 0..60 {
+        let response = server
+            .client
+            .get(&discovery_url)
+            .bearer_auth(&owner)
+            .send()
+            .await
+            .expect("discovery");
+        if response.status() == StatusCode::OK {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Unauthenticated discovery is rejected.
+    let unauth = server.get("/api/v1/relay/edge/hosts").await;
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let discovery: Value = server
+        .client
+        .get(&discovery_url)
+        .bearer_auth(&operator)
+        .send()
+        .await
+        .expect("discovery json")
+        .json()
+        .await
+        .expect("discovery body");
+    let body = discovery.to_string();
+    assert!(!body.contains("192.168."), "LAN IP leaked: {body}");
+    assert!(!body.contains("baseUrl"));
+    assert!(!body.contains("must-not-leak"));
+    assert_eq!(discovery["hosts"][0]["relayHostId"], "k30-host");
+    assert_eq!(discovery["hosts"][0]["ownerUsername"], OWNER_USERNAME);
+    assert_eq!(discovery["hosts"][0]["supportsOrderedStream"], true);
+    assert_eq!(discovery["hosts"][0]["sharedEdgeHosts"][0]["id"], "edge-a");
+    assert_eq!(discovery["hosts"][0]["sharedEdgeHosts"][0]["instanceCount"], 4);
+    assert_eq!(discovery["hosts"].as_array().map(Vec::len), Some(1));
+
+    // Forged identity headers are stripped and replaced with the real member.
+    let forwarded: reqwest::Response = server
+        .client
+        .get(format!(
+            "{}/api/v1/relay/edge/k30-host/host/status?hostId=edge-a",
+            server.base
+        ))
+        .bearer_auth(&operator)
+        .header("x-xiya-team-role", "owner")
+        .header("x-xiya-team-username", "forged-owner")
+        .header("x-xiya-team-user-id", "forged-id")
+        .send()
+        .await
+        .expect("edge get");
+    assert_eq!(forwarded.status(), StatusCode::OK);
+    let first = recorded.lock().unwrap().first().cloned().expect("host req");
+    assert_eq!(
+        first["path"],
+        "/remote/api/edge/host/status?hostId=edge-a"
+    );
+    let headers = &first["headers"];
+    assert_eq!(headers["x-xiya-team-role"], "operator");
+    assert_eq!(headers["x-xiya-team-username"], "edge-op");
+    assert_eq!(headers["x-xiya-team-user-id"], operator_id);
+    assert_eq!(headers["x-requested-with"], "XiyaRemote");
+    assert!(headers.get("authorization").is_none());
+    assert!(headers.get("cookie").is_none());
+
+    // Viewer may read but never write; viewer POST is rejected before reaching host.
+    let viewer_write = server
+        .client
+        .post(format!(
+            "{}/api/v1/relay/edge/k30-host/instances/EDGE1/action?hostId=edge-a",
+            server.base
+        ))
+        .bearer_auth(&viewer)
+        .json(&json!({"action":"reboot"}))
+        .send()
+        .await
+        .expect("viewer write");
+    assert_eq!(viewer_write.status(), StatusCode::FORBIDDEN);
+    assert!(viewer_write.text().await.unwrap_or_default().contains("REMOTE_ROLE_FORBIDDEN"));
+    assert_eq!(recorded.lock().unwrap().len(), 1);
+
+    // Cross-host isolation: edge-c is not shared by k30-host.
+    let cross_host = server
+        .client
+        .get(format!(
+            "{}/api/v1/relay/edge/k30-host/host/status?hostId=edge-c",
+            server.base
+        ))
+        .bearer_auth(&operator)
+        .send()
+        .await
+        .expect("cross host");
+    assert_eq!(cross_host.status(), StatusCode::FORBIDDEN);
+    assert!(cross_host.text().await.unwrap_or_default().contains("edge_host_not_shared"));
+
+    // Query must be exactly hostId (no alias, no extra parameters), and a
+    // write body hostId cannot disagree with the audited/validated query host.
+    for query in ["hostid=edge-a", "hostId=edge-a&extra=1"] {
+        let rejected = server
+            .client
+            .get(format!(
+                "{}/api/v1/relay/edge/k30-host/host/status?{query}",
+                server.base
+            ))
+            .bearer_auth(&operator)
+            .send()
+            .await
+            .expect("invalid query");
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST, "query={query}");
+        assert!(rejected
+            .text()
+            .await
+            .unwrap_or_default()
+            .contains("invalid_query"));
+    }
+    let mismatch = server
+        .client
+        .post(format!(
+            "{}/api/v1/relay/edge/k30-host/instances/EDGE1/action?hostId=edge-a",
+            server.base
+        ))
+        .bearer_auth(&operator)
+        .json(&json!({"action":"reboot","hostId":"edge-b"}))
+        .send()
+        .await
+        .expect("hostId mismatch");
+    assert_eq!(mismatch.status(), StatusCode::BAD_REQUEST);
+    assert!(mismatch
+        .text()
+        .await
+        .unwrap_or_default()
+        .contains("host_id_mismatch"));
+    assert_eq!(recorded.lock().unwrap().len(), 1);
+
+    // Operator write is forwarded and recorded in team audit log as the member.
+    let write = server
+        .client
+        .post(format!(
+            "{}/api/v1/relay/edge/k30-host/instances/EDGE1/action?hostId=edge-a",
+            server.base
+        ))
+        .bearer_auth(&operator)
+        .json(&json!({"action":"reboot"}))
+        .send()
+        .await
+        .expect("operator write");
+    assert_eq!(write.status(), StatusCode::OK);
+    let audit: Value = server
+        .client
+        .get(format!(
+            "{}/api/v1/audit-logs?action=edge_instance_action&limit=10",
+            server.base
+        ))
+        .bearer_auth(&owner)
+        .send()
+        .await
+        .expect("audit logs")
+        .json()
+        .await
+        .expect("audit json");
+    let logs = audit["logs"].as_array().expect("audit logs array");
+    assert!(
+        logs.iter()
+            .any(|log| log["actorUsername"] == "edge-op" && log["targetId"] == "EDGE1"),
+        "missing member audit entry: {audit}"
+    );
+
+    // Unauthenticated WS and viewer touch WS are rejected before upgrade.
+    let unauth_ws = connect_ws_with_headers(
+        &server.addr,
+        "/api/v1/relay/edge/k30-host/ws/edge/EDGE1/video?hostId=edge-a",
+        &[],
+    )
+    .await
+    .expect_err("missing bearer must be rejected");
+    assert_eq!(unauth_ws, 401);
+    let viewer_touch = connect_ws_with_token(
+        &server.addr,
+        "/api/v1/relay/edge/k30-host/ws/edge/EDGE1/touch?hostId=edge-a",
+        &viewer,
+    )
+    .await
+    .expect_err("viewer touch must be rejected");
+    assert_eq!(viewer_touch, 403);
+    host.abort();
+}
+
+#[tokio::test]
+async fn relay_edge_ws_bin_v2_ordered_lossless_both_directions() {
+    let server = TestServer::start().await;
+    let owner = server.login_owner().await;
+    let operator = create_member_token(&server, &owner, "stream-op", "operator").await;
+    let viewer = create_member_token(&server, &owner, "stream-viewer", "viewer").await;
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let ws_frames = Arc::new(Mutex::new(Vec::new()));
+    let up_bin = Arc::new(Mutex::new(Vec::new()));
+    let host = spawn_shared_edge_host(
+        &server.addr,
+        &owner,
+        "k30-stream-host",
+        recorded,
+        ws_frames.clone(),
+        up_bin.clone(),
+        50,
+        0,
+    )
+    .await;
+
+    let discovery_url = format!("{}/api/v1/relay/edge/hosts", server.base);
+    for _ in 0..60 {
+        let response = server
+            .client
+            .get(&discovery_url)
+            .bearer_auth(&owner)
+            .send()
+            .await
+            .expect("discovery");
+        if response.status() == StatusCode::OK {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Viewer is allowed to watch video (read-only), with ordered capability.
+    let mut viewer_ws = connect_ws_with_token(
+        &server.addr,
+        "/api/v1/relay/edge/k30-stream-host/ws/edge/EDGE1/video?hostId=edge-a",
+        &viewer,
+    )
+    .await
+    .expect("viewer video ws");
+    let mut received = Vec::new();
+    for _ in 0..50 {
+        let message = tokio::time::timeout(Duration::from_secs(5), viewer_ws.next())
+            .await
+            .expect("ordered frame timeout")
+            .expect("stream closed early")
+            .expect("ws error");
+        match message {
+            Message::Binary(data) => received.push(String::from_utf8_lossy(&data).to_string()),
+            other => panic!("expected ordered binary frame, got {other:?}"),
+        }
+    }
+    let expected: Vec<String> = (1..=50).map(|n| format!("ordered-{n}")).collect();
+    assert_eq!(received, expected, "ordered stream lost or reordered frames");
+
+    // Viewer→host ordered binary frames (0x05) preserve order as well.
+    for sequence in 1..=50u8 {
+        viewer_ws
+            .send(Message::Binary(vec![sequence; 2]))
+            .await
+            .expect("send ordered binary");
+    }
+    for _ in 0..60 {
+        if up_bin.lock().unwrap().len() >= 50 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let up = up_bin.lock().unwrap().clone();
+    assert_eq!(up.len(), 50, "host lost upstream ordered frames");
+    for (index, payload) in up.iter().enumerate() {
+        assert_eq!(payload, &[((index + 1) as u8); 2]);
+    }
+
+    // Check ws_open negotiated ordered=true and carried trusted identity.
+    {
+        let frames = ws_frames.lock().unwrap();
+        let open = frames
+            .iter()
+            .find(|frame| frame["path"].as_str().unwrap_or_default().contains("/edge/EDGE1/video"))
+            .expect("host saw ws_open");
+        assert_eq!(open["ordered"], true);
+        assert_eq!(open["teamIdentity"]["role"], "viewer");
+        assert_eq!(open["teamIdentity"]["username"], "stream-viewer");
+        assert!(open["headers"].get("x-xiya-team-role").is_none());
+    }
+
+    // Legacy coalesced WS stream runs concurrently without touching ordered flow.
+    let (mut legacy_ws, _) = tokio_tungstenite::connect_async(
+        format!(
+            "ws://{}/relay/k30-stream-host/remote/ws/screencast/pc1",
+            server.addr
+        )
+        .into_client_request()
+        .expect("legacy ws request"),
+    )
+    .await
+    .expect("legacy ws");
+    let legacy_frame = tokio::time::timeout(Duration::from_secs(5), legacy_ws.next())
+        .await
+        .expect("legacy frame timeout")
+        .expect("legacy stream closed")
+        .expect("legacy ws error");
+    assert!(matches!(legacy_frame, Message::Binary(data) if data.starts_with(b"legacy-")));
+
+    // Member operator touch WS is accepted, ordered and marked operator.
+    let mut operator_touch = connect_ws_with_token(
+        &server.addr,
+        "/api/v1/relay/edge/k30-stream-host/ws/edge/EDGE1/touch?hostId=edge-a",
+        &operator,
+    )
+    .await
+    .expect("operator touch ws");
+    // It will receive the host stub's 50 ordered frames; read one to complete.
+    let first_touch = tokio::time::timeout(Duration::from_secs(5), operator_touch.next())
+        .await
+        .expect("touch timeout")
+        .expect("touch closed")
+        .expect("touch error");
+    assert!(matches!(first_touch, Message::Binary(_)));
+    {
+        let frames = ws_frames.lock().unwrap();
+        let touch_open = frames
+            .iter()
+            .find(|frame| frame["path"].as_str().unwrap_or_default().contains("/edge/EDGE1/touch"))
+            .expect("host saw touch ws_open");
+        assert_eq!(touch_open["ordered"], true);
+        assert_eq!(touch_open["teamIdentity"]["role"], "operator");
+    }
+    host.abort();
+}
+
+#[tokio::test]
+async fn relay_edge_ordered_slow_consumer_is_closed_without_blocking_other_calls() {
+    let server = TestServer::start().await;
+    let owner = server.login_owner().await;
+    let operator = create_member_token(&server, &owner, "slow-member", "operator").await;
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let ws_frames = Arc::new(Mutex::new(Vec::new()));
+    let up_bin = Arc::new(Mutex::new(Vec::new()));
+    // 600 * 32 KiB = ~19.2 MiB, exceeding both the 512-frame and 16 MiB limits.
+    let host = spawn_shared_edge_host(
+        &server.addr,
+        &owner,
+        "k30-slow-host",
+        recorded,
+        ws_frames,
+        up_bin,
+        600,
+        32 * 1024,
+    )
+    .await;
+
+    let discovery_url = format!("{}/api/v1/relay/edge/hosts", server.base);
+    for _ in 0..60 {
+        let response = server
+            .client
+            .get(&discovery_url)
+            .bearer_auth(&owner)
+            .send()
+            .await
+            .expect("discovery");
+        if response.status() == StatusCode::OK {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let mut slow_ws = connect_ws_with_token(
+        &server.addr,
+        "/api/v1/relay/edge/k30-slow-host/ws/edge/EDGE1/video?hostId=edge-a",
+        &operator,
+    )
+    .await
+    .expect("slow viewer ws");
+
+    // Do not poll `slow_ws` while the host floods ordered frames. While its
+    // viewer queue is saturated, unrelated authenticated control-plane calls
+    // and a second stream must still complete promptly.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let start = std::time::Instant::now();
+    let control = server
+        .client
+        .get(&discovery_url)
+        .bearer_auth(&owner)
+        .send()
+        .await
+        .expect("control request");
+    assert_eq!(control.status(), StatusCode::OK);
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "slow stream blocked control plane for {:?}",
+        start.elapsed()
+    );
+
+    // Keep the consumer blocked past the 5s grace period so the server closes
+    // the stream; only then start draining to observe the close frame.
+    tokio::time::sleep(Duration::from_millis(5200)).await;
+
+    // After the 5s slow-consumer grace period the stream is explicitly closed.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let mut close_seen = None;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, slow_ws.next()).await {
+            Ok(Some(Ok(Message::Close(frame)))) => {
+                close_seen = Some(frame);
+                break;
+            }
+            Ok(Some(Ok(_))) => continue,
+            Ok(Some(Err(_))) | Ok(None) => break,
+            Err(_) => break,
+        }
+    }
+    let close = close_seen.expect("expected explicit slow-consumer close frame");
+    let close = close.expect("expected close code/reason");
+    assert_eq!(u16::from(close.code), 1013, "expected WS 1013 Try Again Later");
+    assert!(
+        close.reason.to_string().contains("ordered_stream_slow"),
+        "unexpected close reason: {}",
+        close.reason
+    );
+    host.abort();
 }

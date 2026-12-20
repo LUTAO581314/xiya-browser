@@ -26,6 +26,7 @@ use crate::hub;
 use crate::locks::{self, AcquireOutcome, Lease};
 use crate::rbac;
 use crate::relay;
+use crate::relay_edge;
 use crate::resources;
 use crate::state::{self, AppState};
 use crate::sync;
@@ -99,6 +100,15 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/hub/purge-published", post(hub::purge_published))
         // Reverse relay: host tunnel + public HTTP/WebSocket entry points.
         .route("/api/v1/relay/host", get(relay::host_ws))
+        .route("/api/v1/relay/edge/hosts", get(relay_edge::relay_edge_hosts))
+        .route(
+            "/api/v1/relay/edge/:relay_host_id/ws/*rest",
+            get(relay_edge::relay_edge_ws),
+        )
+        .route(
+            "/api/v1/relay/edge/:relay_host_id/*rest",
+            axum::routing::any(relay_edge::relay_edge_http),
+        )
         .route("/relay/:host_id/remote", any(relay::relay_http))
         .route(
             "/relay/:host_id/remote/ws/*path",

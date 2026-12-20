@@ -16,7 +16,7 @@ use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -47,12 +47,23 @@ const HOST_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 const MAX_HOST_ID_LEN: usize = 64;
 /// Binary tunnel capability negotiated during `hello` / `hello_ack`.
 const BIN_CAP_V1: &str = "ws_bin_v1";
+const BIN_CAP_V2: &str = "ws_bin_v2";
 /// Fixed 9-byte binary tunnel header: `[kind: u8][stream_id: u64 BE]`.
 const BIN_HEADER_LEN: usize = 9;
 const BIN_KIND_VIEWER_TO_HOST_BIN: u8 = 0x01;
 const BIN_KIND_HOST_TO_VIEWER_BIN: u8 = 0x02;
 const BIN_KIND_VIEWER_TO_HOST_TEXT: u8 = 0x03;
 const BIN_KIND_HOST_TO_VIEWER_TEXT: u8 = 0x04;
+const BIN_KIND_VIEWER_TO_HOST_ORDERED_BIN: u8 = 0x05;
+const BIN_KIND_HOST_TO_VIEWER_ORDERED_BIN: u8 = 0x06;
+/// Bounded ordered link budgets (shared by both directions).
+pub(crate) const ORDERED_MAX_FRAMES: usize = 512;
+pub(crate) const ORDERED_MAX_BYTES: usize = 16 * 1024 * 1024;
+/// A continuously full ordered queue is closed instead of growing without bound.
+pub(crate) const ORDERED_SLOW_TIMEOUT: Duration = Duration::from_secs(5);
+/// WebSocket close code used when an ordered stream is dropped for backpressure.
+pub(crate) const ORDERED_SLOW_CLOSE_CODE: u16 = 1013;
+pub(crate) const ORDERED_SLOW_CLOSE_REASON: &str = "ordered_stream_slow";
 
 const HOP_BY_HOP_HEADERS: [&str; 8] = [
     "connection",
@@ -159,12 +170,217 @@ impl LatestFrameSlot {
     }
 }
 
+/// One ordered, bounded FIFO for a host→viewer stream (`0x06`).
+///
+/// Frames are never overwritten. If the queue stays full for
+/// [`ORDERED_SLOW_TIMEOUT`], the owning stream is closed with an explicit
+/// `1013 ordered_stream_slow` close frame instead of growing memory or
+/// silently dropping frames from a healthy stream.
+#[derive(Default)]
+pub(crate) struct OrderedDownQueue {
+    state: Mutex<OrderedDownState>,
+    notify: Notify,
+}
+
+#[derive(Default)]
+struct OrderedDownState {
+    frames: VecDeque<Bytes>,
+    bytes: usize,
+    full_since: Option<Instant>,
+    /// Set once a frame cannot be queued. The stream is already known to have
+    /// lost data, so it must close after the grace period and never resume as
+    /// if nothing happened.
+    poisoned: bool,
+}
+
+impl OrderedDownQueue {
+    /// Push one ordered frame. Returns `false` only when the bounded queue is
+    /// full; the stream writer will close the stream after the grace timeout.
+    pub(crate) fn try_push(&self, frame: Bytes) -> bool {
+        let mut guard = lock_unpoisoned(&self.state);
+        if guard.poisoned {
+            return false;
+        }
+        if guard.frames.len() >= ORDERED_MAX_FRAMES
+            || guard.bytes.saturating_add(frame.len()) > ORDERED_MAX_BYTES
+        {
+            if guard.full_since.is_none() {
+                guard.full_since = Some(Instant::now());
+            }
+            guard.poisoned = true;
+            return false;
+        }
+        guard.bytes = guard.bytes.saturating_add(frame.len());
+        guard.frames.push_back(frame);
+        drop(guard);
+        self.notify.notify_one();
+        true
+    }
+
+    fn try_pop(&self) -> Option<Bytes> {
+        let mut guard = lock_unpoisoned(&self.state);
+        let frame = guard.frames.pop_front()?;
+        guard.bytes = guard.bytes.saturating_sub(frame.len());
+        Some(frame)
+    }
+
+    async fn next_frame(&self) -> Bytes {
+        loop {
+            if let Some(frame) = self.try_pop() {
+                return frame;
+            }
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            if let Some(frame) = self.try_pop() {
+                return frame;
+            }
+            notified.await;
+        }
+    }
+
+    pub(crate) fn is_overloaded(&self, now: Instant) -> bool {
+        lock_unpoisoned(&self.state)
+            .full_since
+            .is_some_and(|since| now.duration_since(since) >= ORDERED_SLOW_TIMEOUT)
+    }
+
+    pub(crate) fn is_full_now(&self) -> bool {
+        let guard = lock_unpoisoned(&self.state);
+        guard.poisoned
+            || guard.frames.len() >= ORDERED_MAX_FRAMES
+            || guard.bytes >= ORDERED_MAX_BYTES
+    }
+}
+
+/// Bounded ordered viewer→host FIFO (`0x05`) shared by all ordered streams of
+/// one host tunnel. Producers await space (backpressured per stream task), so
+/// no frame is silently dropped; a stalled producer times out and closes only
+/// that stream.
+#[derive(Default)]
+pub(crate) struct OrderedUpQueue {
+    state: Mutex<OrderedUpState>,
+    drain_notify: Notify,
+    space_notify: Notify,
+}
+
+#[derive(Default)]
+struct OrderedUpState {
+    frames: VecDeque<(u64, Bytes)>,
+    bytes: usize,
+}
+
+impl OrderedUpQueue {
+    fn try_push(&self, stream_id: u64, frame: Bytes) -> bool {
+        let mut guard = lock_unpoisoned(&self.state);
+        if guard.frames.len() >= ORDERED_MAX_FRAMES
+            || guard.bytes.saturating_add(frame.len()) > ORDERED_MAX_BYTES
+        {
+            return false;
+        }
+        guard.bytes = guard.bytes.saturating_add(frame.len());
+        guard.frames.push_back((stream_id, frame));
+        drop(guard);
+        self.drain_notify.notify_one();
+        true
+    }
+
+    /// Enqueue a frame, waiting up to `timeout` for capacity. Returns `false`
+    /// when the stream producer cannot make progress before the deadline.
+    pub(crate) async fn push(
+        &self,
+        stream_id: u64,
+        frame: Bytes,
+        timeout: Duration,
+    ) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if self.try_push(stream_id, frame.clone()) {
+                return true;
+            }
+            let notified = self.space_notify.notified();
+            tokio::pin!(notified);
+            if self.try_push(stream_id, frame.clone()) {
+                return true;
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            if tokio::time::timeout(remaining, notified).await.is_err() {
+                return false;
+            }
+        }
+    }
+
+    fn try_pop(&self) -> Option<(u64, Bytes)> {
+        let mut guard = lock_unpoisoned(&self.state);
+        let (stream_id, frame) = guard.frames.pop_front()?;
+        guard.bytes = guard.bytes.saturating_sub(frame.len());
+        let has_space = guard.frames.len() < ORDERED_MAX_FRAMES
+            && guard.bytes < ORDERED_MAX_BYTES;
+        drop(guard);
+        if has_space {
+            self.space_notify.notify_waiters();
+        }
+        Some((stream_id, frame))
+    }
+
+    async fn next_frame(&self) -> (u64, Bytes) {
+        loop {
+            if let Some(frame) = self.try_pop() {
+                return frame;
+            }
+            let notified = self.drain_notify.notified();
+            tokio::pin!(notified);
+            if let Some(frame) = self.try_pop() {
+                return frame;
+            }
+            notified.await;
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        lock_unpoisoned(&self.state).frames.len()
+    }
+}
+
+/// Hosted K30 summary advertised by a desktop host in `hello`. It intentionally
+/// carries no LAN address, proxy credential, or transport URL.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedEdgeHost {
+    pub id: String,
+    pub name: String,
+    pub instance_count: u32,
+}
+
+/// Trusted Team Server member identity injected into relayed edge requests.
+#[derive(Debug, Clone)]
+pub(crate) struct TeamRelayIdentity {
+    pub user_id: String,
+    pub username: String,
+    pub role: String,
+}
+
+/// Capability + shared-edge state negotiated during the host `hello` frame.
+#[derive(Clone, Default)]
+pub(crate) struct HostHelloState {
+    pub supports_bin: Arc<AtomicBool>,
+    pub supports_bin_v2: Arc<AtomicBool>,
+    pub shared_edge_hosts: Arc<Mutex<Vec<SharedEdgeHost>>>,
+}
+
 /// Everything team-server needs to talk to one connected host.
 #[derive(Clone)]
 pub struct HostHandle {
     ctrl_tx: mpsc::UnboundedSender<Message>,
     media_queue: Arc<MediaCoalesceQueue>,
     supports_bin: Arc<AtomicBool>,
+    supports_bin_v2: Arc<AtomicBool>,
+    ordered_up: Arc<OrderedUpQueue>,
+    shared_edge_hosts: Arc<Mutex<Vec<SharedEdgeHost>>>,
+    owner_username: String,
     pending: Arc<Mutex<HashMap<u64, Pending>>>,
     next_id: Arc<AtomicU64>,
     /// Monotonic id of this connection, used to avoid unregistering a newer one.
@@ -183,6 +399,25 @@ impl HostHandle {
     fn supports_bin(&self) -> bool {
         self.supports_bin.load(Ordering::Acquire)
     }
+
+    pub(crate) fn supports_ordered(&self) -> bool {
+        self.supports_bin_v2.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn owner_username(&self) -> &str {
+        &self.owner_username
+    }
+
+    pub(crate) fn shared_edge_hosts(&self) -> Vec<SharedEdgeHost> {
+        lock_unpoisoned(&self.shared_edge_hosts).clone()
+    }
+
+    pub(crate) fn shared_edge_host(&self, edge_host_id: &str) -> Option<SharedEdgeHost> {
+        lock_unpoisoned(&self.shared_edge_hosts)
+            .iter()
+            .find(|host| host.id == edge_host_id)
+            .cloned()
+    }
 }
 
 /// High-priority control/text outbound events delivered to a public WebSocket viewer.
@@ -190,12 +425,14 @@ impl HostHandle {
 pub(crate) enum ViewerCtrl {
     Text(String),
     Close,
+    CloseSlow,
 }
 
 #[derive(Clone)]
 pub(crate) struct ViewerOutbound {
     ctrl_tx: mpsc::UnboundedSender<ViewerCtrl>,
     media: Arc<LatestFrameSlot>,
+    ordered: Option<Arc<OrderedDownQueue>>,
 }
 
 /// In-flight relayed call, waiting for the host's answer.
@@ -239,6 +476,7 @@ impl RelayHub {
     /// A `hostId` already owned by another online host is rejected unless the
     /// caller is `owner` / `admin`; a member can never hijack someone else's
     /// live tunnel.
+    #[cfg(test)]
     pub(crate) fn register(
         &self,
         host_id: &str,
@@ -247,6 +485,39 @@ impl RelayHub {
         ctrl_tx: mpsc::UnboundedSender<Message>,
         media_queue: Arc<MediaCoalesceQueue>,
         supports_bin: Arc<AtomicBool>,
+        pending: Arc<Mutex<HashMap<u64, Pending>>>,
+        next_id: Arc<AtomicU64>,
+    ) -> Result<u64, &'static str> {
+        let hello_state = HostHelloState {
+            supports_bin,
+            supports_bin_v2: Arc::new(AtomicBool::new(false)),
+            shared_edge_hosts: Arc::new(Mutex::new(Vec::new())),
+        };
+        self.register_with_state(
+            host_id,
+            owner_user_id,
+            owner_user_id,
+            role,
+            ctrl_tx,
+            media_queue,
+            hello_state,
+            Arc::new(OrderedUpQueue::default()),
+            pending,
+            next_id,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn register_with_state(
+        &self,
+        host_id: &str,
+        owner_user_id: &str,
+        owner_username: &str,
+        role: &str,
+        ctrl_tx: mpsc::UnboundedSender<Message>,
+        media_queue: Arc<MediaCoalesceQueue>,
+        hello_state: HostHelloState,
+        ordered_up: Arc<OrderedUpQueue>,
         pending: Arc<Mutex<HashMap<u64, Pending>>>,
         next_id: Arc<AtomicU64>,
     ) -> Result<u64, &'static str> {
@@ -262,7 +533,11 @@ impl RelayHub {
         let handle = HostHandle {
             ctrl_tx,
             media_queue,
-            supports_bin,
+            supports_bin: hello_state.supports_bin,
+            supports_bin_v2: hello_state.supports_bin_v2,
+            ordered_up,
+            shared_edge_hosts: hello_state.shared_edge_hosts,
+            owner_username: owner_username.to_string(),
             pending,
             next_id,
             generation,
@@ -272,6 +547,26 @@ impl RelayHub {
             eprintln!("[relay] host reconnected, replacing previous connection hostId={host_id}");
         }
         Ok(generation)
+    }
+
+    /// Snapshot of online hosts that explicitly advertise shared K30 devices.
+    pub(crate) fn edge_hosts(&self) -> Vec<EdgeHostDescriptor> {
+        let hosts = lock_unpoisoned(&self.hosts);
+        let mut result = Vec::new();
+        for (host_id, handle) in hosts.iter() {
+            let shared_edge_hosts = handle.shared_edge_hosts();
+            if shared_edge_hosts.is_empty() {
+                continue;
+            }
+            result.push(EdgeHostDescriptor {
+                relay_host_id: host_id.clone(),
+                owner_username: handle.owner_username().to_string(),
+                supports_ordered_stream: handle.supports_ordered(),
+                shared_edge_hosts,
+            });
+        }
+        result.sort_by(|a, b| a.relay_host_id.cmp(&b.relay_host_id));
+        result
     }
 
     /// Remove the host registration, but only if it still belongs to this
@@ -288,9 +583,19 @@ impl RelayHub {
     }
 
     /// Clone the handle of a connected host, if any.
-    fn resolve(&self, host_id: &str) -> Option<HostHandle> {
+    pub(crate) fn resolve(&self, host_id: &str) -> Option<HostHandle> {
         lock_unpoisoned(&self.hosts).get(host_id).cloned()
     }
+}
+
+/// Discovery response for `/api/v1/relay/edge/hosts`.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EdgeHostDescriptor {
+    pub relay_host_id: String,
+    pub owner_username: String,
+    pub supports_ordered_stream: bool,
+    pub shared_edge_hosts: Vec<SharedEdgeHost>,
 }
 
 /// Lock a mutex, recovering the data if a previous holder panicked.
@@ -323,12 +628,22 @@ pub(crate) async fn host_ws(
     }
     let relay = state.relay.clone();
     let owner_user_id = authed.user.id.clone();
+    let owner_username = authed.user.username.clone();
     let role = authed.user.role.clone();
     if let Err(code) = relay.check_register(&host_id, &owner_user_id, &role) {
         eprintln!("[relay] hostId already in use hostId={host_id}");
         return relay_error(StatusCode::CONFLICT, code);
     }
-    ws.on_upgrade(move |socket| host_connection(socket, relay, host_id, owner_user_id, role))
+    ws.on_upgrade(move |socket| {
+        host_connection(
+            socket,
+            relay,
+            host_id,
+            owner_user_id,
+            owner_username,
+            role,
+        )
+    })
 }
 
 /// Drive one host tunnel until it closes, is replaced, or times out.
@@ -337,6 +652,7 @@ async fn host_connection(
     relay: Arc<RelayHub>,
     host_id: String,
     owner_user_id: String,
+    owner_username: String,
     role: String,
 ) {
     let (mut sink, mut stream) = socket.split();
@@ -347,14 +663,17 @@ async fn host_connection(
     // in RelayHub immediately closes `ctrl_rx` and tears down the old connection.
     let ctrl_weak = ctrl_tx.downgrade();
     let media_queue = Arc::new(MediaCoalesceQueue::default());
-    let supports_bin = Arc::new(AtomicBool::new(false));
-    let generation = match relay.register(
+    let hello_state = HostHelloState::default();
+    let ordered_up = Arc::new(OrderedUpQueue::default());
+    let generation = match relay.register_with_state(
         &host_id,
         &owner_user_id,
+        &owner_username,
         &role,
         ctrl_tx,
         media_queue.clone(),
-        supports_bin.clone(),
+        hello_state.clone(),
+        ordered_up.clone(),
         pending.clone(),
         next_id.clone(),
     ) {
@@ -375,7 +694,7 @@ async fn host_connection(
     let reader_fut = {
         let host_id = host_id.clone();
         let pending = pending.clone();
-        let supports_bin = supports_bin.clone();
+        let hello_state = hello_state.clone();
         let last_seen_ms = last_seen_ms.clone();
         let stop_tx = stop_tx.clone();
         let mut stop_rx = stop_rx.clone();
@@ -405,9 +724,9 @@ async fn host_connection(
                                         }
                                         match serde_json::from_str::<Value>(&text) {
                                             Ok(frame) => {
-                                                if let Some(reply) = handle_host_frame(
+                                                if let Some(reply) = handle_host_frame_v2(
                                                     &pending,
-                                                    &supports_bin,
+                                                    &hello_state,
                                                     &frame,
                                                 ) {
                                                     if let Some(tx) = ctrl_weak.upgrade() {
@@ -435,7 +754,7 @@ async fn host_connection(
                                             );
                                             break;
                                         }
-                                        if supports_bin.load(Ordering::Acquire) {
+                                        if hello_state.supports_bin.load(Ordering::Acquire) {
                                             handle_host_binary(&pending, data);
                                         }
                                     }
@@ -459,6 +778,7 @@ async fn host_connection(
 
     let writer_fut = {
         let host_id = host_id.clone();
+        let ordered_up = ordered_up.clone();
         let mut stop_rx = stop_rx;
         async move {
             let mut ping_interval = tokio::time::interval(HOST_PING_INTERVAL);
@@ -488,6 +808,18 @@ async fn host_connection(
                     media_frame = media_queue.next_frame() => {
                         if sink.send(Message::Binary(media_frame.to_vec())).await.is_err() {
                             eprintln!("[relay] failed to write binary frame to host socket hostId={host_id}");
+                            break;
+                        }
+                    }
+                    ordered = ordered_up.next_frame() => {
+                        let (stream_id, payload) = ordered;
+                        let frame = encode_bin_frame(
+                            BIN_KIND_VIEWER_TO_HOST_ORDERED_BIN,
+                            stream_id,
+                            &payload,
+                        );
+                        if sink.send(Message::Binary(frame)).await.is_err() {
+                            eprintln!("[relay] failed to write ordered binary frame to host socket hostId={host_id}");
                             break;
                         }
                     }
@@ -534,11 +866,37 @@ fn close_pending(pending: &Mutex<HashMap<u64, Pending>>) {
     }
 }
 
-/// Dispatch one JSON frame received from the host to the waiting caller.
-/// Returns a high-priority control frame to send back to the host (`hello_ack` or `pong`).
+/// Legacy unit-test helper for the v1 hello handshake.
+#[cfg(test)]
 fn handle_host_frame(
     pending: &Mutex<HashMap<u64, Pending>>,
     supports_bin: &AtomicBool,
+    frame: &Value,
+) -> Option<Value> {
+    if frame.get("type").and_then(Value::as_str) == Some("hello") {
+        let wants_bin = frame
+            .get("caps")
+            .and_then(Value::as_array)
+            .is_some_and(|caps| caps.iter().any(|cap| cap.as_str() == Some(BIN_CAP_V1)));
+        if wants_bin {
+            supports_bin.store(true, Ordering::Release);
+            return Some(json!({
+                "type": "hello_ack",
+                "version": env!("CARGO_PKG_VERSION"),
+                "caps": [BIN_CAP_V1],
+            }));
+        }
+        return None;
+    }
+    let state = HostHelloState::default();
+    handle_host_frame_v2(pending, &state, frame)
+}
+
+/// Dispatch one JSON frame received from the host to the waiting caller.
+/// Returns a high-priority control frame to send back to the host (`hello_ack` or `pong`).
+fn handle_host_frame_v2(
+    pending: &Mutex<HashMap<u64, Pending>>,
+    hello_state: &HostHelloState,
     frame: &Value,
 ) -> Option<Value> {
     let kind = frame.get("type").and_then(Value::as_str).unwrap_or_default();
@@ -548,21 +906,40 @@ fn handle_host_frame(
                 .get("hostId")
                 .and_then(Value::as_str)
                 .unwrap_or("<unknown>");
-            let wants_bin = frame
+            let caps: Vec<&str> = frame
                 .get("caps")
                 .and_then(Value::as_array)
-                .map(|caps| caps.iter().any(|cap| cap.as_str() == Some(BIN_CAP_V1)))
-                .unwrap_or(false);
+                .map(|items| items.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let wants_bin = caps.iter().any(|cap| *cap == BIN_CAP_V1);
+            let wants_v2 = caps.iter().any(|cap| *cap == BIN_CAP_V2);
+            hello_state.supports_bin.store(wants_bin, Ordering::Release);
+            hello_state
+                .supports_bin_v2
+                .store(wants_v2 && wants_bin, Ordering::Release);
+            let shared = parse_shared_edge_hosts(frame);
+            let shared_count = shared.len();
+            *lock_unpoisoned(&hello_state.shared_edge_hosts) = shared;
             if wants_bin {
-                supports_bin.store(true, Ordering::Release);
-                eprintln!("[relay] hello from host hostId={host} caps=[{BIN_CAP_V1}]");
+                let mut ack_caps = vec![BIN_CAP_V1];
+                if wants_v2 {
+                    ack_caps.push(BIN_CAP_V2);
+                }
+                let cap_list = if wants_v2 {
+                    "ws_bin_v1,ws_bin_v2"
+                } else {
+                    "ws_bin_v1"
+                };
+                eprintln!(
+                    "[relay] hello from host hostId={host} caps=[{cap_list}] sharedEdgeHosts={shared_count}"
+                );
                 return Some(json!({
                     "type": "hello_ack",
                     "version": env!("CARGO_PKG_VERSION"),
-                    "caps": [BIN_CAP_V1],
+                    "caps": ack_caps,
                 }));
             }
-            eprintln!("[relay] hello from host hostId={host}");
+            eprintln!("[relay] hello from host hostId={host} sharedEdgeHosts={shared_count}");
             return None;
         }
         "ping" => {
@@ -627,10 +1004,16 @@ fn handle_host_frame(
             }
         }
         "ws_close" => {
+            let reason = frame.get("reason").and_then(Value::as_str);
             let entry = lock_unpoisoned(pending).remove(&id);
             match entry {
                 Some(Pending::Ws(outbound)) => {
-                    if outbound.ctrl_tx.send(ViewerCtrl::Close).is_err() {
+                    let close = if reason == Some(ORDERED_SLOW_CLOSE_REASON) {
+                        ViewerCtrl::CloseSlow
+                    } else {
+                        ViewerCtrl::Close
+                    };
+                    if outbound.ctrl_tx.send(close).is_err() {
                         eprintln!("[relay] public websocket already closed id={id}");
                     }
                 }
@@ -654,6 +1037,61 @@ fn handle_host_frame(
     None
 }
 
+/// Parse and sanitize the optional `sharedEdgeHosts` hello summary. Only
+/// `id`, `name`, and `instanceCount` survive; any URL/IP/credential field a
+/// buggy host might include is dropped here.
+fn parse_shared_edge_hosts(frame: &Value) -> Vec<SharedEdgeHost> {
+    let Some(items) = frame.get("sharedEdgeHosts").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut result = Vec::new();
+    for item in items.iter().take(64) {
+        let Some(object) = item.as_object() else {
+            continue;
+        };
+        let id = object
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default();
+        if id.is_empty() || id.len() > 64 {
+            continue;
+        }
+        if !id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+        {
+            continue;
+        }
+        let name = object
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(id)
+            .chars()
+            .take(80)
+            .collect::<String>();
+        let instance_count = object
+            .get("instanceCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .min(10_000) as u32;
+        if result
+            .iter()
+            .any(|existing: &SharedEdgeHost| existing.id == id)
+        {
+            continue;
+        }
+        result.push(SharedEdgeHost {
+            id: id.to_string(),
+            name,
+            instance_count,
+        });
+    }
+    result
+}
+
 /// Dispatch one 9-byte binary tunnel frame (`[kind: u8][stream_id: u64 BE][payload...]`)
 /// received from a `ws_bin_v1` host directly to the matching viewer WebSocket.
 fn handle_host_binary(pending: &Mutex<HashMap<u64, Pending>>, data: Vec<u8>) {
@@ -669,13 +1107,42 @@ fn handle_host_binary(pending: &Mutex<HashMap<u64, Pending>>, data: Vec<u8>) {
         data[1], data[2], data[3], data[4], data[5], data[6], data[7], data[8],
     ]);
     match kind {
+        BIN_KIND_HOST_TO_VIEWER_ORDERED_BIN => {
+            let mut buf = Bytes::from(data);
+            let payload = buf.split_off(BIN_HEADER_LEN);
+            let guard = lock_unpoisoned(pending);
+            match guard.get(&id) {
+                Some(Pending::Ws(outbound)) => match &outbound.ordered {
+                    Some(queue) => {
+                        let was_full = queue.is_full_now();
+                        if !queue.try_push(payload) {
+                            if !was_full {
+                                eprintln!(
+                                    "[relay] ordered stream queue full id={id}; will close after slow-consumer timeout"
+                                );
+                            }
+                        }
+                    }
+                    None => {
+                        eprintln!("[relay] ordered binary frame for non-ordered stream id={id}");
+                    }
+                },
+                Some(Pending::Http(_)) | None => {
+                    eprintln!("[relay] ordered host binary frame for unknown id={id}");
+                }
+            }
+        }
         BIN_KIND_HOST_TO_VIEWER_BIN => {
             let mut buf = Bytes::from(data);
             let payload = buf.split_off(BIN_HEADER_LEN);
             let guard = lock_unpoisoned(pending);
             match guard.get(&id) {
                 Some(Pending::Ws(outbound)) => {
-                    outbound.media.push(payload);
+                    if outbound.ordered.is_some() {
+                        eprintln!("[relay] coalesced frame for ordered stream id={id}");
+                    } else {
+                        outbound.media.push(payload);
+                    }
                 }
                 Some(Pending::Http(_)) | None => {
                     eprintln!("[relay] host binary media frame for unknown id={id}");
@@ -800,21 +1267,57 @@ pub(crate) async fn relay_http(
         );
         return relay_error(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large");
     }
-    let Ok(Ok(_permit)) =
-        tokio::time::timeout(Duration::from_secs(5), state.relay_http_semaphore.acquire()).await
-    else {
-        return relay_error(StatusCode::SERVICE_UNAVAILABLE, "relay_busy");
-    };
-    let Some(handle) = state.relay.resolve(&host_id) else {
-        eprintln!("[relay] http request for offline host hostId={host_id}");
-        return relay_error(StatusCode::NOT_FOUND, "host_offline");
-    };
-
     let client_ip = crate::api::extract_actor_ip_from_headers(
         &headers,
         connect_info.map(|ConnectInfo(addr)| addr.ip()),
     );
     let path = forward_path(&uri, &host_id);
+    forward_http_request(
+        &state,
+        &host_id,
+        &method,
+        path,
+        forwarded_headers(&headers),
+        client_ip,
+        &body,
+        forwarded_proto_is_https(&headers),
+    )
+    .await
+}
+
+/// Shared HTTP tunnel forwarder used by both the legacy public relay and the
+/// new authenticated team-edge relay. The caller supplies already-sanitized
+/// headers (with any trusted `x-xiya-team-*` metadata).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn forward_http_request(
+    state: &AppState,
+    host_id: &str,
+    method: &Method,
+    path: String,
+    headers_json: Value,
+    client_ip: Option<String>,
+    body: &[u8],
+    secure_cookie: bool,
+) -> Response {
+    if !is_valid_host_id(host_id) {
+        return relay_error(StatusCode::BAD_REQUEST, "invalid_host_id");
+    }
+    if body.len() > MAX_BODY_BYTES {
+        eprintln!(
+            "[relay] request body too large hostId={host_id} len={}",
+            body.len()
+        );
+        return relay_error(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large");
+    }
+    let Ok(Ok(_permit)) =
+        tokio::time::timeout(Duration::from_secs(5), state.relay_http_semaphore.acquire()).await
+    else {
+        return relay_error(StatusCode::SERVICE_UNAVAILABLE, "relay_busy");
+    };
+    let Some(handle) = state.relay.resolve(host_id) else {
+        eprintln!("[relay] http request for offline host hostId={host_id}");
+        return relay_error(StatusCode::NOT_FOUND, "host_offline");
+    };
     let id = handle.next_id.fetch_add(1, Ordering::Relaxed);
     let (tx, rx) = oneshot::channel();
     lock_unpoisoned(&handle.pending).insert(id, Pending::Http(tx));
@@ -825,18 +1328,18 @@ pub(crate) async fn relay_http(
         "method": method.as_str(),
         "path": path,
         "clientIp": client_ip,
-        "headers": forwarded_headers(&headers),
-        "body": encode_body(&body),
+        "headers": headers_json,
+        "body": encode_body(body),
     });
     if handle.send_ctrl_json(&frame).is_err() {
         lock_unpoisoned(&handle.pending).remove(&id);
-        state.relay.unregister(&host_id, handle.generation);
+        state.relay.unregister(host_id, handle.generation);
         eprintln!("[relay] host vanished before request hostId={host_id}");
         return relay_error(StatusCode::NOT_FOUND, "host_offline");
     }
 
     match tokio::time::timeout(RELAY_TIMEOUT, rx).await {
-        Ok(Ok(response)) => http_response(response, &host_id, forwarded_proto_is_https(&headers)),
+        Ok(Ok(response)) => http_response(response, host_id, secure_cookie),
         Ok(Err(_)) => {
             eprintln!("[relay] host connection closed during request hostId={host_id}");
             relay_error(StatusCode::BAD_GATEWAY, "relay_host_disconnected")
@@ -914,16 +1417,22 @@ pub(crate) async fn relay_ws(
     let path = forward_path(&uri, &host_id);
     let headers = forwarded_headers(&headers);
     let relay = state.relay.clone();
-    ws.on_upgrade(move |socket| public_ws(socket, relay, host_id, path, headers))
+    ws.on_upgrade(move |socket| {
+        public_ws(socket, relay, host_id, path, headers, false, None)
+    })
 }
 
-/// Pump frames between the browser socket and the host tunnel.
-async fn public_ws(
+/// Bridging entry shared by the legacy PC relay and the new team edge stream
+/// route. `ordered = true` negotiates lossless `0x05`/`0x06` frames and bounded
+/// FIFO queues; `team` is forwarded to the host as trusted identity metadata.
+pub(crate) async fn public_ws(
     mut socket: WebSocket,
     relay: Arc<RelayHub>,
     host_id: String,
     path: String,
     headers: Value,
+    ordered: bool,
+    team: Option<TeamRelayIdentity>,
 ) {
     let Some(handle) = relay.resolve(&host_id) else {
         // The protocol allows the upgrade first: close immediately so the
@@ -932,24 +1441,48 @@ async fn public_ws(
         let _ = socket.send(Message::Close(None)).await;
         return;
     };
+    if ordered && !handle.supports_ordered() {
+        eprintln!(
+            "[relay] ordered stream requested but host lacks ws_bin_v2 hostId={host_id}"
+        );
+        let _ = socket
+            .send(Message::Close(Some(axum::extract::ws::CloseFrame {
+                code: 1013,
+                reason: "ordered_stream_unsupported".into(),
+            })))
+            .await;
+        return;
+    }
 
     let id = handle.next_id.fetch_add(1, Ordering::Relaxed);
     let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<ViewerCtrl>();
     let media_slot = Arc::new(LatestFrameSlot::default());
+    let ordered_queue = ordered.then(|| Arc::new(OrderedDownQueue::default()));
     lock_unpoisoned(&handle.pending).insert(
         id,
         Pending::Ws(ViewerOutbound {
             ctrl_tx,
             media: media_slot.clone(),
+            ordered: ordered_queue.clone(),
         }),
     );
 
-    let open = json!({
+    let mut open = json!({
         "type": "ws_open",
         "id": id,
         "path": path,
         "headers": headers,
     });
+    if ordered {
+        open["ordered"] = json!(true);
+    }
+    if let Some(identity) = &team {
+        open["teamIdentity"] = json!({
+            "userId": identity.user_id,
+            "username": identity.username,
+            "role": identity.role,
+        });
+    }
     if handle.send_ctrl_json(&open).is_err() {
         lock_unpoisoned(&handle.pending).remove(&id);
         eprintln!("[relay] host vanished before websocket open hostId={host_id}");
@@ -960,10 +1493,12 @@ async fn public_ws(
     let (mut sender, mut receiver) = socket.split();
     let (stop_tx, stop_rx) = watch::channel(false);
     let host_closed = AtomicBool::new(false);
+    let close_reason: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
     let reader_fut = {
         let handle = handle.clone();
         let host_closed = &host_closed;
+        let close_reason = close_reason.clone();
         let stop_tx = stop_tx.clone();
         let mut stop_rx = stop_rx.clone();
         async move {
@@ -997,14 +1532,29 @@ async fn public_ws(
                                 }
                             }
                             Some(Ok(Message::Binary(data))) => {
-                                if handle.supports_bin() {
-                                    if data.len() > MAX_FRAME_BYTES {
+                                if data.len() > MAX_FRAME_BYTES {
+                                    eprintln!(
+                                        "[relay] oversized browser binary frame id={id} len={}",
+                                        data.len()
+                                    );
+                                    break;
+                                }
+                                if ordered && handle.supports_ordered() {
+                                    let frame = Bytes::from(data);
+                                    if !handle
+                                        .ordered_up
+                                        .push(id, frame, ORDERED_SLOW_TIMEOUT)
+                                        .await
+                                    {
                                         eprintln!(
-                                            "[relay] oversized browser binary frame id={id} len={}",
-                                            data.len()
+                                            "[relay] ordered stream upload backpressure timeout id={id}; closing stream"
+                                        );
+                                        *lock_unpoisoned(&close_reason) = Some(
+                                            ORDERED_SLOW_CLOSE_REASON.to_string(),
                                         );
                                         break;
                                     }
+                                } else if handle.supports_bin() {
                                     let frame = Bytes::from(encode_bin_frame(
                                         BIN_KIND_VIEWER_TO_HOST_BIN,
                                         id,
@@ -1029,39 +1579,126 @@ async fn public_ws(
 
     let writer_fut = {
         let host_closed = &host_closed;
+        let close_reason = close_reason.clone();
+        let ordered_queue = ordered_queue.clone();
         let mut stop_rx = stop_rx;
         async move {
-            loop {
-                tokio::select! {
-                    biased;
-                    outbound = ctrl_rx.recv() => {
-                        match outbound {
-                            Some(ViewerCtrl::Text(text)) => {
-                                if sender.send(Message::Text(text)).await.is_err() {
-                                    eprintln!("[relay] browser socket closed while writing id={id}");
+            if let Some(queue) = ordered_queue {
+                let mut slow_tick = tokio::time::interval(Duration::from_millis(250));
+                slow_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tokio::select! {
+                        biased;
+                        outbound = ctrl_rx.recv() => {
+                            match outbound {
+                                Some(ViewerCtrl::Text(text)) => {
+                                    if sender.send(Message::Text(text)).await.is_err() {
+                                        eprintln!("[relay] browser socket closed while writing id={id}");
+                                        break;
+                                    }
+                                }
+                                Some(ViewerCtrl::Close) | None => {
+                                    host_closed.store(true, Ordering::Release);
+                                    break;
+                                }
+                                Some(ViewerCtrl::CloseSlow) => {
+                                    host_closed.store(true, Ordering::Release);
+                                    *lock_unpoisoned(&close_reason) =
+                                        Some(ORDERED_SLOW_CLOSE_REASON.to_string());
                                     break;
                                 }
                             }
-                            Some(ViewerCtrl::Close) | None => {
-                                // Host connection went away or explicitly closed the stream.
-                                host_closed.store(true, Ordering::Release);
+                        }
+                        _ = stop_rx.changed() => {
+                            break;
+                        }
+                        ordered_payload = queue.next_frame() => {
+                            let send_result = tokio::time::timeout(
+                                ORDERED_SLOW_TIMEOUT,
+                                sender.send(Message::Binary(ordered_payload.to_vec())),
+                            )
+                            .await;
+                            match send_result {
+                                Ok(Ok(())) => {}
+                                Ok(Err(_)) => {
+                                    eprintln!("[relay] browser socket closed while writing ordered binary id={id}");
+                                    break;
+                                }
+                                Err(_) => {
+                                    eprintln!(
+                                        "[relay] ordered stream slow consumer while writing id={id}; closing stream"
+                                    );
+                                    *lock_unpoisoned(&close_reason) = Some(
+                                        ORDERED_SLOW_CLOSE_REASON.to_string(),
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                        _ = slow_tick.tick() => {
+                            if queue.is_overloaded(Instant::now()) {
+                                eprintln!(
+                                    "[relay] ordered stream slow consumer queue full id={id}; closing stream"
+                                );
+                                *lock_unpoisoned(&close_reason) =
+                                    Some(ORDERED_SLOW_CLOSE_REASON.to_string());
                                 break;
                             }
                         }
                     }
-                    _ = stop_rx.changed() => {
-                        break;
-                    }
-                    media_payload = media_slot.next_frame() => {
-                        if sender.send(Message::Binary(media_payload.to_vec())).await.is_err() {
-                            eprintln!("[relay] browser socket closed while writing binary id={id}");
+                }
+            } else {
+                loop {
+                    tokio::select! {
+                        biased;
+                        outbound = ctrl_rx.recv() => {
+                            match outbound {
+                                Some(ViewerCtrl::Text(text)) => {
+                                    if sender.send(Message::Text(text)).await.is_err() {
+                                        eprintln!("[relay] browser socket closed while writing id={id}");
+                                        break;
+                                    }
+                                }
+                                Some(ViewerCtrl::Close) | None => {
+                                    // Host connection went away or explicitly closed the stream.
+                                    host_closed.store(true, Ordering::Release);
+                                    break;
+                                }
+                                Some(ViewerCtrl::CloseSlow) => {
+                                    host_closed.store(true, Ordering::Release);
+                                    *lock_unpoisoned(&close_reason) =
+                                        Some(ORDERED_SLOW_CLOSE_REASON.to_string());
+                                    break;
+                                }
+                            }
+                        }
+                        _ = stop_rx.changed() => {
                             break;
+                        }
+                        media_payload = media_slot.next_frame() => {
+                            if sender.send(Message::Binary(media_payload.to_vec())).await.is_err() {
+                                eprintln!("[relay] browser socket closed while writing binary id={id}");
+                                break;
+                            }
                         }
                     }
                 }
             }
             let _ = stop_tx.send(true);
-            let _ = sender.send(Message::Close(None)).await;
+            let reason = lock_unpoisoned(&close_reason).clone();
+            let close = match reason {
+                Some(reason) => {
+                    eprintln!("[relay] closing ordered stream id={id} reason={reason}");
+                    Message::Close(Some(axum::extract::ws::CloseFrame {
+                        code: ORDERED_SLOW_CLOSE_CODE,
+                        reason: reason.into(),
+                    }))
+                }
+                None => Message::Close(None),
+            };
+            // A slow consumer may also stop reading at close time; bound the
+            // final close write so cleanup still runs.
+            let _ = tokio::time::timeout(Duration::from_secs(5), sender.send(close)).await;
         }
     };
 
@@ -1079,7 +1716,7 @@ async fn public_ws(
 // ---------------------------------------------------------------------------
 
 /// `hostId` must match `[A-Za-z0-9_-]{1,64}`.
-fn is_valid_host_id(host_id: &str) -> bool {
+pub(crate) fn is_valid_host_id(host_id: &str) -> bool {
     !host_id.is_empty()
         && host_id.len() <= MAX_HOST_ID_LEN
         && host_id
@@ -1108,7 +1745,7 @@ fn forward_path(uri: &Uri, host_id: &str) -> String {
 /// Headers forwarded to the host: everything except `host`, hop-by-hop
 /// headers, and the browser's WebSocket handshake headers (the host opens its
 /// own WebSocket and must generate its own handshake).
-fn forwarded_headers(headers: &HeaderMap) -> Value {
+pub(crate) fn forwarded_headers(headers: &HeaderMap) -> Value {
     let mut map = Map::new();
     for (name, value) in headers.iter() {
         let key = name.as_str();
@@ -1117,6 +1754,7 @@ fn forwarded_headers(headers: &HeaderMap) -> Value {
                 .iter()
                 .any(|hop| key.eq_ignore_ascii_case(hop))
             || is_handshake_header(key)
+            || key.to_ascii_lowercase().starts_with("x-xiya-team-")
         {
             continue;
         }
@@ -1195,7 +1833,7 @@ fn rewrite_set_cookie_path(cookie: &str, host_id: &str, secure: bool) -> String 
 }
 
 /// `X-Forwarded-Proto` may hold a comma separated list; the first entry wins.
-fn forwarded_proto_is_https(headers: &HeaderMap) -> bool {
+pub(crate) fn forwarded_proto_is_https(headers: &HeaderMap) -> bool {
     headers
         .get("x-forwarded-proto")
         .and_then(|value| value.to_str().ok())
@@ -1472,6 +2110,7 @@ mod tests {
             Pending::Ws(ViewerOutbound {
                 ctrl_tx,
                 media: media.clone(),
+                ordered: None,
             }),
         );
 
@@ -1529,6 +2168,7 @@ mod tests {
             Pending::Ws(ViewerOutbound {
                 ctrl_tx,
                 media: media.clone(),
+                ordered: None,
             }),
         );
 
@@ -1790,5 +2430,93 @@ mod tests {
                 next_id
             )
             .is_ok());
+    }
+
+    #[tokio::test]
+    async fn ordered_queues_preserve_fifo_and_enforce_bounds() {
+        let down = OrderedDownQueue::default();
+        for sequence in 0..50u32 {
+            assert!(down.try_push(Bytes::from(sequence.to_be_bytes().to_vec())));
+        }
+        let mut received = Vec::new();
+        for _ in 0..50 {
+            received.push(down.next_frame().await);
+        }
+        for (sequence, frame) in received.iter().enumerate() {
+            assert_eq!(frame.as_ref(), &(sequence as u32).to_be_bytes());
+        }
+
+        let down = OrderedDownQueue::default();
+        for sequence in 0..ORDERED_MAX_FRAMES {
+            assert!(down.try_push(Bytes::from(vec![sequence as u8; 1])));
+        }
+        assert!(!down.try_push(Bytes::from_static(b"overflow")));
+        assert!(down.is_overloaded(Instant::now() + ORDERED_SLOW_TIMEOUT + Duration::from_millis(1)));
+        assert_eq!(down.try_pop().expect("first frame").as_ref(), &[0u8]);
+        // Once poisoned, draining some frames must not let the stream resume
+        // and silently keep going without the dropped frame.
+        assert!(!down.try_push(Bytes::from_static(b"after-drain")));
+        assert!(down.is_overloaded(Instant::now() + ORDERED_SLOW_TIMEOUT + Duration::from_millis(1)));
+
+        let up = OrderedUpQueue::default();
+        for sequence in 0..ORDERED_MAX_FRAMES as u64 {
+            assert!(up
+                .push(7, Bytes::from(vec![sequence as u8; 1]), Duration::from_millis(50))
+                .await);
+        }
+        assert!(!up
+            .push(8, Bytes::from_static(b"blocked"), Duration::from_millis(20))
+            .await);
+        let (stream_id, first) = up.next_frame().await;
+        assert_eq!(stream_id, 7);
+        assert_eq!(first.as_ref(), &[0u8]);
+        assert_eq!(up.len(), ORDERED_MAX_FRAMES - 1);
+    }
+
+    #[test]
+    fn hello_v2_negotiates_ordered_capability_and_sanitizes_shared_hosts() {
+        let pending = Mutex::new(HashMap::new());
+        let state = HostHelloState::default();
+        let ack = handle_host_frame_v2(
+            &pending,
+            &state,
+            &json!({
+                "type": "hello",
+                "hostId": "pc-v2",
+                "caps": ["ws_bin_v1", "ws_bin_v2"],
+                "sharedEdgeHosts": [{
+                    "id": "k30-demo",
+                    "name": "K30 演示",
+                    "instanceCount": 4,
+                    "baseUrl": "http://192.168.1.106:18182",
+                    "password": "must-not-leak"
+                }]
+            }),
+        )
+        .expect("hello_ack");
+        assert_eq!(ack["caps"], json!(["ws_bin_v1", "ws_bin_v2"]));
+        assert!(state.supports_bin.load(Ordering::Acquire));
+        assert!(state.supports_bin_v2.load(Ordering::Acquire));
+        let shared = lock_unpoisoned(&state.shared_edge_hosts).clone();
+        assert_eq!(
+            shared,
+            vec![SharedEdgeHost {
+                id: "k30-demo".to_string(),
+                name: "K30 演示".to_string(),
+                instance_count: 4
+            }]
+        );
+        let serialized = serde_json::to_string(&shared).expect("serialize");
+        assert!(!serialized.contains("192.168."));
+        assert!(!serialized.contains("must-not-leak"));
+
+        let state = HostHelloState::default();
+        let ack = handle_host_frame_v2(
+            &pending,
+            &state,
+            &json!({"type": "hello", "hostId": "pc-v2-only", "caps": ["ws_bin_v2"]}),
+        );
+        assert!(ack.is_none());
+        assert!(!state.supports_bin_v2.load(Ordering::Acquire));
     }
 }

@@ -1,3 +1,4 @@
+import { formatReadableError } from '../utils/readableError';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { METADATA_SYNC_INTERVAL_SEC } from '../syncContract';
 import type { ComponentProps, FormEvent } from 'react';
@@ -55,6 +56,7 @@ import type {
   TeamSyncAllResult,
   TeamUser
 } from '../types';
+import { cleanLocalTeamLanUrls, isLoopbackBindHost } from '../utils/localTeamUrls';
 
 interface Props {
   status: TeamStatus | null;
@@ -182,20 +184,8 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
     return map;
   }, [resourcePanel.profiles, resourcePanel.proxies, resourcePanel.extensions, members]);
 
-  const cleanLocalLanUrls = useMemo(() => {
-    if (!localServer) return [];
-    if (localServer.networkAddresses && localServer.networkAddresses.length > 0) {
-      const valid = localServer.networkAddresses
-        .filter((addr) => addr.kind !== 'virtual' && addr.kind !== 'loopback')
-        .map((addr) => ({
-          kind: addr.kind,
-          label: addr.label,
-          url: `http://${addr.address}:${localServer.port}`
-        }));
-      if (valid.length > 0) return valid;
-    }
-    return (localServer.lanUrls ?? []).map((url) => ({ kind: 'lan', label: url, url }));
-  }, [localServer]);
+  const cleanLocalLanUrls = useMemo(() => cleanLocalTeamLanUrls(localServer), [localServer]);
+  const loopbackOnly = Boolean(localServer?.running && isLoopbackBindHost(localServer.bindHost));
 
   // 初始化加载本机内嵌 Team 服务状态。
   useEffect(() => {
@@ -259,7 +249,7 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
     try {
       await action();
     } catch (failure) {
-      setMessage({ tone: 'error', text: String(failure) });
+      setMessage({ tone: 'error', text: formatReadableError(failure) });
     } finally {
       setBusy(false);
     }
@@ -282,7 +272,7 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
       await copyText(url);
       setMessage({ tone: 'ok', text: `已复制连接地址：${url}` });
     } catch (failure) {
-      setMessage({ tone: 'error', text: String(failure) });
+      setMessage({ tone: 'error', text: formatReadableError(failure) });
     }
   }
 
@@ -343,14 +333,14 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
             const probed = await api.teamProbeServer(next.localUrl);
             setProbe({ url: next.localUrl, health: probed });
           } catch (failure) {
-            setProbe({ url: next.localUrl, error: String(failure) });
+            setProbe({ url: next.localUrl, error: formatReadableError(failure) });
           }
         }
       } else if (!enable) {
         setMessage({ tone: 'ok', text: '已停止本机 Team 服务。' });
       }
     } catch (failure) {
-      setMessage({ tone: 'error', text: String(failure) });
+      setMessage({ tone: 'error', text: formatReadableError(failure) });
     } finally {
       setLocalBusy(false);
     }
@@ -366,7 +356,7 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
         const next = await api.teamProbeServer(url);
         setProbe({ url, health: next });
       } catch (failure) {
-        setProbe({ url, error: String(failure) });
+        setProbe({ url, error: formatReadableError(failure) });
       }
     });
   }
@@ -383,7 +373,7 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
         setProbe({ url, health: next });
         setAuthModeOverride(null);
       } catch (failure) {
-        setProbe({ url, error: String(failure) });
+        setProbe({ url, error: formatReadableError(failure) });
       }
     });
   }
@@ -630,7 +620,7 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
         setLocksRefreshError(null);
         if (notify) setMessage({ tone: 'ok', text: `已刷新独占锁，共 ${list.length} 个。` });
       } catch (failure) {
-        const error = `刷新独占锁与冲突失败：${String(failure)}。当前数据可能已过期，危险操作已禁用，请重试刷新。`;
+        const error = `刷新独占锁与冲突失败：${formatReadableError(failure)}。当前数据可能已过期，危险操作已禁用，请重试刷新。`;
         setLocksRefreshError(error);
         setMessage({ tone: 'error', text: error });
       }
@@ -649,7 +639,7 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
         setConflicts(await api.teamSnapshotConflicts());
         await onRefresh();
       } catch (failure) {
-        const error = `冲突处理已成功（${text}），但刷新冲突列表或团队状态失败：${String(failure)}。当前数据可能已过期，危险操作已禁用，请重试刷新。`;
+        const error = `冲突处理已成功（${text}），但刷新冲突列表或团队状态失败：${formatReadableError(failure)}。当前数据可能已过期，危险操作已禁用，请重试刷新。`;
         setLocksRefreshError(error);
         setMessage({ tone: 'error', text: error });
         return;
@@ -671,7 +661,7 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
       try {
         await onRefresh();
       } catch (failure) {
-        const error = `已强制解锁环境「${profileName}」，但刷新团队状态失败：${String(failure)}。当前数据可能已过期，危险操作已禁用，请重试刷新。`;
+        const error = `已强制解锁环境「${profileName}」，但刷新团队状态失败：${formatReadableError(failure)}。当前数据可能已过期，危险操作已禁用，请重试刷新。`;
         setLocksRefreshError(error);
         setMessage({ tone: 'error', text: error });
         return;
@@ -1156,6 +1146,12 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
                           <Copy className="h-3 w-3 text-[var(--muted)]" aria-hidden="true" />
                         </button>
                       ))}
+                    </div>
+                  )}
+
+                  {loopbackOnly && cleanLocalLanUrls.length === 0 && (
+                    <div className="rounded-lg border border-[var(--warning)]/40 bg-[var(--warning-soft)] px-2.5 py-1.5 text-[11px] text-[var(--warning)]">
+                      当前仅监听本机回环 ({localServer?.bindHost || '127.0.0.1'})，其他设备无法访问；如需团队接入请停止后切换为局域网/Tailscale 监听再启动。
                     </div>
                   )}
 

@@ -16,6 +16,8 @@ import {
   type K30InstanceAction,
   type K30InstanceView,
   type K30ProxyProbeResult
+  ,
+  type TeamRelayHostsResult
 } from '../edgeUtils';
 import type { EdgeNotify, ScheduleProbeOptions } from './types';
 
@@ -24,6 +26,12 @@ const PROBE_CONCURRENCY = 2;
 export function useEdgeInstances(notify: EdgeNotify) {
   const [hosts, setHosts] = useState<K30HostConfig[]>([]);
   const [loadingHosts, setLoadingHosts] = useState(true);
+  const [relayHostsInfo, setRelayHostsInfo] = useState<TeamRelayHostsResult | null>(null);
+  const [relayStatus, setRelayStatus] = useState<{
+    enabled: boolean;
+    connected: boolean;
+    hostId: string;
+  } | null>(null);
   const [activeHostId, setActiveHostId] = useState('');
   const [overview, setOverview] = useState<K30HostOverview | null>(null);
   const [instances, setInstances] = useState<K30InstanceView[]>([]);
@@ -48,6 +56,7 @@ export function useEdgeInstances(notify: EdgeNotify) {
   const [hostFormName, setHostFormName] = useState('');
   const [hostFormUrl, setHostFormUrl] = useState('http://192.168.1.106:18182');
   const [hostFormNote, setHostFormNote] = useState('');
+  const [hostFormShare, setHostFormShare] = useState(false);
   const [savingHost, setSavingHost] = useState(false);
 
   const activeHost = useMemo(
@@ -68,12 +77,22 @@ export function useEdgeInstances(notify: EdgeNotify) {
 
   const loadMeta = useCallback(async () => {
     try {
-      const [vn, def] = await Promise.all([
+      const [vn, def, relay] = await Promise.all([
         api.k30ListVpnNodes().catch(() => [] as K30VpnNode[]),
-        api.k30GetGlobalDefaultProxy().catch(() => null)
+        api.k30GetGlobalDefaultProxy().catch(() => null),
+        api.getRelayStatus().catch(() => null)
       ]);
       setVpnNodes(vn);
       setGlobalDefault(def);
+      setRelayStatus(
+        relay
+          ? {
+              enabled: Boolean(relay.enabled),
+              connected: Boolean(relay.connected),
+              hostId: relay.hostId || ''
+            }
+          : null
+      );
     } catch {
       // 忽略本地 VPN 读取错误
     }
@@ -82,11 +101,30 @@ export function useEdgeInstances(notify: EdgeNotify) {
   const loadHosts = useCallback(async () => {
     setLoadingHosts(true);
     try {
-      const list = await api.k30ListHosts();
+      const [local, relay] = await Promise.all([
+        api.k30ListHosts(),
+        api.k30ListRelayHosts().catch((err: unknown): TeamRelayHostsResult => ({
+          loggedIn: false,
+          hosts: [],
+          upgradeRequired: false,
+          requiredVersion: '0.8.0',
+          message: parseK30Error(err).message
+        }))
+      ]);
+      setRelayHostsInfo(relay);
+      const list: K30HostConfig[] = [
+        ...local.map((host) => ({ ...host, mode: host.mode ?? 'direct' })),
+        ...relay.hosts
+      ];
       setHosts(list);
       setActiveHostId((prev) => {
         if (prev && list.some((h) => h.id === prev)) return prev;
-        return list.find((h) => h.isDefault)?.id ?? list[0]?.id ?? '';
+        return (
+          list.find((h) => h.mode !== 'team_relay' && h.isDefault)?.id ??
+          list.find((h) => h.mode !== 'team_relay')?.id ??
+          list[0]?.id ??
+          ''
+        );
       });
     } catch (err) {
       notify(`加载宿主机失败：${parseK30Error(err).message}`, 'error');
@@ -332,30 +370,40 @@ export function useEdgeInstances(notify: EdgeNotify) {
     setHostFormName('K30 边缘实机');
     setHostFormUrl('http://192.168.1.106:18182');
     setHostFormNote('');
+    setHostFormShare(false);
     setHostModalOpen(true);
   };
 
   const openEditHost = (h: K30HostConfig) => {
+    if (h.mode === 'team_relay') {
+      notify('团队中继宿主机由对方管理，不能在本机编辑', 'info');
+      return;
+    }
     setEditingHost(h);
     setHostFormName(h.name);
     setHostFormUrl(h.baseUrl);
     setHostFormNote(h.note || '');
+    setHostFormShare(Boolean(h.shareViaRelay));
     setHostModalOpen(true);
   };
 
   const handleSaveHost = async () => {
+    if (editingHost?.mode === 'team_relay') {
+      notify('团队中继宿主机不能在本机保存', 'error');
+      return;
+    }
     setSavingHost(true);
     try {
-      const saved = await api.k30SaveHost({
+      await api.k30SaveHost({
         id: editingHost?.id ?? '',
         name: hostFormName.trim() || 'K30 边缘实机',
         baseUrl: hostFormUrl.trim(),
         note: hostFormNote.trim(),
-        isDefault: editingHost?.isDefault ?? hosts.length === 0
+        isDefault: editingHost?.isDefault ?? hosts.length === 0,
+        shareViaRelay: hostFormShare
       });
-      setHosts(saved);
+      await loadHosts();
       setHostModalOpen(false);
-      if (!activeHostId && saved[0]) setActiveHostId(saved[0].id);
       notify('宿主机配置已保存', 'success');
     } catch (err) {
       notify(`保存失败：${parseK30Error(err).message}`, 'error');
@@ -366,11 +414,15 @@ export function useEdgeInstances(notify: EdgeNotify) {
 
   const handleDeleteHost = async () => {
     if (!activeHost) return;
+    if (activeHost.mode === 'team_relay') {
+      notify('团队中继宿主机由对方管理，不能在本机移除', 'info');
+      return;
+    }
     setBusyKey('delete-host');
     try {
-      const next = await api.k30DeleteHost(activeHost.id);
-      setHosts(next);
-      setActiveHostId(next[0]?.id ?? '');
+      await api.k30DeleteHost(activeHost.id);
+      setActiveHostId('');
+      await loadHosts();
       notify('已移除宿主机', 'info');
     } catch (err) {
       notify(`移除失败：${parseK30Error(err).message}`, 'error');
@@ -379,9 +431,32 @@ export function useEdgeInstances(notify: EdgeNotify) {
     }
   };
 
+  const setHostRelayShare = async (host: K30HostConfig, share: boolean) => {
+    if (host.mode === 'team_relay') return;
+    setBusyKey(`share-${host.id}`);
+    try {
+      await api.k30SaveHost({
+        id: host.id,
+        name: host.name,
+        baseUrl: host.baseUrl,
+        note: host.note || '',
+        isDefault: host.isDefault,
+        shareViaRelay: share
+      });
+      await loadHosts();
+      notify(share ? '已开启团队中继共享（依赖本机在线与反向中继）' : '已关闭团队中继共享', 'success');
+    } catch (err) {
+      notify(`更新共享开关失败：${parseK30Error(err).message}`, 'error');
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
   return {
     hosts,
     loadingHosts,
+    relayHostsInfo,
+    relayStatus,
     activeHostId,
     setActiveHostId,
     overview,
@@ -419,10 +494,13 @@ export function useEdgeInstances(notify: EdgeNotify) {
     setHostFormUrl,
     hostFormNote,
     setHostFormNote,
+    hostFormShare,
+    setHostFormShare,
     savingHost,
     openAddHost,
     openEditHost,
     handleSaveHost,
-    handleDeleteHost
+    handleDeleteHost,
+    setHostRelayShare
   };
 }

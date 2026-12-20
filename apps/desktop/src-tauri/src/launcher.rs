@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -13,7 +13,10 @@ use crate::extensions::{
     ensure_internal_canvas_extension, kernel_may_have_scaled_canvas_metrics,
     resolve_profile_extension_paths,
 };
-use crate::kernel::resolve_kernel_executable;
+use crate::kernel::{
+    kernel_exe_path_units, prepare_kernel_for_launch, resolve_kernel_executable,
+    WINDOWS_SAFE_KERNEL_EXE_PATH_UNITS,
+};
 use crate::models::{
     AppSettings, ExtensionItem, IpCheckResult, Profile, ProxyConfig, RunningSessionView,
 };
@@ -631,6 +634,60 @@ impl RunningSession {
 #[derive(Clone, Default)]
 pub struct SessionManager {
     pub sessions: Arc<Mutex<HashMap<String, RunningSession>>>,
+    launching: Arc<std::sync::Mutex<HashSet<String>>>,
+}
+
+struct LaunchReservation {
+    launching: Arc<std::sync::Mutex<HashSet<String>>>,
+    profile_id: String,
+}
+
+impl Drop for LaunchReservation {
+    fn drop(&mut self) {
+        let mut launching = self
+            .launching
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        launching.remove(&self.profile_id);
+    }
+}
+
+impl SessionManager {
+    fn reserve_launch(&self, profile_id: &str, profile_name: &str) -> Result<LaunchReservation, String> {
+        let mut launching = self
+            .launching
+            .lock()
+            .map_err(|_| "启动锁状态异常，请重试".to_string())?;
+        if !launching.insert(profile_id.to_string()) {
+            return Err(format!("环境「{profile_name}」正在启动中，请稍候"));
+        }
+        Ok(LaunchReservation {
+            launching: Arc::clone(&self.launching),
+            profile_id: profile_id.to_string(),
+        })
+    }
+}
+
+struct ChildKillGuard {
+    pid: Option<u32>,
+}
+
+impl ChildKillGuard {
+    fn new(pid: u32) -> Self {
+        Self { pid: Some(pid) }
+    }
+
+    fn disarm(&mut self) {
+        self.pid = None;
+    }
+}
+
+impl Drop for ChildKillGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid.take() {
+            kill_pid_tree(pid);
+        }
+    }
 }
 
 pub fn allocate_free_port() -> Result<u16, String> {
@@ -975,6 +1032,127 @@ fn forget_already_exited_sessions(sessions: &mut HashMap<String, RunningSession>
     }
 }
 
+const KERNEL_STARTUP_HANDSHAKE_WINDOW: Duration = Duration::from_secs(3);
+const KERNEL_STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(75);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct KernelStartupFailure {
+    pub exit_code: Option<i32>,
+    pub hint: &'static str,
+}
+
+impl KernelStartupFailure {
+    pub(crate) fn message(&self, kernel_exe: &Path) -> String {
+        let path_units = kernel_exe_path_units(kernel_exe);
+        match self.exit_code {
+            Some(code) => format!(
+                "浏览器内核启动失败：{}（退出码 {} / 0x{:08X}，内核路径长度 {}）",
+                self.hint,
+                code,
+                code as u32,
+                path_units
+            ),
+            None => format!(
+                "浏览器内核启动失败：{}（无退出码，内核路径长度 {}）",
+                self.hint, path_units
+            ),
+        }
+    }
+}
+
+pub(crate) fn diagnose_kernel_startup_exit(
+    kernel_exe: &Path,
+    exit_code: Option<i32>,
+) -> KernelStartupFailure {
+    let path_units = kernel_exe_path_units(kernel_exe);
+    let hint = match exit_code {
+        Some(code) if code == -2147483645 || (code as u32) == 0x8000_0003 => {
+            if path_units > WINDOWS_SAFE_KERNEL_EXE_PATH_UNITS {
+                "浏览器内核异常退出（STATUS_BREAKPOINT），当前内核路径过长，请将内核移动到较短目录后重试"
+            } else {
+                "浏览器内核异常退出（STATUS_BREAKPOINT），可能是内核文件异常、路径过长或运行环境被拦截"
+            }
+        }
+        Some(code) if (code as u32) == 0xC000_0005 => {
+            "浏览器内核访问冲突（STATUS_ACCESS_VIOLATION），请检查内核完整性与运行环境"
+        }
+        Some(code) if (code as u32) == 0xC000_0135 => {
+            "缺少内核依赖 DLL 或内核文件不完整，请重新安装内核"
+        }
+        Some(code) if (code as u32) == 0xC000_0142 => {
+            "内核 DLL 初始化失败，请检查内核完整性与目录权限"
+        }
+        Some(code) if code == 5 || (code as u32) == 0xC000_0022 => {
+            "目录权限不足，请检查内核目录与环境数据目录的访问权限"
+        }
+        Some(0) => "进程启动后立即退出，请检查启动参数、内核路径或窗口是否被关闭",
+        Some(_) => "浏览器内核启动后提前退出，请检查内核完整性、路径长度与目录权限",
+        None => "浏览器进程被系统或信号提前终止",
+    };
+    KernelStartupFailure { exit_code, hint }
+}
+
+fn kernel_startup_exit_error(
+    kernel_exe: &Path,
+    status: std::process::ExitStatus,
+) -> String {
+    diagnose_kernel_startup_exit(kernel_exe, status.code()).message(kernel_exe)
+}
+
+async fn wait_for_kernel_startup(
+    child: &mut Child,
+    kernel_exe: &Path,
+    cdp_port: Option<u16>,
+    handshake_window: Duration,
+) -> Result<(Option<String>, Option<String>), String> {
+    let mut cdp_note = None;
+    if let Some(port) = cdp_port {
+        let cdp_ready = cdp::wait_cdp_ready(port, cdp::DEFAULT_CDP_TIMEOUT);
+        tokio::pin!(cdp_ready);
+        loop {
+            tokio::select! {
+                result = &mut cdp_ready => {
+                    if let Some(status) = child
+                        .try_wait()
+                        .map_err(|e| format!("读取浏览器进程状态失败：{e}"))?
+                    {
+                        return Err(kernel_startup_exit_error(kernel_exe, status));
+                    }
+                    return match result {
+                        Ok(ws_endpoint) => Ok((Some(ws_endpoint), None)),
+                        Err(error) => {
+                            cdp_note = Some(error);
+                            Ok((None, cdp_note))
+                        }
+                    };
+                }
+                _ = tokio::time::sleep(KERNEL_STARTUP_POLL_INTERVAL) => {
+                    if let Some(status) = child
+                        .try_wait()
+                        .map_err(|e| format!("读取浏览器进程状态失败：{e}"))?
+                    {
+                        return Err(kernel_startup_exit_error(kernel_exe, status));
+                    }
+                }
+            }
+        }
+    }
+
+    let deadline = Instant::now() + handshake_window;
+    loop {
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|e| format!("读取浏览器进程状态失败：{e}"))?
+        {
+            return Err(kernel_startup_exit_error(kernel_exe, status));
+        }
+        if Instant::now() >= deadline {
+            return Ok((None, cdp_note));
+        }
+        tokio::time::sleep(KERNEL_STARTUP_POLL_INTERVAL).await;
+    }
+}
+
 async fn resolve_launch_proxy(
     proxy: Option<&ProxyConfig>,
     proxy_check: &mut Option<IpCheckResult>,
@@ -1013,6 +1191,14 @@ pub async fn launch_profile_session(
             return Err(format!("环境「{}」已在运行中，单实例锁禁止重复打开", profile.name));
         }
     }
+    let _launch_reservation = manager.reserve_launch(&profile.id, &profile.name)?;
+    {
+        let mut sessions = manager.sessions.lock().await;
+        forget_already_exited_sessions(&mut sessions);
+        if sessions.contains_key(&profile.id) {
+            return Err(format!("环境「{}」已在运行中，单实例锁禁止重复打开", profile.name));
+        }
+    }
 
     if settings.launch_require_proxy && proxy.is_none() {
         return Err(format!(
@@ -1037,7 +1223,7 @@ pub async fn launch_profile_session(
 
     let effective_profile =
         resolve_effective_profile_with_proxy(profile, proxy, resolved_check.as_ref());
-    let kernel_exe = resolve_kernel_executable(&settings.kernel_version)?;
+    let kernel_exe = prepare_kernel_for_launch(&resolve_kernel_executable(&settings.kernel_version)?)?;
     let user_data_dir = data_dir.join("profiles").join(&profile.id);
     fs::create_dir_all(&user_data_dir).map_err(|e| format!("创建环境数据目录失败: {e}"))?;
     #[cfg(target_os = "linux")]
@@ -1095,14 +1281,45 @@ pub async fn launch_profile_session(
         .spawn()
         .map_err(|e| format!("启动浏览器内核失败 ({}): {e}", kernel_exe.display()))?;
     let pid = child.id();
+    let mut child_cleanup = ChildKillGuard::new(pid);
     let started_at = chrono::Local::now().to_rfc3339();
+
+    // Wait through the startup handshake before reporting success. Chromium can
+    // stay alive briefly and then exit (for example on a path/sandbox failure),
+    // which previously produced a false "环境已启动" followed by a silent stop.
+    let (prefetched_ws, cdp_error_note) = match wait_for_kernel_startup(
+        &mut child,
+        &kernel_exe,
+        cdp_port,
+        KERNEL_STARTUP_HANDSHAKE_WINDOW,
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => {
+            if let Some(ref mut bridge) = bridge {
+                bridge.stop();
+            }
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    let _ = child.wait();
+                }
+                _ => {
+                    kill_pid_tree(pid);
+                    let _ = child.wait();
+                }
+            }
+            child_cleanup.disarm();
+            return Err(error);
+        }
+    };
 
     let mut view = RunningSessionView {
         profile_id: profile.id.clone(),
         mode: mode.clone(),
         pid,
         cdp_port,
-        ws_endpoint: None,
+        ws_endpoint: prefetched_ws.clone(),
         bridge_port,
         started_at: started_at.clone(),
         needs_human: false,
@@ -1116,6 +1333,7 @@ pub async fn launch_profile_session(
         }
         kill_pid_tree(pid);
         let _ = child.wait();
+        child_cleanup.disarm();
         return Err(format!("环境「{}」已在运行中，单实例锁禁止重复打开", profile.name));
     }
     sessions.insert(
@@ -1125,7 +1343,7 @@ pub async fn launch_profile_session(
             mode,
             pid,
             cdp_port,
-            ws_endpoint: None,
+            ws_endpoint: prefetched_ws.clone(),
             bridge_port,
             started_at,
             started_instant: Instant::now(),
@@ -1140,6 +1358,7 @@ pub async fn launch_profile_session(
             spoof_focus: effective_profile.spoof_focus_visibility,
         },
     );
+    child_cleanup.disarm();
     // 启动检查与单实例锁已完成：释放会话表，避免 CDP 就绪等待阻塞会话列表/关闭操作。
     drop(sessions);
 
@@ -1152,7 +1371,13 @@ pub async fn launch_profile_session(
         notes.push(note.clone());
     }
     if let Some(port) = cdp_port {
-        match cdp::wait_cdp_ready(port, cdp::DEFAULT_CDP_TIMEOUT).await {
+        let ready = match prefetched_ws {
+            Some(ws_endpoint) => Ok(ws_endpoint),
+            None => Err(cdp_error_note
+                .clone()
+                .unwrap_or_else(|| "CDP 未就绪".to_string())),
+        };
+        match ready {
             Ok(ws_endpoint) => {
                 view.ws_endpoint = Some(ws_endpoint.clone());
                 {
@@ -2717,5 +2942,90 @@ function run(argv) {
             (w1 - w2).abs() > 1e-7,
             "different seeds should produce distinct measureText widths: w1={w1}, w2={w2}"
         );
+    }
+
+    #[test]
+    fn kernel_startup_failure_includes_exit_code_and_actionable_hint() {
+        let exe = Path::new(r"C:\very\long\path\chrome.exe");
+        let breakpoint = diagnose_kernel_startup_exit(exe, Some(-2147483645));
+        assert_eq!(breakpoint.exit_code, Some(-2147483645));
+        assert!(breakpoint.hint.contains("STATUS_BREAKPOINT"));
+        let message = breakpoint.message(exe);
+        assert!(message.contains("0x80000003"));
+        assert!(message.contains("内核路径长度"));
+
+        let zero = diagnose_kernel_startup_exit(exe, Some(0));
+        assert!(zero.hint.contains("立即退出"));
+        let denied = diagnose_kernel_startup_exit(exe, Some(5));
+        assert!(denied.hint.contains("权限"));
+    }
+
+    #[tokio::test]
+    async fn kernel_startup_handshake_reports_immediate_child_exit() {
+        let mut command = if cfg!(windows) {
+            let mut command = Command::new("cmd");
+            command.args(["/C", "exit", "7"]);
+            command
+        } else {
+            let mut command = Command::new("sh");
+            command.args(["-c", "exit 7"]);
+            command
+        };
+        command.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        let mut child = command.spawn().expect("spawn early-exit helper");
+        let error = wait_for_kernel_startup(
+            &mut child,
+            Path::new("chrome.exe"),
+            None,
+            Duration::from_millis(800),
+        )
+        .await
+        .expect_err("immediate child exit must fail the handshake");
+        assert!(error.contains("退出码 7"), "unexpected error: {error}");
+        assert!(error.contains("内核路径长度"), "unexpected error: {error}");
+    }
+
+    #[tokio::test]
+    async fn kernel_startup_handshake_accepts_surviving_child() {
+        let mut command = if cfg!(windows) {
+            let mut command = Command::new("cmd");
+            command.args(["/C", "ping", "-n", "2", "127.0.0.1"]);
+            command
+        } else {
+            let mut command = Command::new("sh");
+            command.args(["-c", "sleep 1"]);
+            command
+        };
+        command.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        let mut child = command.spawn().expect("spawn surviving helper");
+        let outcome = wait_for_kernel_startup(
+            &mut child,
+            Path::new("chrome.exe"),
+            None,
+            Duration::from_millis(120),
+        )
+        .await
+        .expect("surviving child should pass the handshake");
+        assert_eq!(outcome, (None, None));
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[tokio::test]
+    async fn launch_reservation_blocks_concurrent_launch_until_released() {
+        let manager = SessionManager::default();
+        let reservation = manager
+            .reserve_launch("prof-same", "同名环境")
+            .expect("first launch reservation");
+        let second = manager
+            .reserve_launch("prof-same", "同名环境")
+            .err()
+            .expect("concurrent launch must be rejected");
+        assert!(second.contains("正在启动中"), "unexpected error: {second}");
+        drop(reservation);
+        let next = manager
+            .reserve_launch("prof-same", "同名环境")
+            .expect("reservation released on drop");
+        drop(next);
     }
 }

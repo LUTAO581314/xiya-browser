@@ -1,5 +1,6 @@
 import { AlertTriangle } from 'lucide-react';
 import type { K30InstanceView } from '../edgeUtils';
+import { useEscapeToClose } from '../../../hooks/useEscapeToClose';
 
 export function EdgeAssignProxyModal({
   selectedIds,
@@ -16,6 +17,7 @@ export function EdgeAssignProxyModal({
   onClose: () => void;
   onAssign: () => void;
 }) {
+  useEscapeToClose(true, false, onClose);
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
       <div className="xiya-card-elevated max-w-md w-full p-5 space-y-4 text-xs">
@@ -74,6 +76,7 @@ export function EdgeStopProxyConfirmModal({
   onCancel: () => void;
   onConfirm: () => void;
 }) {
+  useEscapeToClose(true, false, onCancel);
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
       <div className="xiya-card-elevated max-w-sm w-full p-5 space-y-3 text-xs">
@@ -110,6 +113,7 @@ export function EdgeDeleteConfirmModal({
   onCancel: () => void;
   onConfirm: () => void;
 }) {
+  useEscapeToClose(true, false, onCancel);
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
       <div className="xiya-card-elevated max-w-sm w-full p-5 space-y-3 text-xs">

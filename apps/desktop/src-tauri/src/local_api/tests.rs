@@ -1469,6 +1469,7 @@
                 base_url: format!("http://127.0.0.1:{port}"),
                 note: String::new(),
                 is_default: true,
+                ..Default::default()
             });
             Ok(())
         })

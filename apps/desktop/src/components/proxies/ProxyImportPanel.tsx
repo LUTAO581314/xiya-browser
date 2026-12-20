@@ -11,6 +11,7 @@ import {
   type ProxyProtocol
 } from '../../utils/proxyParser';
 import type { CreateProxyInput, ProxyView } from '../../types';
+import { useEscapeToClose } from '../../hooks/useEscapeToClose';
 
 interface PreviewRow {
   parsed: ParsedProxyLine;
@@ -48,6 +49,7 @@ export function ProxyImportPanel({ open, proxies, onImportProxies, onClose }: Pr
   const [importing, setImporting] = useState(false);
   const [clipboardMsg, setClipboardMsg] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  useEscapeToClose(open, importing, onClose);
 
   const previewRows = useMemo<PreviewRow[]>(() => {
     if (!rawText.trim()) return [];

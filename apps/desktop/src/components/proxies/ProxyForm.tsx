@@ -8,6 +8,7 @@ import {
   type ProxyProtocol
 } from '../../utils/proxyParser';
 import type { CreateProxyInput, ProxyView } from '../../types';
+import { useEscapeToClose } from '../../hooks/useEscapeToClose';
 
 interface Props {
   editing: ProxyView | null;
@@ -38,6 +39,12 @@ export function ProxyForm({
   const [expectedCountry, setExpectedCountry] = useState(editing?.expectedCountry ?? '');
   const [removePassword, setRemovePassword] = useState(false);
   const formRef = useRef<HTMLFormElement>(null);
+  useEscapeToClose(true, saving, () => {
+    if (saving) return;
+    setPassword('');
+    setSmartLine('');
+    onClose();
+  });
 
   useEffect(() => {
     if (editing) {

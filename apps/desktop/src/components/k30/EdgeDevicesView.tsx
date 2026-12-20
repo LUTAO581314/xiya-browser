@@ -28,9 +28,10 @@ import {
 interface EdgeDevicesViewProps {
   proxies: ProxyView[];
   onNotify?: (msg: string, tone?: 'info' | 'success' | 'error') => void;
+  onOpenRelay?: () => void;
 }
 
-export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
+export function EdgeDevicesView({ proxies, onNotify, onOpenRelay }: EdgeDevicesViewProps) {
   const notify = useCallback(
     (msg: string, tone: 'info' | 'success' | 'error' = 'info') => {
       onNotify?.(msg, tone);
@@ -39,13 +40,14 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
   );
 
   const {
-    hosts, loadingHosts, setActiveHostId, overview, instances, loadingOverview, hostError,
+    hosts, loadingHosts, relayHostsInfo, relayStatus, setActiveHostId, overview, instances, loadingOverview, hostError,
     vpnNodes, globalDefault, thumbnails, loadingThumbs, busyKey, busyProxyIds, setBusyProxyIds,
     proxyProbes, setProxyProbes, probingIds, setProbingIds, activeHost, defaultBypassIps,
     loadMeta, loadOverview, refreshThumbnails, handleAction, clearProbeDisplay, isProbeCurrent,
     beginBindProbe, resetProbe, scheduleProbe, hostModalOpen, setHostModalOpen, editingHost,
     hostFormName, setHostFormName, hostFormUrl, setHostFormUrl, hostFormNote, setHostFormNote,
-    savingHost, openAddHost, openEditHost, handleSaveHost, handleDeleteHost
+    hostFormShare, setHostFormShare, savingHost, openAddHost, openEditHost, handleSaveHost,
+    handleDeleteHost, setHostRelayShare
   } = useEdgeInstances(notify);
 
   // Filters & view
@@ -263,10 +265,12 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
             name={hostFormName}
             url={hostFormUrl}
             note={hostFormNote}
+            shareViaRelay={hostFormShare}
             saving={savingHost}
             onName={setHostFormName}
             onUrl={setHostFormUrl}
             onNote={setHostFormNote}
+            onShareViaRelay={setHostFormShare}
             onCancel={() => setHostModalOpen(false)}
             onSave={() => void handleSaveHost()}
           />
@@ -288,11 +292,17 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
         selectedIds={selectedIds}
         busyKey={busyKey}
         hostError={hostError}
+        relayHostsInfo={relayHostsInfo}
+        relayStatus={relayStatus}
         onSelectHost={setActiveHostId}
         onAddHost={openAddHost}
         onEditHost={openEditHost}
         onDeleteHost={handleDeleteHost}
         onApplyGlobal={handleApplyGlobal}
+        onToggleShare={(share) => {
+          if (activeHost) void setHostRelayShare(activeHost, share);
+        }}
+        onOpenRelay={onOpenRelay}
       />
 
       {/* VMOS 风格选择与批量操作栏 */}
@@ -318,7 +328,13 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
         onRefreshThumbnails={refreshThumbnails}
         loadingOverview={loadingOverview}
         onRefresh={refreshAll}
-        onOpenCreate={() => setCreateModalOpen(true)}
+        onOpenCreate={() => {
+          if (activeHost?.mode === 'team_relay') {
+            notify('团队中继宿主机暂不支持在本机创建云手机，请在宿主端操作', 'info');
+            return;
+          }
+          setCreateModalOpen(true);
+        }}
         batchMenuOpen={batchMenuOpen}
         setBatchMenuOpen={setBatchMenuOpen}
         batchMenuRef={batchMenuRef}
@@ -399,10 +415,12 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
           name={hostFormName}
           url={hostFormUrl}
           note={hostFormNote}
+          shareViaRelay={hostFormShare}
           saving={savingHost}
           onName={setHostFormName}
           onUrl={setHostFormUrl}
           onNote={setHostFormNote}
+          onShareViaRelay={setHostFormShare}
           onCancel={() => setHostModalOpen(false)}
           onSave={() => void handleSaveHost()}
         />
@@ -411,6 +429,7 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
       <CreateEdgeInstanceModal
         open={createModalOpen}
         hostId={activeHost?.id ?? ''}
+        hostOffline={Boolean(hostError) || (overview !== null && !overview.online)}
         images={overview?.images ?? []}
         adiList={overview?.adiList ?? []}
         onClose={() => setCreateModalOpen(false)}

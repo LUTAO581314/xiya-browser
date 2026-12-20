@@ -22,6 +22,8 @@ interface Props {
   soundAlert: boolean;
   onCloseProfile: (id: string) => Promise<void>;
   onTakeoverChange: (session: RunningSessionView, needsHuman: boolean) => void;
+  initialTab?: 'api' | 'sessions' | 'remote' | null;
+  tabRequest?: number;
 }
 
 const button = 'xiya-btn-secondary px-3 py-1.5 text-xs';
@@ -211,7 +213,15 @@ async function playAlert(context: AudioContext) {
   oscillator.stop(start + 0.29);
 }
 
-export function ApiView({ profiles, runningSessions, soundAlert, onCloseProfile, onTakeoverChange }: Props) {
+export function ApiView({
+  profiles,
+  runningSessions,
+  soundAlert,
+  onCloseProfile,
+  onTakeoverChange,
+  initialTab,
+  tabRequest
+}: Props) {
   const [tab, setTab] = useState<'api' | 'sessions' | 'remote'>('api');
   const [status, setStatus] = useState<LocalApiStatus | null>(null);
   const [enabled, setEnabled] = useState(false);
@@ -222,6 +232,10 @@ export function ApiView({ profiles, runningSessions, soundAlert, onCloseProfile,
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState('');
   const [error, setError] = useState('');
+
+  useEffect(() => {
+    if (initialTab) setTab(initialTab);
+  }, [initialTab, tabRequest]);
 
   function sync(next: LocalApiStatus) {
     setStatus(next);

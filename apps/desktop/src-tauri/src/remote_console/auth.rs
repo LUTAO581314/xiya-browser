@@ -286,3 +286,65 @@ pub(crate) fn authorize_headers(
         None => Err(AuthError::Missing),
     }
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TeamIdentity {
+    pub user_id: String,
+    pub username: String,
+    pub role: String,
+}
+
+impl TeamIdentity {
+    pub(crate) fn is_viewer(&self) -> bool {
+        self.role == "viewer"
+    }
+
+    pub(crate) fn is_admin(&self) -> bool {
+        matches!(self.role.as_str(), "owner" | "admin")
+    }
+}
+
+/// Trusted member identity injected by Team Server for `/relay/edge/*` calls.
+/// It is accepted only when the loopback relay bridge marker and the
+/// per-process internal token both match. Direct browser cookies/Bearer tokens
+/// never take this path.
+pub(crate) fn resolve_team_identity(headers: &HeaderMap) -> Option<TeamIdentity> {
+    let relay_via = headers
+        .get("x-xiya-relay-via")
+        .and_then(|value| value.to_str().ok())?;
+    if relay_via.trim() != "1" {
+        return None;
+    }
+    let internal = headers
+        .get("x-xiya-relay-internal")
+        .and_then(|value| value.to_str().ok())?;
+    if !tokens_match(internal.trim(), super::relay_internal_token()) {
+        return None;
+    }
+    let user_id = headers
+        .get("x-xiya-team-user-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?
+        .to_string();
+    let username = headers
+        .get("x-xiya-team-username")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?
+        .to_string();
+    let role = headers
+        .get("x-xiya-team-role")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?
+        .to_string();
+    if !matches!(role.as_str(), "owner" | "admin" | "operator" | "viewer") {
+        return None;
+    }
+    Some(TeamIdentity {
+        user_id,
+        username,
+        role,
+    })
+}

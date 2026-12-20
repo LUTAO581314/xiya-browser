@@ -1,15 +1,15 @@
-# Xiya Browser 代码质量审计与门禁基线（v0.4.3）
+# Xiya Browser 代码质量审计与门禁基线（v0.5.0）
 
 > 本报告由 `python tools/quality/check_quality.py --report docs/code-quality-audit.md` 生成。
 > 指标用于治理趋势与防回退，不等同于完整的安全审计或运行时验证。
 
 ## 1. 基线与门禁状态
 
-- 静态门禁：**通过**（0 个阻断项，22 个提示项）
-- 生产源码：**168** 个文件、**82,957** 行
-- 测试：**397** 个测试用例（Rust 386，Node 11），分布在 11 个独立测试文件（13,630 行）和 42 个含内联测试的 Rust 源文件
-- 大型文件：30 个超过建议关注阈值 800 行，其中 14 个登记参考行数；行数仅作治理提示，不阻断正常修复
-- 跨文件重复：125 个 8 行重复窗口，覆盖约 1.0% 的规范化生产源码行
+- 静态门禁：**通过**（0 个阻断项，29 个提示项）
+- 生产源码：**178** 个文件、**90,377** 行
+- 测试：**429** 个测试用例（Rust 418，Node 11），分布在 11 个独立测试文件（14,516 行）和 45 个含内联测试的 Rust 源文件
+- 大型文件：32 个超过建议关注阈值 800 行，其中 14 个登记参考行数；行数仅作治理提示，不阻断正常修复
+- 跨文件重复：138 个 8 行重复窗口，覆盖约 1.0% 的规范化生产源码行
 - 高风险模式：`.ok()?` 静默丢弃 15 处，`unsafe` 20 处，TODO/FIXME/XXX/HACK 0 处
 
 ## 2. 自动检查范围
@@ -29,31 +29,31 @@
 
 | 行数 | 文件 | 参考行数 | 提示 |
 |---:|---|---:|---|
-| 2721 | `apps/desktop/src-tauri/src/launcher.rs` | 2645 | 高于参考值（提示） |
-| 2333 | `apps/desktop/src-tauri/src/lib.rs` | 2283 | 高于参考值（提示） |
-| 1970 | `apps/desktop/src/components/TeamView.tsx` | 2043 | 参考值内 |
-| 1901 | `apps/desktop/src/components/ProfileDrawer.tsx` | 1901 | 参考值 |
-| 1794 | `apps/team-server/src/relay.rs` | 1794 | 参考值 |
+| 3031 | `apps/desktop/src-tauri/src/launcher.rs` | 2645 | 高于参考值（提示） |
+| 2522 | `apps/team-server/src/relay.rs` | 1794 | 高于参考值（提示） |
+| 2336 | `apps/desktop/src-tauri/src/lib.rs` | 2283 | 高于参考值（提示） |
+| 1966 | `apps/desktop/src/components/TeamView.tsx` | 2043 | 参考值内 |
+| 1902 | `apps/desktop/src/components/ProfileDrawer.tsx` | 1901 | 高于参考值（提示） |
+| 1885 | `apps/desktop/src-tauri/src/remote_console/k30_remote.rs` | — | 超软阈值（提示） |
+| 1693 | `apps/desktop/src-tauri/src/proxy_bridge.rs` | 1471 | 高于参考值（提示） |
 | 1641 | `apps/team-server/src/hub.rs` | 1627 | 高于参考值（提示） |
-| 1635 | `apps/desktop/src/components/TeamHubView.tsx` | 1635 | 参考值 |
-| 1529 | `apps/team-server/src/api.rs` | 1529 | 参考值 |
-| 1520 | `apps/desktop/src/components/ApiView.tsx` | 1498 | 高于参考值（提示） |
-| 1471 | `apps/desktop/src-tauri/src/proxy_bridge.rs` | 1471 | 参考值 |
+| 1636 | `apps/desktop/src/components/TeamHubView.tsx` | 1635 | 高于参考值（提示） |
+| 1619 | `apps/desktop/src-tauri/src/relay.rs` | 1255 | 高于参考值（提示） |
+| 1611 | `apps/desktop/src-tauri/src/k30/stream_bridge.rs` | — | 超软阈值（提示） |
+| 1539 | `apps/team-server/src/api.rs` | 1529 | 高于参考值（提示） |
+| 1534 | `apps/desktop/src/components/ApiView.tsx` | 1498 | 高于参考值（提示） |
 | 1425 | `apps/desktop/src-tauri/src/team_hub.rs` | 1288 | 高于参考值（提示） |
 | 1325 | `apps/desktop/src-tauri/src/cookie_bot.rs` | 1325 | 参考值 |
-| 1287 | `apps/desktop/src/components/k30/edgeProxyState.ts` | — | 超软阈值（提示） |
 | 1276 | `apps/desktop/src-tauri/src/team_sync/session_pack/portable.rs` | — | 超软阈值（提示） |
-| 1269 | `apps/desktop/src-tauri/src/relay.rs` | 1255 | 高于参考值（提示） |
 | 1242 | `apps/desktop/src-tauri/src/remote_console/screencast.rs` | 1242 | 参考值 |
-| 1200 | `apps/desktop/src/App.tsx` | — | 超软阈值（提示） |
+| 1231 | `apps/desktop/src/App.tsx` | — | 超软阈值（提示） |
+| 1159 | `apps/desktop/src/components/k30/EdgeScreenPlayer.tsx` | — | 超软阈值（提示） |
 | 1155 | `tools/local-api/xiya-agent-sdk.mjs` | — | 超软阈值（提示） |
 | 1154 | `apps/desktop/src-tauri/src/team_sync/snapshot.rs` | — | 超软阈值（提示） |
+| 1111 | `apps/desktop/src/components/k30/edgeProxyState.ts` | — | 超软阈值（提示） |
 | 1094 | `apps/desktop/src-tauri/src/team_resources.rs` | — | 超软阈值（提示） |
 | 1050 | `apps/desktop/src/components/ProfilesView.tsx` | — | 超软阈值（提示） |
-| 1017 | `apps/desktop/src/components/k30/EdgeProxyModal.tsx` | — | 超软阈值（提示） |
-| 1004 | `apps/desktop/src-tauri/src/hygiene.rs` | — | 超软阈值（提示） |
-| 999 | `apps/desktop/src-tauri/src/session_lifecycle.rs` | — | 超软阈值（提示） |
-| 988 | `apps/desktop/src/components/k30/EdgeScreenPlayer.tsx` | — | 超软阈值（提示） |
+| 1020 | `apps/desktop/src/components/k30/EdgeProxyModal.tsx` | — | 超软阈值（提示） |
 
 ## 4. 复杂度热点（Rust 分支代理指标）
 
@@ -68,11 +68,11 @@
 | 48 | 165 | `apps/desktop/src-tauri/src/team_sync/session_pack.rs:519` `unpack_session_with_mode` |
 | 45 | 210 | `apps/desktop/src-tauri/src/proxy_bridge.rs:539` `handle_client_connection` |
 | 45 | 179 | `apps/desktop/src-tauri/src/consistency.rs:169` `validate_and_align_profile_with_host` |
+| 42 | 268 | `apps/desktop/src-tauri/src/launcher.rs:1176` `launch_profile_session` |
 | 40 | 180 | `apps/desktop/src-tauri/src/hygiene.rs:613` `clean_state_hygiene` |
 | 39 | 226 | `apps/desktop/src-tauri/src/team_sync/share.rs:92` `team_share_profiles_in` |
 | 39 | 162 | `apps/team-server/src/hub.rs:807` `create_post` |
 | 38 | 195 | `apps/desktop/src-tauri/src/team_sync/snapshot.rs:258` `push_profile_snapshot_outcome` |
-| 36 | 173 | `apps/desktop/src-tauri/src/team_hub.rs:729` `download_media_to_path` |
 
 | 行数 | 分支代理 | 函数 |
 |---:|---:|---|
@@ -81,13 +81,13 @@
 | 355 | 52 | `apps/desktop/src-tauri/src/local_api/rest.rs:396` `rest` |
 | 330 | 49 | `apps/desktop/src-tauri/src/local_api/mcp.rs:203` `mcp_page_tools` |
 | 307 | 0 | `apps/desktop/src-tauri/src/local_api/tools.rs:45` `tools` |
+| 285 | 28 | `apps/team-server/src/relay.rs:1428` `public_ws` |
+| 268 | 42 | `apps/desktop/src-tauri/src/launcher.rs:1176` `launch_profile_session` |
 | 232 | 34 | `apps/desktop/src-tauri/src/local_api/k30_mcp.rs:340` `dispatch_edge_tool` |
-| 226 | 8 | `apps/desktop/src-tauri/src/lib.rs:1469` `run` |
+| 229 | 8 | `apps/desktop/src-tauri/src/lib.rs:1469` `run` |
 | 226 | 39 | `apps/desktop/src-tauri/src/team_sync/share.rs:92` `team_share_profiles_in` |
-| 221 | 34 | `apps/desktop/src-tauri/src/launcher.rs:998` `launch_profile_session` |
+| 219 | 29 | `apps/desktop/src-tauri/src/remote_console/k30_stream_relay.rs:184` `handle_stream` |
 | 210 | 45 | `apps/desktop/src-tauri/src/proxy_bridge.rs:539` `handle_client_connection` |
-| 210 | 19 | `apps/desktop/src-tauri/src/team_sync/snapshot.rs:787` `finalize_close_with_report` |
-| 207 | 33 | `apps/desktop/src-tauri/src/local_api/mcp.rs:534` `mcp_hub_tools` |
 
 ## 5. 重复代码热点
 
@@ -101,10 +101,10 @@
 | 11 | `apps/desktop/src/components/k30/EdgeDevicesView.tsx` | `apps/desktop/src/components/k30/devices/useEdgeProxyActions.ts` |
 | 9 | `apps/desktop/src/components/ExtensionsView.tsx` | `apps/desktop/src/components/proxies/ProxyRow.tsx` |
 | 8 | `apps/desktop/src/App.tsx` | `apps/desktop/src/hooks/useTeamSync.ts` |
+| 8 | `apps/desktop/src-tauri/src/local_api/k30_routes.rs` | `apps/desktop/src-tauri/src/remote_console/k30_remote.rs` |
 | 6 | `apps/desktop/src/components/ApiView.tsx` | `apps/desktop/src/utils/alert.ts` |
 | 5 | `apps/desktop/src/api/team.ts` | `apps/desktop/src/components/TeamHubView.tsx` |
-| 4 | `apps/desktop/src/components/NewProfileModal.tsx` | `apps/desktop/src/components/ProfileDrawer.tsx` |
-| 4 | `apps/desktop/src-tauri/src/consistency.rs` | `apps/desktop/src-tauri/src/hygiene.rs` |
+| 5 | `apps/desktop/src-tauri/src/remote_console/k30_stream_relay.rs` | `apps/team-server/src/relay_edge.rs` |
 
 ## 6. 风险模式分布
 
@@ -137,18 +137,18 @@
 - Rust: `apps/desktop/src-tauri/src/team_sync/session_pack/portable.rs:364 `secure_store_rejects_unavailable_service``
 - Rust: `apps/desktop/src-tauri/src/team_sync/session_pack/portable.rs:375 `secure_store_rejects_failed_key_persistence``
 - Rust: `apps/desktop/src-tauri/src/team_sync/session_pack/portable.rs:384 `secure_store_verifies_created_key``
-- TS/JS: `apps/desktop/src/api/k30.ts:31 `k30ListImages``
-- TS/JS: `apps/desktop/src/api/k30.ts:36 `k30ListAdi``
-- TS/JS: `apps/desktop/src/api/k30.ts:168 `k30FetchSubscription``
-- TS/JS: `apps/desktop/src/api/k30.ts:185 `k30SaveVpnNodes``
-- TS/JS: `apps/desktop/src/api/k30.ts:322 `k30ListStreamSessions``
+- TS/JS: `apps/desktop/src/api/k30.ts:46 `k30ListImages``
+- TS/JS: `apps/desktop/src/api/k30.ts:51 `k30ListAdi``
+- TS/JS: `apps/desktop/src/api/k30.ts:183 `k30FetchSubscription``
+- TS/JS: `apps/desktop/src/api/k30.ts:200 `k30SaveVpnNodes``
+- TS/JS: `apps/desktop/src/api/k30.ts:346 `k30ListStreamSessions``
 - TS/JS: `apps/desktop/src/api/profiles.ts:193 `deleteProfile``
 - TS/JS: `apps/desktop/src/api/system.ts:72 `listExtensions``
 - TS/JS: `apps/desktop/src/api/system.ts:107 `listKernels``
 - TS/JS: `apps/desktop/src/api/team.ts:88 `teamSyncPull``
 - TS/JS: `apps/desktop/src/components/k30/edgeFormatters.ts:6 `redactProxyDisplay``
 - TS/JS: `apps/desktop/src/components/k30/edgeProxyPayload.ts:295 `vpnNodeRawConfig``
-- TS/JS: `apps/desktop/src/components/k30/edgeProxyState.ts:859 `buildK30ProxyRequestFromXiyaProxy``
+- TS/JS: `apps/desktop/src/components/k30/edgeProxyState.ts:887 `buildK30ProxyRequestFromXiyaProxy``
 
 ## 8. 优先整改清单
 
@@ -171,25 +171,32 @@ CI 在 `.github/workflows/ci.yml` 的 `quality-gate` 任务中执行静态门禁
 
 ## 提示项
 
-- apps/desktop/src/App.tsx: 1200 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
-- apps/desktop/src/components/ApiView.tsx: 1520 lines is above advisory reference 1498 (non-blocking); review whether a focused extraction is warranted
-- apps/desktop/src/components/k30/EdgeProxyModal.tsx: 1017 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
-- apps/desktop/src/components/k30/edgeProxyState.ts: 1287 lines is above advisory review threshold 1200 (non-blocking)
-- apps/desktop/src/components/k30/EdgeScreenPlayer.tsx: 988 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
+- apps/desktop/src/App.tsx: 1231 lines is above advisory review threshold 1200 (non-blocking)
+- apps/desktop/src/components/ApiView.tsx: 1534 lines is above advisory reference 1498 (non-blocking); review whether a focused extraction is warranted
+- apps/desktop/src/components/k30/EdgeProxyModal.tsx: 1020 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
+- apps/desktop/src/components/k30/edgeProxyState.ts: 1111 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
+- apps/desktop/src/components/k30/EdgeScreenPlayer.tsx: 1159 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
 - apps/desktop/src/components/NewProfileModal.tsx: 879 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
+- apps/desktop/src/components/ProfileDrawer.tsx: 1902 lines is above advisory reference 1901 (non-blocking); review whether a focused extraction is warranted
 - apps/desktop/src/components/ProfilesView.tsx: 1050 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
+- apps/desktop/src/components/TeamHubView.tsx: 1636 lines is above advisory reference 1635 (non-blocking); review whether a focused extraction is warranted
 - apps/desktop/src-tauri/src/hygiene.rs: 1004 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
-- apps/desktop/src-tauri/src/launcher.rs: 2721 lines is above advisory reference 2645 (non-blocking); review whether a focused extraction is warranted
-- apps/desktop/src-tauri/src/lib.rs: 2333 lines is above advisory reference 2283 (non-blocking); review whether a focused extraction is warranted
+- apps/desktop/src-tauri/src/k30/commands.rs: 924 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
+- apps/desktop/src-tauri/src/k30/stream_bridge.rs: 1611 lines is above advisory review threshold 1200 (non-blocking)
+- apps/desktop/src-tauri/src/launcher.rs: 3031 lines is above advisory reference 2645 (non-blocking); review whether a focused extraction is warranted
+- apps/desktop/src-tauri/src/lib.rs: 2336 lines is above advisory reference 2283 (non-blocking); review whether a focused extraction is warranted
 - apps/desktop/src-tauri/src/local_api/mcp.rs: 846 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
-- apps/desktop/src-tauri/src/relay.rs: 1269 lines is above advisory reference 1255 (non-blocking); review whether a focused extraction is warranted
-- apps/desktop/src-tauri/src/remote_console/http_api.rs: 947 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
-- apps/desktop/src-tauri/src/remote_console/k30_remote.rs: 934 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
+- apps/desktop/src-tauri/src/proxy_bridge.rs: 1693 lines is above advisory reference 1471 (non-blocking); review whether a focused extraction is warranted
+- apps/desktop/src-tauri/src/relay.rs: 1619 lines is above advisory reference 1255 (non-blocking); review whether a focused extraction is warranted
+- apps/desktop/src-tauri/src/remote_console/http_api.rs: 954 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
+- apps/desktop/src-tauri/src/remote_console/k30_remote.rs: 1885 lines is above advisory review threshold 1200 (non-blocking)
 - apps/desktop/src-tauri/src/session_lifecycle.rs: 999 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
 - apps/desktop/src-tauri/src/team_hub.rs: 1425 lines is above advisory reference 1288 (non-blocking); review whether a focused extraction is warranted
 - apps/desktop/src-tauri/src/team_resources.rs: 1094 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
 - apps/desktop/src-tauri/src/team_sync/session_pack/portable.rs: 1276 lines is above advisory review threshold 1200 (non-blocking)
 - apps/desktop/src-tauri/src/team_sync/session_pack.rs: 882 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
 - apps/desktop/src-tauri/src/team_sync/snapshot.rs: 1154 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
+- apps/team-server/src/api.rs: 1539 lines is above advisory reference 1529 (non-blocking); review whether a focused extraction is warranted
 - apps/team-server/src/hub.rs: 1641 lines is above advisory reference 1627 (non-blocking); review whether a focused extraction is warranted
+- apps/team-server/src/relay.rs: 2522 lines is above advisory reference 1794 (non-blocking); review whether a focused extraction is warranted
 - tools/local-api/xiya-agent-sdk.mjs: 1155 lines exceeds advisory soft limit 800; consider a focused module split when touching this file

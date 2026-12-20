@@ -53,6 +53,12 @@ pub(super) async fn post_csrf_middleware(
 
 pub(super) async fn serve(state: Arc<ServerState>, listener: TcpListener) {
     use axum::serve::ListenerExt as _;
+    let edge_get = super::k30_remote::edge_get_router().layer(
+        axum::middleware::from_fn(super::k30_remote::sanitize_team_response),
+    );
+    let edge_post = super::k30_remote::edge_post_router().layer(
+        axum::middleware::from_fn(super::k30_remote::sanitize_team_response),
+    );
     let csrf_posts = Router::new()
         .route("/remote/api/logout", post(api_logout))
         .route("/remote/api/profiles/{id}/launch", post(api_launch))
@@ -65,7 +71,7 @@ pub(super) async fn serve(state: Arc<ServerState>, listener: TcpListener) {
         .route("/remote/api/profiles/{id}/tabs/new", post(api_tab_new))
         .route("/remote/api/profiles/{id}/tabs/close", post(api_tab_close))
         .route("/remote/api/cookie-bot/stop", post(api_cookie_bot_stop))
-        .merge(super::k30_remote::edge_post_router())
+        .merge(edge_post)
         .route_layer(axum::middleware::from_fn(post_csrf_middleware));
     let router = Router::new()
         .route("/remote", get(index_page))
@@ -77,7 +83,8 @@ pub(super) async fn serve(state: Arc<ServerState>, listener: TcpListener) {
         .route("/remote/api/profiles/{id}/thumbnail", get(api_thumbnail))
         .route("/remote/api/profiles/{id}/credentials", get(api_credentials))
         .route("/remote/ws/screencast/{id}", get(ws_screencast))
-        .merge(super::k30_remote::edge_get_router())
+        .merge(edge_get)
+        .merge(super::k30_stream_relay::k30_stream_router())
         .merge(csrf_posts)
         .fallback(|| async { error_response(StatusCode::NOT_FOUND, "接口不存在") })
         .with_state(state);

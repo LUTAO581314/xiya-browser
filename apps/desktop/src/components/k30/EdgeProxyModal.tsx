@@ -1,3 +1,4 @@
+import { formatReadableError } from '../../utils/readableError';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
@@ -28,6 +29,7 @@ import {
   parseCommaLines,
   parseK30Error,
 } from './edgeUtils';
+import { useEscapeToClose } from '../../hooks/useEscapeToClose';
 
 type Tab = 'xiya' | 'uri' | 'advanced';
 
@@ -57,7 +59,7 @@ function errInfo(e: unknown): { code?: string; message: string } {
     typeof parsed === 'string' ? undefined : parsed?.code ?? (e as any)?.code;
   const message: string =
     (typeof parsed === 'string' ? parsed : parsed?.message) ||
-    (e instanceof Error ? e.message : String(e)) ||
+    (e instanceof Error ? e.message : formatReadableError(e)) ||
     '操作失败';
   return { code, message };
 }
@@ -94,6 +96,7 @@ export default function EdgeProxyModal({
   const [error, setError] = useState<string | null>(null);
   const [conflict, setConflict] = useState<{ message: string; tab: Tab } | null>(null);
   const [confirmStop, setConfirmStop] = useState(false);
+  useEscapeToClose(open, busy, onClose);
 
   // Xiya tab
   const [exitId, setExitId] = useState('');

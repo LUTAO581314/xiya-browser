@@ -4,6 +4,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 use crate::models::KernelInfo;
 
@@ -290,6 +291,253 @@ pub fn ensure_kernel_148_text_metrics_hotfix(chrome_exe: &Path) -> Result<bool, 
     Ok(true)
 }
 
+/// Chromium's Windows sandbox derives named-pipe paths from the executable
+/// path.  Keep the executable path well below that limit so the browser does
+/// not fail with an internal CHECK (observed as 0x80000003 in chrome.dll).
+pub(crate) const WINDOWS_SAFE_KERNEL_EXE_PATH_UNITS: usize = 120;
+const KERNEL_STAGE_MARKER: &str = ".xiya-kernel-source";
+
+pub(crate) fn kernel_exe_path_units(path: &Path) -> usize {
+    path.to_string_lossy().encode_utf16().count()
+}
+
+fn kernel_exe_needs_short_staging(path: &Path) -> bool {
+    cfg!(windows) && kernel_exe_path_units(path) > WINDOWS_SAFE_KERNEL_EXE_PATH_UNITS
+}
+
+fn short_kernel_runtime_root() -> Result<PathBuf, String> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("TEMP").map(PathBuf::from))
+        .ok_or_else(|| "无法确定用户数据目录，无法为过长内核路径创建短路径副本".to_string())?;
+    Ok(base.join("XiyaBrowser").join("kr"))
+}
+
+fn file_stamp(path: &Path, out: &mut String) -> Result<(), String> {
+    let meta = fs::metadata(path)
+        .map_err(|e| format!("读取内核文件元数据失败 ({}): {e}", path.display()))?;
+    let modified = meta
+        .modified()
+        .map_err(|e| format!("读取内核文件修改时间失败 ({}): {e}", path.display()))?
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| format!("内核文件修改时间早于 Unix epoch ({}): {e}", path.display()))?;
+    out.push_str(&format!(
+        "{}:{}:{}\n",
+        path.display(),
+        meta.len(),
+        modified.as_nanos()
+    ));
+    Ok(())
+}
+
+fn collect_kernel_fingerprint(dir: &Path, out: &mut String) -> Result<(), String> {
+    let mut entries = fs::read_dir(dir)
+        .map_err(|e| format!("读取内核目录失败 ({}): {e}", dir.display()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("读取内核目录项失败 ({}): {e}", dir.display()))?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let file_type = entry
+            .file_type()
+            .map_err(|e| format!("读取内核目录项类型失败 ({}): {e}", path.display()))?;
+        if file_type.is_dir() {
+            collect_kernel_fingerprint(&path, out)?;
+        } else if file_type.is_file() {
+            file_stamp(&path, out)?;
+        } else {
+            return Err(format!("内核目录包含不支持的文件类型: {}", path.display()));
+        }
+    }
+    Ok(())
+}
+
+fn kernel_tree_fingerprint(kernel_exe: &Path) -> Result<String, String> {
+    let source_dir = kernel_exe
+        .parent()
+        .ok_or_else(|| format!("内核可执行文件缺少父目录: {}", kernel_exe.display()))?;
+    let mut material = String::new();
+    collect_kernel_fingerprint(source_dir, &mut material)?;
+    let digest = Sha256::digest(material.as_bytes());
+    Ok(hex::encode(digest))
+}
+
+fn copy_kernel_tree(source_dir: &Path, destination_dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(destination_dir)
+        .map_err(|e| format!("创建内核短路径目录失败 ({}): {e}", destination_dir.display()))?;
+    let mut entries = fs::read_dir(source_dir)
+        .map_err(|e| format!("读取内核目录失败 ({}): {e}", source_dir.display()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("读取内核目录项失败 ({}): {e}", source_dir.display()))?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let source = entry.path();
+        let file_name = entry.file_name();
+        let destination = destination_dir.join(&file_name);
+        let file_type = entry
+            .file_type()
+            .map_err(|e| format!("读取内核文件类型失败 ({}): {e}", source.display()))?;
+        if file_type.is_dir() {
+            copy_kernel_tree(&source, &destination)?;
+        } else if file_type.is_file() {
+            fs::copy(&source, &destination).map_err(|e| {
+                format!("复制内核文件失败 ({} -> {}): {e}", source.display(), destination.display())
+            })?;
+        } else {
+            return Err(format!("内核目录包含不支持的文件类型: {}", source.display()));
+        }
+    }
+    Ok(())
+}
+
+fn stage_kernel_to_runtime_root(
+    kernel_exe: &Path,
+    runtime_root: &Path,
+) -> Result<PathBuf, String> {
+    static STAGE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = STAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let source_dir = kernel_exe
+        .parent()
+        .ok_or_else(|| format!("内核可执行文件缺少父目录: {}", kernel_exe.display()))?;
+    let exe_name = kernel_exe
+        .file_name()
+        .ok_or_else(|| format!("内核可执行文件缺少文件名: {}", kernel_exe.display()))?;
+    let fingerprint = kernel_tree_fingerprint(kernel_exe)?;
+    let key = &fingerprint[..16];
+    let destination_dir = runtime_root.join(key);
+    let destination_exe = destination_dir.join(exe_name);
+    let marker = destination_dir.join(KERNEL_STAGE_MARKER);
+
+    let marker_matches = match fs::read_to_string(&marker) {
+        Ok(content) => content == fingerprint,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(format!("读取内核短路径标记失败 ({}): {error}", marker.display())),
+    };
+    if destination_exe.is_file() && marker_matches {
+        return Ok(destination_exe);
+    }
+
+    fs::create_dir_all(runtime_root)
+        .map_err(|e| format!("创建内核短路径根目录失败 ({}): {e}", runtime_root.display()))?;
+    let temporary_dir = runtime_root.join(format!(".tmp-{}", uuid::Uuid::new_v4()));
+    let copy_result = (|| -> Result<(), String> {
+        copy_kernel_tree(source_dir, &temporary_dir)?;
+        let fingerprint_after_copy = kernel_tree_fingerprint(kernel_exe)?;
+        if fingerprint_after_copy != fingerprint {
+            return Err("内核目录在复制期间发生变化，请重试".to_string());
+        }
+        fs::write(temporary_dir.join(KERNEL_STAGE_MARKER), &fingerprint)
+            .map_err(|e| format!("写入内核短路径标记失败: {e}"))?;
+        let mut stale_backup: Option<PathBuf> = None;
+        if destination_dir.exists() {
+            let concurrent_marker = fs::read_to_string(&marker).ok();
+            if destination_exe.is_file()
+                && concurrent_marker.as_deref() == Some(fingerprint_after_copy.as_str())
+            {
+                // Another process may have committed the same fingerprint while we copied.
+                // Best-effort cleanup of our redundant temp copy; the committed copy wins.
+                let _ = fs::remove_dir_all(&temporary_dir);
+                return Ok(());
+            }
+            let backup = runtime_root.join(format!(".old-{}", uuid::Uuid::new_v4()));
+            match fs::rename(&destination_dir, &backup) {
+                Ok(()) => stale_backup = Some(backup),
+                Err(error) => {
+                    let marker_now = fs::read_to_string(&marker).ok();
+                    if destination_exe.is_file()
+                        && marker_now.as_deref() == Some(fingerprint_after_copy.as_str())
+                    {
+                        // Best-effort cleanup of our redundant temp copy; reuse the concurrent commit.
+                        let _ = fs::remove_dir_all(&temporary_dir);
+                        return Ok(());
+                    }
+                    return Err(format!(
+                        "替换旧的内核短路径副本失败 ({}): {error}",
+                        destination_dir.display()
+                    ));
+                }
+            }
+        }
+        if let Err(error) = fs::rename(&temporary_dir, &destination_dir) {
+            if let Some(backup) = stale_backup.as_ref() {
+                // Best-effort rollback of the previous copy; the primary rename error is returned.
+                let _ = fs::rename(backup, &destination_dir);
+            }
+            return Err(format!(
+                "提交内核短路径副本失败 ({}): {error}",
+                destination_dir.display()
+            ));
+        }
+        if let Some(backup) = stale_backup {
+            // Best-effort cleanup; a leftover backup does not affect this launch.
+            let _ = fs::remove_dir_all(&backup);
+        }
+        Ok(())
+    })();
+    if let Err(error) = copy_result {
+        // Best-effort cleanup of the failed temp copy; the primary staging error is returned.
+        let _ = fs::remove_dir_all(&temporary_dir);
+        return Err(error);
+    }
+    Ok(destination_exe)
+}
+
+/// Returns an executable path safe for Chromium's Windows sandbox. When the
+/// installed kernel lives in a deep path, a verified short-path copy is cached
+/// under the user's local app data directory instead of spawning from the long
+/// path (which crashes Chromium 148 with STATUS_BREAKPOINT).
+fn prepare_kernel_for_launch_with_root(
+    kernel_exe: &Path,
+    runtime_root_override: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let kernel_exe = if kernel_exe.is_absolute() {
+        kernel_exe.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("获取当前目录失败，无法解析内核路径: {e}"))?
+            .join(kernel_exe)
+    };
+    let kernel_exe = kernel_exe.as_path();
+    if !kernel_exe_needs_short_staging(kernel_exe) {
+        return Ok(kernel_exe.to_path_buf());
+    }
+    let runtime_root = match runtime_root_override {
+        Some(root) => root.to_path_buf(),
+        None => short_kernel_runtime_root()?,
+    };
+    let exe_name = kernel_exe
+        .file_name()
+        .ok_or_else(|| format!("内核可执行文件缺少文件名: {}", kernel_exe.display()))?;
+    let probe_exe = runtime_root.join("0000000000000000").join(exe_name);
+    let probe_units = kernel_exe_path_units(&probe_exe);
+    if probe_units > WINDOWS_SAFE_KERNEL_EXE_PATH_UNITS {
+        return Err(format!(
+            "内核路径过长且用户短路径根目录仍过长（预计 {} 字符，限制 {}）：{}",
+            probe_units,
+            WINDOWS_SAFE_KERNEL_EXE_PATH_UNITS,
+            runtime_root.display()
+        ));
+    }
+    let staged_exe = stage_kernel_to_runtime_root(kernel_exe, &runtime_root)?;
+    let staged_units = kernel_exe_path_units(&staged_exe);
+    if staged_units > WINDOWS_SAFE_KERNEL_EXE_PATH_UNITS {
+        return Err(format!(
+            "内核路径过长且短路径副本仍超过安全长度（{} 字符，限制 {}）：{}",
+            staged_units,
+            WINDOWS_SAFE_KERNEL_EXE_PATH_UNITS,
+            staged_exe.display()
+        ));
+    }
+    // Best-effort: optional TextMetrics correction must not block a valid kernel from launching.
+    let _ = ensure_kernel_148_text_metrics_hotfix(&staged_exe);
+    Ok(staged_exe)
+}
+
+pub(crate) fn prepare_kernel_for_launch(kernel_exe: &Path) -> Result<PathBuf, String> {
+    prepare_kernel_for_launch_with_root(kernel_exe, None)
+}
+
 pub fn resolve_kernel_executable(requested_version: &str) -> Result<PathBuf, String> {
     let kernels = list_kernels();
     if let Some(found) = kernels.iter().find(|k| k.version == requested_version) {
@@ -447,6 +695,78 @@ mod tests {
         assert_eq!(&actual[0..16], &PREFIX);
         assert_eq!(&actual[16..32], &PATCHED);
         assert_eq!(&actual[32..40], &SUFFIX);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn detects_windows_kernel_paths_that_need_short_staging() {
+        let short = PathBuf::from(r"C:\Program Files\Xiya Browser\kernel\148.0.7778.215\chrome.exe");
+        let long = PathBuf::from(format!(
+            "C:\\Users\\qa\\{},\\chrome.exe",
+            "deep-segment".repeat(10)
+        ));
+        assert!(!kernel_exe_needs_short_staging(&short));
+        assert!(kernel_exe_needs_short_staging(&long));
+    }
+
+    #[test]
+    fn stages_kernel_tree_to_short_runtime_root_and_reuses_fresh_cache() {
+        let base = std::env::temp_dir().join(format!("xk{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
+        let source_dir = base.join("source-kernel");
+        let runtime_root = base.join("kr");
+        fs::create_dir_all(source_dir.join("locales")).unwrap();
+        fs::write(source_dir.join("chrome.exe"), b"fake-exe").unwrap();
+        fs::write(source_dir.join("chrome.dll"), b"fake-dll").unwrap();
+        fs::write(source_dir.join("locales").join("zh-CN.pak"), b"locale").unwrap();
+
+        let source_exe = source_dir.join("chrome.exe");
+        let first = stage_kernel_to_runtime_root(&source_exe, &runtime_root).unwrap();
+        assert_ne!(first, source_exe);
+        assert!(first.starts_with(&runtime_root));
+        let first_dir = first.parent().unwrap();
+        assert_eq!(fs::read(first_dir.join("chrome.dll")).unwrap(), b"fake-dll");
+        assert_eq!(fs::read(first_dir.join("locales").join("zh-CN.pak")).unwrap(), b"locale");
+        assert_eq!(first.file_name().and_then(|name| name.to_str()), Some("chrome.exe"));
+
+        let second = stage_kernel_to_runtime_root(&source_exe, &runtime_root).unwrap();
+        assert_eq!(second, first, "unchanged source should reuse staged kernel");
+
+        fs::write(source_dir.join("chrome.dll"), b"fake-dll-updated").unwrap();
+        let third = stage_kernel_to_runtime_root(&source_exe, &runtime_root).unwrap();
+        assert_ne!(third, first, "changed source must invalidate cache");
+        assert_eq!(fs::read(third.parent().unwrap().join("chrome.dll")).unwrap(), b"fake-dll-updated");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn prepare_kernel_for_launch_stages_deep_path_into_safe_short_root() {
+        let base = std::env::temp_dir().join(format!("xk{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
+        let mut source_dir = base.join("source");
+        for index in 0..8 {
+            source_dir = source_dir.join(format!("deep-segment-{index:02}"));
+        }
+        fs::create_dir_all(&source_dir).unwrap();
+        fs::write(source_dir.join("chrome.exe"), b"fake-exe").unwrap();
+        fs::write(source_dir.join("chrome.dll"), b"fake-dll").unwrap();
+        let source_exe = source_dir.join("chrome.exe");
+        assert!(kernel_exe_needs_short_staging(&source_exe));
+
+        let runtime_root = base.join("kr");
+        if kernel_exe_path_units(&runtime_root.join("0000000000000000").join("chrome.exe"))
+            > WINDOWS_SAFE_KERNEL_EXE_PATH_UNITS
+        {
+            let _ = fs::remove_dir_all(&base);
+            return;
+        }
+        let staged = prepare_kernel_for_launch_with_root(&source_exe, Some(&runtime_root)).unwrap();
+        assert_ne!(staged, source_exe);
+        assert!(staged.starts_with(&runtime_root));
+        assert!(kernel_exe_path_units(&staged) <= WINDOWS_SAFE_KERNEL_EXE_PATH_UNITS);
+        assert!(staged.is_file());
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -1,3 +1,4 @@
+import { formatReadableError } from '../utils/readableError';
 import { useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
@@ -52,7 +53,7 @@ export function EnvironmentHygieneModal({ onClose, onCleaned }: Props) {
       const next = await api.inspectEnvironmentHealth();
       setReport(next);
     } catch (err) {
-      setError(String(err));
+      setError(formatReadableError(err));
     } finally {
       setLoading(false);
     }
@@ -73,7 +74,7 @@ export function EnvironmentHygieneModal({ onClose, onCleaned }: Props) {
       const summary = `环境清洗完成：释放 ${formatBytes(result.freedBytes)}，清理 ${result.cleanedProfiles} 个环境缓存、${result.clearedLocks} 个残留锁/临时文件、${result.removedOrphanDirs} 个孤立目录${result.repairedRefs ? `、修复 ${result.repairedRefs} 处失效引用` : ''}${result.repairedSeeds ? `、重分配 ${result.repairedSeeds} 个重复种子` : ''}`;
       await onCleaned(summary);
     } catch (err) {
-      setError(String(err));
+      setError(formatReadableError(err));
     } finally {
       setCleaning(false);
     }

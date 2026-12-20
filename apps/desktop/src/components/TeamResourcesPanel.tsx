@@ -1,3 +1,4 @@
+import { formatReadableError } from '../utils/readableError';
 import { useState } from 'react';
 import { CloudUpload, Download, RefreshCw, Trash2, Upload } from 'lucide-react';
 import type {
@@ -93,7 +94,7 @@ export function TeamResourcesPanel({
     try {
       await action();
     } catch (error) {
-      setNotice({ text: '操作失败', errors: [String(error)] });
+      setNotice({ text: '操作失败', errors: [formatReadableError(error)] });
     } finally {
       setBusyKey(null);
     }
