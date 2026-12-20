@@ -6,7 +6,7 @@
 ## 1. 基线与门禁状态
 
 - 静态门禁：**通过**（0 个阻断项，29 个提示项）
-- 生产源码：**178** 个文件、**90,377** 行
+- 生产源码：**180** 个文件、**90,666** 行
 - 测试：**429** 个测试用例（Rust 418，Node 11），分布在 11 个独立测试文件（14,516 行）和 45 个含内联测试的 Rust 源文件
 - 大型文件：32 个超过建议关注阈值 800 行，其中 14 个登记参考行数；行数仅作治理提示，不阻断正常修复
 - 跨文件重复：138 个 8 行重复窗口，覆盖约 1.0% 的规范化生产源码行
@@ -45,9 +45,9 @@
 | 1425 | `apps/desktop/src-tauri/src/team_hub.rs` | 1288 | 高于参考值（提示） |
 | 1325 | `apps/desktop/src-tauri/src/cookie_bot.rs` | 1325 | 参考值 |
 | 1276 | `apps/desktop/src-tauri/src/team_sync/session_pack/portable.rs` | — | 超软阈值（提示） |
+| 1243 | `apps/desktop/src/App.tsx` | — | 超软阈值（提示） |
 | 1242 | `apps/desktop/src-tauri/src/remote_console/screencast.rs` | 1242 | 参考值 |
-| 1231 | `apps/desktop/src/App.tsx` | — | 超软阈值（提示） |
-| 1159 | `apps/desktop/src/components/k30/EdgeScreenPlayer.tsx` | — | 超软阈值（提示） |
+| 1166 | `apps/desktop/src/components/k30/EdgeScreenPlayer.tsx` | — | 超软阈值（提示） |
 | 1155 | `tools/local-api/xiya-agent-sdk.mjs` | — | 超软阈值（提示） |
 | 1154 | `apps/desktop/src-tauri/src/team_sync/snapshot.rs` | — | 超软阈值（提示） |
 | 1111 | `apps/desktop/src/components/k30/edgeProxyState.ts` | — | 超软阈值（提示） |
@@ -171,11 +171,11 @@ CI 在 `.github/workflows/ci.yml` 的 `quality-gate` 任务中执行静态门禁
 
 ## 提示项
 
-- apps/desktop/src/App.tsx: 1231 lines is above advisory review threshold 1200 (non-blocking)
+- apps/desktop/src/App.tsx: 1243 lines is above advisory review threshold 1200 (non-blocking)
 - apps/desktop/src/components/ApiView.tsx: 1534 lines is above advisory reference 1498 (non-blocking); review whether a focused extraction is warranted
 - apps/desktop/src/components/k30/EdgeProxyModal.tsx: 1020 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
 - apps/desktop/src/components/k30/edgeProxyState.ts: 1111 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
-- apps/desktop/src/components/k30/EdgeScreenPlayer.tsx: 1159 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
+- apps/desktop/src/components/k30/EdgeScreenPlayer.tsx: 1166 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
 - apps/desktop/src/components/NewProfileModal.tsx: 879 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
 - apps/desktop/src/components/ProfileDrawer.tsx: 1902 lines is above advisory reference 1901 (non-blocking); review whether a focused extraction is warranted
 - apps/desktop/src/components/ProfilesView.tsx: 1050 lines exceeds advisory soft limit 800; consider a focused module split when touching this file

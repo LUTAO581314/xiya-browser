@@ -91,6 +91,13 @@ export function EdgeScreenPlayer({
     sessionId: string | null;
   } | null>(null);
   const [relayRttMs, setRelayRttMs] = useState<number | null>(null);
+  const relayRttMsRef = useRef<number | null>(null);
+  // 仅在取整后的 RTT 真正变化时写入状态，避免 1Hz 轮询在数值不变时触发无意义重渲染
+  const updateRelayRttMs = useCallback((next: number | null) => {
+    if (relayRttMsRef.current === next) return;
+    relayRttMsRef.current = next;
+    setRelayRttMs(next);
+  }, []);
 
   // 降级截图模式状态
   const [fallbackImg, setFallbackImg] = useState<string>('');
@@ -371,7 +378,7 @@ export function EdgeScreenPlayer({
       !relayMeta?.relayMode ||
       !relayMeta.sessionId
     ) {
-      setRelayRttMs(null);
+      updateRelayRttMs(null);
       return;
     }
     let cancelled = false;
@@ -380,12 +387,12 @@ export function EdgeScreenPlayer({
       try {
         const value = await api.k30StreamRelayRtt(sessionId);
         if (!cancelled) {
-          setRelayRttMs(
+          updateRelayRttMs(
             typeof value === 'number' && Number.isFinite(value) ? Math.round(value) : null
           );
         }
       } catch {
-        if (!cancelled) setRelayRttMs(null);
+        if (!cancelled) updateRelayRttMs(null);
       }
     };
     void poll();
@@ -394,7 +401,7 @@ export function EdgeScreenPlayer({
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [mode, connStatus, relayMeta?.relayMode, relayMeta?.sessionId]);
+  }, [mode, connStatus, relayMeta?.relayMode, relayMeta?.sessionId, updateRelayRttMs]);
 
   // 群控主从同步：仅在已连接的 live 模式下动态维护从机 touch 桥接
   const slaveIdsKey = groupSlaves

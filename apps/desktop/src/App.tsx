@@ -24,6 +24,10 @@ import {
 } from 'lucide-react';
 import { api } from './api';
 import { formatReadableError } from './utils/readableError';
+import {
+  areRunningSessionsUiEqual,
+  runningSessionsSignature
+} from './utils/runningSessions';
 const ApiView = lazy(() => import('./components/ApiView').then((module) => ({ default: module.ApiView })));
 import { EnvironmentHygieneModal } from './components/EnvironmentHygieneModal';
 const ExtensionsView = lazy(() => import('./components/ExtensionsView').then((module) => ({ default: module.ExtensionsView })));
@@ -151,6 +155,16 @@ export default function App() {
     }, 3500);
   }, []);
 
+  const handleViewNotify = useCallback((msg: string, tone?: 'info' | 'success' | 'error') => {
+    notify(msg, tone === 'error' ? 'err' : 'ok');
+  }, [notify]);
+
+  const handleOpenRelay = useCallback(() => {
+    setApiInitialTab('remote');
+    setApiTabRequest((value) => value + 1);
+    setActiveTab('api');
+  }, []);
+
   useEffect(() => () => {
     if (toastTimer.current !== null) clearTimeout(toastTimer.current);
   }, []);
@@ -266,17 +280,19 @@ export default function App() {
     const timer = setInterval(async () => {
       try {
         const running = await api.listRunning();
-        const signature = running
-          .map((session) => `${session.profileId}:${session.pid}:${session.mode}`)
-          .sort()
-          .join('|');
+        const signature = runningSessionsSignature(running);
         const previous = sessionSignatureRef.current;
+        if (previous === signature) return;
         sessionSignatureRef.current = signature;
-        if (previous !== null && previous !== signature) {
+        setAppState((prev) => {
+          if (!prev) return prev;
+          return areRunningSessionsUiEqual(prev.runningSessions, running)
+            ? prev
+            : { ...prev, runningSessions: running };
+        });
+        if (previous !== null) {
           void refresh();
-          return;
         }
-        setAppState((prev) => (prev ? { ...prev, runningSessions: running } : prev));
       } catch {
         // ignore
       }
@@ -1006,7 +1022,7 @@ export default function App() {
               onTestProxy={handleTestProxy}
               onTestAll={() => handleTestProxies(proxies.map((proxy) => proxy.id))}
               testingAll={testingProxies}
-              onNotify={(msg, tone) => notify(msg, tone === 'error' ? 'err' : 'ok')}
+              onNotify={handleViewNotify}
             />
           )}
 
@@ -1073,12 +1089,8 @@ export default function App() {
           {activeTab === 'edge' && (
             <EdgeDevicesView
               proxies={proxies}
-              onNotify={(msg, tone) => notify(msg, tone === 'error' ? 'err' : 'ok')}
-              onOpenRelay={() => {
-                setApiInitialTab('remote');
-                setApiTabRequest((value) => value + 1);
-                setActiveTab('api');
-              }}
+              onNotify={handleViewNotify}
+              onOpenRelay={handleOpenRelay}
             />
           )}
 
