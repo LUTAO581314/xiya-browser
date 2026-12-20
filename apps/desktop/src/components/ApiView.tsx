@@ -125,6 +125,28 @@ const mcpToolGroups: { title: string; badge: string; tools: [string, string][] }
       ['update_team_post_status', '认领作品、回填已发布链接或标记需复核'],
       ['page_upload_files', '无 Runtime.enable 通过 DOM.setFileInputFiles 注入文件']
     ]
+  },
+  {
+    title: '云手机（VMOS Edge K30）与控制闭环',
+    badge: 'edge_*',
+    tools: [
+      ['edge_list_hosts', '列出已配置的 K30 宿主机与控制面状态'],
+      ['edge_host_status', '读取宿主机心跳、系统指标与镜像概览'],
+      ['edge_list_instances', '列出宿主机上的云手机实例与端口映射'],
+      ['edge_create_instance', '批量创建云手机实例（支持 ADI 与随机属性）'],
+      ['edge_instance_action', '批量执行 run/stop/reboot/reset/delete/一键新机'],
+      ['edge_proxy_get', '查询实例脱敏代理状态与控制面信息'],
+      ['edge_proxy_set', '绑定或覆盖代理（支持 extra 与 transit 链式代理）'],
+      ['edge_proxy_stop', '停止实例代理（fail-open 回退直连）'],
+      ['edge_proxy_probe_egress', '容器内真实 curl 出口探测并返回出口 IP 与诊断'],
+      ['edge_screenshot', '获取实例实时截图（JPEG/PNG MCP image）'],
+      ['edge_adb_info', '获取实例 ADB 连接命令'],
+      ['edge_exec_shell', '在实例内执行 Shell 命令'],
+      ['edge_gps_inject', '向实例注入 GPS 定位坐标'],
+      ['edge_install_apk_batch', '通过 URL 批量安装 APK'],
+      ['edge_upload_file_batch', '通过 URL 批量上传文件'],
+      ['edge_update_user_prop', '批量更新 Android 系统属性']
+    ]
   }
 ];
 
@@ -265,7 +287,7 @@ const session = await response.json();
 const wsEndpoint = session.data.wsEndpoint;
 
 // 2) 官方 Node.js Agent SDK（tools/local-api/xiya-agent-sdk.mjs）：
-//    内置自动端口发现、25 工具闭环、WindMouse/高斯点击/对数正态输入 + 团队派单自动发布闭环
+//    内置自动端口发现、41 工具闭环、WindMouse/高斯点击/对数正态输入 + 团队派单自动发布闭环
 import { createXiyaAgentClient } from './tools/local-api/xiya-agent-sdk.mjs';
 const client = createXiyaAgentClient();
 const posts = await client.listTeamPosts({ status: 'pending', limit: 10 });
@@ -364,7 +386,7 @@ console.log(await page.title());` : '';
                   {address ? '本地 API 运行中' : '本地 API 已停止'}
                 </span>
                 <span className="xiya-badge bg-[var(--accent-soft)] border border-[var(--accent-border)] text-[var(--accent)] tabular-nums">
-                  25 工具 MCP 闭环
+                  41 工具 MCP 闭环
                 </span>
               </div>
               {address && <span className="text-xs text-[var(--muted)]">实际端口写入数据目录中的 <code>api.port</code></span>}
@@ -511,20 +533,20 @@ console.log(await page.title());` : '';
           {address && (
             <section className="xiya-card-interactive space-y-2 p-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <strong>MCP Streamable HTTP（25 工具闭环）</strong>
+                <strong>MCP Streamable HTTP（41 工具闭环）</strong>
                 <button type="button" className={button} disabled={busy} onClick={() => void copy(mcpConfig, '已复制 MCP 配置')}>复制配置</button>
               </div>
               <pre className="xiya-subtle overflow-x-auto p-3 text-xs font-mono">{mcpConfig}</pre>
             </section>
           )}
 
-          {/* 25-Tool MCP 2x2 Grid */}
+          {/* 41-Tool MCP 2x2 Grid */}
           <section className="xiya-card space-y-3 p-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
-                <h2 className="font-semibold">25 项闭环 MCP 工具目录 &amp; 官方 Agent SDK</h2>
+                <h2 className="font-semibold">41 项闭环 MCP 工具目录 &amp; 官方 Agent SDK</h2>
                 <span className="xiya-badge tabular-nums bg-[var(--accent-soft)] border border-[var(--accent-border)] text-[var(--accent)]">
-                  25 工具
+                  41 工具
                 </span>
               </div>
               <code className="xiya-badge font-mono bg-[var(--bg-chip)] border border-[var(--border)] text-xs text-[var(--muted)]">

@@ -1,4 +1,4 @@
-# Xiya Browser 本地接口与 41-MCP 文档（v0.4.2）
+# Xiya Browser 本地接口与 41-MCP 文档（v0.4.3）
 
 Xiya 在桌面端进程内同时提供 **Local REST API (v1)** 与 **MCP (Model Context Protocol, JSON-RPC 2.0 over HTTP)**；成员、独占锁、团队加密同步与 Team Hub 媒体协同由 `Team Server v0.7.1` 提供。
 

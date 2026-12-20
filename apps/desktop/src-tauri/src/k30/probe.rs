@@ -1,7 +1,7 @@
 //! K30 代理真实出口探测：同步 shell 输出解析，不监听任何本地端口。
 
 use std::net::IpAddr;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value};
 
@@ -13,7 +13,7 @@ use super::models::{
 /// 同步 shell 探测命令：优先 api.ipify.org，失败或空结果时回退 icanhazip.com，
 /// 最终以 `XIYA_PROBE:<code>:<ip>` 单行输出（固件在 `data.message` 中同步回传 stdout）。
 /// 命令不含任何代理凭据，也不依赖本机回调地址。
-pub(crate) const PROBE_SHELL_COMMAND: &str = "V=$(curl -sS --connect-timeout 3 --max-time 6 https://api.ipify.org 2>/dev/null); C=$?; if [ \"$C\" -ne 0 ] || [ -z \"$V\" ]; then V=$(curl -sS --connect-timeout 3 --max-time 6 https://icanhazip.com 2>/dev/null); C=$?; fi; printf 'XIYA_PROBE:%d:%s\\n' \"$C\" \"$(printf '%s' \"$V\" | tr -d '\\r\\n ')\"";
+pub(crate) const PROBE_SHELL_COMMAND: &str = "V=$(curl -sS --connect-timeout 8 --max-time 12 https://api.ipify.org 2>/dev/null); C=$?; if [ \"$C\" -ne 0 ] || [ -z \"$V\" ]; then V=$(curl -sS --connect-timeout 8 --max-time 12 https://icanhazip.com 2>/dev/null); C=$?; fi; printf 'XIYA_PROBE:%d:%s\\n' \"$C\" \"$(printf '%s' \"$V\" | tr -d '\\r\\n ')\"";
 
 const PROBE_MARKER: &str = "XIYA_PROBE:";
 
@@ -22,6 +22,8 @@ pub(crate) const SHELL_SUBMIT_FAILED: &str = "SHELL_SUBMIT_FAILED";
 pub(crate) const CONTROL_PLANE_UNAVAILABLE: &str = "CONTROL_PLANE_UNAVAILABLE";
 pub(crate) const NO_ACTIVE_PROXY: &str = "NO_ACTIVE_PROXY";
 pub(crate) const INVALID_EXIT_IP: &str = "INVALID_EXIT_IP";
+/// 同步 curl 最长耗时 12s × 2 个端点，单次 shell 请求超时留足 30s 余量。
+const PROBE_EXEC_TIMEOUT_SECS: u64 = 30;
 
 pub(crate) fn build_probe_shell_command() -> String {
     PROBE_SHELL_COMMAND.to_string()
@@ -214,6 +216,101 @@ pub(crate) fn parse_probe_control_plane(data: &Map<String, Value>) -> ProbeContr
     }
 }
 
+fn protocol_label(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "hy2" | "hysteria2" => "hysteria2".to_string(),
+        "shadowsocks" => "ss".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn active_proxy_object(data: &Map<String, Value>) -> &Map<String, Value> {
+    data.get("proxy_config")
+        .and_then(Value::as_object)
+        .or_else(|| data.get("proxyConfig").and_then(Value::as_object))
+        .or_else(|| data.get("spec").and_then(Value::as_object))
+        .unwrap_or(data)
+}
+
+fn protocol_from_map(obj: &Map<String, Value>) -> Option<String> {
+    for key in ["proxyType", "proxy_type", "proxyName", "type"] {
+        if let Some(raw) = obj.get(key).and_then(Value::as_str) {
+            let label = protocol_label(raw);
+            if !label.is_empty() {
+                return Some(label);
+            }
+        }
+    }
+    None
+}
+
+/// 读取当前绑定代理协议（exit 优先，其次 nodes[0] 与 transit），用于兼容性诊断。
+pub(crate) fn active_protocol_from_data(data: &Map<String, Value>) -> Option<String> {
+    let active = active_proxy_object(data);
+    if let Some(protocol) = protocol_from_map(active) {
+        return Some(protocol);
+    }
+    if let Some(nodes) = active.get("nodes").and_then(Value::as_array) {
+        for node in nodes {
+            if let Some(obj) = node.as_object() {
+                if let Some(protocol) = protocol_from_map(obj) {
+                    return Some(protocol);
+                }
+            }
+        }
+    }
+    if let Some(transit) = active.get("transit").and_then(Value::as_object) {
+        if let Some(protocol) = protocol_from_map(transit) {
+            return Some(protocol);
+        }
+    }
+    if let Some(nodes) = active.get("transit").and_then(Value::as_array) {
+        for node in nodes {
+            if let Some(obj) = node.as_object() {
+                if let Some(protocol) = protocol_from_map(obj) {
+                    return Some(protocol);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn protocol_warning_for(protocol: Option<&str>) -> Option<String> {
+    let protocol = protocol?.trim().to_ascii_lowercase();
+    if protocol == "anytls" || protocol == "trojan" {
+        return Some(format!(
+            "当前绑定协议 {} 在 K30 CBS 1.1.9.3.1 不支持，必断网，请更换节点",
+            protocol.to_ascii_uppercase()
+        ));
+    }
+    None
+}
+
+fn build_probe_diagnostic(
+    state: &ProbeControlPlaneState,
+    active_protocol: Option<&str>,
+    protocol_warning: Option<&str>,
+    curl_exit_code: Option<i32>,
+    error: Option<&str>,
+) -> String {
+    let mut parts = vec![format!("engineType={}", state.engine_type)];
+    if let Some(code) = curl_exit_code {
+        parts.push(format!("curl_exit={code}"));
+    }
+    if let Some(protocol) = active_protocol {
+        parts.push(format!("protocol={protocol}"));
+    }
+    if let Some(error_code) = error {
+        parts.push(format!("error={error_code}"));
+    }
+    if let Some(warning) = protocol_warning {
+        parts.push(format!("warning={warning}"));
+    }
+    parts.join("; ")
+}
+
 fn elapsed_ms(started: Instant) -> u64 {
     let millis = started.elapsed().as_millis();
     u64::try_from(millis).unwrap_or(u64::MAX)
@@ -225,6 +322,9 @@ fn serialize_probe_result(
     exit_ip: Option<String>,
     error: Option<&str>,
     started: Instant,
+    curl_exit_code: Option<i32>,
+    active_protocol: Option<&str>,
+    protocol_warning: Option<&str>,
 ) -> Result<Value, K30Error> {
     let status = if egress_ok {
         K30ProbeStatus::EgressVerified
@@ -253,6 +353,16 @@ fn serialize_probe_result(
             applied_rev: state.applied_rev,
             has_active_proxy: state.has_active_proxy,
         },
+        curl_exit_code,
+        active_protocol: active_protocol.map(ToString::to_string),
+        protocol_warning: protocol_warning.map(ToString::to_string),
+        diagnostic: Some(build_probe_diagnostic(
+            state,
+            active_protocol,
+            protocol_warning,
+            curl_exit_code,
+            error,
+        )),
     };
     serde_json::to_value(&result)
         .map_err(|e| K30Error::invalid_response(format!("序列化出口探测结果失败: {e}")))
@@ -286,6 +396,9 @@ impl K30Client {
                     None,
                     Some(CONTROL_PLANE_UNAVAILABLE),
                     control_started,
+                    None,
+                    None,
+                    None,
                 );
             }
         };
@@ -297,9 +410,14 @@ impl K30Client {
                 None,
                 Some(CONTROL_PLANE_UNAVAILABLE),
                 control_started,
+                None,
+                None,
+                None,
             );
         };
         let state = parse_probe_control_plane(data);
+        let active_protocol = active_protocol_from_data(data);
+        let protocol_warning = protocol_warning_for(active_protocol.as_deref());
         if !state.has_active_proxy {
             return serialize_probe_result(
                 &state,
@@ -307,12 +425,19 @@ impl K30Client {
                 None,
                 Some(NO_ACTIVE_PROXY),
                 control_started,
+                None,
+                active_protocol.as_deref(),
+                protocol_warning.as_deref(),
             );
         }
 
         // latencyMs 从提交同步 shell 开始计时，覆盖容器 curl 执行。
         let probe_started = Instant::now();
-        let shell_response = match self.exec_shell(db_id, &build_probe_shell_command()).await {
+        let probe_timeout = Some(Duration::from_secs(PROBE_EXEC_TIMEOUT_SECS));
+        let shell_response = match self
+            .exec_shell_with_timeout(db_id, &build_probe_shell_command(), probe_timeout)
+            .await
+        {
             Ok(value) => value,
             Err(_) => {
                 return serialize_probe_result(
@@ -321,6 +446,9 @@ impl K30Client {
                     None,
                     Some(SHELL_SUBMIT_FAILED),
                     probe_started,
+                    None,
+                    active_protocol.as_deref(),
+                    protocol_warning.as_deref(),
                 );
             }
         };
@@ -329,9 +457,13 @@ impl K30Client {
             .and_then(Value::as_object)
             .and_then(|data| data.get("message"))
             .and_then(Value::as_str);
+        let mut curl_exit_code: Option<i32> = None;
         let (egress_ok, exit_ip, error) = match message {
             Some(message) => match parse_probe_output(message) {
-                Ok(output) => evaluate_probe_output(&output),
+                Ok(output) => {
+                    curl_exit_code = Some(output.exit_code);
+                    evaluate_probe_output(&output)
+                }
                 Err(code) => (false, None, Some(code)),
             },
             None => (false, None, Some(SHELL_OUTPUT_UNAVAILABLE.to_string())),
@@ -342,6 +474,9 @@ impl K30Client {
             exit_ip,
             error.as_deref(),
             probe_started,
+            curl_exit_code,
+            active_protocol.as_deref(),
+            protocol_warning.as_deref(),
         )
     }
 }

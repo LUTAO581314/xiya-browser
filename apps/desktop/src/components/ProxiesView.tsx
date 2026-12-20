@@ -564,6 +564,7 @@ export function ProxiesView({
         proxy={bindingEdgeProxy}
         vpnNode={bindingVpnNode}
         proxies={proxies}
+        vpnNodes={vpnNodes}
         probeQueue={probeQueueRef.current}
         onClose={() => {
           setBindingEdgeProxy(null);

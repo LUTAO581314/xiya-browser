@@ -70,7 +70,7 @@ const K30_SUPPORTED_PROTOCOLS = new Set([
 // 真机协议矩阵（K30 1.1.9.3.1）：
 // - SOCKS5 / VLESS / Hysteria2（双形态 payload）可用；
 // - anytls 返回 ok + healthy:true 但容器流量超时，已确认在该固件不可用；
-// - trojan 不在 OpenAPI proxyType 枚举内且尚未真机验证，按实验性处理。
+// - trojan 不在 OpenAPI proxyType 枚举内且已确认不可用，与 anytls 一样按不支持处理。
 // isK30SupportedProtocol 保留既有节点协议集合以兼容旧节点库；警告/禁用由 k30ProtocolWarning 驱动。
 export interface K30ProtocolWarning {
   level: 'unsupported' | 'experimental';
@@ -90,10 +90,10 @@ export function k30ProtocolWarning(protocol: string): K30ProtocolWarning | undef
   }
   if (normalized === 'trojan') {
     return {
-      level: 'experimental',
+      level: 'unsupported',
       protocol: normalized,
       message:
-        'TROJAN 不在 K30 1.1.9.3.1 OpenAPI proxyType 枚举内且尚未真机验证，属于实验性协议，绑定可能失败'
+        'TROJAN 在当前 K30 固件不支持，必断网，请更换节点（仅支持 SOCKS5 / HTTP / VLESS / Hysteria2 / VMess / Shadowsocks）'
     };
   }
   return undefined;

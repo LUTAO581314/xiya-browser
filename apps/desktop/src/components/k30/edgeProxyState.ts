@@ -1,5 +1,19 @@
 // K30 边缘实机 UI 类型定义与纯函数工具
 
+import type { K30VpnNode } from '../../utils/vpnUriParser';
+import {
+  detectK30ProxyConfigProblem,
+  normalizeK30VpnNodeExtra,
+  sanitizeK30Extra
+} from './edgeProxyPayload';
+
+export {
+  detectK30ProxyConfigProblem,
+  isK30EmptyValue,
+  normalizeK30VpnNodeExtra,
+  sanitizeK30Extra
+} from './edgeProxyPayload';
+
 export type K30ErrorCode =
   | 'INVALID_INPUT'
   | 'HOST_NOT_FOUND'
@@ -98,6 +112,10 @@ export interface K30ProxyProbeResult {
   exitIp?: string | null;
   latencyMs: number;
   error?: string | null;
+  curlExitCode?: number | null;
+  activeProtocol?: string | null;
+  protocolWarning?: string | null;
+  diagnostic?: string | null;
 }
 
 export type K30ProxyStatusState = 'egress_ok' | 'unprobed' | 'egress_failed';
@@ -494,56 +512,7 @@ export function matchInstanceToNode(
   return null;
 }
 
-const K30_NULLISH_STRINGS = new Set(['null', 'undefined', 'none']);
-
-/** 判断 K30 代理 extra 字段是否为空值 / 占位字符串。 */
-export function isK30EmptyValue(value: unknown): boolean {
-  if (value === null || value === undefined) return true;
-  if (typeof value === 'string') {
-    const trimmed = value.trim();
-    if (!trimmed) return true;
-    return K30_NULLISH_STRINGS.has(trimmed.toLowerCase());
-  }
-  return false;
-}
-
-function sanitizeK30ExtraList(list: unknown[]): unknown[] {
-  const out: unknown[] = [];
-  for (const item of list) {
-    if (isK30EmptyValue(item)) continue;
-    if (Array.isArray(item)) {
-      const nested = sanitizeK30ExtraList(item);
-      if (nested.length > 0) out.push(nested);
-    } else if (item && typeof item === 'object') {
-      const nested = sanitizeK30Extra(item as Record<string, unknown>);
-      if (Object.keys(nested).length > 0) out.push(nested);
-    } else {
-      out.push(item);
-    }
-  }
-  return out;
-}
-
-/** 递归清洗 K30 代理 extra：丢弃 null/undefined/空串/"null"/"undefined"/"None"，保留 false 与 0。 */
-export function sanitizeK30Extra(
-  extra: Record<string, unknown> | null | undefined
-): Record<string, unknown> {
-  const out: Record<string, unknown> = {};
-  if (!extra || typeof extra !== 'object' || Array.isArray(extra)) return out;
-  for (const [key, value] of Object.entries(extra)) {
-    if (!key || isK30EmptyValue(value)) continue;
-    if (Array.isArray(value)) {
-      const arr = sanitizeK30ExtraList(value);
-      if (arr.length > 0) out[key] = arr;
-    } else if (value && typeof value === 'object') {
-      const nested = sanitizeK30Extra(value as Record<string, unknown>);
-      if (Object.keys(nested).length > 0) out[key] = nested;
-    } else {
-      out[key] = value;
-    }
-  }
-  return out;
-}
+const K30_NULLISH_STRINGS = new Set(['null', 'undefined', 'none', '~']);
 
 /**
  * 校验 K30 sni/servername：合法返回 undefined，异常返回错误说明。
@@ -595,17 +564,89 @@ function parseK30UdpFlag(value: unknown): boolean | undefined {
   return undefined;
 }
 
-export function buildTransit(node?: {
+export interface K30XiyaTransitSource {
   label: string;
   protocol: string;
   host: string;
   port: number;
   username?: string;
   password?: string;
-} | null): K30ProxyTransit | undefined {
+}
+
+export type K30TransitInput =
+  | K30ProxyTransit
+  | K30XiyaTransitSource
+  | K30VpnNode
+  | { name: string; protocol: string; uri?: string; server?: string; port?: number; rawConfig?: Record<string, unknown> | null };
+
+function isPrebuiltTransit(value: unknown): value is K30ProxyTransit {
+  if (!value || typeof value !== 'object') return false;
+  const v = value as Record<string, unknown>;
+  return (
+    typeof v.type === 'string' &&
+    typeof v.server === 'string' &&
+    typeof v.port === 'number' &&
+    !('protocol' in v)
+  );
+}
+
+function isXiyaTransitSource(value: unknown): value is K30XiyaTransitSource {
+  if (!value || typeof value !== 'object') return false;
+  return 'label' in value && 'host' in value && 'protocol' in value;
+}
+
+function buildSocksHttpAuthExtra(
+  proxyType: string,
+  username?: string | null,
+  password?: string | null
+): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  const user = (username || '').trim();
+  if (proxyType === 'socks5' || proxyType === 'http') {
+    if (user) {
+      out.username = user;
+      out.account = user;
+      if (password) out.password = password;
+    } else {
+      out.account = '';
+    }
+    return out;
+  }
+  if (user) out.username = user;
+  if (password) out.password = password;
+  return out;
+}
+
+export function buildTransit(node?: K30TransitInput | null): K30ProxyTransit | undefined {
   if (!node) return undefined;
+  if (isPrebuiltTransit(node)) {
+    const extra = node.extra ? sanitizeK30Extra(node.extra) : undefined;
+    return {
+      ...node,
+      ...(extra && Object.keys(extra).length > 0 ? { extra } : { extra: undefined })
+    };
+  }
+  if (!isXiyaTransitSource(node)) {
+    const request = buildK30ProxyRequestFromVpnNode(
+      { ...node, uri: node.uri ?? '' },
+      null
+    );
+    if (!request.proxyType || !request.server || !request.port) return undefined;
+    return {
+      name: node.name,
+      type: request.proxyType,
+      server: request.server,
+      port: request.port,
+      ...(request.extra && Object.keys(request.extra).length > 0 ? { extra: request.extra } : {})
+    };
+  }
   const proxyType = normalizeProxyType(node.protocol);
-  const extra = sanitizeK30Extra({ username: node.username, password: node.password });
+  const extra = sanitizeK30Extra(
+    buildSocksHttpAuthExtra(proxyType, node.username, node.password)
+  );
+  if ((proxyType === 'socks5' || proxyType === 'http') && !(node.username || '').trim()) {
+    extra.account = '';
+  }
   return {
     name: node.label,
     type: proxyType,
@@ -664,6 +705,26 @@ function parseStructuredFromUri(uri: string, fallbackName: string): K30ProxyRequ
       .map((item) => item.trim())
       .filter((item) => item.length > 0);
 
+  if (proxyType === 'socks5' || proxyType === 'http') {
+    const cleaned: Record<string, unknown> = {};
+    const cleanUser = user.trim();
+    if (cleanUser) {
+      cleaned.username = cleanUser;
+      cleaned.account = cleanUser;
+      if (pass) cleaned.password = pass;
+    } else {
+      cleaned.account = '';
+    }
+    if (scheme === 'https') cleaned.tls = true;
+    return {
+      name: fallbackName,
+      proxyType,
+      server,
+      port,
+      extra: cleaned
+    };
+  }
+
   if (proxyType === 'anytls' || proxyType === 'hysteria2' || proxyType === 'trojan') {
     const secret = pass ? `${user}:${pass}` : user;
     if (secret) extra.password = secret;
@@ -713,6 +774,10 @@ function parseStructuredFromUri(uri: string, fallbackName: string): K30ProxyRequ
     if (pbk) {
       extra['reality-opts'] = { 'public-key': pbk, ...(sid ? { 'short-id': sid } : {}) };
     }
+    const grpcService = q.get('serviceName') || q.get('grpc-service-name');
+    if (net === 'grpc' && grpcService) {
+      extra['grpc-opts'] = { 'grpc-service-name': grpcService };
+    }
     if (net === 'ws' && (path || host)) {
       extra['ws-opts'] = {
         ...(path ? { path } : {}),
@@ -742,14 +807,7 @@ export function buildK30ProxyRequestFromVpnNode(
     port?: number;
     rawConfig?: Record<string, unknown> | null;
   },
-  transit?: {
-    label: string;
-    protocol: string;
-    host: string;
-    port: number;
-    username?: string;
-    password?: string;
-  } | null,
+  transit?: K30TransitInput | null,
   bypassIpList?: string[]
 ): K30ProxyRequest {
   const rc = node.rawConfig && typeof node.rawConfig === 'object' ? node.rawConfig : null;
@@ -759,12 +817,20 @@ export function buildK30ProxyRequestFromVpnNode(
     const proxyType = normalizeK30ProxyType(String(rc.type ?? node.protocol ?? ''));
     const server = String(rc.server ?? node.server ?? '').trim();
     const port = Number(rc.port ?? node.port ?? 0);
-    const rawExtra: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(rc)) {
-      if (k === 'name' || k === 'type' || k === 'server' || k === 'port' || k === 'udp') continue;
-      rawExtra[k] = v;
-    }
+    const rawExtra = normalizeK30VpnNodeExtra(rc);
+    for (const k of ['name', 'type', 'server', 'port', 'udp']) delete rawExtra[k];
     const extra = stripInvalidK30SniFields(sanitizeK30Extra(rawExtra));
+    if (proxyType === 'socks5' || proxyType === 'http') {
+      const user = typeof extra.username === 'string' ? extra.username.trim() : '';
+      if (user) {
+        extra.username = user;
+        extra.account = user;
+      } else {
+        delete extra.username;
+        delete extra.password;
+        extra.account = '';
+      }
+    }
     const udp = parseK30UdpFlag(rc.udp);
     req = {
       name: node.name,
@@ -799,14 +865,7 @@ export function buildK30ProxyRequestFromXiyaProxy(
     username?: string;
     password?: string;
   },
-  transit?: {
-    label: string;
-    protocol: string;
-    host: string;
-    port: number;
-    username?: string;
-    password?: string;
-  } | null,
+  transit?: K30TransitInput | null,
   bypassIpList?: string[]
 ): K30ProxyRequest {
   const proxyType = normalizeProxyType(proxy.protocol);
@@ -816,7 +875,12 @@ export function buildK30ProxyRequestFromXiyaProxy(
     server: proxy.host,
     port: proxy.port
   };
-  const extra = sanitizeK30Extra({ username: proxy.username, password: proxy.password });
+  const extra = sanitizeK30Extra(
+    buildSocksHttpAuthExtra(proxyType, proxy.username, proxy.password)
+  );
+  if ((proxyType === 'socks5' || proxyType === 'http') && !(proxy.username || '').trim()) {
+    extra.account = '';
+  }
   if (Object.keys(extra).length > 0) req.extra = extra;
   const transitReq = buildTransit(transit);
   if (transitReq) req.transit = transitReq;
@@ -1049,6 +1113,9 @@ export function normalizeProxyProbeResult(raw: unknown): K30ProxyProbeResult | n
       : errorRaw === null || errorRaw === undefined
         ? null
         : String(errorRaw);
+  const protocolRaw = obj.activeProtocol ?? obj.active_protocol;
+  const protocolWarningRaw = obj.protocolWarning ?? obj.protocol_warning;
+  const diagnosticRaw = obj.diagnostic;
   return {
     controlPlaneHealthy,
     engineType: parseOptionalNumber(obj.engineType ?? obj.engine_type) ?? -1,
@@ -1056,7 +1123,19 @@ export function normalizeProxyProbeResult(raw: unknown): K30ProxyProbeResult | n
     egressOk,
     exitIp,
     latencyMs: parseOptionalNumber(obj.latencyMs ?? obj.latency_ms) ?? 0,
-    error
+    error,
+    curlExitCode:
+      parseOptionalNumber(obj.curlExitCode ?? obj.curl_exit_code) ?? null,
+    activeProtocol:
+      typeof protocolRaw === 'string' && protocolRaw.trim() ? protocolRaw.trim() : null,
+    protocolWarning:
+      typeof protocolWarningRaw === 'string' && protocolWarningRaw.trim()
+        ? protocolWarningRaw.trim()
+        : null,
+    diagnostic:
+      typeof diagnosticRaw === 'string' && diagnosticRaw.trim()
+        ? diagnosticRaw.trim()
+        : null
   };
 }
 
@@ -1076,7 +1155,11 @@ export function k30ProbeResultFromError(err: unknown): K30ProxyProbeResult {
     egressOk: false,
     exitIp: null,
     latencyMs: 0,
-    error: code
+    error: code,
+    curlExitCode: null,
+    activeProtocol: null,
+    protocolWarning: null,
+    diagnostic: null
   };
 }
 
@@ -1090,7 +1173,12 @@ export function k30ProbeResultFromError(err: unknown): K30ProxyProbeResult {
  */
 export function computeK30ProxyStatus(
   probe: K30ProxyProbeResult | null | undefined,
-  meta?: { engineType?: number | null; appliedRev?: number | null }
+  meta?: {
+    engineType?: number | null;
+    appliedRev?: number | null;
+    protocol?: string | null;
+    proxyRaw?: Record<string, unknown> | null;
+  }
 ): K30ProxyStatusView {
   const engineType =
     probe && probe.engineType >= 0 ? probe.engineType : (meta?.engineType ?? null);
@@ -1115,6 +1203,22 @@ export function computeK30ProxyStatus(
       title: `真实出网拨测通过${exitIp ? `，出口 IP ${exitIp}` : ''}${latency}${warning ? `；${warning}（不影响出网）` : ''}`
     };
   }
+  const configProblem = detectK30ProxyConfigProblem(
+    meta?.proxyRaw,
+    meta?.protocol ?? probe?.activeProtocol ?? undefined
+  );
+  if (configProblem) {
+    return {
+      state: 'egress_failed',
+      tone: 'danger',
+      label: configProblem.message,
+      warning:
+        configProblem.kind === 'unsupported_protocol'
+          ? `协议 ${configProblem.protocol} 不在当前固件支持范围`
+          : `缺失必要字段: ${configProblem.detail}`,
+      title: `${configProblem.message}（${configProblem.kind === 'unsupported_protocol' ? configProblem.protocol : configProblem.detail}${probe?.error ? `；拨测: ${probe.error}` : ''}）`
+    };
+  }
   if (probe) {
     const code =
       typeof probe.error === 'string' && probe.error.trim()
@@ -1125,7 +1229,7 @@ export function computeK30ProxyStatus(
       tone: 'danger',
       label: `出网不通 (${code})`,
       warning,
-      title: `真实出网拨测失败：${code}${warning ? `；${warning}` : ''}`
+      title: `真实出网拨测失败：${code}${probe.diagnostic ? `（${probe.diagnostic}）` : ''}${warning ? `；${warning}` : ''}`
     };
   }
   return {

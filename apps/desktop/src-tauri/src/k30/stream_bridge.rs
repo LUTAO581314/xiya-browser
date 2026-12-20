@@ -537,4 +537,79 @@ mod tests {
         assert!(session.touch_only);
         let _ = mgr.close_session(&session.session_id);
     }
+
+    /// 真机桥接首帧验证（不随普通单测运行）：
+    /// 必需：`XIYA_K30_E2E_BASE_URL`、`XIYA_K30_E2E_DB_ID`
+    /// 通过 Rust 本地 loopback 桥接连接 K30 实时视频/触控通道，并断言收到首帧二进制视频数据。
+    #[tokio::test]
+    #[ignore = "requires a live K30 host and XIYA_K30_E2E_BASE_URL/XIYA_K30_E2E_DB_ID"]
+    async fn live_k30_stream_bridge_serves_first_video_frame() {
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let base_url = std::env::var("XIYA_K30_E2E_BASE_URL")
+            .expect("missing required environment variable XIYA_K30_E2E_BASE_URL");
+        let db_id = std::env::var("XIYA_K30_E2E_DB_ID")
+            .expect("missing required environment variable XIYA_K30_E2E_DB_ID");
+        let host = K30HostConfig {
+            id: "k30-live".to_string(),
+            name: "k30-live".to_string(),
+            base_url,
+            note: String::new(),
+            is_default: false,
+        };
+        let manager = K30StreamBridgeManager::default();
+        let session = manager
+            .open_for_host(&host, &db_id, false)
+            .await
+            .expect("open live K30 stream bridge");
+        assert_eq!(session.network_mode, "bridge");
+        let video_port = session.video_port.expect("bridge video port");
+        let touch_port = session.touch_port.expect("bridge touch port");
+
+        let video_url = format!("ws://127.0.0.1:{video_port}");
+        let video_connect = tokio::time::timeout(
+            Duration::from_secs(12),
+            tokio_tungstenite::connect_async(&video_url),
+        )
+        .await
+        .expect("video websocket connect timeout")
+        .expect("video websocket handshake");
+        assert_eq!(video_connect.1.status().as_u16(), 101);
+        let (mut video_ws, _) = video_connect;
+        let frame = tokio::time::timeout(Duration::from_secs(12), video_ws.next())
+            .await
+            .expect("first video frame timeout")
+            .expect("video websocket closed before first frame")
+            .expect("video websocket frame error");
+        let (binary, frame_len) = match frame {
+            Message::Binary(bytes) => (true, bytes.len()),
+            Message::Text(text) => (false, text.len()),
+            Message::Ping(bytes) => (false, bytes.len()),
+            Message::Pong(bytes) => (false, bytes.len()),
+            Message::Close(_) => (false, 0),
+            Message::Frame(_) => (false, 0),
+        };
+        assert!(binary, "first video message should be binary");
+        assert!(frame_len > 0, "first video frame must not be empty");
+
+        let touch_url = format!("ws://127.0.0.1:{touch_port}");
+        let touch_connect = tokio::time::timeout(
+            Duration::from_secs(12),
+            tokio_tungstenite::connect_async(&touch_url),
+        )
+        .await
+        .expect("touch websocket connect timeout")
+        .expect("touch websocket handshake");
+        assert_eq!(touch_connect.1.status().as_u16(), 101);
+        let (mut touch_ws, _) = touch_connect;
+        let _ = touch_ws.close(None).await;
+        let _ = video_ws.close(None).await;
+        assert!(manager
+            .close_session(&session.session_id)
+            .expect("close live bridge session"));
+        println!(
+            "k30 stream bridge first video frame: {frame_len} bytes (binary={binary}), touch handshake=101"
+        );
+    }
 }

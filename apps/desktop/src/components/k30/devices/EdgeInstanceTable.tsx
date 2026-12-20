@@ -193,7 +193,9 @@ export function EdgeInstanceTable({
                           <ProxyEgressBadge
                             status={computeK30ProxyStatus(proxyProbes[inst.dbId], {
                               engineType: inst.proxyEngineType,
-                              appliedRev: inst.proxyAppliedRev
+                              appliedRev: inst.proxyAppliedRev,
+                              protocol: inst.proxyType,
+                              proxyRaw: inst.proxyRaw
                             })}
                             probing={probingIds.includes(inst.dbId)}
                             busy={busyProxyIds.includes(inst.dbId)}

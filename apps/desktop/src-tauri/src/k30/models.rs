@@ -207,6 +207,14 @@ pub struct K30ProxyProbeResult {
     pub error_code: Option<String>,
     /// 控制面诊断快照（不替代真实出网结果）。
     pub control_plane: K30ProbeControlPlane,
+    /// 容器内 curl 退出码（若能解析到 `XIYA_PROBE:<code>:<ip>` 标记）。
+    pub curl_exit_code: Option<i32>,
+    /// 当前绑定代理协议（归一化小写，例如 socks5 / vless / hysteria2 / anytls）。
+    pub active_protocol: Option<String>,
+    /// 固件不兼容协议提示（如 anytls / trojan 必断网）。
+    pub protocol_warning: Option<String>,
+    /// 简明诊断串：包含 curl 退出码、engineType 与协议提示，便于 UI 展示。
+    pub diagnostic: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -534,7 +542,7 @@ pub fn redact_proxy_request(req: &K30ProxyRequest) -> Value {
 // 纯函数：ProxyConfig -> K30ProxyRequest
 // ============================================================
 
-fn map_proxy_type(raw: &str) -> Result<String, K30Error> {
+pub(super) fn map_proxy_type(raw: &str) -> Result<String, K30Error> {
     let lower = raw.trim().to_ascii_lowercase();
     let mapped = match lower.as_str() {
         "http" | "https" => "http",
@@ -555,16 +563,29 @@ fn map_proxy_type(raw: &str) -> Result<String, K30Error> {
     Ok(mapped.to_string())
 }
 
-fn build_extra(username: Option<&str>, password: Option<&str>) -> Option<Map<String, Value>> {
+fn build_extra(
+    proxy_type: &str,
+    username: Option<&str>,
+    password: Option<&str>,
+) -> Option<Map<String, Value>> {
     let mut extra = Map::new();
-    if let Some(u) = username {
-        if !u.is_empty() {
-            extra.insert("username".into(), Value::String(u.to_string()));
-        }
+    let user = username.map(str::trim).filter(|u| !u.is_empty());
+    if let Some(u) = user {
+        extra.insert("username".into(), Value::String(u.to_string()));
     }
     if let Some(p) = password {
         if !p.is_empty() {
             extra.insert("password".into(), Value::String(p.to_string()));
+        }
+    }
+    if matches!(proxy_type.trim().to_ascii_lowercase().as_str(), "socks5" | "http") {
+        match user {
+            Some(u) => {
+                extra.insert("account".into(), Value::String(u.to_string()));
+            }
+            None => {
+                extra.insert("account".into(), Value::String(String::new()));
+            }
         }
     }
     if extra.is_empty() {
@@ -572,6 +593,32 @@ fn build_extra(username: Option<&str>, password: Option<&str>) -> Option<Map<Str
     } else {
         Some(extra)
     }
+}
+
+/// 将仓库内的 Xiya `ProxyConfig` 转换为 K30 `transit` 结构（凭据只进请求体，不写日志/错误）。
+pub(crate) fn proxy_config_to_k30_transit(
+    t: &ProxyConfig,
+) -> Result<K30ProxyTransit, K30Error> {
+    let t_type = map_proxy_type(&t.proxy_type)?;
+    let t_server = t.host.trim();
+    if t_server.is_empty() {
+        return Err(K30Error::invalid_input("中转代理 host 不能为空"));
+    }
+    if t.port == 0 {
+        return Err(K30Error::invalid_input("中转代理 port 无效"));
+    }
+    let t_extra = build_extra(
+        &t_type,
+        Some(t.username.as_str()),
+        Some(t.password.as_str()),
+    );
+    Ok(K30ProxyTransit {
+        name: Some(t.label.clone()),
+        proxy_type: t_type,
+        server: t_server.to_string(),
+        port: t.port,
+        extra: t_extra,
+    })
 }
 
 /// 将仓库内的 `ProxyConfig` 转换为 K30 `cbs_proxy_set` 请求。
@@ -594,27 +641,14 @@ pub fn proxy_config_to_k30_request(
         return Err(K30Error::invalid_input("出口代理 port 无效"));
     }
 
-    let extra = build_extra(Some(exit.username.as_str()), Some(exit.password.as_str()));
+    let extra = build_extra(
+        &proxy_type,
+        Some(exit.username.as_str()),
+        Some(exit.password.as_str()),
+    );
 
     let transit_req = match transit {
-        Some(t) => {
-            let t_type = map_proxy_type(&t.proxy_type)?;
-            let t_server = t.host.trim();
-            if t_server.is_empty() {
-                return Err(K30Error::invalid_input("中转代理 host 不能为空"));
-            }
-            if t.port == 0 {
-                return Err(K30Error::invalid_input("中转代理 port 无效"));
-            }
-            let t_extra = build_extra(Some(t.username.as_str()), Some(t.password.as_str()));
-            Some(K30ProxyTransit {
-                name: Some(t.label.clone()),
-                proxy_type: t_type,
-                server: t_server.to_string(),
-                port: t.port,
-                extra: t_extra,
-            })
-        }
+        Some(t) => Some(proxy_config_to_k30_transit(t)?),
         None => None,
     };
 

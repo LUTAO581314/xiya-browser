@@ -22,7 +22,7 @@ export function EdgeAssignProxyModal({
         <h3 className="text-sm font-semibold text-[var(--text)]">一键分配代理节点到云手机</h3>
         <p className="text-[var(--muted)]">
           目标：{selectedIds.length > 0 ? `已选 ${selectedIds.length} 台` : `全部 ${instances.length} 台`}。
-          K30 1.1.9.3.1 真机验证 SOCKS5 / Shadowsocks / VLESS / Hysteria2 可用；anytls 已确认不可用（返回 healthy 但容器无法出网），trojan 为实验性未验证，均自动跳过。优先选择低延迟节点。
+          K30 1.1.9.3.1 真机验证 SOCKS5 / Shadowsocks / VLESS / Hysteria2 可用；anytls（返回 healthy 但容器无法出网）与 trojan 均已确认不可用，自动跳过。优先选择低延迟节点。
         </p>
         <div className="space-y-2">
           <label className="flex items-start gap-2 cursor-pointer xiya-subtle p-2.5 rounded-lg">

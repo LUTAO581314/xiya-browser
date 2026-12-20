@@ -98,10 +98,16 @@ export async function k30ProxyProbeEgress(
 export async function k30ProxySet(
   hostId: string | null | undefined,
   dbId: string,
-  request: import('../components/k30/edgeUtils').K30ProxyRequest
+  request: import('../components/k30/edgeUtils').K30ProxyRequest,
+  transitProxyId?: string | null
 ): Promise<Record<string, unknown>> {
   if (!isTauriRuntime()) throw new Error('设置 K30 代理需要在 Tauri 桌面端中执行');
-  return invoke('k30_proxy_set', { hostId: hostId ?? null, dbId, request });
+  return invoke('k30_proxy_set', {
+    hostId: hostId ?? null,
+    dbId,
+    request,
+    transitProxyId: transitProxyId ?? null
+  });
 }
 
 export async function k30ProxySetFromXiya(
@@ -110,7 +116,8 @@ export async function k30ProxySetFromXiya(
   proxyId: string,
   transitProxyId?: string | null,
   bypassIpList?: string[],
-  bypassDomainList?: string[]
+  bypassDomainList?: string[],
+  transitRequest?: import('../components/k30/edgeUtils').K30ProxyRequest | null
 ): Promise<Record<string, unknown>> {
   if (!isTauriRuntime()) throw new Error('从 Xiya 代理库绑定需要在 Tauri 桌面端中执行');
   return invoke('k30_proxy_set_from_xiya', {
@@ -118,6 +125,7 @@ export async function k30ProxySetFromXiya(
     dbId,
     proxyId,
     transitProxyId: transitProxyId ?? null,
+    transitRequest: transitRequest ?? null,
     bypassIpList: bypassIpList ?? [],
     bypassDomainList: bypassDomainList ?? []
   });

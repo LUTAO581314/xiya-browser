@@ -107,7 +107,7 @@ const TAB_HEADERS: Record<MainTabId, { title: string; subtitle: string }> = {
   },
   api: {
     title: 'API',
-    subtitle: '本地 REST API、25 工具 MCP 接入、运行会话人工接管与远程监工'
+    subtitle: '本地 REST API、41 工具 MCP 接入、运行会话人工接管与远程监工'
   },
   settings: {
     title: '设置',
@@ -681,7 +681,7 @@ export default function App() {
     if (tab.id === 'profiles') countChip = profiles.length;
     else if (tab.id === 'proxies') countChip = proxies.length;
     else if (tab.id === 'extensions') countChip = extensions.length;
-    else if (tab.id === 'api') countChip = '25 MCP';
+    else if (tab.id === 'api') countChip = '41 MCP';
 
     return (
       <button
