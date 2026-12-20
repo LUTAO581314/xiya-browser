@@ -28,10 +28,23 @@ function transpileToTemp(relSource, outName) {
     },
     fileName: srcPath
   });
+  // Barrels re-export/import sibling modules; point relative specifiers at the
+  // transpiled .mjs files emitted into the same temp directory.
+  const output = result.outputText.replace(
+    /(from\s+['"])(\.\.?\/[^'"]+)(['"])/g,
+    (_match, prefix, specifier, suffix) => `${prefix}${specifier}.mjs${suffix}`
+  );
   const outPath = path.join(tmpDir, outName);
-  fs.writeFileSync(outPath, result.outputText, 'utf8');
+  fs.writeFileSync(outPath, output, 'utf8');
   return outPath;
 }
+
+// Emit split modules before importing the barrels that depend on them.
+transpileToTemp('src/utils/vpnUriParser.ts', 'vpnUriParser.mjs');
+transpileToTemp('src/utils/vpnClashYaml.ts', 'vpnClashYaml.mjs');
+transpileToTemp('src/components/k30/edgeProxyState.ts', 'edgeProxyState.mjs');
+transpileToTemp('src/components/k30/edgeFormatters.ts', 'edgeFormatters.mjs');
+transpileToTemp('src/components/k30/edgeFilters.ts', 'edgeFilters.mjs');
 
 const vpnParserFile = transpileToTemp('src/utils/vpnParser.ts', 'vpnParser.mjs');
 const edgeUtilsFile = transpileToTemp('src/components/k30/edgeUtils.ts', 'edgeUtils.mjs');

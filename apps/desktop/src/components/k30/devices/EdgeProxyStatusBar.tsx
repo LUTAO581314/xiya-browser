@@ -1,4 +1,4 @@
-import type { K30ProxyStatusView } from './edgeUtils';
+import type { K30ProxyStatusView } from '../edgeUtils';
 
 export function ProxyEgressBadge({
   status,
