@@ -95,6 +95,7 @@ export interface K30HostOverview {
   baseUrl: string;
   heartbeat?: Record<string, unknown> | null;
   systemInfo?: Record<string, unknown> | null;
+  hardwareCfg?: Record<string, unknown> | null;
   netInfo?: Record<string, unknown> | null;
   networkConfig?: Record<string, unknown> | null;
   storageStatus?: Record<string, unknown> | null;
@@ -116,6 +117,9 @@ export interface K30ProxyProbeResult {
   activeProtocol?: string | null;
   protocolWarning?: string | null;
   diagnostic?: string | null;
+  exitCountry?: string | null;
+  exitRegion?: string | null;
+  exitCity?: string | null;
 }
 
 export type K30ProxyStatusState = 'egress_ok' | 'unprobed' | 'egress_failed';
@@ -130,8 +134,20 @@ export interface K30ProxyStatusView {
 
 export interface K30SwapStatus {
   percent: number | null;
+  memPercent: number | null;
   totalMb: number | null;
+  level: 'none' | 'warning' | 'danger';
   warning: string | null;
+}
+
+export interface K30StorageInfo {
+  mode: string | null;
+  mounted: boolean | null;
+  root: string;
+  extraTotalMb: number | null;
+  extraUsedMb: number | null;
+  notice: string | null;
+  tone: 'muted' | 'warning' | 'success';
 }
 
 export interface K30StreamSessionInfo {
@@ -1116,6 +1132,9 @@ export function normalizeProxyProbeResult(raw: unknown): K30ProxyProbeResult | n
   const protocolRaw = obj.activeProtocol ?? obj.active_protocol;
   const protocolWarningRaw = obj.protocolWarning ?? obj.protocol_warning;
   const diagnosticRaw = obj.diagnostic;
+  const exitCountry = pickString(obj, ['exitCountry', 'exit_country']) || null;
+  const exitRegion = pickString(obj, ['exitRegion', 'exit_region']) || null;
+  const exitCity = pickString(obj, ['exitCity', 'exit_city']) || null;
   return {
     controlPlaneHealthy,
     engineType: parseOptionalNumber(obj.engineType ?? obj.engine_type) ?? -1,
@@ -1135,7 +1154,10 @@ export function normalizeProxyProbeResult(raw: unknown): K30ProxyProbeResult | n
     diagnostic:
       typeof diagnosticRaw === 'string' && diagnosticRaw.trim()
         ? diagnosticRaw.trim()
-        : null
+        : null,
+    exitCountry,
+    exitRegion,
+    exitCity
   };
 }
 
@@ -1187,20 +1209,30 @@ export function computeK30ProxyStatus(
   const firmwareParts: string[] = [];
   if (engineType === 1) firmwareParts.push('engineType=1');
   if (appliedRev === 0) firmwareParts.push('appliedRev=0');
-  const warning = firmwareParts.length > 0 ? `固件上报 ${firmwareParts.join(' / ')}` : null;
+  const warning =
+    firmwareParts.length > 0
+      ? `legacy 引擎回读（${firmwareParts.join(' / ')}）`
+      : null;
 
   if (probe && probe.egressOk === true) {
     const exitIp = typeof probe.exitIp === 'string' ? probe.exitIp.trim() : '';
-    const latency =
+    const country =
+      typeof probe.exitCountry === 'string' ? probe.exitCountry.trim() : '';
+    const latencyMs =
       Number.isFinite(probe.latencyMs) && probe.latencyMs > 0
-        ? ` · ${Math.round(probe.latencyMs)}ms`
-        : '';
+        ? Math.round(probe.latencyMs)
+        : null;
+    const latencyText = latencyMs !== null ? ` · ${latencyMs}ms` : '';
+    const labelParts = ['已通'];
+    if (exitIp) labelParts.push(exitIp);
+    if (country) labelParts.push(country);
+    if (latencyMs !== null) labelParts.push(`${latencyMs}ms`);
     return {
       state: 'egress_ok',
       tone: 'success',
-      label: exitIp ? `已通 · ${exitIp}` : '已通',
+      label: labelParts.join(' · '),
       warning,
-      title: `真实出网拨测通过${exitIp ? `，出口 IP ${exitIp}` : ''}${latency}${warning ? `；${warning}（不影响出网）` : ''}`
+      title: `真实出网拨测通过${exitIp ? `，出口 IP ${exitIp}` : ''}${country ? `（${country}）` : ''}${latencyText}${warning ? `；${warning}（固件控制面口径，不影响出网结论）` : ''}`
     };
   }
   const configProblem = detectK30ProxyConfigProblem(
@@ -1224,10 +1256,14 @@ export function computeK30ProxyStatus(
       typeof probe.error === 'string' && probe.error.trim()
         ? probe.error.trim()
         : 'EGRESS_FAILED';
+    const latencyMs =
+      Number.isFinite(probe.latencyMs) && probe.latencyMs > 0
+        ? Math.round(probe.latencyMs)
+        : null;
     return {
       state: 'egress_failed',
       tone: 'danger',
-      label: `出网不通 (${code})`,
+      label: `出网不通 (${code}${latencyMs !== null ? ` · ${latencyMs}ms` : ''})`,
       warning,
       title: `真实出网拨测失败：${code}${probe.diagnostic ? `（${probe.diagnostic}）` : ''}${warning ? `；${warning}` : ''}`
     };
@@ -1273,15 +1309,106 @@ export function unwrapK30SystemInfo(raw: unknown): Record<string, unknown> | nul
     : null;
 }
 
-/** 读取 /v1/systeminfo 的 swap 指标；swap_percent >= 85 时给出醒目警告文案。 */
+function formatStorageCapacity(mb: number): string {
+  if (mb >= 1024) return `${(mb / 1024).toFixed(1)} GB`;
+  return `${Math.round(mb)} MB`;
+}
+
+function formatPercentValue(percent: number): string {
+  return Number.isInteger(percent) ? String(percent) : percent.toFixed(1);
+}
+
+function readOptionalNumber(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string' && value.trim()) {
+    const parsed = Number(value.trim());
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
+}
+
+/**
+ * 读取 /v1/systeminfo 的 Swap / 内存水位并按压力分级：
+ * - danger: mem_percent >= 90 或（mem_percent >= 85 且 swap_percent >= 95）
+ * - warning: swap_percent >= 90 且 mem_percent < 85（K30 的 swap 是 zram 压缩盘，不建议盲目扩容）
+ */
 export function readK30SwapStatus(systemInfo: unknown): K30SwapStatus {
   const info = unwrapK30SystemInfo(systemInfo);
   const percent = parseOptionalNumber(info?.swap_percent ?? info?.swapPercent);
+  const memPercent = parseOptionalNumber(info?.mem_percent ?? info?.memPercent);
   const totalMb = parseOptionalNumber(info?.swap_total ?? info?.swapTotal);
+  let level: K30SwapStatus['level'] = 'none';
   let warning: string | null = null;
-  if (percent !== null && percent >= 85) {
-    const percentText = Number.isInteger(percent) ? String(percent) : percent.toFixed(1);
-    warning = `Swap ${percentText}% · 建议停掉闲置云机或扩容`;
+  if (
+    memPercent !== null &&
+    (memPercent >= 90 ||
+      (memPercent >= 85 && percent !== null && percent >= 95))
+  ) {
+    level = 'danger';
+    warning = `内存压力过高 (${formatPercentValue(memPercent)}%) 且 Swap 已满 · 建议立即停掉闲置云机避免卡顿或 OOM`;
+  } else if (
+    percent !== null &&
+    percent >= 90 &&
+    memPercent !== null &&
+    memPercent < 85
+  ) {
+    level = 'warning';
+    const size =
+      totalMb !== null && totalMb > 0 ? ` (${formatStorageCapacity(totalMb)})` : '';
+    warning = `Swap 已满${size} · 内存 ${formatPercentValue(memPercent)}%（若为 zram 且出现卡顿，建议优先停掉闲置云机；不建议盲目扩容 zram）`;
   }
-  return { percent, totalMb, warning };
+  return { percent, memPercent, totalMb, level, warning };
+}
+
+/**
+ * 解析主存储 / 扩展数据盘状态。
+ * K30 CBS 1.1.9.3.1 的 `/v1/systeminfo` 把主盘 (/userdata) 报在 `mmc_*` 字段；
+ * `/storage/status` 只有在挂载第二块独立扩展数据盘时才返回 ssd/new_ssd，
+ * 仅主盘时为 trial（root=/userdata/cbs_lv）。扩展盘容量优先取 `/v1/get_hardware_cfg` 的 ssd_*。
+ */
+export function readK30StorageInfo(
+  hardwareCfgRaw: unknown,
+  storageRaw: unknown
+): K30StorageInfo {
+  const hardwareCfg = hardwareCfgRaw ? unwrapEnvelope(hardwareCfgRaw) : null;
+  const storage = storageRaw ? unwrapEnvelope(storageRaw) : null;
+  const mode =
+    typeof storage?.mode === 'string' && storage.mode.trim()
+      ? storage.mode.trim().toLowerCase()
+      : null;
+  const mounted = typeof storage?.mounted === 'boolean' ? storage.mounted : null;
+  const root =
+    typeof storage?.root === 'string' && storage.root.trim()
+      ? storage.root.trim()
+      : '/userdata/cbs_lv';
+  const extraTotalMb = readOptionalNumber(hardwareCfg?.ssd_total);
+  const extraUsedMb = readOptionalNumber(hardwareCfg?.ssd_use);
+  const hasExtraDisk =
+    (extraTotalMb !== null && extraTotalMb > 0) || mode === 'ssd';
+  let notice: string | null = null;
+  let tone: K30StorageInfo['tone'] = 'muted';
+  if (mode === 'new_ssd') {
+    const candidate = storage?.candidate as Record<string, unknown> | undefined;
+    const model = typeof candidate?.model === 'string' ? candidate.model : '';
+    const size = typeof candidate?.size === 'string' ? candidate.size : '';
+    const descriptor = model || size ? `（${[model, size].filter(Boolean).join(' · ')}）` : '';
+    notice = `检测到待挂载的额外扩展数据盘${descriptor}（CBS mode: new_ssd），请在 VMOS Edge 中确认挂载/导入后再使用。`;
+    tone = 'warning';
+  } else if (hasExtraDisk) {
+    const usage =
+      extraTotalMb !== null && extraTotalMb > 0
+        ? `，总容量 ${formatStorageCapacity(extraTotalMb)}${
+            extraUsedMb !== null ? `，已用 ${formatStorageCapacity(extraUsedMb)}` : ''
+          }`
+        : '';
+    notice = `额外扩展数据盘已挂载（CBS mode: ${mode ?? 'ssd'}${usage}）。`;
+    tone = 'success';
+  } else if (mode === 'trial' || (mode === null && mounted === false)) {
+    notice = `未挂载额外扩展数据盘（当前使用主盘 ${root}，CBS mode: ${mode ?? 'trial'}）。`;
+  } else if (mode) {
+    notice = `存储状态：CBS mode: ${mode}${
+      mounted === false ? '（未挂载）' : mounted === true ? '（已挂载）' : ''
+    }。`;
+  }
+  return { mode, mounted, root, extraTotalMb, extraUsedMb, notice, tone };
 }

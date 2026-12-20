@@ -25,6 +25,31 @@ pub(crate) const INVALID_EXIT_IP: &str = "INVALID_EXIT_IP";
 /// 同步 curl 最长耗时 12s × 2 个端点，单次 shell 请求超时留足 30s 余量。
 const PROBE_EXEC_TIMEOUT_SECS: u64 = 30;
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct ProbeGeo {
+    pub country: Option<String>,
+    pub region: Option<String>,
+    pub city: Option<String>,
+}
+
+fn non_empty_string(value: Option<&Value>) -> Option<String> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+}
+
+/// 解析 K30 `ip_geo` 响应的 `data`（仅取国家/地区/城市，用作展示）。
+pub(crate) fn parse_probe_geo(value: &Value) -> ProbeGeo {
+    let data = value.get("data").and_then(Value::as_object);
+    ProbeGeo {
+        country: data.and_then(|obj| non_empty_string(obj.get("country"))),
+        region: data.and_then(|obj| non_empty_string(obj.get("region"))),
+        city: data.and_then(|obj| non_empty_string(obj.get("city"))),
+    }
+}
+
 pub(crate) fn build_probe_shell_command() -> String {
     PROBE_SHELL_COMMAND.to_string()
 }
@@ -321,6 +346,7 @@ fn serialize_probe_result(
     egress_ok: bool,
     exit_ip: Option<String>,
     error: Option<&str>,
+    geo: &ProbeGeo,
     started: Instant,
     curl_exit_code: Option<i32>,
     active_protocol: Option<&str>,
@@ -363,6 +389,9 @@ fn serialize_probe_result(
             curl_exit_code,
             error,
         )),
+        exit_country: geo.country.clone(),
+        exit_region: geo.region.clone(),
+        exit_city: geo.city.clone(),
     };
     serde_json::to_value(&result)
         .map_err(|e| K30Error::invalid_response(format!("序列化出口探测结果失败: {e}")))
@@ -395,6 +424,7 @@ impl K30Client {
                     false,
                     None,
                     Some(CONTROL_PLANE_UNAVAILABLE),
+                    &ProbeGeo::default(),
                     control_started,
                     None,
                     None,
@@ -409,6 +439,7 @@ impl K30Client {
                 false,
                 None,
                 Some(CONTROL_PLANE_UNAVAILABLE),
+                &ProbeGeo::default(),
                 control_started,
                 None,
                 None,
@@ -424,6 +455,7 @@ impl K30Client {
                 false,
                 None,
                 Some(NO_ACTIVE_PROXY),
+                &ProbeGeo::default(),
                 control_started,
                 None,
                 active_protocol.as_deref(),
@@ -445,6 +477,7 @@ impl K30Client {
                     false,
                     None,
                     Some(SHELL_SUBMIT_FAILED),
+                    &ProbeGeo::default(),
                     probe_started,
                     None,
                     active_protocol.as_deref(),
@@ -468,11 +501,20 @@ impl K30Client {
             },
             None => (false, None, Some(SHELL_OUTPUT_UNAVAILABLE.to_string())),
         };
+        let geo = if egress_ok {
+            match self.ip_geo(db_id, exit_ip.as_deref()).await {
+                Ok(value) => parse_probe_geo(&value),
+                Err(_) => ProbeGeo::default(),
+            }
+        } else {
+            ProbeGeo::default()
+        };
         serialize_probe_result(
             &state,
             egress_ok,
             exit_ip,
             error.as_deref(),
+            &geo,
             probe_started,
             curl_exit_code,
             active_protocol.as_deref(),

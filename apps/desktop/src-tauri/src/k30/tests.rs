@@ -307,21 +307,16 @@ async fn switch_from_legacy_proxy_hits_proxy_stop_then_cbs_proxy_set() {
         .expect("切换代理应成功");
 
     let recorded = order.lock().expect("order mutex").clone();
-    assert_eq!(recorded.len(), 3, "应恰好 3 次调用, 实际: {:?}", recorded);
+    assert_eq!(recorded.len(), 2, "应恰好 2 次调用, 实际: {:?}", recorded);
     assert!(
         recorded[0].ends_with("/proxy_stop/EDGE_1"),
         "首次调用应为 proxy_stop, 实际: {}",
         recorded[0]
     );
     assert!(
-        recorded[1].ends_with("/cbs_proxy_stop/EDGE_1"),
-        "第二次调用应为 cbs_proxy_stop, 实际: {}",
+        recorded[1].contains("cbs_proxy_set"),
+        "第二次调用应为 cbs_proxy_set, 实际: {}",
         recorded[1]
-    );
-    assert!(
-        recorded[2].contains("cbs_proxy_set"),
-        "第三次调用应为 cbs_proxy_set, 实际: {}",
-        recorded[2]
     );
 }
 
@@ -1499,7 +1494,7 @@ async fn screenshot_data_url_normalizes_image_jpg_content_type() {
 // ------------------------- 19. 代理绑定清理 / 替换 -------------------------
 
 #[tokio::test]
-async fn proxy_replace_clears_both_bindings_before_set() {
+async fn proxy_replace_legacy_engine_clears_both_bindings_before_set() {
     let order: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let order_for_state = order.clone();
     let captured_body: Arc<Mutex<Option<serde_json::Value>>> = Arc::new(Mutex::new(None));
@@ -1514,6 +1509,18 @@ async fn proxy_replace_clears_both_bindings_before_set() {
     ) -> impl IntoResponse {
         let path = req.uri().path().to_string();
         order.lock().expect("order mutex").push(path.clone());
+        if path.contains("cbs_proxy_get") {
+            return Json(serde_json::json!({
+                "code": 200,
+                "msg": "success",
+                "data": {
+                    "engineType": 1,
+                    "applied_rev": 0,
+                    "healthy": true,
+                    "proxy_config": { "enabled": true, "name": "old" }
+                }
+            }));
+        }
         if path.contains("cbs_proxy_set") {
             let bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024)
                 .await
@@ -1539,11 +1546,12 @@ async fn proxy_replace_clears_both_bindings_before_set() {
     assert_eq!(
         recorded,
         vec![
+            "/android_api/v1/cbs_proxy_get/EDGE_1".to_string(),
             "/android_api/v1/proxy_stop/EDGE_1".to_string(),
             "/android_api/v1/cbs_proxy_stop/EDGE_1".to_string(),
             "/android_api/v1/cbs_proxy_set/EDGE_1".to_string(),
         ],
-        "必须先清理两套旧绑定再设置新代理"
+        "engineType=1 固件必须先清理两套旧绑定再设置新代理"
     );
     let body = captured_body
         .lock()
@@ -1563,12 +1571,139 @@ async fn proxy_replace_clears_both_bindings_before_set() {
 }
 
 #[tokio::test]
+async fn proxy_replace_engine_type_2_overwrites_directly_without_stop() {
+    let order: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let order_for_state = order.clone();
+    let captured_body: Arc<Mutex<Option<serde_json::Value>>> = Arc::new(Mutex::new(None));
+    let captured_for_state = captured_body.clone();
+
+    async fn handle_all(
+        State((order, captured)): State<(
+            Arc<Mutex<Vec<String>>>,
+            Arc<Mutex<Option<serde_json::Value>>>,
+        )>,
+        req: Request,
+    ) -> impl IntoResponse {
+        let path = req.uri().path().to_string();
+        order.lock().expect("order mutex").push(path.clone());
+        if path.contains("cbs_proxy_get") {
+            return Json(serde_json::json!({
+                "code": 200,
+                "msg": "success",
+                "data": {
+                    "engineType": 2,
+                    "applied_rev": 1,
+                    "healthy": true,
+                    "proxy_config": { "enabled": true, "name": "old" }
+                }
+            }));
+        }
+        if path.contains("cbs_proxy_set") {
+            let bytes = axum::body::to_bytes(req.into_body(), 1024 * 1024)
+                .await
+                .unwrap_or_default();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+            *captured.lock().expect("captured mutex") = Some(body);
+        }
+        Json(ok_envelope())
+    }
+
+    let router = Router::new()
+        .fallback(handle_all)
+        .with_state((order_for_state, captured_for_state));
+    let base_url = spawn_mock(router).await;
+    let client = K30Client::new(&base_url).expect("构建 client");
+
+    client
+        .proxy_replace("EDGE_1", &simple_proxy())
+        .await
+        .expect("engineType=2 直接覆盖应成功");
+
+    let recorded = order.lock().expect("order mutex").clone();
+    assert_eq!(
+        recorded,
+        vec![
+            "/android_api/v1/cbs_proxy_get/EDGE_1".to_string(),
+            "/android_api/v1/cbs_proxy_set/EDGE_1".to_string(),
+        ],
+        "engineType=2 必须直接覆盖 cbs_proxy_set，不得先调用 stop"
+    );
+    let body = captured_body
+        .lock()
+        .expect("captured mutex")
+        .clone()
+        .expect("应捕获 cbs_proxy_set 请求体");
+    assert_eq!(body["proxyType"], "socks5");
+    assert_eq!(body["server"], "1.2.3.4");
+    assert_eq!(body["port"], 1080);
+}
+
+#[tokio::test]
+async fn proxy_replace_engine_type_2_propagates_legacy_conflict_without_stop() {
+    use axum::routing::{get, post};
+
+    let stop_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let stop_calls_for_handler = stop_calls.clone();
+    let router = Router::new()
+        .route(
+            "/android_api/v1/cbs_proxy_get/{db_id}",
+            get(|| async {
+                Json(serde_json::json!({
+                    "code": 200,
+                    "data": { "engineType": 2, "applied_rev": 1 }
+                }))
+            }),
+        )
+        .route(
+            "/android_api/v1/cbs_proxy_set/{db_id}",
+            post(|| async {
+                (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({ "code": 409, "msg": "legacy proxy in use" })),
+                )
+            }),
+        )
+        .route(
+            "/android_api/v1/proxy_stop/{db_id}",
+            get(move || {
+                let calls = stop_calls_for_handler.clone();
+                async move {
+                    calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Json(ok_envelope())
+                }
+            }),
+        );
+    let base_url = spawn_mock(router).await;
+    let client = K30Client::new(&base_url).expect("构建 client");
+
+    let err = client
+        .proxy_replace("EDGE_1", &simple_proxy())
+        .await
+        .expect_err("应原样返回 legacy 冲突，等待用户确认");
+    assert_eq!(err.code, K30ErrorCode::LegacyProxyConflict);
+    assert_eq!(
+        stop_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "未经用户确认不得自动 proxy_stop"
+    );
+}
+
+#[tokio::test]
 async fn proxy_replace_tolerates_single_stop_failure() {
     use axum::routing::{get, post};
     use serde_json::Value;
     let set_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let set_calls_for_handler = set_calls.clone();
     let router = Router::new()
+        .route(
+            "/android_api/v1/cbs_proxy_get/{db_id}",
+            get(|| async {
+                Json(serde_json::json!({
+                    "code": 200,
+                    "data": { "engineType": 1, "applied_rev": 0 }
+                }))
+            }),
+        )
         .route(
             "/android_api/v1/proxy_stop/{db_id}",
             get(|| async { Json(ok_envelope()) }),
@@ -1619,6 +1754,15 @@ async fn proxy_replace_reports_error_when_both_stops_fail() {
         )
     };
     let router = Router::new()
+        .route(
+            "/android_api/v1/cbs_proxy_get/{db_id}",
+            get(|| async {
+                Json(serde_json::json!({
+                    "code": 200,
+                    "data": { "engineType": 1, "applied_rev": 0 }
+                }))
+            }),
+        )
         .route("/android_api/v1/proxy_stop/{db_id}", get(fail))
         .route("/android_api/v1/cbs_proxy_stop/{db_id}", get(fail))
         .route(
@@ -1742,8 +1886,14 @@ async fn proxy_replace_treats_no_binding_stop_response_as_success() {
     ) -> impl IntoResponse {
         let path = req.uri().path().to_string();
         let is_set = path.contains("cbs_proxy_set");
+        let is_get = path.contains("cbs_proxy_get");
         order.lock().expect("order mutex").push(path);
-        if is_set {
+        if is_get {
+            Json(serde_json::json!({
+                "code": 200,
+                "data": { "engineType": 1, "applied_rev": 0 }
+            }))
+        } else if is_set {
             Json(ok_envelope())
         } else {
             Json(serde_json::json!({ "code": 0, "msg": "未设置代理" }))
@@ -1763,6 +1913,7 @@ async fn proxy_replace_treats_no_binding_stop_response_as_success() {
     assert_eq!(
         order.lock().expect("order mutex").clone(),
         vec![
+            "/android_api/v1/cbs_proxy_get/EDGE_1".to_string(),
             "/android_api/v1/proxy_stop/EDGE_1".to_string(),
             "/android_api/v1/cbs_proxy_stop/EDGE_1".to_string(),
             "/android_api/v1/cbs_proxy_set/EDGE_1".to_string(),
@@ -1775,6 +1926,15 @@ async fn proxy_replace_set_failure_appends_fail_open_warning() {
     use axum::routing::{get, post};
 
     let router = Router::new()
+        .route(
+            "/android_api/v1/cbs_proxy_get/{db_id}",
+            get(|| async {
+                Json(serde_json::json!({
+                    "code": 200,
+                    "data": { "engineType": 1, "applied_rev": 0 }
+                }))
+            }),
+        )
         .route(
             "/android_api/v1/proxy_stop/{db_id}",
             get(|| async { Json(ok_envelope()) }),
@@ -1915,6 +2075,37 @@ fn probe_output_evaluation_maps_exit_code_and_invalid_ip() {
             "input: {message}"
         );
     }
+}
+
+#[test]
+fn probe_geo_parser_extracts_trimmed_country_region_city() {
+    use super::probe::{parse_probe_geo, ProbeGeo};
+
+    let geo = parse_probe_geo(&serde_json::json!({
+        "code": 200,
+        "data": {
+            "ip": "142.11.235.16",
+            "country": " US ",
+            "region": "California",
+            "city": "Los Angeles"
+        }
+    }));
+    assert_eq!(
+        geo,
+        ProbeGeo {
+            country: Some("US".to_string()),
+            region: Some("California".to_string()),
+            city: Some("Los Angeles".to_string()),
+        }
+    );
+    assert_eq!(
+        parse_probe_geo(&serde_json::json!({ "code": 200, "data": { "country": "  " } })),
+        ProbeGeo::default()
+    );
+    assert_eq!(
+        parse_probe_geo(&serde_json::json!({ "code": 0, "msg": "ip_geo failed" })),
+        ProbeGeo::default()
+    );
 }
 
 #[test]

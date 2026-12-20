@@ -1,6 +1,7 @@
 import { AlertTriangle, HardDrive, Pencil, Plus, Server, Star, Trash2 } from 'lucide-react';
 import type { K30GlobalDefaultProxy } from '../../../utils/vpnParser';
 import {
+  readK30StorageInfo,
   readK30SwapStatus,
   unwrapEnvelope,
   unwrapK30SystemInfo,
@@ -48,11 +49,14 @@ export function EdgeHostHeader({
   const swapStatus = readK30SwapStatus(overview?.systemInfo);
   const hbData = unwrapEnvelope(overview?.heartbeat);
   const storageStatus = unwrapEnvelope(overview?.storageStatus);
+  const hardwareCfg = overview?.hardwareCfg
+    ? unwrapEnvelope(overview.hardwareCfg)
+    : null;
+  const storageInfo = readK30StorageInfo(hardwareCfg, storageStatus);
 
   const cbsVersion = String(sysInfo?.cbs_version ?? hbData?.version ?? '-');
   const kernelVersion = String(sysInfo?.kernel_version ?? '-');
   const imagesEmpty = overview !== null && overview.images.length === 0;
-  const ssdUnmounted = storageStatus !== null && storageStatus.mounted === false;
 
   return (
     <div className="xiya-card-elevated p-3.5 space-y-3">
@@ -113,9 +117,9 @@ export function EdgeHostHeader({
       </div>
 
       {/* KPI 条（已修复 systemInfo.data 解包，附资源水位条） */}
-      <HostKpiGrid sysInfo={sysInfo} instances={instances} />
+      <HostKpiGrid sysInfo={sysInfo} hardwareCfg={hardwareCfg} instances={instances} />
 
-      <SwapWarningBanner warning={swapStatus.warning} totalMb={swapStatus.totalMb} />
+      <SwapWarningBanner warning={swapStatus.warning} level={swapStatus.level} />
 
       {/* 全局默认节点条 */}
       {globalDefault && (
@@ -158,10 +162,18 @@ export function EdgeHostHeader({
           <span>尚未导入 Android 系统镜像，请先通过 VMOS Edge 或 /v1/import_image 导入后再创建云机。</span>
         </div>
       )}
-      {ssdUnmounted && (
-        <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] px-3 py-1.5 text-[11px] text-[var(--muted)] flex items-center gap-2">
+      {storageInfo.notice && (
+        <div
+          className={`rounded-lg border px-3 py-1.5 text-[11px] flex items-center gap-2 ${
+            storageInfo.tone === 'warning'
+              ? 'border-[var(--warning)]/40 bg-[var(--warning-soft)] text-[var(--warning)]'
+              : storageInfo.tone === 'success'
+                ? 'border-[var(--success)]/35 bg-[var(--bg-subtle)] text-[var(--text-secondary)]'
+                : 'border-[var(--border)] bg-[var(--bg-subtle)] text-[var(--muted)]'
+          }`}
+        >
           <HardDrive className="w-3.5 h-3.5 shrink-0" />
-          <span>独立 SSD 未挂载，当前处于 trial 存储模式（{String(storageStatus?.root ?? '/userdata/cbs_lv')}）。</span>
+          <span>{storageInfo.notice}</span>
         </div>
       )}
     </div>

@@ -643,19 +643,21 @@ test('computeK30ProxyStatus implements three-state proxy status', () => {
     appliedRev: 0,
     egressOk: true,
     exitIp: '203.0.113.10',
+    exitCountry: 'US',
     latencyMs: 42,
     error: null
   });
   assert.equal(ok.state, 'egress_ok');
   assert.equal(ok.tone, 'success');
-  assert.equal(ok.label, '已通 · 203.0.113.10');
+  assert.equal(ok.label, '已通 · 203.0.113.10 · US · 42ms');
+  assert.match(ok.warning ?? '', /legacy 引擎回读/);
   assert.match(ok.warning ?? '', /engineType=1/);
 
   const unprobed = edgeUtils.computeK30ProxyStatus(null, { engineType: 1, appliedRev: 0 });
   assert.equal(unprobed.state, 'unprobed');
   assert.equal(unprobed.tone, 'warning');
   assert.equal(unprobed.label, '已下发(未拨测)');
-  assert.equal(unprobed.warning, '固件上报 engineType=1 / appliedRev=0');
+  assert.equal(unprobed.warning, 'legacy 引擎回读（engineType=1 / appliedRev=0）');
 
   const failed = edgeUtils.computeK30ProxyStatus({
     controlPlaneHealthy: true,
@@ -678,6 +680,8 @@ test('normalizeProxyProbeResult handles camelCase, snake_case and envelopes', ()
     appliedRev: 0,
     egressOk: true,
     exitIp: '198.51.100.5',
+    exitCountry: 'US',
+    exitCity: 'Los Angeles',
     latencyMs: 12,
     error: null
   });
@@ -686,6 +690,8 @@ test('normalizeProxyProbeResult handles camelCase, snake_case and envelopes', ()
   assert.equal(direct.exitIp, '198.51.100.5');
   assert.equal(direct.engineType, 1);
   assert.equal(direct.appliedRev, 0);
+  assert.equal(direct.exitCountry, 'US');
+  assert.equal(direct.exitCity, 'Los Angeles');
 
   const wrapped = edgeUtils.normalizeProxyProbeResult({
     code: 200,
@@ -716,26 +722,107 @@ test('k30ProbeResultFromError preserves structured error code', () => {
   assert.equal(edgeUtils.computeK30ProxyStatus(failure).label, '出网不通 (HTTP_STATUS)');
 });
 
-test('readK30SwapStatus unwraps systeminfo envelopes and warns at >=85%', () => {
+test('readK30SwapStatus grades swap pressure and keeps zram-safe wording', () => {
   const wrapped = edgeUtils.readK30SwapStatus({
     code: 200,
-    data: { swap_percent: 100, swap_total: 4095 }
+    data: { swap_percent: 99.8, swap_total: 4095, mem_percent: 80.5 }
   });
-  assert.equal(wrapped.percent, 100);
+  assert.equal(wrapped.percent, 99.8);
+  assert.equal(wrapped.memPercent, 80.5);
   assert.equal(wrapped.totalMb, 4095);
-  assert.equal(wrapped.warning, 'Swap 100% · 建议停掉闲置云机或扩容');
+  assert.equal(wrapped.level, 'warning');
+  assert.equal(
+    wrapped.warning,
+    'Swap 已满 (4.0 GB) · 内存 80.5%（若为 zram 且出现卡顿，建议优先停掉闲置云机；不建议盲目扩容 zram）'
+  );
 
-  const direct = edgeUtils.readK30SwapStatus({ swap_percent: 40, swap_total: 1024 });
+  const amber = edgeUtils.readK30SwapStatus({
+    mem_percent: 80.4,
+    swap_percent: 100,
+    swap_total: 4095
+  });
+  assert.equal(amber.level, 'warning');
+  assert.equal(
+    amber.warning,
+    'Swap 已满 (4.0 GB) · 内存 80.4%（若为 zram 且出现卡顿，建议优先停掉闲置云机；不建议盲目扩容 zram）'
+  );
+
+  const direct = edgeUtils.readK30SwapStatus({
+    swap_percent: 40,
+    swap_total: 1024,
+    mem_percent: 50
+  });
   assert.equal(direct.percent, 40);
+  assert.equal(direct.level, 'none');
   assert.equal(direct.warning, null);
 
-  const nested = edgeUtils.readK30SwapStatus({
-    data: { data: { swap_percent: '87.5', swap_total: '2048' } }
+  const dangerByMem = edgeUtils.readK30SwapStatus({
+    mem_percent: 90,
+    swap_percent: 10,
+    swap_total: 4095
   });
-  assert.equal(nested.percent, 87.5);
-  assert.equal(nested.warning, 'Swap 87.5% · 建议停掉闲置云机或扩容');
+  assert.equal(dangerByMem.level, 'danger');
+  assert.equal(
+    dangerByMem.warning,
+    '内存压力过高 (90%) 且 Swap 已满 · 建议立即停掉闲置云机避免卡顿或 OOM'
+  );
+
+  const dangerByMemAndSwap = edgeUtils.readK30SwapStatus({
+    data: { mem_percent: 85, swap_percent: 95, swap_total: 4095 }
+  });
+  assert.equal(dangerByMemAndSwap.level, 'danger');
+
+  const swapNotHighEnough = edgeUtils.readK30SwapStatus({
+    mem_percent: 80,
+    swap_percent: 89.9,
+    swap_total: 4095
+  });
+  assert.equal(swapNotHighEnough.level, 'none');
+  assert.equal(swapNotHighEnough.warning, null);
 
   assert.equal(edgeUtils.readK30SwapStatus(null).warning, null);
+});
+
+test('readK30StorageInfo distinguishes trial, mounted and pending extra disks', () => {
+  const trial = edgeUtils.readK30StorageInfo(
+    { code: 200, data: { ssd_total: '', ssd_use: '' } },
+    { code: 200, data: { mode: 'trial', mounted: false, root: '/userdata/cbs_lv' } }
+  );
+  assert.equal(trial.mode, 'trial');
+  assert.equal(
+    trial.notice,
+    '未挂载额外扩展数据盘（当前使用主盘 /userdata/cbs_lv，CBS mode: trial）。'
+  );
+
+  const pending = edgeUtils.readK30StorageInfo(
+    { ssd_total: '' },
+    {
+      mode: 'new_ssd',
+      mounted: false,
+      root: '/userdata/cbs_lv',
+      candidate: { model: 'BIWIN 256G', size: '238.5G' }
+    }
+  );
+  assert.equal(pending.tone, 'warning');
+  assert.match(pending.notice ?? '', /待挂载的额外扩展数据盘/);
+  assert.match(pending.notice ?? '', /BIWIN 256G · 238.5G/);
+  assert.match(pending.notice ?? '', /new_ssd/);
+
+  const mounted = edgeUtils.readK30StorageInfo(
+    { code: 200, data: { ssd_total: '475356', ssd_use: '9901' } },
+    { mode: 'ssd', mounted: true, root: '/container_nswc_lv' }
+  );
+  assert.equal(mounted.tone, 'success');
+  assert.match(mounted.notice ?? '', /额外扩展数据盘已挂载/);
+  assert.match(mounted.notice ?? '', /464\.2 GB/);
+  assert.match(mounted.notice ?? '', /已用 9\.7 GB/);
+
+  const hardwareOnly = edgeUtils.readK30StorageInfo(
+    { data: { ssd_total: '1024', ssd_use: '' } },
+    { mode: 'trial', mounted: false }
+  );
+  assert.equal(hardwareOnly.tone, 'success');
+  assert.match(hardwareOnly.notice ?? '', /1\.0 GB/);
 });
 
 function deferred() {

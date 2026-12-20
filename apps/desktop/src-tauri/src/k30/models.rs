@@ -215,6 +215,10 @@ pub struct K30ProxyProbeResult {
     pub protocol_warning: Option<String>,
     /// 简明诊断串：包含 curl 退出码、engineType 与协议提示，便于 UI 展示。
     pub diagnostic: Option<String>,
+    /// 真实出口 IP 的归属国家/地区/城市（来自 K30 `ip_geo`，查询失败时为 None，不影响出网结论）。
+    pub exit_country: Option<String>,
+    pub exit_region: Option<String>,
+    pub exit_city: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

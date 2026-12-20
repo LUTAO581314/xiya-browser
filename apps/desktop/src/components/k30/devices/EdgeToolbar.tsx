@@ -72,6 +72,7 @@ interface EdgeToolbarProps {
   onCopyText: (text: string, label: string) => void | Promise<void>;
   notify: EdgeNotify;
   onOpenWorkbench: (dbIds: string[], groupControl: boolean) => void;
+  onBatchProbe: (dbIds: string[]) => void;
 }
 
 export function EdgeToolbar({
@@ -110,8 +111,12 @@ export function EdgeToolbar({
   hostIp,
   onCopyText,
   notify,
-  onOpenWorkbench
+  onOpenWorkbench,
+  onBatchProbe
 }: EdgeToolbarProps) {
+  const batchProbeTargets = (selectedIds.length > 0 ? selectedInstances : instances)
+    .filter((inst) => Boolean(inst.proxyLabel))
+    .map((inst) => inst.dbId);
   return (
     <div className="xiya-card-elevated px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
       <div className="flex flex-wrap items-center gap-2">
@@ -276,6 +281,16 @@ export function EdgeToolbar({
       </div>
 
       <div className="flex items-center gap-1.5">
+        <button
+          type="button"
+          className="xiya-btn xiya-btn-secondary py-1 px-2 text-xs cursor-pointer"
+          title="对选中（或全部）已绑定代理的云机执行真实出网拨测（队列并发上限 2，结果含出口 IP、归属国家、延迟与失败原因）"
+          disabled={batchProbeTargets.length === 0}
+          onClick={() => onBatchProbe(batchProbeTargets)}
+        >
+          <Radio className="w-3.5 h-3.5" />
+          批量测出网
+        </button>
         <div className="inline-flex rounded-lg border border-[var(--border)] overflow-hidden">
           <button
             type="button"
