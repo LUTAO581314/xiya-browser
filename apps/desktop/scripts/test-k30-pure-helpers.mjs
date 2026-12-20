@@ -45,12 +45,14 @@ transpileToTemp('src/utils/vpnClashYaml.ts', 'vpnClashYaml.mjs');
 transpileToTemp('src/utils/readableError.ts', 'readableError.mjs');
 transpileToTemp('src/utils/vpnSubscriptionHints.ts', 'vpnSubscriptionHints.mjs');
 transpileToTemp('src/utils/localTeamUrls.ts', 'localTeamUrls.mjs');
+transpileToTemp('src/utils/runningSessions.ts', 'runningSessions.mjs');
 transpileToTemp('src/components/k30/edgeProxyPayload.ts', 'edgeProxyPayload.mjs');
 transpileToTemp('src/components/k30/edgeHostMetrics.ts', 'edgeHostMetrics.mjs');
 transpileToTemp('src/components/k30/edgeProbeQueue.ts', 'edgeProbeQueue.mjs');
 transpileToTemp('src/components/k30/edgeProxyState.ts', 'edgeProxyState.mjs');
 transpileToTemp('src/components/k30/edgeFormatters.ts', 'edgeFormatters.mjs');
 transpileToTemp('src/components/k30/edgeFilters.ts', 'edgeFilters.mjs');
+transpileToTemp('src/components/k30/edgeUiState.ts', 'edgeUiState.mjs');
 
 const vpnParserFile = transpileToTemp('src/utils/vpnParser.ts', 'vpnParser.mjs');
 const edgeUtilsFile = transpileToTemp('src/components/k30/edgeUtils.ts', 'edgeUtils.mjs');
@@ -59,6 +61,8 @@ const edgeUtils = await import(pathToFileURL(edgeUtilsFile).href);
 const readableError = await import(pathToFileURL(path.join(tmpDir, 'readableError.mjs')).href);
 const vpnHints = await import(pathToFileURL(path.join(tmpDir, 'vpnSubscriptionHints.mjs')).href);
 const localTeamUrls = await import(pathToFileURL(path.join(tmpDir, 'localTeamUrls.mjs')).href);
+const runningSessions = await import(pathToFileURL(path.join(tmpDir, 'runningSessions.mjs')).href);
+const edgeUiState = await import(pathToFileURL(path.join(tmpDir, 'edgeUiState.mjs')).href);
 
 after(() => {
   try {
@@ -1319,4 +1323,190 @@ test('loopback Team Server bindHost suppresses LAN and Tailscale addresses', () 
   assert.deepEqual(specificBind, [
     { kind: 'lan', label: 'http://192.0.2.44:18900', url: 'http://192.0.2.44:18900' }
   ]);
+});
+
+test('runningSessionsSignature ignores non-UI fields and detects UI changes', () => {
+  const base = [
+    {
+      profileId: 'p1',
+      pid: 101,
+      mode: 'manual',
+      needsHuman: false,
+      cdpPort: 9222,
+      startedAt: '2026-12-20T00:00:00Z',
+      wsEndpoint: 'ws://old'
+    },
+    {
+      profileId: 'p2',
+      pid: 202,
+      mode: 'agent',
+      needsHuman: true,
+      cdpPort: 9223,
+      startedAt: '2026-12-20T00:00:01Z',
+      wsEndpoint: 'ws://old2'
+    }
+  ];
+  const sameUi = base
+    .map((session, index) => ({
+      ...session,
+      startedAt: '2026-12-20T01:00:00Z',
+      wsEndpoint: `ws://new${index}`,
+      bridgePort: 5000 + index
+    }))
+    .reverse();
+
+  assert.equal(
+    runningSessions.runningSessionsSignature(base),
+    runningSessions.runningSessionsSignature(sameUi)
+  );
+  assert.equal(runningSessions.areRunningSessionsUiEqual(base, sameUi), true);
+  assert.equal(runningSessions.areRunningSessionsUiEqual(base, base.slice(0, 1)), false);
+  assert.equal(
+    runningSessions.areRunningSessionsUiEqual(base, [
+      { ...base[0], needsHuman: true },
+      base[1]
+    ]),
+    false
+  );
+  assert.equal(
+    runningSessions.areRunningSessionsUiEqual(base, [
+      { ...base[0], cdpPort: 9333 },
+      base[1]
+    ]),
+    false
+  );
+  assert.equal(
+    runningSessions.areRunningSessionsUiEqual(base, [
+      { ...base[0], pid: 999 },
+      base[1]
+    ]),
+    false
+  );
+  assert.equal(
+    runningSessions.areRunningSessionsUiEqual(base, [
+      { ...base[0], mode: 'agent' },
+      base[1]
+    ]),
+    false
+  );
+  assert.equal(
+    runningSessions.areRunningSessionsUiEqual(
+      [{ ...base[0], cdpPort: null }],
+      [{ ...base[0], cdpPort: undefined }]
+    ),
+    true
+  );
+});
+
+test('empty thumbnail batches keep reference and auto attempt runs once per host', () => {
+  const empty = {};
+  assert.equal(edgeUiState.mergeEdgeThumbnails(empty, {}), empty);
+
+  const prev = { edge1: 'data:image/jpeg;base64,AAA' };
+  assert.equal(edgeUiState.mergeEdgeThumbnails(prev, {}), prev);
+  assert.equal(edgeUiState.mergeEdgeThumbnails(prev, { edge1: prev.edge1 }), prev);
+
+  const merged = edgeUiState.mergeEdgeThumbnails(prev, { edge2: 'data:image/jpeg;base64,BBB' });
+  assert.notEqual(merged, prev);
+  assert.deepEqual(merged, {
+    edge1: prev.edge1,
+    edge2: 'data:image/jpeg;base64,BBB'
+  });
+
+  assert.equal(edgeUiState.shouldAttemptAutoThumbnails('host-a', null, 2), true);
+  assert.equal(edgeUiState.shouldAttemptAutoThumbnails('host-a', 'host-a', 2), false);
+  assert.equal(edgeUiState.shouldAttemptAutoThumbnails('host-a', 'host-b', 2), true);
+  assert.equal(edgeUiState.shouldAttemptAutoThumbnails('host-a', null, 0), false);
+  assert.equal(edgeUiState.shouldAttemptAutoThumbnails('', null, 2), false);
+
+  const hosts = [
+    {
+      id: 'host-a',
+      name: 'A',
+      baseUrl: 'http://192.0.2.10:18182',
+      note: '',
+      isDefault: true,
+      shareViaRelay: false,
+      mode: 'direct',
+      supportsOrderedStream: undefined
+    },
+    {
+      id: 'host-b',
+      name: 'B',
+      baseUrl: 'relay://shared',
+      note: '',
+      isDefault: false,
+      shareViaRelay: true,
+      mode: 'team_relay',
+      supportsOrderedStream: true
+    }
+  ];
+  assert.equal(
+    edgeUiState.areEdgeHostListsEqual(
+      hosts,
+      hosts.map((host) => ({ ...host }))
+    ),
+    true
+  );
+  assert.equal(
+    edgeUiState.areEdgeHostListsEqual(hosts, [
+      { ...hosts[0], name: 'A changed' },
+      hosts[1]
+    ]),
+    false
+  );
+  assert.equal(edgeUiState.selectEdgeActiveHostId('host-b', hosts), 'host-b');
+  assert.equal(edgeUiState.selectEdgeActiveHostId('gone', hosts), 'host-a');
+});
+
+test('loadHosts is decoupled from notify and init effect only depends on stable loaders', () => {
+  const source = fs.readFileSync(
+    path.join(desktopRoot, 'src/components/k30/devices/useEdgeInstances.ts'),
+    'utf8'
+  );
+  assert.match(source, /const notifyRef = useRef<EdgeNotify>\(notify\)/);
+  assert.match(source, /notifyRef\.current = notify/);
+  const start = source.indexOf('const loadHosts = useCallback');
+  const end = source.indexOf('const loadOverview = useCallback', start);
+  assert.ok(start > 0 && end > start, 'loadHosts block should exist');
+  const loadHostsBlock = source.slice(start, end);
+  assert.match(loadHostsBlock, /\},\s*\[\s*\]\s*\);/);
+  assert.equal(loadHostsBlock.includes('[notify]'), false);
+  assert.match(
+    source,
+    /void loadHosts\(\);\s*\n\s*void loadMeta\(\);\s*\n\s*\},\s*\[loadHosts,\s*loadMeta\]\)/
+  );
+});
+
+test('App uses stable child callbacks and skips unchanged runningSessions polling', () => {
+  const appSource = fs.readFileSync(path.join(desktopRoot, 'src/App.tsx'), 'utf8');
+  assert.match(appSource, /const handleViewNotify = useCallback/);
+  assert.match(appSource, /const handleOpenRelay = useCallback/);
+  assert.match(appSource, /onNotify=\{handleViewNotify\}/);
+  assert.match(appSource, /onOpenRelay=\{handleOpenRelay\}/);
+  assert.match(appSource, /if \(previous === signature\) return;/);
+  assert.match(appSource, /areRunningSessionsUiEqual\(prev\.runningSessions, running\)/);
+});
+
+test('EdgeDevicesView has initial loading placeholder and team refresh onboarding', () => {
+  const viewSource = fs.readFileSync(
+    path.join(desktopRoot, 'src/components/k30/EdgeDevicesView.tsx'),
+    'utf8'
+  );
+  assert.match(viewSource, /if \(initialLoadingHosts && hosts\.length === 0\)/);
+  assert.match(viewSource, /正在读取宿主机配置/);
+  assert.match(viewSource, /刷新团队共享/);
+  assert.match(viewSource, /团队成员无需填写局域网 IP/);
+  assert.match(viewSource, /relayHostsInfo\?\.upgradeRequired/);
+  assert.match(viewSource, /void autoRefreshThumbnails\(instances\)/);
+});
+
+test('EdgeScreenPlayer updates rounded RTT only when value changes', () => {
+  const playerSource = fs.readFileSync(
+    path.join(desktopRoot, 'src/components/k30/EdgeScreenPlayer.tsx'),
+    'utf8'
+  );
+  assert.match(playerSource, /const relayRttMsRef = useRef<number \| null>\(null\)/);
+  assert.match(playerSource, /if \(relayRttMsRef\.current === next\) return;/);
+  assert.match(playerSource, /Math\.round\(value\)/);
 });

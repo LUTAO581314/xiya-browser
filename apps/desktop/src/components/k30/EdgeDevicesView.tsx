@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Plus, Server } from 'lucide-react';
+import { AlertTriangle, Loader2, Plus, RefreshCw, Server } from 'lucide-react';
 import type { ProxyView } from '../../types';
 import CreateEdgeInstanceModal from './CreateEdgeInstanceModal';
 import { EdgeBatchOpsModal, type BatchOpMode } from './EdgeBatchOpsModal';
@@ -40,10 +40,10 @@ export function EdgeDevicesView({ proxies, onNotify, onOpenRelay }: EdgeDevicesV
   );
 
   const {
-    hosts, loadingHosts, relayHostsInfo, relayStatus, setActiveHostId, overview, instances, loadingOverview, hostError,
+    hosts, initialLoadingHosts, relayHostsInfo, relayStatus, setActiveHostId, overview, instances, loadingOverview, hostError,
     vpnNodes, globalDefault, thumbnails, loadingThumbs, busyKey, busyProxyIds, setBusyProxyIds,
     proxyProbes, setProxyProbes, probingIds, setProbingIds, activeHost, defaultBypassIps,
-    loadMeta, loadOverview, refreshThumbnails, handleAction, clearProbeDisplay, isProbeCurrent,
+    loadMeta, loadHosts, loadOverview, refreshThumbnails, autoRefreshThumbnails, handleAction, clearProbeDisplay, isProbeCurrent,
     beginBindProbe, resetProbe, scheduleProbe, hostModalOpen, setHostModalOpen, editingHost,
     hostFormName, setHostFormName, hostFormUrl, setHostFormUrl, hostFormNote, setHostFormNote,
     hostFormShare, setHostFormShare, savingHost, openAddHost, openEditHost, handleSaveHost,
@@ -236,12 +236,24 @@ export function EdgeDevicesView({ proxies, onNotify, onOpenRelay }: EdgeDevicesV
   }, []);
 
   useEffect(() => {
-    if (viewMode === 'grid' && instances.length > 0 && Object.keys(thumbnails).length === 0) {
-      void refreshThumbnails(instances);
-    }
-  }, [viewMode, instances, thumbnails, refreshThumbnails]);
+    if (viewMode !== 'grid' || instances.length === 0) return;
+    if (Object.keys(thumbnails).length > 0) return;
+    void autoRefreshThumbnails(instances);
+  }, [viewMode, activeHost?.id, instances, thumbnails, autoRefreshThumbnails]);
 
-  if (!loadingHosts && hosts.length === 0) {
+  if (initialLoadingHosts && hosts.length === 0) {
+    return (
+      <div className="py-12 flex items-center justify-center">
+        <div className="xiya-card-elevated max-w-md w-full p-8 text-center space-y-3">
+          <Loader2 className="w-6 h-6 mx-auto animate-spin text-[var(--accent)]" />
+          <div className="text-sm font-medium text-[var(--text)]">正在读取宿主机配置…</div>
+          <p className="text-xs text-[var(--muted)]">正在检测本机 K30 宿主机与团队共享中继，请稍候。</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (!initialLoadingHosts && hosts.length === 0) {
     return (
       <div className="py-12 flex items-center justify-center">
         <div className="xiya-card-elevated max-w-md w-full p-8 text-center space-y-4">
@@ -253,11 +265,32 @@ export function EdgeDevicesView({ proxies, onNotify, onOpenRelay }: EdgeDevicesV
             <p className="text-xs text-[var(--muted)]">
               配置局域网内 K30 边缘实机地址（如 http://192.168.1.106:18182），即可统一管理虚拟 Android 云手机与一机一 IP 透明代理。
             </p>
+            <p className="text-xs text-[var(--muted)]">
+              团队成员无需填写局域网 IP，等待宿主机开启「通过 Team Server 反向中继共享」且反向中继在线后点击刷新即可
+            </p>
           </div>
-          <button type="button" className="xiya-btn xiya-btn-primary cursor-pointer" onClick={openAddHost}>
-            <Plus className="w-4 h-4" />
-            添加宿主机
-          </button>
+          {relayHostsInfo?.upgradeRequired && (
+            <div className="rounded-lg border border-[var(--warning)]/40 bg-[var(--warning-soft)] px-3 py-2 text-xs text-[var(--warning)] flex items-start gap-2 text-left">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>
+                {relayHostsInfo.message || '团队服务版本过低，请升级 Team Server 后刷新团队共享宿主机。'}
+              </span>
+            </div>
+          )}
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            <button type="button" className="xiya-btn xiya-btn-primary cursor-pointer" onClick={openAddHost}>
+              <Plus className="w-4 h-4" />
+              添加宿主机
+            </button>
+            <button
+              type="button"
+              className="xiya-btn xiya-btn-secondary cursor-pointer"
+              onClick={() => void loadHosts()}
+            >
+              <RefreshCw className="w-4 h-4" />
+              刷新团队共享
+            </button>
+          </div>
         </div>
         {hostModalOpen && (
           <EdgeHostModal

@@ -19,13 +19,24 @@ import {
   ,
   type TeamRelayHostsResult
 } from '../edgeUtils';
+import {
+  areEdgeHostListsEqual,
+  areTeamRelayHostsEqual,
+  mergeEdgeHostList,
+  mergeEdgeThumbnails,
+  runningEdgeInstances,
+  selectEdgeActiveHostId,
+  shouldAttemptAutoThumbnails,
+  type EdgeLoadHostsOptions
+} from '../edgeUiState';
 import type { EdgeNotify, ScheduleProbeOptions } from './types';
 
 const PROBE_CONCURRENCY = 2;
 
 export function useEdgeInstances(notify: EdgeNotify) {
   const [hosts, setHosts] = useState<K30HostConfig[]>([]);
-  const [loadingHosts, setLoadingHosts] = useState(true);
+  // 仅首次加载宿主机时展示加载占位；后台静默刷新不改变该状态
+  const [initialLoadingHosts, setInitialLoadingHosts] = useState(true);
   const [relayHostsInfo, setRelayHostsInfo] = useState<TeamRelayHostsResult | null>(null);
   const [relayStatus, setRelayStatus] = useState<{
     enabled: boolean;
@@ -70,6 +81,14 @@ export function useEdgeInstances(notify: EdgeNotify) {
   const activeHostKey = activeHost?.id ?? '';
   const activeHostIdRef = useRef<string>(activeHostKey);
   activeHostIdRef.current = activeHostKey;
+  const notifyRef = useRef<EdgeNotify>(notify);
+  notifyRef.current = notify;
+  const initialLoadStartedRef = useRef(false);
+  const loadHostsSeqRef = useRef(0);
+  const overviewSeqRef = useRef(0);
+  const instancesHostIdRef = useRef('');
+  const thumbsAttemptedHostRef = useRef<string | null>(null);
+  const thumbsRequestSeqRef = useRef(0);
   const probeGuardRef = useRef<ProbeSequenceGuard | null>(null);
   if (!probeGuardRef.current) probeGuardRef.current = new ProbeSequenceGuard();
   const probeQueueRef = useRef<BoundedProbeQueue | null>(null);
@@ -98,8 +117,13 @@ export function useEdgeInstances(notify: EdgeNotify) {
     }
   }, []);
 
-  const loadHosts = useCallback(async () => {
-    setLoadingHosts(true);
+  const loadHosts = useCallback(async (options: EdgeLoadHostsOptions = {}) => {
+    const silent = options.silent === true;
+    const seq = ++loadHostsSeqRef.current;
+    if (!silent && !initialLoadStartedRef.current) {
+      initialLoadStartedRef.current = true;
+      setInitialLoadingHosts(true);
+    }
     try {
       const [local, relay] = await Promise.all([
         api.k30ListHosts(),
@@ -111,39 +135,36 @@ export function useEdgeInstances(notify: EdgeNotify) {
           message: parseK30Error(err).message
         }))
       ]);
-      setRelayHostsInfo(relay);
-      const list: K30HostConfig[] = [
-        ...local.map((host) => ({ ...host, mode: host.mode ?? 'direct' })),
-        ...relay.hosts
-      ];
-      setHosts(list);
-      setActiveHostId((prev) => {
-        if (prev && list.some((h) => h.id === prev)) return prev;
-        return (
-          list.find((h) => h.mode !== 'team_relay' && h.isDefault)?.id ??
-          list.find((h) => h.mode !== 'team_relay')?.id ??
-          list[0]?.id ??
-          ''
-        );
-      });
+      if (seq !== loadHostsSeqRef.current) return;
+      const list = mergeEdgeHostList(local, relay.hosts);
+      setRelayHostsInfo((prev) => (areTeamRelayHostsEqual(prev, relay) ? prev : relay));
+      // 内容未变化时保持原 hosts 数组引用，避免 activeHost 对象被替换导致下游抖动
+      setHosts((prev) => (areEdgeHostListsEqual(prev, list) ? prev : list));
+      setActiveHostId((prev) => selectEdgeActiveHostId(prev, list));
     } catch (err) {
-      notify(`加载宿主机失败：${parseK30Error(err).message}`, 'error');
+      if (seq !== loadHostsSeqRef.current) return;
+      notifyRef.current(`加载宿主机失败：${parseK30Error(err).message}`, 'error');
     } finally {
-      setLoadingHosts(false);
+      if (!silent) setInitialLoadingHosts(false);
     }
-  }, [notify]);
+  }, []);
 
   const loadOverview = useCallback(
     async (hostId: string) => {
       if (!hostId) {
+        overviewSeqRef.current += 1;
+        instancesHostIdRef.current = '';
         setOverview(null);
         setInstances([]);
+        setLoadingOverview(false);
         return;
       }
+      const seq = ++overviewSeqRef.current;
       setLoadingOverview(true);
       setHostError(null);
       try {
         const data = await api.k30HostOverview(hostId);
+        if (seq !== overviewSeqRef.current) return;
         setOverview(data);
         const baseRows = (data.instances ?? []).map((raw) => normalizeInstanceRow(raw));
         // 并行读取每台实例的实时 cbs_proxy_get 状态
@@ -157,6 +178,8 @@ export function useEdgeInstances(notify: EdgeNotify) {
             }
           })
         );
+        if (seq !== overviewSeqRef.current) return;
+        instancesHostIdRef.current = hostId;
         setInstances(enriched);
         setProxyProbes((prev) => {
           const next: Record<string, K30ProxyProbeResult> = {};
@@ -166,12 +189,14 @@ export function useEdgeInstances(notify: EdgeNotify) {
           return next;
         });
       } catch (err) {
+        if (seq !== overviewSeqRef.current) return;
+        instancesHostIdRef.current = hostId;
         setOverview(null);
         setInstances([]);
         setProxyProbes({});
         setHostError(parseK30Error(err).message);
       } finally {
-        setLoadingOverview(false);
+        if (seq === overviewSeqRef.current) setLoadingOverview(false);
       }
     },
     []
@@ -194,6 +219,11 @@ export function useEdgeInstances(notify: EdgeNotify) {
     probeGuardRef.current?.setActiveHost(activeHostKey);
     setProxyProbes({});
     setProbingIds([]);
+    // 缩略图按宿主机维度重新尝试：清理旧宿主机画面缓存并重置自动尝试标记
+    thumbsAttemptedHostRef.current = null;
+    thumbsRequestSeqRef.current += 1;
+    setThumbnails((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+    setLoadingThumbs(false);
   }, [activeHostKey]);
 
   useEffect(() => {
@@ -202,17 +232,17 @@ export function useEdgeInstances(notify: EdgeNotify) {
     };
   }, []);
 
-  const refreshThumbnails = useCallback(
-    async (list: K30InstanceView[]) => {
-      if (!activeHost) return;
-      const running = list.filter((i) => i.status === 'running');
+  const fetchThumbnails = useCallback(
+    async (list: K30InstanceView[], hostId: string) => {
+      const running = runningEdgeInstances(list);
       if (running.length === 0) return;
+      const seq = ++thumbsRequestSeqRef.current;
       setLoadingThumbs(true);
       const next: Record<string, string> = {};
       await Promise.all(
         running.map(async (inst) => {
           try {
-            const resp = await api.k30Screenshot(activeHost.id, inst.dbId);
+            const resp = await api.k30Screenshot(hostId, inst.dbId);
             if (resp && typeof resp.dataUrl === 'string') {
               next[inst.dbId] = resp.dataUrl;
             }
@@ -221,10 +251,45 @@ export function useEdgeInstances(notify: EdgeNotify) {
           }
         })
       );
-      setThumbnails((prev) => ({ ...prev, ...next }));
+      if (seq !== thumbsRequestSeqRef.current || activeHostIdRef.current !== hostId) return;
+      // 全部失败时 next 为空：保持原 thumbnails 引用，避免触发 grid effect 无限循环
+      if (Object.keys(next).length > 0) {
+        setThumbnails((prev) => mergeEdgeThumbnails(prev, next));
+      }
       setLoadingThumbs(false);
     },
-    [activeHost]
+    []
+  );
+
+  /** 手动刷新缩略图（工具栏按钮）：始终执行，并重置自动尝试标记。 */
+  const refreshThumbnails = useCallback(
+    async (list: K30InstanceView[]) => {
+      const hostId = activeHostIdRef.current;
+      if (!hostId || instancesHostIdRef.current !== hostId) return;
+      thumbsAttemptedHostRef.current = null;
+      await fetchThumbnails(list, hostId);
+    },
+    [fetchThumbnails]
+  );
+
+  /** 宫格视图自动加载缩略图：每个宿主机（每次切换后/手动刷新后）最多自动尝试一次。 */
+  const autoRefreshThumbnails = useCallback(
+    async (list: K30InstanceView[]) => {
+      const hostId = activeHostIdRef.current;
+      if (!hostId || instancesHostIdRef.current !== hostId) return;
+      if (
+        !shouldAttemptAutoThumbnails(
+          hostId,
+          thumbsAttemptedHostRef.current,
+          runningEdgeInstances(list).length
+        )
+      ) {
+        return;
+      }
+      thumbsAttemptedHostRef.current = hostId;
+      await fetchThumbnails(list, hostId);
+    },
+    [fetchThumbnails]
   );
 
   const handleAction = async (action: K30InstanceAction, dbIds: string[], label: string) => {
@@ -289,7 +354,7 @@ export function useEdgeInstances(notify: EdgeNotify) {
         if (dbId && activeHostIdRef.current === hostId) {
           setProxyProbes((prev) => ({ ...prev, [dbId]: invalid }));
         }
-        if (announce) notify('出网拨测失败：宿主机或云机 ID 为空', 'error');
+        if (announce) notifyRef.current('出网拨测失败：宿主机或云机 ID 为空', 'error');
         return;
       }
       const guard = probeGuardRef.current;
@@ -332,20 +397,20 @@ export function useEdgeInstances(notify: EdgeNotify) {
             setProbingIds((prev) => prev.filter((id) => id !== dbId));
             if (announce) {
               if (result.egressOk) {
-                notify(
+                notifyRef.current(
                   `${label ? `「${label}」` : ''}出网已通${result.exitIp ? ` · ${result.exitIp}` : ''}`,
                   'success'
                 );
               } else if (label) {
                 if (failureMessage && result.error === 'INVALID_RESPONSE') {
-                  notify(`「${label}」出网拨测返回格式无法识别`, 'error');
+                  notifyRef.current(`「${label}」出网拨测返回格式无法识别`, 'error');
                 } else if (failureMessage) {
-                  notify(`「${label}」出网拨测失败：${failureMessage}`, 'error');
+                  notifyRef.current(`「${label}」出网拨测失败：${failureMessage}`, 'error');
                 } else {
-                  notify(`「${label}」出网不通 (${result.error || 'EGRESS_FAILED'})`, 'error');
+                  notifyRef.current(`「${label}」出网不通 (${result.error || 'EGRESS_FAILED'})`, 'error');
                 }
               } else {
-                notify(
+                notifyRef.current(
                   `出网拨测失败：${failureMessage || result.error || 'EGRESS_FAILED'}`,
                   'error'
                 );
@@ -359,10 +424,10 @@ export function useEdgeInstances(notify: EdgeNotify) {
           const failure = k30ProbeResultFromError(err);
           setProxyProbes((prev) => ({ ...prev, [dbId]: failure }));
           setProbingIds((prev) => prev.filter((id) => id !== dbId));
-          if (announce) notify(`出网拨测失败：${parseK30Error(err).message}`, 'error');
+          if (announce) notifyRef.current(`出网拨测失败：${parseK30Error(err).message}`, 'error');
         });
     },
-    [isProbeCurrent, notify]
+    [isProbeCurrent]
   );
 
   const openAddHost = () => {
@@ -402,7 +467,7 @@ export function useEdgeInstances(notify: EdgeNotify) {
         isDefault: editingHost?.isDefault ?? hosts.length === 0,
         shareViaRelay: hostFormShare
       });
-      await loadHosts();
+      await loadHosts({ silent: true });
       setHostModalOpen(false);
       notify('宿主机配置已保存', 'success');
     } catch (err) {
@@ -422,7 +487,7 @@ export function useEdgeInstances(notify: EdgeNotify) {
     try {
       await api.k30DeleteHost(activeHost.id);
       setActiveHostId('');
-      await loadHosts();
+      await loadHosts({ silent: true });
       notify('已移除宿主机', 'info');
     } catch (err) {
       notify(`移除失败：${parseK30Error(err).message}`, 'error');
@@ -443,7 +508,7 @@ export function useEdgeInstances(notify: EdgeNotify) {
         isDefault: host.isDefault,
         shareViaRelay: share
       });
-      await loadHosts();
+      await loadHosts({ silent: true });
       notify(share ? '已开启团队中继共享（依赖本机在线与反向中继）' : '已关闭团队中继共享', 'success');
     } catch (err) {
       notify(`更新共享开关失败：${parseK30Error(err).message}`, 'error');
@@ -454,7 +519,9 @@ export function useEdgeInstances(notify: EdgeNotify) {
 
   return {
     hosts,
-    loadingHosts,
+    initialLoadingHosts,
+    // 兼容旧调用方：loadingHosts 仅代表初始加载态
+    loadingHosts: initialLoadingHosts,
     relayHostsInfo,
     relayStatus,
     activeHostId,
@@ -477,8 +544,10 @@ export function useEdgeInstances(notify: EdgeNotify) {
     activeHost,
     defaultBypassIps,
     loadMeta,
+    loadHosts,
     loadOverview,
     refreshThumbnails,
+    autoRefreshThumbnails,
     handleAction,
     clearProbeDisplay,
     isProbeCurrent,
