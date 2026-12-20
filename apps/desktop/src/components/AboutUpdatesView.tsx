@@ -1,3 +1,4 @@
+import { formatReadableError } from '../utils/readableError';
 import { useEffect, useState } from 'react';
 import { CheckCircle2, Download, ExternalLink, RefreshCw, Sparkles } from 'lucide-react';
 import { api } from '../api';
@@ -48,7 +49,7 @@ export function AboutUpdatesView() {
       setVersion(next.currentVersion);
       setCheck({ status: 'complete', result: next });
     } catch (error) {
-      setCheck({ status: 'error', message: String(error) });
+      setCheck({ status: 'error', message: formatReadableError(error) });
     }
   };
 
@@ -61,7 +62,7 @@ export function AboutUpdatesView() {
       });
       setInstall({ status: 'opened', message });
     } catch (error) {
-      setInstall({ status: 'error', message: String(error) });
+      setInstall({ status: 'error', message: formatReadableError(error) });
     }
   };
 
@@ -71,7 +72,7 @@ export function AboutUpdatesView() {
     try {
       await api.openAppRelease(result?.latestVersion);
     } catch (error) {
-      setReleaseError(String(error));
+      setReleaseError(formatReadableError(error));
     } finally {
       setOpeningRelease(false);
     }

@@ -429,6 +429,7 @@ export function EdgeDevicesView({ proxies, onNotify, onOpenRelay }: EdgeDevicesV
       <CreateEdgeInstanceModal
         open={createModalOpen}
         hostId={activeHost?.id ?? ''}
+        hostOffline={Boolean(hostError) || (overview !== null && !overview.online)}
         images={overview?.images ?? []}
         adiList={overview?.adiList ?? []}
         onClose={() => setCreateModalOpen(false)}

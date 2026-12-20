@@ -199,3 +199,11 @@ export function readK30StorageInfo(
   }
   return { mode, mounted, root, extraTotalMb, extraUsedMb, notice, tone };
 }
+
+/** Only conclude that images are missing when the host is online and the image list is actually empty. */
+export function isK30ImagesEmpty(
+  overview: { online?: boolean | null; images?: unknown[] | null } | null | undefined
+): boolean {
+  if (!overview || !overview.online) return false;
+  return Array.isArray(overview.images) && overview.images.length === 0;
+}

@@ -28,6 +28,7 @@ import {
 } from '../utils/vpnParser';
 import type { CreateProxyInput, Profile, ProxyView, TeamStatus } from '../types';
 import { inferProxyCountry, normalizeCountryCode } from '../utils/proxyParser';
+import { formatReadableError } from '../utils/readableError';
 import { ProxyFilterBar, type ProxyStatusFilter } from './proxies/ProxyFilterBar';
 import { ProxyForm } from './proxies/ProxyForm';
 import { ProxyImportPanel } from './proxies/ProxyImportPanel';
@@ -185,7 +186,7 @@ export function ProxiesView({
       setVpnSubs(res.subscriptions);
       if (onNotify) onNotify(`已刷新订阅「${sub.name}」（${realCount} 个节点）`, 'success');
     } catch (err) {
-      if (onNotify) onNotify(`刷新订阅失败：${String(err)}`, 'error');
+    if (onNotify) onNotify(`刷新订阅失败：${formatReadableError(err)}`, 'error');
     }
   };
 
@@ -425,7 +426,7 @@ export function ProxiesView({
         if (onNotify) onNotify(`已将「${px.label}」设为云手机全局默认节点`, 'success');
       })
       .catch((err) => {
-        if (onNotify) onNotify(`设置失败：${String(err)}`, 'error');
+      if (onNotify) onNotify(`设置失败：${formatReadableError(err)}`, 'error');
       });
   };
 

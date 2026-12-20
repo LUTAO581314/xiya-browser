@@ -1,3 +1,4 @@
+import { formatReadableError } from '../utils/readableError';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { METADATA_SYNC_INTERVAL_MS } from '../syncContract';
 import { api } from '../api';
@@ -61,7 +62,7 @@ export function useTeamSync(args: {
         }
         return res;
       } catch (e) {
-        if (!silent) notify(String(e), 'err');
+        if (!silent) notify(formatReadableError(e), 'err');
         return null;
       } finally {
         if (syncAllPromiseRef.current === task) {

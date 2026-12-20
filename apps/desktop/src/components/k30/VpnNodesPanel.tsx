@@ -22,6 +22,11 @@ import {
   getK30ProtocolSupport,
   isInfoNode,
 } from '../../utils/vpnParser';
+import {
+  getVpnLegacyHint,
+  vpnSubscriptionSourceLabel
+} from '../../utils/vpnSubscriptionHints';
+import { formatReadableError } from '../../utils/readableError';
 
 interface VpnNodesPanelProps {
   nodes: K30VpnNode[];
@@ -73,6 +78,7 @@ export function VpnNodesPanel({
     () => subscriptions.find((s) => s.id === activeSubId) ?? null,
     [subscriptions, activeSubId]
   );
+  const legacyHint = useMemo(() => getVpnLegacyHint(nodes, subscriptions), [nodes, subscriptions]);
 
   const tabNodes = useMemo(() => {
     if (activeSubId === 'all') return nodes;
@@ -135,7 +141,7 @@ export function VpnNodesPanel({
       ).length;
       onNotify(`测速完成：${ok} / ${targets.length} 个节点可达`, ok > 0 ? 'success' : 'error');
     } catch (err) {
-      onNotify(`测速失败：${String(err)}`, 'error');
+      onNotify(`测速失败：${formatReadableError(err)}`, 'error');
     } finally {
       setTestingBatch(false);
     }
@@ -153,7 +159,7 @@ export function VpnNodesPanel({
         onNotify(`${node.name}：${updated?.probeError || '连接超时'}`, 'error');
       }
     } catch (err) {
-      onNotify(`测速失败：${String(err)}`, 'error');
+      onNotify(`测速失败：${formatReadableError(err)}`, 'error');
     } finally {
       setTestingIds((prev) => prev.filter((id) => id !== node.id));
     }
@@ -178,7 +184,7 @@ export function VpnNodesPanel({
       onGlobalDefaultChange(next);
       onNotify(`已将「${node.name}」设为云手机全局默认节点`, 'success');
     } catch (err) {
-      onNotify(`设置失败：${String(err)}`, 'error');
+      onNotify(`设置失败：${formatReadableError(err)}`, 'error');
     }
   };
 
@@ -192,7 +198,7 @@ export function VpnNodesPanel({
       }
       onNotify(`已删除节点「${node.name}」`, 'success');
     } catch (err) {
-      onNotify(`删除失败：${String(err)}`, 'error');
+      onNotify(`删除失败：${formatReadableError(err)}`, 'error');
     }
   };
 
@@ -204,7 +210,7 @@ export function VpnNodesPanel({
       setConfirmDeleteSubId(null);
       onNotify(`已删除订阅「${sub.name}」及其节点`, 'success');
     } catch (err) {
-      onNotify(`删除订阅失败：${String(err)}`, 'error');
+      onNotify(`删除订阅失败：${formatReadableError(err)}`, 'error');
     }
   };
 
@@ -288,7 +294,7 @@ export function VpnNodesPanel({
                     onGlobalDefaultChange(next);
                     onNotify('已清除云手机全局默认节点', 'info');
                   })
-                  .catch((err) => onNotify(`清除失败：${String(err)}`, 'error'));
+                  .catch((err) => onNotify(`清除失败：${formatReadableError(err)}`, 'error'));
               }}
             >
               清除
@@ -331,27 +337,18 @@ export function VpnNodesPanel({
       </div>
 
       {/* 旧版订阅节点缺少嵌套 rawConfig 时的自愈刷新提示 */}
-      {(() => {
-        const legacyNodes = nodes.filter(
-          (n) =>
-            !(n.isInfo || isInfoNode(n.name)) &&
-            ['vless', 'anytls', 'hysteria2', 'trojan'].includes(n.protocol.toLowerCase()) &&
-            !n.rawConfig
-        );
-        const refreshableSubs = subscriptions.filter((s) => Boolean(s.url));
-        if (legacyNodes.length === 0) return null;
-        return (
+      {legacyHint.showWarning && (
           <div className="rounded-lg border border-[var(--warning)]/40 bg-[var(--warning)]/10 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
             <span className="text-[var(--text)]">
-              检测到 {legacyNodes.length} 个旧版导入的 VLESS/AnyTLS/Hy2/Trojan 节点缺少完整结构化参数，刷新订阅后可一键补齐；其中 anytls 在当前 K30 固件已确认不可用（仅保留节点数据）。
+              {legacyHint.message}
             </span>
-            {refreshableSubs.length > 0 && (
+            {legacyHint.refreshableSubscriptions.length > 0 && (
               <button
                 type="button"
                 className="xiya-btn xiya-btn-secondary py-1 px-2.5 text-[11px] cursor-pointer shrink-0"
                 disabled={refreshingSubId !== null}
                 onClick={async () => {
-                  for (const sub of refreshableSubs) {
+                  for (const sub of legacyHint.refreshableSubscriptions) {
                     setRefreshingSubId(sub.id);
                     try {
                       await onRefreshSubscription(sub);
@@ -368,8 +365,7 @@ export function VpnNodesPanel({
               </button>
             )}
           </div>
-        );
-      })()}
+      )}
 
       {/* 单订阅信息条（流量 / 到期 / 刷新 / 删除整条订阅） */}
       {activeSub && (
@@ -378,6 +374,9 @@ export function VpnNodesPanel({
             <div className="font-medium text-[var(--text)] truncate">{activeSub.name}</div>
             <div className="text-[11px] text-[var(--muted)] truncate">
               {subTrafficText || '未提供流量信息'}
+              {vpnSubscriptionSourceLabel(activeSub)
+                ? ` · ${vpnSubscriptionSourceLabel(activeSub)}`
+                : ''}
               {activeSub.updatedAt
                 ? ` · 更新于 ${new Date(activeSub.updatedAt * 1000).toLocaleString()}`
                 : ''}

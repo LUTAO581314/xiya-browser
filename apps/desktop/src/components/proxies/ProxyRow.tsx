@@ -176,8 +176,17 @@ export function ProxyRow({
           </span>
         ) : (
           <span
-            className="xiya-badge font-mono max-w-[180px] truncate"
-            style={{ background: 'var(--danger-soft)', color: 'var(--danger)' }}
+            className="xiya-badge font-mono"
+            style={{
+              background: 'var(--danger-soft)',
+              color: 'var(--danger)',
+              display: 'inline-block',
+              maxWidth: 180,
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap',
+              verticalAlign: 'middle'
+            }}
             title={proxy.lastCheck.error || '校验失败'}
           >
             {proxy.lastCheck.error || '校验失败'}

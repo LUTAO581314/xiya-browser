@@ -1,3 +1,4 @@
+import { formatReadableError } from '../utils/readableError';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
@@ -258,7 +259,7 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
         onStatsChange?.(data.stats);
       } catch (e) {
         if (seq !== loadSeqRef.current) return;
-        const msg = String(e);
+        const msg = formatReadableError(e);
         setLoadError(msg);
         if (!silent) notify(msg, 'err');
       } finally {
@@ -357,7 +358,7 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
         );
         return media;
       } catch (e) {
-        const errText = String(e);
+        const errText = formatReadableError(e);
         setStagedFiles((prev) =>
           prev.map((item) =>
             item.localPath === localPath
@@ -398,11 +399,11 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
         try {
           await uploadSingleStagedFile(localPath, targetGroup);
         } catch (e) {
-          notify(`上传 ${baseFileName(localPath)} 失败：${String(e)}`, 'err');
+          notify(`上传 ${baseFileName(localPath)} 失败：${formatReadableError(e)}`, 'err');
         }
       }
     } catch (e) {
-      notify(String(e), 'err');
+      notify(formatReadableError(e), 'err');
     }
   };
 
@@ -467,7 +468,7 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
       notify(`已发布作品「${title}」到团队派单池`);
       await fetchOverview(true);
     } catch (err) {
-      notify(String(err), 'err');
+      notify(formatReadableError(err), 'err');
     } finally {
       setSubmittingPost(false);
     }
@@ -480,7 +481,7 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
       setDownloadedByMedia((prev) => ({ ...prev, [media.id]: result }));
       notify(`已缓存至本机（${formatBytes(result.sizeBytes)}）：${result.localPath}`);
     } catch (e) {
-      notify(String(e), 'err');
+      notify(formatReadableError(e), 'err');
     } finally {
       setDownloadingIds((prev) => ({ ...prev, [media.id]: false }));
     }
@@ -505,7 +506,7 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
       notify(`作品「${post.title}」已更新为「${STATUS_BADGE[nextStatus]?.label ?? nextStatus}」`);
       await fetchOverview(true);
     } catch (e) {
-      notify(String(e), 'err');
+      notify(formatReadableError(e), 'err');
     } finally {
       setUpdatingPostId(null);
     }
@@ -520,7 +521,7 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
       notify(`已删除作品「${post.title}」及关联媒体`);
       await fetchOverview(true);
     } catch (e) {
-      notify(String(e), 'err');
+      notify(formatReadableError(e), 'err');
     } finally {
       setUpdatingPostId(null);
     }
@@ -538,7 +539,7 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
       );
       await fetchOverview(true);
     } catch (e) {
-      notify(String(e), 'err');
+      notify(formatReadableError(e), 'err');
     } finally {
       setPurgingMedia(false);
     }
@@ -549,7 +550,7 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
       await navigator.clipboard.writeText(text);
       notify(successMsg);
     } catch (e) {
-      notify(`复制失败：${String(e)}`, 'err');
+      notify(`复制失败：${formatReadableError(e)}`, 'err');
     }
   };
 
@@ -566,7 +567,7 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
         chatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
       }, 60);
     } catch (e) {
-      notify(String(e), 'err');
+      notify(formatReadableError(e), 'err');
     } finally {
       setSendingMessage(false);
     }
@@ -843,7 +844,7 @@ export function TeamHubView({ teamStatus, profiles, groups, notify, onStatsChang
                             type="button"
                             onClick={() =>
                               void uploadSingleStagedFile(file.localPath, composerGroup || '*')
-                                .catch((err) => notify(String(err), 'err'))
+                                .catch((err) => notify(formatReadableError(err), 'err'))
                             }
                             className="text-[var(--danger)] underline cursor-pointer"
                             title={file.error}

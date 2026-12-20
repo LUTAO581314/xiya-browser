@@ -1,4 +1,5 @@
 import type { K30HostConfig } from '../edgeUtils';
+import { useEscapeToClose } from '../../../hooks/useEscapeToClose';
 
 export function EdgeHostModal({
   editing,
@@ -27,6 +28,7 @@ export function EdgeHostModal({
   onCancel: () => void;
   onSave: () => void;
 }) {
+  useEscapeToClose(true, saving, onCancel);
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
       <div className="xiya-card-elevated max-w-md w-full p-5 space-y-3 text-xs">

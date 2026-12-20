@@ -2,10 +2,12 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { X, AlertTriangle, Loader2 } from 'lucide-react';
 import { api } from '../../api';
 import { parseK30Error } from './edgeUtils';
+import { useEscapeToClose } from '../../hooks/useEscapeToClose';
 
 interface CreateEdgeInstanceModalProps {
   open: boolean;
   hostId: string;
+  hostOffline?: boolean;
   images: unknown[];
   adiList: unknown[];
   onClose: () => void;
@@ -87,6 +89,7 @@ function extractAdiOptions(adiList: unknown[]): AdiOption[] {
 export default function CreateEdgeInstanceModal({
   open,
   hostId,
+  hostOffline = false,
   images,
   adiList,
   onClose,
@@ -104,10 +107,11 @@ export default function CreateEdgeInstanceModal({
   const [resolution, setResolution] = useState('1080x2424@420');
   const [autoStart, setAutoStart] = useState(true);
   const [submitting, setSubmitting] = useState(false);
+  useEscapeToClose(open, submitting, onClose);
 
   const imageOptions = useMemo(() => extractImageOptions(images), [images]);
   const adiOptions = useMemo(() => extractAdiOptions(adiList), [adiList]);
-  const noImages = imageOptions.length === 0;
+  const noImages = !hostOffline && imageOptions.length === 0;
 
   // Auto-select sensible defaults when options become available
   useEffect(() => {
@@ -136,18 +140,8 @@ export default function CreateEdgeInstanceModal({
     setSubmitting(false);
   }, [open]);
 
-  // Esc closes the modal
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !submitting) onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, submitting, onClose]);
-
   const canSubmit =
-    !submitting && !noImages && userName.trim().length > 0;
+    !submitting && !hostOffline && !noImages && userName.trim().length > 0;
 
   const handleSubmit = useCallback(async () => {
     if (!canSubmit) return;
@@ -239,7 +233,17 @@ export default function CreateEdgeInstanceModal({
 
         {/* Body */}
         <div className="flex-1 space-y-4 overflow-y-auto p-5">
-          {noImages && (
+          {hostOffline ? (
+            <div className="flex items-start gap-2 rounded-lg border border-[var(--danger)]/40 bg-[var(--danger-soft)] p-3">
+              <AlertTriangle className="mt-0.5 h-4 w-4 flex-shrink-0 text-[var(--danger)]" />
+              <div className="text-sm">
+                <div className="font-medium text-[var(--danger)]">宿主机当前离线</div>
+                <div className="mt-1 text-[var(--text-secondary)]">
+                  无法读取系统镜像与设备模板，请检查宿主机地址、网络或中继连接后重试。
+                </div>
+              </div>
+            </div>
+          ) : noImages && (
             <div className="flex items-start gap-2 rounded-lg border border-[var(--warning)] bg-[var(--bg-elevated)] p-3">
               <AlertTriangle className="mt-0.5 h-4 w-4 flex-shrink-0 text-[var(--warning)]" />
               <div className="text-sm">
@@ -265,10 +269,11 @@ export default function CreateEdgeInstanceModal({
             <select
               value={image}
               onChange={e => setImage(e.target.value)}
-              disabled={noImages || submitting}
+              disabled={hostOffline || noImages || submitting}
               className="w-full rounded-lg border border-[var(--border)] bg-[var(--bg-elevated)] px-3 py-2 text-sm text-[var(--text)] disabled:opacity-60"
             >
-              {noImages && <option value="">无可用镜像</option>}
+              {hostOffline && <option value="">宿主机离线</option>}
+              {!hostOffline && noImages && <option value="">无可用镜像</option>}
               {imageOptions.map(o => (
                 <option key={o.key} value={o.value}>
                   {o.label}
@@ -285,10 +290,11 @@ export default function CreateEdgeInstanceModal({
             <select
               value={adiID}
               onChange={e => setAdiID(e.target.value)}
-              disabled={adiOptions.length === 0 || submitting}
+              disabled={hostOffline || adiOptions.length === 0 || submitting}
               className="w-full rounded-lg border border-[var(--border)] bg-[var(--bg-elevated)] px-3 py-2 text-sm text-[var(--text)] disabled:opacity-60"
             >
-              {adiOptions.length === 0 && <option value="">无可用设备模板</option>}
+              {hostOffline && <option value="">宿主机离线</option>}
+              {!hostOffline && adiOptions.length === 0 && <option value="">无可用设备模板</option>}
               {adiOptions.map(o => (
                 <option key={o.adiID} value={o.adiID}>
                   {o.label}

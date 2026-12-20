@@ -1,3 +1,4 @@
+import { formatReadableError } from '../utils/readableError';
 import { useEffect, useState } from 'react';
 import type { ChangeEvent } from 'react';
 import {
@@ -336,7 +337,7 @@ export function ProfileDrawer({
         await onRefresh?.();
       }
     } catch (e) {
-      setConsistencyError(String(e));
+      setConsistencyError(formatReadableError(e));
     } finally {
       setConsistencyBusy(false);
     }
@@ -352,7 +353,7 @@ export function ProfileDrawer({
       await onRefresh?.();
       setGuardrailsNotice({ kind: 'ok', text: '防风控护栏配置已保存' });
     } catch (e) {
-      setGuardrailsNotice({ kind: 'err', text: String(e) });
+      setGuardrailsNotice({ kind: 'err', text: formatReadableError(e) });
     } finally {
       setGuardrailsBusy(false);
     }
@@ -369,7 +370,7 @@ export function ProfileDrawer({
       await onRefresh?.();
       setGuardrailsNotice({ kind: 'ok', text: '已解除限流冷却并清零本小时计数' });
     } catch (e) {
-      setGuardrailsNotice({ kind: 'err', text: String(e) });
+      setGuardrailsNotice({ kind: 'err', text: formatReadableError(e) });
     } finally {
       setGuardrailsBusy(false);
     }
@@ -385,7 +386,7 @@ export function ProfileDrawer({
       await onRefresh?.();
       setGuardrailsNotice({ kind: 'ok', text: '已解除人工接管状态，AI/自动化可恢复操作' });
     } catch (e) {
-      setGuardrailsNotice({ kind: 'err', text: String(e) });
+      setGuardrailsNotice({ kind: 'err', text: formatReadableError(e) });
     } finally {
       setTakeoverBusy(false);
     }
@@ -403,7 +404,7 @@ export function ProfileDrawer({
       );
       setCookieActionMsg({ kind: 'ok', text: `已向运行中窗口注入 ${count} 条 Cookie` });
     } catch (e) {
-      setCookieActionMsg({ kind: 'err', text: String(e) });
+      setCookieActionMsg({ kind: 'err', text: formatReadableError(e) });
     } finally {
       setCookieAction(null);
     }
@@ -421,7 +422,7 @@ export function ProfileDrawer({
         text: `已导出 ${result.count} 条 Cookie，点击「保存 Cookie」写回档案`
       });
     } catch (e) {
-      setCookieActionMsg({ kind: 'err', text: String(e) });
+      setCookieActionMsg({ kind: 'err', text: formatReadableError(e) });
     } finally {
       setCookieAction(null);
     }

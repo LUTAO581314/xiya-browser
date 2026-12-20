@@ -3,6 +3,7 @@ import type { K30GlobalDefaultProxy } from '../../../utils/vpnParser';
 import {
   readK30StorageInfo,
   readK30SwapStatus,
+  isK30ImagesEmpty,
   unwrapEnvelope,
   unwrapK30SystemInfo,
   type K30HostConfig,
@@ -65,7 +66,8 @@ export function EdgeHostHeader({
 
   const cbsVersion = String(sysInfo?.cbs_version ?? hbData?.version ?? '-');
   const kernelVersion = String(sysInfo?.kernel_version ?? '-');
-  const imagesEmpty = overview !== null && overview.images.length === 0;
+  const imagesEmpty = isK30ImagesEmpty(overview);
+  const offline = overview !== null && !overview.online;
   const isRelayHost = activeHost?.mode === 'team_relay';
   const localHosts = hosts.filter((host) => host.mode !== 'team_relay');
   const relayHosts = hosts.filter((host) => host.mode === 'team_relay');
@@ -248,6 +250,16 @@ export function EdgeHostHeader({
         <div className="rounded-lg border border-[var(--danger)]/40 bg-[var(--danger-soft)] px-3 py-2 text-xs text-[var(--danger)] flex items-center gap-2">
           <AlertTriangle className="w-4 h-4 shrink-0" />
           <span>连接 K30 失败：{hostError}</span>
+        </div>
+      )}
+      {offline && !hostError && (
+        <div className="rounded-lg border border-[var(--danger)]/40 bg-[var(--danger-soft)] px-3 py-2 text-xs text-[var(--danger)] flex items-center gap-2">
+          <AlertTriangle className="w-4 h-4 shrink-0" />
+          <span>
+            {isRelayHost
+              ? '宿主机当前不可达（中继离线），请检查宿主机在线状态、Team Server 中继连接或网络后重试。'
+              : '宿主机当前不可达，请检查宿主机地址、网络或 K30 服务后重试。'}
+          </span>
         </div>
       )}
       {imagesEmpty && (

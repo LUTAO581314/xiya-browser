@@ -1,3 +1,4 @@
+import { formatReadableError } from '../utils/readableError';
 import { useState, type FormEvent } from 'react';
 import { CloudUpload, FolderOpen, FolderPlus, Puzzle, Trash2 } from 'lucide-react';
 import { api } from '../api';
@@ -65,7 +66,7 @@ export function ExtensionsView({
       const selected = await api.chooseExtensionFolder();
       if (selected !== null) setDirPath(selected);
     } catch (error) {
-      setPickerError(String(error));
+      setPickerError(formatReadableError(error));
     } finally {
       setBrowsing(false);
     }

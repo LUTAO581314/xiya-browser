@@ -1083,25 +1083,31 @@ pub async fn check_proxy_ip(proxy: &ProxyConfig) -> IpCheckResult {
                 .timeout(per_req_timeout)
                 .send()
                 .await
-                .map_err(|e| format!("请求 {name} 失败: {e}"))?;
+                .map_err(|e| classify_reqwest_failure(&e))?;
+            let status = resp.status();
+            if status == reqwest::StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+                return Err(GeoProbeFailureKind::Authentication);
+            }
+            if !status.is_success() {
+                return Err(GeoProbeFailureKind::InvalidResponse);
+            }
             let json: Value = resp
                 .json()
                 .await
-                .map_err(|e| format!("解析 {name} 响应失败: {e}"))?;
-            let mut hit = parse_provider(name, &json)
-                .ok_or_else(|| format!("{name} 返回无效或受限状态"))?;
+                .map_err(|e| classify_reqwest_failure(&e))?;
+            let mut hit = parse_provider(name, &json).ok_or(GeoProbeFailureKind::InvalidResponse)?;
             hit.latency_ms = req_started.elapsed().as_millis() as u64;
-            Ok::<ProviderHit, String>(hit)
+            Ok::<ProviderHit, GeoProbeFailureKind>(hit)
         }
     });
 
     let results = join_all(futures).await;
     let mut hits: Vec<ProviderHit> = Vec::new();
-    let mut errors: Vec<String> = Vec::new();
+    let mut failures: Vec<GeoProbeFailureKind> = Vec::new();
     for res in results {
         match res {
             Ok(hit) => hits.push(hit),
-            Err(err) => errors.push(err),
+            Err(kind) => failures.push(kind),
         }
     }
 
@@ -1113,13 +1119,131 @@ pub async fn check_proxy_ip(proxy: &ProxyConfig) -> IpCheckResult {
         ok: false,
         latency_ms: started.elapsed().as_millis() as u64,
         checked_at,
-        error: Some(if errors.is_empty() {
-            "请求代理出口 IP 失败".to_string()
-        } else {
-            errors.join("；")
-        }),
+        error: Some(summarize_geo_probe_failures(&failures, GEO_PROVIDERS.len())),
         ..Default::default()
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GeoProbeFailureKind {
+    ConnectionRefused,
+    Timeout,
+    Authentication,
+    Tls,
+    Dns,
+    Network,
+    InvalidResponse,
+    Other,
+}
+
+fn classify_io_failure(kind: std::io::ErrorKind) -> Option<GeoProbeFailureKind> {
+    match kind {
+        std::io::ErrorKind::ConnectionRefused => Some(GeoProbeFailureKind::ConnectionRefused),
+        std::io::ErrorKind::TimedOut => Some(GeoProbeFailureKind::Timeout),
+        std::io::ErrorKind::ConnectionReset
+        | std::io::ErrorKind::ConnectionAborted
+        | std::io::ErrorKind::NotConnected => Some(GeoProbeFailureKind::Network),
+        _ => None,
+    }
+}
+
+fn classify_proxy_status(status: reqwest::StatusCode) -> Option<GeoProbeFailureKind> {
+    if status == reqwest::StatusCode::PROXY_AUTHENTICATION_REQUIRED {
+        Some(GeoProbeFailureKind::Authentication)
+    } else {
+        None
+    }
+}
+
+fn classify_reqwest_failure(error: &reqwest::Error) -> GeoProbeFailureKind {
+    if error.is_timeout() {
+        return GeoProbeFailureKind::Timeout;
+    }
+    if let Some(status) = error.status() {
+        if let Some(kind) = classify_proxy_status(status) {
+            return kind;
+        }
+        if status.is_server_error() || status.is_client_error() {
+            return GeoProbeFailureKind::InvalidResponse;
+        }
+    }
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    let mut technical_text = String::new();
+    while let Some(current) = source {
+        if let Some(io_error) = current.downcast_ref::<std::io::Error>() {
+            if let Some(kind) = classify_io_failure(io_error.kind()) {
+                return kind;
+            }
+        }
+        technical_text.push_str(&current.to_string().to_ascii_lowercase());
+        technical_text.push(' ');
+        source = current.source();
+    }
+    if technical_text.contains("proxy authentication")
+        || technical_text.contains("proxy authorization")
+        || technical_text.contains("407 proxy")
+        || technical_text.contains("authentication failed")
+    {
+        return GeoProbeFailureKind::Authentication;
+    }
+    if technical_text.contains("certificate")
+        || technical_text.contains("tls handshake")
+        || technical_text.contains("ssl")
+        || technical_text.contains("rustls")
+    {
+        return GeoProbeFailureKind::Tls;
+    }
+    if technical_text.contains("failed to lookup address")
+        || technical_text.contains("dns error")
+        || technical_text.contains("name or service not known")
+    {
+        return GeoProbeFailureKind::Dns;
+    }
+    if technical_text.contains("connection refused")
+        || technical_text.contains("actively refused")
+        || technical_text.contains("os error 10061")
+        || technical_text.contains("10061")
+    {
+        return GeoProbeFailureKind::ConnectionRefused;
+    }
+    if technical_text.contains("timed out") || technical_text.contains("timeout") {
+        return GeoProbeFailureKind::Timeout;
+    }
+    if error.is_decode() {
+        return GeoProbeFailureKind::InvalidResponse;
+    }
+    if error.is_connect() {
+        return GeoProbeFailureKind::Network;
+    }
+    GeoProbeFailureKind::Other
+}
+
+fn summarize_geo_probe_failures(failures: &[GeoProbeFailureKind], attempted: usize) -> String {
+    if failures.is_empty() {
+        return "请求代理出口 IP 失败".to_string();
+    }
+    let pick = |target: GeoProbeFailureKind| failures.iter().filter(|kind| **kind == target).count();
+    let categories = [
+        (GeoProbeFailureKind::Authentication, "代理认证失败（请检查账号密码）"),
+        (GeoProbeFailureKind::ConnectionRefused, "代理连接被拒绝（请检查地址与端口）"),
+        (GeoProbeFailureKind::Timeout, "代理连接超时"),
+        (GeoProbeFailureKind::Tls, "TLS/网络握手失败"),
+        (GeoProbeFailureKind::Dns, "代理域名解析失败"),
+        (GeoProbeFailureKind::InvalidResponse, "检测源返回无效或受限响应"),
+        (GeoProbeFailureKind::Network, "代理网络连接失败"),
+        (GeoProbeFailureKind::Other, "代理出口 IP 检测失败"),
+    ];
+    let mut best = (GeoProbeFailureKind::Other, "代理出口 IP 检测失败");
+    let mut best_count = 0usize;
+    for (kind, label) in categories {
+        let count = pick(kind);
+        if count > best_count {
+            best = (kind, label);
+            best_count = count;
+        }
+    }
+    let (_, label) = best;
+    format!("{label}（已尝试 {attempted} 个检测源均失败）")
 }
 
 pub fn local_socket_addr(port: u16) -> SocketAddr {
@@ -1467,5 +1591,103 @@ mod tests {
         let rotating = aggregate_geo_hits(&rotating_hits, "TH", "2026-12-13T15:00:00Z").unwrap();
         assert!(!rotating.geo_conflict);
         assert!(rotating.geo_note.as_deref().unwrap_or("").contains("轮换"));
+    }
+
+    #[test]
+    fn proxy_failure_summary_classifies_refused_timeout_and_auth_without_raw_urls() {
+        let refused = vec![GeoProbeFailureKind::ConnectionRefused; 6];
+        assert_eq!(
+            summarize_geo_probe_failures(&refused, GEO_PROVIDERS.len()),
+            "代理连接被拒绝（请检查地址与端口）（已尝试 6 个检测源均失败）"
+        );
+
+        let timeout = vec![GeoProbeFailureKind::Timeout; 6];
+        assert_eq!(
+            summarize_geo_probe_failures(&timeout, GEO_PROVIDERS.len()),
+            "代理连接超时（已尝试 6 个检测源均失败）"
+        );
+
+        let auth = vec![GeoProbeFailureKind::Authentication; 6];
+        assert_eq!(
+            summarize_geo_probe_failures(&auth, GEO_PROVIDERS.len()),
+            "代理认证失败（请检查账号密码）（已尝试 6 个检测源均失败）"
+        );
+
+        for failures in [&refused, &timeout, &auth] {
+            let summary = summarize_geo_probe_failures(failures, GEO_PROVIDERS.len());
+            assert!(!summary.contains("http"), "summary leaked URL: {summary}");
+            assert!(!summary.contains("ipwho"), "summary leaked provider: {summary}");
+            assert!(!summary.contains("error sending request"));
+        }
+    }
+
+    #[test]
+    fn proxy_failure_classifier_handles_io_kinds_and_407_status() {
+        assert_eq!(
+            classify_io_failure(std::io::ErrorKind::ConnectionRefused),
+            Some(GeoProbeFailureKind::ConnectionRefused)
+        );
+        assert_eq!(
+            classify_io_failure(std::io::ErrorKind::TimedOut),
+            Some(GeoProbeFailureKind::Timeout)
+        );
+        assert_eq!(
+            classify_io_failure(std::io::ErrorKind::ConnectionReset),
+            Some(GeoProbeFailureKind::Network)
+        );
+        assert_eq!(
+            classify_proxy_status(reqwest::StatusCode::PROXY_AUTHENTICATION_REQUIRED),
+            Some(GeoProbeFailureKind::Authentication)
+        );
+        assert_eq!(
+            classify_proxy_status(reqwest::StatusCode::BAD_GATEWAY),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn check_proxy_ip_classifies_407_proxy_as_authentication_failure() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = timeout(Duration::from_millis(500), stream.read(&mut buf)).await;
+                    let response = concat!(
+                        "HTTP/1.1 407 Proxy Authentication Required\r\n",
+                        "Proxy-Authenticate: Basic realm=\"test\"\r\n",
+                        "Content-Length: 0\r\n",
+                        "Connection: close\r\n\r\n"
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        let proxy = ProxyConfig {
+            id: "proxy-auth-test".to_string(),
+            label: "proxy-auth-test".to_string(),
+            proxy_type: "http".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: proxy_port,
+            username: String::new(),
+            password: String::new(),
+            expected_country: String::new(),
+            last_check: None,
+        };
+        let result = timeout(Duration::from_secs(15), check_proxy_ip(&proxy))
+            .await
+            .expect("check_proxy_ip should finish");
+        server.abort();
+        assert!(!result.ok);
+        let error = result.error.unwrap_or_default();
+        assert!(error.contains("代理认证失败"), "unexpected summary: {error}");
+        assert!(!error.contains("http://"), "summary leaked URL: {error}");
+        assert!(!error.contains("ipwho"), "summary leaked provider: {error}");
     }
 }

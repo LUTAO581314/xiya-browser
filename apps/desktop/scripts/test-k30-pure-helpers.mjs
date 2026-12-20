@@ -42,6 +42,9 @@ function transpileToTemp(relSource, outName) {
 // Emit split modules before importing the barrels that depend on them.
 transpileToTemp('src/utils/vpnUriParser.ts', 'vpnUriParser.mjs');
 transpileToTemp('src/utils/vpnClashYaml.ts', 'vpnClashYaml.mjs');
+transpileToTemp('src/utils/readableError.ts', 'readableError.mjs');
+transpileToTemp('src/utils/vpnSubscriptionHints.ts', 'vpnSubscriptionHints.mjs');
+transpileToTemp('src/utils/localTeamUrls.ts', 'localTeamUrls.mjs');
 transpileToTemp('src/components/k30/edgeProxyPayload.ts', 'edgeProxyPayload.mjs');
 transpileToTemp('src/components/k30/edgeHostMetrics.ts', 'edgeHostMetrics.mjs');
 transpileToTemp('src/components/k30/edgeProbeQueue.ts', 'edgeProbeQueue.mjs');
@@ -53,6 +56,9 @@ const vpnParserFile = transpileToTemp('src/utils/vpnParser.ts', 'vpnParser.mjs')
 const edgeUtilsFile = transpileToTemp('src/components/k30/edgeUtils.ts', 'edgeUtils.mjs');
 const vpnParser = await import(pathToFileURL(vpnParserFile).href);
 const edgeUtils = await import(pathToFileURL(edgeUtilsFile).href);
+const readableError = await import(pathToFileURL(path.join(tmpDir, 'readableError.mjs')).href);
+const vpnHints = await import(pathToFileURL(path.join(tmpDir, 'vpnSubscriptionHints.mjs')).href);
+const localTeamUrls = await import(pathToFileURL(path.join(tmpDir, 'localTeamUrls.mjs')).href);
 
 after(() => {
   try {
@@ -1095,4 +1101,222 @@ test('host switch cancels queued probes and discards in-flight results', async (
     { token: seqB }
   );
   assert.equal(applied, true);
+});
+
+test('formatReadableError unwraps structured IPC errors and keeps plain messages', () => {
+  const payload = JSON.stringify({
+    code: 'INVALID_INPUT',
+    message: '订阅地址不允许指向回环、未指定或链路本地元数据地址'
+  });
+  assert.equal(
+    readableError.formatReadableError(payload),
+    '订阅地址不允许指向回环、未指定或链路本地元数据地址'
+  );
+  assert.equal(
+    readableError.formatReadableError(new Error(payload)),
+    '订阅地址不允许指向回环、未指定或链路本地元数据地址'
+  );
+  assert.equal(readableError.formatReadableError('网络错误'), '网络错误');
+  assert.equal(readableError.formatReadableError(''), '操作失败');
+  assert.equal(
+    readableError.formatReadableError({ error: { message: '嵌套错误' } }),
+    '嵌套错误'
+  );
+  assert.equal(
+    readableError.formatReadableError('{"code":"INVALID_INPUT"}'),
+    '操作失败'
+  );
+  assert.equal(
+    readableError.formatReadableError(
+      JSON.stringify({ code: 'INVALID_INPUT', message: JSON.stringify({ code: 'X', message: '内层错误' }) })
+    ),
+    '内层错误'
+  );
+});
+
+test('isK30ImagesEmpty only reports missing images for online hosts', () => {
+  assert.equal(edgeUtils.isK30ImagesEmpty({ online: false, images: [] }), false);
+  assert.equal(edgeUtils.isK30ImagesEmpty({ online: true, images: [] }), true);
+  assert.equal(edgeUtils.isK30ImagesEmpty({ online: true, images: ['img'] }), false);
+  assert.equal(edgeUtils.isK30ImagesEmpty(null), false);
+});
+
+test('URI parsing populates structured rawConfig for manual VPN nodes', () => {
+  const vless = vpnParser.parseVpnInput(
+    'vless://11111111-2222-3333-4444-555555555555@edge.example.com:443?security=tls&type=ws&path=%2Fws&host=edge.example.com&sni=edge.example.com#Node-A',
+    'manual'
+  )[0];
+  assert.ok(vless.rawConfig, 'VLESS URI should carry rawConfig');
+  assert.equal(vless.rawConfig.type, 'vless');
+  assert.equal(vless.rawConfig.server, 'edge.example.com');
+  assert.equal(vless.rawConfig.port, 443);
+  assert.equal(vless.rawConfig.uuid, '11111111-2222-3333-4444-555555555555');
+  assert.equal(vless.rawConfig.tls, true);
+  assert.equal(vless.rawConfig.servername, 'edge.example.com');
+  assert.deepEqual(vless.rawConfig['ws-opts'], {
+    path: '/ws',
+    headers: { Host: 'edge.example.com' }
+  });
+  assert.equal(vpnHints.isLegacyVpnNode(vless), false);
+
+  const hy2 = vpnParser.parseVpnInput(
+    'hysteria2://qa-pass@example.com:8443?sni=example.com&insecure=1#HY2',
+    'manual'
+  )[0];
+  assert.equal(hy2.rawConfig.type, 'hysteria2');
+  assert.equal(hy2.rawConfig.password, 'qa-pass');
+  assert.equal(hy2.rawConfig.sni, 'example.com');
+  assert.equal(hy2.rawConfig['skip-cert-verify'], true);
+
+  const socks = vpnParser.parseVpnInput(
+    'socks5://qa-user:qa-pass@127.0.0.1:10818#SOCKS',
+    'manual'
+  )[0];
+  assert.equal(socks.rawConfig.type, 'socks5');
+  assert.equal(socks.rawConfig.username, 'qa-user');
+  assert.equal(socks.rawConfig.account, 'qa-user');
+  assert.equal(socks.rawConfig.password, 'qa-pass');
+
+  const http = vpnParser.parseVpnInput(
+    'http://qa-user:qa-pass@proxy.example.com:8080#HTTP',
+    'manual'
+  )[0];
+  assert.equal(http.rawConfig.type, 'http');
+  assert.equal(http.rawConfig.username, 'qa-user');
+  assert.equal(http.rawConfig.password, 'qa-pass');
+  assert.equal(http.rawConfig.port, 8080);
+
+  const ss = vpnParser.parseVpnInput(
+    'ss://YWVzLTEyOC1nY206cGFzcw==@198.51.100.7:8388#SS',
+    'manual'
+  )[0];
+  assert.equal(ss.rawConfig.type, 'ss');
+  assert.equal(ss.rawConfig.cipher, 'aes-128-gcm');
+  assert.equal(ss.rawConfig.password, 'pass');
+
+  const ssEncoded = vpnParser.parseVpnInput(
+    'ss://aes-128-gcm%3Apass@198.51.100.8:8388#SS-Encoded',
+    'manual'
+  )[0];
+  assert.equal(ssEncoded.rawConfig.cipher, 'aes-128-gcm');
+  assert.equal(ssEncoded.rawConfig.password, 'pass');
+
+  const ssBase64Encoded = vpnParser.parseVpnInput(
+    'ss://YWVzLTEyOC1nY206cGFzcw%3D%3D@198.51.100.9:8388#SS-Base64-Encoded',
+    'manual'
+  )[0];
+  assert.equal(ssBase64Encoded.rawConfig.cipher, 'aes-128-gcm');
+  assert.equal(ssBase64Encoded.rawConfig.password, 'pass');
+
+  const vlessReality = vpnParser.parseVpnInput(
+    'vless://11111111-2222-3333-4444-555555555555@edge.example.com:443?security=reality&type=GRPC&serviceName=svc&sni=edge.example.com&pbk=pubkey&sid=abcd&fp=chrome#Reality',
+    'manual'
+  )[0];
+  assert.equal(vlessReality.rawConfig.network, 'grpc');
+  assert.deepEqual(vlessReality.rawConfig['grpc-opts'], { 'grpc-service-name': 'svc' });
+  assert.equal(vlessReality.rawConfig.tls, true);
+  assert.equal(vlessReality.rawConfig['client-fingerprint'], 'chrome');
+  assert.deepEqual(vlessReality.rawConfig['reality-opts'], { 'public-key': 'pubkey', 'short-id': 'abcd' });
+
+  const vmessPayload = Buffer.from(
+    JSON.stringify({
+      v: '2',
+      ps: 'VMess-WS',
+      add: 'vmess.example.com',
+      port: '443',
+      id: '11111111-2222-3333-4444-555555555555',
+      aid: '0',
+      scy: 'auto',
+      net: 'WS',
+      tls: true,
+      host: 'cdn.example.com',
+      path: '/vmess',
+      sni: ''
+    })
+  ).toString('base64');
+  const vmess = vpnParser.parseVpnInput(`vmess://${vmessPayload}#VMess`, 'manual')[0];
+  assert.equal(vmess.rawConfig.type, 'vmess');
+  assert.equal(vmess.rawConfig.network, 'ws');
+  assert.equal(vmess.rawConfig.tls, true);
+  assert.equal(vmess.rawConfig.servername, 'cdn.example.com');
+  assert.deepEqual(vmess.rawConfig['ws-opts'], {
+    path: '/vmess',
+    headers: { Host: 'cdn.example.com' }
+  });
+});
+
+test('manual VPN subscriptions never advertise a nonexistent refresh action', () => {
+  const legacyNode = {
+    id: 'legacy-1',
+    name: 'Legacy-VLESS',
+    protocol: 'vless',
+    uri: 'vless://example.com:443',
+    group: '手动',
+    subscriptionId: 'sub-manual'
+  };
+  const manualSub = {
+    id: 'sub-manual',
+    name: '手动',
+    url: '',
+    updatedAt: 1,
+    nodeCount: 1,
+    trafficInfo: ''
+  };
+  const manualHint = vpnHints.getVpnLegacyHint([legacyNode], [manualSub]);
+  assert.equal(manualHint.showWarning, true);
+  assert.equal(manualHint.refreshableLegacyCount, 0);
+  assert.equal(manualHint.refreshableSubscriptions.length, 0);
+  assert.equal(manualHint.message.includes('刷新订阅'), false);
+  assert.equal(manualHint.message.includes('自动补齐'), false);
+  assert.equal(
+    vpnHints.vpnSubscriptionSourceLabel(manualSub),
+    '本地手动粘贴导入（无远端订阅链接）'
+  );
+  assert.equal(vpnHints.isLegacyVpnNode(legacyNode), true);
+
+  const urlSub = { ...manualSub, id: 'sub-url', url: 'https://example.com/sub' };
+  const urlNode = { ...legacyNode, id: 'legacy-2', subscriptionId: 'sub-url' };
+  const urlHint = vpnHints.getVpnLegacyHint([urlNode], [urlSub]);
+  assert.equal(urlHint.refreshableLegacyCount, 1);
+  assert.equal(urlHint.refreshableSubscriptions.length, 1);
+  assert.equal(urlHint.message.includes('刷新订阅后可一键补齐'), true);
+
+  const mixedHint = vpnHints.getVpnLegacyHint([legacyNode, urlNode], [manualSub, urlSub]);
+  assert.equal(mixedHint.refreshableLegacyCount, 1);
+  assert.equal(mixedHint.refreshableSubscriptions.length, 1);
+  assert.equal(mixedHint.message.includes('其中 1 个可通过刷新订阅一键补齐'), true);
+  assert.equal(mixedHint.message.includes('其余 1 个节点不属于可刷新订阅'), true);
+});
+
+test('loopback Team Server bindHost suppresses LAN and Tailscale addresses', () => {
+  const server = {
+    bindHost: '127.0.0.1',
+    port: 18900,
+    networkAddresses: [
+      { address: '192.0.2.10', label: 'LAN', kind: 'lan' },
+      { address: '100.64.0.5', label: 'Tailscale', kind: 'tailscale' },
+      { address: '127.0.0.1', label: 'Loopback', kind: 'loopback' }
+    ],
+    lanUrls: ['http://192.0.2.10:18900']
+  };
+  assert.deepEqual(localTeamUrls.cleanLocalTeamLanUrls(server), []);
+  assert.equal(localTeamUrls.isLoopbackBindHost('127.0.0.1'), true);
+  assert.equal(localTeamUrls.isLoopbackBindHost('localhost'), true);
+  assert.equal(localTeamUrls.isLoopbackBindHost('::1'), true);
+  assert.equal(localTeamUrls.isLoopbackBindHost('0.0.0.0'), false);
+
+  const shared = localTeamUrls.cleanLocalTeamLanUrls({ ...server, bindHost: '0.0.0.0' });
+  assert.deepEqual(shared, [
+    { kind: 'lan', label: 'LAN', url: 'http://192.0.2.10:18900' },
+    { kind: 'tailscale', label: 'Tailscale', url: 'http://100.64.0.5:18900' }
+  ]);
+
+  const specificBind = localTeamUrls.cleanLocalTeamLanUrls({
+    ...server,
+    bindHost: '192.0.2.44',
+    lanUrls: ['http://192.0.2.44:18900']
+  });
+  assert.deepEqual(specificBind, [
+    { kind: 'lan', label: 'http://192.0.2.44:18900', url: 'http://192.0.2.44:18900' }
+  ]);
 });

@@ -23,6 +23,7 @@ import {
   X
 } from 'lucide-react';
 import { api } from './api';
+import { formatReadableError } from './utils/readableError';
 const ApiView = lazy(() => import('./components/ApiView').then((module) => ({ default: module.ApiView })));
 import { EnvironmentHygieneModal } from './components/EnvironmentHygieneModal';
 const ExtensionsView = lazy(() => import('./components/ExtensionsView').then((module) => ({ default: module.ExtensionsView })));
@@ -168,8 +169,8 @@ export default function App() {
       applyThemeTokens(next.settings.theme, next.settings.accent);
     } catch (e) {
       if (version !== refreshVersion.current) return;
-      setLoadError(String(e));
-      notify(String(e), 'err');
+      setLoadError(formatReadableError(e));
+      notify(formatReadableError(e), 'err');
     }
   }, [notify]);
 
@@ -358,7 +359,7 @@ export default function App() {
       }
       return res;
     } catch (e) {
-      notify(String(e), 'err');
+      notify(formatReadableError(e), 'err');
       return null;
     }
   };
@@ -371,7 +372,7 @@ export default function App() {
       notify(msg || '已同步环境配置与最新 Cookie / 历史快照到团队');
       return msg;
     } catch (e) {
-      notify(String(e), 'err');
+      notify(formatReadableError(e), 'err');
       return null;
     }
   };
@@ -382,7 +383,7 @@ export default function App() {
       await Promise.allSettled([refreshTeam(), refreshTeamCatalog().catch(() => {}), refresh()]);
       notify('已从团队目录取消共享');
     } catch (e) {
-      notify(String(e), 'err');
+      notify(formatReadableError(e), 'err');
       throw e;
     }
   };
@@ -402,7 +403,7 @@ export default function App() {
     try {
       await api.saveSettings(next);
     } catch (e) {
-      notify(String(e), 'err');
+      notify(formatReadableError(e), 'err');
     }
   };
 
@@ -435,7 +436,7 @@ export default function App() {
         await handleShareProfiles([created.id], created.group || undefined);
       }
     } catch (e) {
-      notify(String(e), 'err');
+      notify(formatReadableError(e), 'err');
     }
   };
 
@@ -464,11 +465,11 @@ export default function App() {
           ++teamRefreshVersion.current;
           setTeamStatus(res.status);
         }).catch((error) => {
-          notify(`环境已保存，但同步到团队失败：${String(error)}`, 'err');
+          notify(`环境已保存，但同步到团队失败：${formatReadableError(error)}`, 'err');
         });
       }
     } catch (e) {
-      notify(String(e), 'err');
+      notify(formatReadableError(e), 'err');
       throw e;
     } finally {
       if (profileUpdates.current.get(id) === save) profileUpdates.current.delete(id);
@@ -482,7 +483,7 @@ export default function App() {
       setAppState((prev) => prev ? { ...prev, profiles: [clone, ...prev.profiles.filter((p) => p.id !== clone.id)] } : prev);
       notify(`已克隆「${clone.name}」，已分配新种子和独立数据目录`);
     } catch (e) {
-      notify(String(e), 'err');
+      notify(formatReadableError(e), 'err');
     }
   };
 
@@ -514,7 +515,7 @@ export default function App() {
       notify(`环境已启动（PID ${sess.pid}${sess.bridgePort ? ` · 代理桥 :${sess.bridgePort}` : ''}）`);
     } catch (e) {
       await refresh();
-      notify(String(e), 'err');
+      notify(formatReadableError(e), 'err');
     }
   };
 
@@ -524,7 +525,7 @@ export default function App() {
       await refresh();
       notify('已关闭环境并释放进程与代理桥');
     } catch (e) {
-      notify(String(e), 'err');
+      notify(formatReadableError(e), 'err');
     }
   };
 
@@ -535,7 +536,7 @@ export default function App() {
       notify(`已保存代理「${proxy.label}」`);
       return true;
     } catch (e) {
-      notify(String(e), 'err');
+      notify(formatReadableError(e), 'err');
       return false;
     }
   };
@@ -608,7 +609,7 @@ export default function App() {
       await confirmation.action();
     } catch (e) {
       await refresh();
-      notify(String(e), 'err');
+      notify(formatReadableError(e), 'err');
     } finally {
       setDeleting(false);
       setConfirmation(null);
@@ -632,7 +633,7 @@ export default function App() {
       }
       return res;
     } catch (e) {
-      notify(String(e), 'err');
+      notify(formatReadableError(e), 'err');
       return null;
     }
   };
@@ -644,7 +645,7 @@ export default function App() {
       notify(`已导入扩展「${item.name}」`);
       return true;
     } catch (e) {
-      notify(String(e), 'err');
+      notify(formatReadableError(e), 'err');
       return false;
     }
   };
@@ -654,7 +655,7 @@ export default function App() {
       await api.updateExtensionScope(extId, scope, enabled);
       await refresh();
     } catch (e) {
-      notify(String(e), 'err');
+      notify(formatReadableError(e), 'err');
     }
   };
 
@@ -664,7 +665,7 @@ export default function App() {
       await refresh();
       notify('已移除扩展');
     } catch (e) {
-      notify(String(e), 'err');
+      notify(formatReadableError(e), 'err');
     }
   };
 
@@ -996,7 +997,7 @@ export default function App() {
                   const meta = await publishTeamResource('proxy', proxyId, group);
                   notify(`代理已加密共享到团队分组「${meta.group}」`);
                 } catch (e) {
-                  notify(String(e), 'err');
+                  notify(formatReadableError(e), 'err');
                 }
               }}
               onSaveProxy={handleSaveProxy}
@@ -1020,7 +1021,7 @@ export default function App() {
                   const meta = await publishTeamResource('extension', extId, group);
                   notify(`扩展已加密共享到团队分组「${meta.group}」`);
                 } catch (e) {
-                  notify(String(e), 'err');
+                  notify(formatReadableError(e), 'err');
                 }
               }}
               onImportDir={handleImportExt}
@@ -1201,7 +1202,19 @@ export default function App() {
             ) : (
               <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
             )}
-            <span className="break-words text-[var(--text)]">{toast.msg}</span>
+            <span
+              className="break-words text-[var(--text)]"
+              title={toast.msg}
+              style={{
+                display: '-webkit-box',
+                WebkitBoxOrient: 'vertical',
+                WebkitLineClamp: 2,
+                overflow: 'hidden',
+                overflowWrap: 'anywhere'
+              }}
+            >
+              {toast.msg}
+            </span>
             <button
               type="button"
               onClick={() => setToast(null)}
