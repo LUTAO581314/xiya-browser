@@ -19,11 +19,63 @@ permissions:
   actions: read
 
 jobs:
+  team-server:
+    name: Build Team Server static Linux binary
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+      - name: Build x86_64-unknown-linux-musl binary and smoke-test health
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' apps/team-server/Cargo.toml | head -n 1)"
+          test -n "$version"
+          chmod +x deploy/team-server/build-linux-musl.sh
+          # The script builds apps/team-server inside rust:1-alpine with
+          # RUSTFLAGS='-C target-feature=+crt-static' --target x86_64-unknown-linux-musl
+          # and verifies /health inside the container.
+          VERSION="$version" bash deploy/team-server/build-linux-musl.sh "$GITHUB_WORKSPACE/release-out"
+          binary="release-out/Xiya-Team-Server-${version}-linux-x86_64"
+          test -x "$binary"
+
+          data_dir="$(mktemp -d)"
+          log="$RUNNER_TEMP/xiya-team-server.log"
+          XIYA_TEAM_BIND=127.0.0.1:18900 XIYA_TEAM_DATA_DIR="$data_dir" "$binary" >"$log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          health=""
+          for _ in $(seq 1 30); do
+            if health="$(curl -fsS http://127.0.0.1:18900/health 2>/dev/null)"; then
+              break
+            fi
+            sleep 0.5
+          done
+          echo "$health"
+          test -n "$health"
+          grep -q "\"version\":\"${version}\"" <<<"$health"
+          cat "$log"
+          kill "$pid" 2>/dev/null || true
+          wait "$pid" 2>/dev/null || true
+          trap - EXIT
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Xiya-team-server-linux-x64
+          path: release-out/*
+          compression-level: 0
+          if-no-files-found: error
+
   publish:
     name: Upload installers and SHA256SUMS
+    needs: team-server
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Xiya-team-server-linux-x64
+          path: artifacts/team-server
       - name: Download build artifacts and upload to release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -40,12 +92,17 @@ jobs:
             gh run download "$WINDOWS_RUN_ID" -R "$REPO" -D artifacts/win
           fi
 
-          find artifacts -type f \( -name "*.deb" -o -name "*.dmg" -o -name "*.msi" -o -name "*.md" \) -exec cp -v {} release-files/ \;
+          find artifacts -type f \( -name "*.deb" -o -name "*.dmg" -o -name "*.msi" -o -name "*.md" -o -name "Xiya-Team-Server-*-linux-x86_64" \) -exec cp -v {} release-files/ \;
 
           cd release-files
           ls -lh
+          test "$(ls -1 *.deb 2>/dev/null | wc -l)" -eq 1
+          test "$(ls -1 *.dmg 2>/dev/null | wc -l)" -eq 1
+          test "$(ls -1 *.msi 2>/dev/null | wc -l)" -eq 1
+          test "$(ls -1 Xiya-Team-Server-*-linux-x86_64 2>/dev/null | wc -l)" -eq 1
           rm -f SHA256SUMS.txt
-          sha256sum $(ls -1 *.deb *.dmg *.msi 2>/dev/null || true) > SHA256SUMS.txt
+          sha256sum $(ls -1 *.deb *.dmg *.msi Xiya-Team-Server-*-linux-x86_64) > SHA256SUMS.txt
+          test "$(wc -l < SHA256SUMS.txt)" -eq 4
           cat SHA256SUMS.txt
 
           gh release upload "$TAG" --clobber -R "$REPO" *
