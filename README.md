@@ -1,7 +1,7 @@
 # Xiya Browser（希雅浏览器）
 
 <p>
-  <img src="https://img.shields.io/badge/version-v0.5.0-4f8cff?style=flat-square" alt="Version v0.5.0" />
+  <img src="https://img.shields.io/badge/version-v0.5.1-4f8cff?style=flat-square" alt="Version v0.5.1" />
   <img src="https://img.shields.io/badge/license-AGPL--3.0-22c55e?style=flat-square" alt="License AGPL-3.0" />
   <img src="https://img.shields.io/badge/platform-Windows%20x64%20%2B%20Linux%20x64%20%2B%20macOS%20ARM64-0078d4?style=flat-square" alt="Windows x64, Linux x64, macOS ARM64" />
   <img src="https://img.shields.io/badge/stack-Tauri%202%20%2B%20Rust%20%2B%20React-f59e0b?style=flat-square" alt="Tauri 2 + Rust + React" />
@@ -96,17 +96,17 @@ Xiya Browser 的选择是：**把执行底座做成开源、免费、可商用�
 - **剪辑与运营协同派单**：剪辑上传成片到 1H1G 媒体池，运营或 AI 按派单指令下载、发布、回填链接，团队频道实时同步。
 
 <a id="download"></a>
-## 快速下载与安装（v0.5.0）
+## 快速下载与安装（v0.5.1）
 
-前往 [GitHub Releases 最新版本](https://github.com/LUTAO581314/xiya-browser/releases/tag/v0.5.0) 下载安装包（桌面端 **v0.5.0**，配套 **Team Server v0.8.0** 同步发布）。团队共享云手机中继与 `ws_bin_v2` 有序流需同时升级桌面端与 Team Server 到对应版本；1 路 H.264 投屏建议带宽 ≥2 Mbps，小带宽可一键切换截图操控模式。
+前往 [GitHub Releases 最新版本](https://github.com/LUTAO581314/xiya-browser/releases/tag/v0.5.1) 下载安装包（桌面端 **v0.5.1**，配套 **Team Server v0.8.0** 保持兼容）。v0.5.1 修复云手机界面闪烁与团队空态体验，**Team Server 保持 v0.8.0，无需升级服务端**；团队共享云手机中继与 `ws_bin_v2` 有序流仍需桌面端/服务端配套 v0.5.0+ / v0.8.0；1 路 H.264 投屏建议带宽 ≥2 Mbps，小带宽可一键切换截图操控模式。
 
 | 文件 | 平台 | 说明 |
 |---|---|---|
-| [`Xiya-Browser-0.5.0-windows-x64.msi`](https://github.com/LUTAO581314/xiya-browser/releases/download/v0.5.0/Xiya-Browser-0.5.0-windows-x64.msi) | Windows x64 | 一体化桌面安装包，内置 `FingerprintChromium 148.0.7778.215` 与许可证声明，安装后从开始菜单启动 |
-| [`Xiya-Browser-0.5.0-macos-arm64.dmg`](https://github.com/LUTAO581314/xiya-browser/releases/download/v0.5.0/Xiya-Browser-0.5.0-macos-arm64.dmg) | macOS 12+ Apple Silicon | 临时签名，**尚未通过 Apple 公证；不支持 Intel** |
-| [`Xiya-Browser-0.5.0-linux-x64.deb`](https://github.com/LUTAO581314/xiya-browser/releases/download/v0.5.0/Xiya-Browser-0.5.0-linux-x64.deb) | Ubuntu 24.04 x64 | 安装、依赖、备份与安全边界见 [docs/unix-desktop.md](docs/unix-desktop.md) |
-| [`Xiya-Team-Server-0.8.0-linux-x86_64`](https://github.com/LUTAO581314/xiya-browser/releases/download/v0.5.0/Xiya-Team-Server-0.8.0-linux-x86_64) | Linux x86_64（静态 musl） | Team Server v0.8.0 单二进制，配套桌面端 v0.5.0 的团队共享云手机中继；一键部署见 [deploy/team-server/README.md](deploy/team-server/README.md) |
-| [`SHA256SUMS.txt`](https://github.com/LUTAO581314/xiya-browser/releases/download/v0.5.0/SHA256SUMS.txt) | 全平台 + Team Server | 统一 SHA-256 校验文件（含桌面端 3 个安装包与 Team Server 二进制），可用 `Get-FileHash -Algorithm SHA256` 或 `sha256sum -c` 核对 |
+| [`Xiya-Browser-0.5.1-windows-x64.msi`](https://github.com/LUTAO581314/xiya-browser/releases/download/v0.5.1/Xiya-Browser-0.5.1-windows-x64.msi) | Windows x64 | 一体化桌面安装包，内置 `FingerprintChromium 148.0.7778.215` 与许可证声明，安装后从开始菜单启动 |
+| [`Xiya-Browser-0.5.1-macos-arm64.dmg`](https://github.com/LUTAO581314/xiya-browser/releases/download/v0.5.1/Xiya-Browser-0.5.1-macos-arm64.dmg) | macOS 12+ Apple Silicon | 临时签名，**尚未通过 Apple 公证；不支持 Intel** |
+| [`Xiya-Browser-0.5.1-linux-x64.deb`](https://github.com/LUTAO581314/xiya-browser/releases/download/v0.5.1/Xiya-Browser-0.5.1-linux-x64.deb) | Ubuntu 24.04 x64 | 安装、依赖、备份与安全边界见 [docs/unix-desktop.md](docs/unix-desktop.md) |
+| [`Xiya-Team-Server-0.8.0-linux-x86_64`](https://github.com/LUTAO581314/xiya-browser/releases/download/v0.5.1/Xiya-Team-Server-0.8.0-linux-x86_64) | Linux x86_64（静态 musl） | Team Server v0.8.0 单二进制（保持不变），配套桌面端 v0.5.1 的团队共享云手机中继；一键部署见 [deploy/team-server/README.md](deploy/team-server/README.md) |
+| [`SHA256SUMS.txt`](https://github.com/LUTAO581314/xiya-browser/releases/download/v0.5.1/SHA256SUMS.txt) | 全平台 + Team Server | 统一 SHA-256 校验文件（含桌面端 3 个安装包与 Team Server 二进制），可用 `Get-FileHash -Algorithm SHA256` 或 `sha256sum -c` 核对 |
 
 <a id="edge-quickstart"></a>
 ## 云手机与双跳中转 5 步上手
