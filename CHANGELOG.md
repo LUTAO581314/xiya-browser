@@ -1,5 +1,16 @@
 # 更新记录
 
+## 0.5.1（2026-12-20）
+
+- **云手机界面防闪修复（v0.5.0 实测反馈）**：
+  - 修复 App 每 3 秒无条件刷新 `runningSessions` 引起的全树重渲染：新增 UI 字段签名（`profileId / pid / mode / needsHuman / cdpPort`），签名无变化直接跳过 `setAppState`；`ProxiesView` / `EdgeDevicesView` 的 `onNotify`、`onOpenRelay` 改为稳定 `useCallback`。
+  - `useEdgeInstances` 使用 `notifyRef` 将 `loadHosts` 与 Toast/父级重渲染解耦，初始化 effect 仅执行一次；保存宿主机/切换共享开关走 `{ silent: true }` 静默刷新，不再重置初始加载态；宿主机列表与团队中继信息语义未变时保持引用，稳定 `activeHost`。
+  - 修复宫格缩略图截屏全部失败时的 `useEffect` 死循环：空结果/无变化不替换 `thumbnails` 引用，按宿主机记录自动尝试一次，切换宿主机或用户手动刷新时重置。
+  - 首次加载且尚未取得宿主机时显示简洁加载占位卡片，不再先渲染空表格再跳回引导页；无宿主机引导新增「刷新团队共享」按钮、团队成员无需填写局域网 IP 的提示及 Team Server 升级告警。
+  - `EdgeScreenPlayer` 的中继延迟 1 秒轮询仅在取整后的数值变化时更新状态；视频舞台节点不因顶栏/stats/RTT 状态更新发生重挂或重建。
+  - 补充 `runningSessionsSignature`、缩略图空结果合并/自动尝试守卫、`loadHosts` 依赖与稳定回调等回归测试（`test-k30-pure-helpers.mjs` 共 41 项通过）。
+- **兼容性与服务端**：桌面端 **v0.5.1** 仅修复桌面 UI/状态问题；**Team Server 保持 v0.8.0**，无需升级服务端或调整洛杉矶主机配置。
+
 ## 0.5.0（2026-12-20）
 
 > **服务端升级要求：本版「团队共享云手机中继 + H.264 实时投屏」需要将 Team Server 同步升级到 v0.8.0。** 老版 Team Server v0.7.1 仍可继续使用既有 PC 反向中继与团队协作功能，但成员端会收到 `requires Team Server v0.8.0` 的结构化升级提示。1 路 H.264 投屏建议带宽 **≥2 Mbps**，小带宽可一键切换截图操控模式。

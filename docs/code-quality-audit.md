@@ -1,4 +1,4 @@
-# Xiya Browser 代码质量审计与门禁基线（v0.5.0）
+# Xiya Browser 代码质量审计与门禁基线（v0.5.1）
 
 > 本报告由 `python tools/quality/check_quality.py --report docs/code-quality-audit.md` 生成。
 > 指标用于治理趋势与防回退，不等同于完整的安全审计或运行时验证。
