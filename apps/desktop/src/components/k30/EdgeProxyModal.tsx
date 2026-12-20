@@ -16,7 +16,7 @@ import {
 } from 'lucide-react';
 import { api } from '../../api';
 import type { ProxyView } from '../../types';
-import { getK30ProtocolSupport } from '../../utils/vpnParser';
+import { getK30ProtocolSupport, type K30VpnNode } from '../../utils/vpnParser';
 import {
   buildK30ProxyRequestFromVpnNode,
   defaultBypassIpsForHost,
@@ -37,6 +37,7 @@ interface EdgeProxyModalProps {
   hostBaseUrl?: string;
   instance: K30InstanceView | null;
   proxies: ProxyView[];
+  vpnNodes?: K30VpnNode[];
   onClose: () => void;
   onUpdated: () => void;
   onProbeResult?: (dbId: string, result: K30ProxyProbeResult) => void;
@@ -76,6 +77,7 @@ export default function EdgeProxyModal({
   hostBaseUrl = '',
   instance,
   proxies,
+  vpnNodes = [],
   onClose,
   onUpdated,
   onProbeResult,
@@ -95,7 +97,7 @@ export default function EdgeProxyModal({
 
   // Xiya tab
   const [exitId, setExitId] = useState('');
-  const [relayId, setRelayId] = useState('');
+  const [relayRef, setRelayRef] = useState('');
   const [xiyaBypassIps, setXiyaBypassIps] = useState(() =>
     defaultBypassIpsForHost(hostBaseUrl).join(', ')
   );
@@ -140,6 +142,7 @@ export default function EdgeProxyModal({
     setError(null);
     setConflict(null);
     setConfirmStop(false);
+    setRelayRef('');
     const bypassDefault = defaultBypassIpsForHost(hostBaseUrl).join(', ');
     setXiyaBypassIps(bypassDefault);
     setUriBypassIps(bypassDefault);
@@ -160,6 +163,26 @@ export default function EdgeProxyModal({
     const p = (proxies as any[]).find((x) => x?.id === id);
     return p ? proxyLabel(p) : '未选择';
   };
+
+  const vpnRelayOptions = useMemo(
+    () =>
+      vpnNodes.filter(
+        (n) =>
+          !n.isInfo &&
+          getK30ProtocolSupport(n.protocol).usable &&
+          Boolean(n.uri || n.server || n.rawConfig)
+      ),
+    [vpnNodes]
+  );
+  const proxyRelayId = relayRef.startsWith('proxy:') ? relayRef.slice('proxy:'.length) : '';
+  const vpnRelayNode = relayRef.startsWith('vpn:')
+    ? vpnRelayOptions.find((n) => n.id === relayRef.slice('vpn:'.length)) ?? null
+    : null;
+  const relayLabel = vpnRelayNode
+    ? `${vpnRelayNode.name} (${vpnRelayNode.protocol.toUpperCase()})`
+    : proxyRelayId
+      ? proxyName(proxyRelayId)
+      : '';
 
   const buildUriPayload = (): K30ProxyRequest => {
     const trimmed = uriText.trim();
@@ -265,13 +288,17 @@ export default function EdgeProxyModal({
     setConflict(null);
     try {
       if (kind === 'xiya') {
+        const transitRequest = vpnRelayNode
+          ? buildK30ProxyRequestFromVpnNode(vpnRelayNode, null)
+          : null;
         await api.k30ProxySetFromXiya(
           hostId,
           dbId,
           exitId,
-          relayId || null,
+          proxyRelayId || null,
           parseCommaLines(xiyaBypassIps),
-          parseCommaLines(xiyaBypassDomains)
+          parseCommaLines(xiyaBypassDomains),
+          transitRequest
         );
       } else if (kind === 'uri') {
         await api.k30ProxySet(hostId, dbId, buildUriPayload());
@@ -308,14 +335,18 @@ export default function EdgeProxyModal({
     setError(null);
     try {
       if (legacyTab === 'xiya') {
+        const transitRequest = vpnRelayNode
+          ? buildK30ProxyRequestFromVpnNode(vpnRelayNode, null)
+          : null;
         await api.k30ProxyStop(hostId, dbId, true);
         await api.k30ProxySetFromXiya(
           hostId,
           dbId,
           exitId,
-          relayId || null,
+          proxyRelayId || null,
           parseCommaLines(xiyaBypassIps),
-          parseCommaLines(xiyaBypassDomains)
+          parseCommaLines(xiyaBypassDomains),
+          transitRequest
         );
       } else if (legacyTab === 'uri') {
         await api.k30ProxySwitchFromLegacy(hostId, dbId, buildUriPayload());
@@ -369,12 +400,12 @@ export default function EdgeProxyModal({
   const chainNodes = useMemo(() => {
     const nodes: Array<{ label: string; value: string; Icon: any }> = [];
     nodes.push({ label: '安卓实例', value: instName || dbId || '实例', Icon: Server });
-    if (relayId) nodes.push({ label: '中转节点', value: proxyName(relayId), Icon: Network });
+    if (relayLabel) nodes.push({ label: '中转节点', value: relayLabel, Icon: Network });
     nodes.push({ label: '出口 IP', value: exitId ? proxyName(exitId) : '未选择', Icon: Globe });
     nodes.push({ label: '互联网', value: '目标站点', Icon: Radio });
     return nodes;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [instName, dbId, relayId, exitId, proxies]);
+  }, [instName, dbId, relayLabel, exitId, proxies]);
 
   if (!open) return null;
 
@@ -433,7 +464,7 @@ export default function EdgeProxyModal({
               {instName} · dbId: <span className="font-mono">{dbId || '—'}</span>
             </div>
             <div className="mt-2 flex flex-wrap items-center gap-1.5">
-              <span className="xiya-badge">shared-mihomo TPROXY</span>
+                <span className="xiya-badge">K30 CBS 代理（FFI / TProxy）</span>
               <span className="xiya-badge">Fail-close</span>
               <span className="xiya-badge">IPv6 已禁用</span>
             </div>
@@ -559,7 +590,11 @@ export default function EdgeProxyModal({
                   <select
                     className={inputCls}
                     value={exitId}
-                    onChange={(e) => setExitId(e.target.value)}
+                    onChange={(e) => {
+                      const nextExit = e.target.value;
+                      setExitId(nextExit);
+                      if (relayRef === `proxy:${nextExit}`) setRelayRef('');
+                    }}
                   >
                     <option value="">请选择出口节点</option>
                     {(proxies as any[]).map((p) => (
@@ -573,17 +608,30 @@ export default function EdgeProxyModal({
                   {fieldLabel('中转节点（可选，串联前置）')}
                   <select
                     className={inputCls}
-                    value={relayId}
-                    onChange={(e) => setRelayId(e.target.value)}
+                    value={relayRef}
+                    onChange={(e) => setRelayRef(e.target.value)}
                   >
                     <option value="">不使用中转</option>
-                    {(proxies as any[])
-                      .filter((p) => p?.id !== exitId)
-                      .map((p) => (
-                        <option key={p?.id} value={p?.id}>
-                          {proxyLabel(p)}
-                        </option>
-                      ))}
+                    {vpnRelayOptions.length > 0 && (
+                      <optgroup label="VPN 订阅高速节点（已过滤不兼容协议）">
+                        {vpnRelayOptions.map((n) => (
+                          <option key={'vpn:' + n.id} value={'vpn:' + n.id}>
+                            {n.name} ({String(n.protocol).toUpperCase()})
+                          </option>
+                        ))}
+                      </optgroup>
+                    )}
+                    {(proxies as any[]).filter((p) => p?.id !== exitId).length > 0 && (
+                      <optgroup label="Xiya 代理库">
+                        {(proxies as any[])
+                          .filter((p) => p?.id !== exitId)
+                          .map((p) => (
+                            <option key={'proxy:' + p?.id} value={'proxy:' + p?.id}>
+                              {proxyLabel(p)}
+                            </option>
+                          ))}
+                      </optgroup>
+                    )}
                   </select>
                 </div>
               </div>
@@ -668,7 +716,7 @@ export default function EdgeProxyModal({
                   spellCheck={false}
                 />
                 <div className="mt-1 text-[11px] text-[var(--muted)]">
-                  粘贴完整分享链接即可，系统会自动解析协议、服务器与认证信息；anytls 在当前 K30 固件已确认不可用，trojan 为实验性。
+                  粘贴完整分享链接即可，系统会自动解析协议、服务器与认证信息；anytls / trojan 在当前 K30 固件不支持，必断网。
                 </div>
               </div>
               {uriSupport && (!uriSupport.supported || uriSupport.warning) && (
@@ -733,7 +781,9 @@ export default function EdgeProxyModal({
                     <option value="ss">shadowsocks (ss)</option>
                     <option value="vmess">vmess</option>
                     <option value="vless">vless</option>
-                    <option value="trojan">trojan（实验性，未验证）</option>
+                    <option value="trojan" disabled>
+                      trojan（当前固件不支持）
+                    </option>
                     <option value="hysteria2">hysteria2</option>
                     <option value="anytls" disabled>
                       anytls（当前固件已确认不可用）

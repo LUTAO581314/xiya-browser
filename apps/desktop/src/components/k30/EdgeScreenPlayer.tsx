@@ -54,6 +54,7 @@ export interface EdgeScreenPlayerProps {
 
 type StreamMode = 'live' | 'fallback';
 type ConnStatus = 'connecting' | 'connected' | 'reconnecting' | 'error' | 'fallback';
+type StreamFailureStage = 'open_stream_session' | 'ws_disconnected' | 'webcodecs_decode';
 
 export function EdgeScreenPlayer({
   hostId,
@@ -74,6 +75,7 @@ export function EdgeScreenPlayer({
   );
   const [connStatus, setConnStatus] = useState<ConnStatus>('connecting');
   const [errorText, setErrorText] = useState<string>('');
+  const [failureStage, setFailureStage] = useState<StreamFailureStage | null>(null);
   const [stats, setStats] = useState<VmosEdgeVideoDecoderStats | null>(null);
   const [rotation, setRotation] = useState<0 | 1>(0);
   const [textInput, setTextInput] = useState('');
@@ -158,18 +160,34 @@ export function EdgeScreenPlayer({
     let cancelled = false;
     setConnStatus('connecting');
     setErrorText('');
+    setFailureStage(null);
     setStats(null);
 
     const boot = async () => {
       try {
-        const session = await api.k30OpenStreamSession(hostId, dbId, false);
+        let session: K30StreamSessionInfo;
+        try {
+          session = await api.k30OpenStreamSession(hostId, dbId, false);
+        } catch (err) {
+          if (cancelled) return;
+          const parsed = parseK30Error(err);
+          setFailureStage('open_stream_session');
+          setErrorText(`阶段 open_stream_session 失败：${parsed.message}`);
+          setConnStatus('error');
+          return;
+        }
         if (cancelled) {
           void api.k30CloseStreamSession(session.sessionId);
           return;
         }
         if (!session.videoPort || !session.touchPort) {
           void api.k30CloseStreamSession(session.sessionId);
-          throw new Error('未获取到有效投屏端口（请确认云手机处于运行中状态）');
+          setFailureStage('open_stream_session');
+          setErrorText(
+            '阶段 open_stream_session 失败：未获取到有效投屏端口（请确认云手机处于运行中状态）'
+          );
+          setConnStatus('error');
+          return;
         }
         masterSessionRef.current = session;
 
@@ -188,6 +206,26 @@ export function EdgeScreenPlayer({
           scrollSpeedRatio: 200,
           enableRightClickBack: true,
           enableMiddleClickHome: true,
+          onInternalError: (error, info) => {
+            if (cancelled) return;
+            const detail =
+              info?.errorMessage || (error instanceof Error ? error.message : String(error));
+            if (info?.source === 'video_recovery' || info?.source === 'audio_recovery') {
+              setFailureStage('webcodecs_decode');
+              setErrorText(`阶段 WebCodecs 解码失败：${detail || info.source}`);
+              setConnStatus('error');
+              return;
+            }
+            if (
+              info?.source === 'channel_close' ||
+              info?.source === 'channel_error' ||
+              info?.source === 'connect_failed'
+            ) {
+              setFailureStage('ws_disconnected');
+              setErrorText(`阶段 WebSocket 断连：${detail || info.source}`);
+              setConnStatus('error');
+            }
+          },
           config: {
             ip: session.ip,
             deviceId: session.deviceId,
@@ -231,8 +269,18 @@ export function EdgeScreenPlayer({
 
         client.on(VmosEdgeClientEvents.ERROR, (err) => {
           if (cancelled) return;
-          const msg = err?.message || '实时投屏通道异常';
-          setErrorText(msg);
+          const code = String(err?.code ?? '');
+          const msg = err?.message || code || '实时投屏通道异常';
+          if (err?.type === 'decoder' || err?.type === 'renderer' || /DECODER|RENDERER|VIDEO_STREAM|VIDEO_PIPELINE/i.test(code)) {
+            setFailureStage('webcodecs_decode');
+            setErrorText(`阶段 WebCodecs 解码失败：${code ? `[${code}] ` : ''}${msg}`);
+          } else if (/CONNECTION|CHANNEL/i.test(code) || err?.type === 'connection') {
+            setFailureStage('ws_disconnected');
+            setErrorText(`阶段 WebSocket 断连：${code ? `[${code}] ` : ''}${msg}`);
+          } else {
+            setFailureStage('ws_disconnected');
+            setErrorText(`阶段 WebSocket 断连：${code ? `[${code}] ` : ''}${msg}`);
+          }
           setConnStatus('error');
         });
 
@@ -255,11 +303,20 @@ export function EdgeScreenPlayer({
         });
 
         clientRef.current = client;
-        await client.start();
+        try {
+          await client.start();
+        } catch (err) {
+          if (cancelled) return;
+          const parsed = parseK30Error(err);
+          setFailureStage('ws_disconnected');
+          setErrorText(`阶段 WebSocket 断连：${parsed.message}`);
+          setConnStatus('error');
+        }
       } catch (err) {
         if (cancelled) return;
         const parsed = parseK30Error(err);
-        setErrorText(parsed.message);
+        setFailureStage('ws_disconnected');
+        setErrorText(`阶段 WebSocket 断连：${parsed.message}`);
         setConnStatus('error');
       }
     };
@@ -754,7 +811,14 @@ export function EdgeScreenPlayer({
                 }}
               >
                 <div style={{ color: 'var(--danger)', fontWeight: 600 }}>实时投屏连接失败</div>
-                <div style={{ color: 'var(--muted)', maxWidth: 260 }}>{errorText}</div>
+                <div style={{ color: 'var(--muted)', maxWidth: 260 }}>
+                  {errorText}
+                  {failureStage && (
+                    <div style={{ marginTop: 4, fontSize: 10.5 }}>
+                      失败阶段：{failureStage === 'open_stream_session' ? 'open_stream_session 建链' : failureStage === 'ws_disconnected' ? 'WebSocket 断连' : 'WebCodecs 解码'}
+                    </div>
+                  )}
+                </div>
                 <div style={{ display: 'flex', gap: 8 }}>
                   <button
                     type="button"
@@ -770,7 +834,7 @@ export function EdgeScreenPlayer({
                     style={{ fontSize: 12, padding: '5px 12px' }}
                     onClick={() => setMode('fallback')}
                   >
-                    改用截图兜底
+                    一键切换截图兜底模式
                   </button>
                 </div>
               </div>

@@ -137,7 +137,9 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
       if (!inst.proxyLabel) continue;
       map[inst.dbId] = computeK30ProxyStatus(proxyProbes[inst.dbId], {
         engineType: inst.proxyEngineType,
-        appliedRev: inst.proxyAppliedRev
+        appliedRev: inst.proxyAppliedRev,
+        protocol: inst.proxyType,
+        proxyRaw: inst.proxyRaw
       });
     }
     return map;
@@ -406,6 +408,7 @@ export function EdgeDevicesView({ proxies, onNotify }: EdgeDevicesViewProps) {
         hostBaseUrl={activeHost?.baseUrl ?? ''}
         instance={proxyModalTarget}
         proxies={proxies}
+        vpnNodes={vpnNodes}
         onClose={() => setProxyModalTarget(null)}
         onUpdated={() => {
           if (activeHost && proxyModalTarget) {

@@ -91,17 +91,21 @@ impl K30Client {
         Ok(value)
     }
 
-    /// 通用请求，返回解析后的 JSON
-    async fn request_json(
+    /// 通用请求，返回解析后的 JSON；`timeout` 为 None 时沿用客户端默认超时。
+    async fn request_json_with_timeout(
         &self,
         method: Method,
         path: &str,
         body: Option<&Value>,
+        timeout: Option<Duration>,
     ) -> Result<Value, K30Error> {
         let url = self.endpoint(path);
         let mut builder = self.http.request(method.clone(), &url);
         if let Some(b) = body {
             builder = builder.json(b);
+        }
+        if let Some(limit) = timeout {
+            builder = builder.timeout(limit);
         }
         let resp = builder
             .send()
@@ -113,6 +117,17 @@ impl K30Client {
             .await
             .map_err(|e| K30Error::network(format!("读取响应失败 ({path}): {e}")))?;
         Self::parse_envelope(status, &body_text, path)
+    }
+
+    /// 通用请求，返回解析后的 JSON
+    async fn request_json(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, K30Error> {
+        self.request_json_with_timeout(method, path, body, None)
+            .await
     }
 
     async fn get_json(&self, path: &str) -> Result<Value, K30Error> {
@@ -558,8 +573,18 @@ impl K30Client {
             _ => Err(K30Error::invalid_input(format!("不支持的 HTTP 方法: {method}"))),
         }
     }
-    /// 在指定实例中异步提交 ADB Shell 命令（不带 `adb shell` 前缀）。
+    /// 在指定实例中同步提交 Shell 命令（不带 `adb shell` 前缀）。
     pub async fn exec_shell(&self, db_id: &str, cmd: &str) -> Result<Value, K30Error> {
+        self.exec_shell_with_timeout(db_id, cmd, None).await
+    }
+
+    /// 在指定实例中提交 Shell 命令，允许为长耗时探测覆盖单次请求超时。
+    pub async fn exec_shell_with_timeout(
+        &self,
+        db_id: &str,
+        cmd: &str,
+        timeout: Option<Duration>,
+    ) -> Result<Value, K30Error> {
         let id = db_id.trim();
         let command = cmd.trim();
         if id.is_empty() {
@@ -569,8 +594,13 @@ impl K30Client {
             return Err(K30Error::invalid_input("shell 命令不能为空"));
         }
         let body = json!({ "cmd": command });
-        self.post_json(&format!("/android_api/v1/shell/{id}"), &body)
-            .await
+        self.request_json_with_timeout(
+            Method::POST,
+            &format!("/android_api/v1/shell/{id}"),
+            Some(&body),
+            timeout,
+        )
+        .await
     }
 
     /// 向运行中的 Android 实例注入 GPS 定位。

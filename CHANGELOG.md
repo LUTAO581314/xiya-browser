@@ -1,5 +1,24 @@
 # 更新记录
 
+## 0.4.3（2026-12-20）
+
+- **K30 云手机代理出网根治（基于 CBS 1.1.9.3.1 真机抓包与 mihomo.json 对照）**：
+  - 真机结论：K30 bridge 实例实际由 `engineType=1` 的 FFI 单实例 `mihomo` 承载（每实例独立 `mihomo.json`），并非 `shared-mihomo`；`cbs_proxy_set` 的旧版 26 字段白名单会丢弃 `ws-opts` / `headers` / `skip-cert-verify` / `username` 等字段，且 `cbs_proxy_get` 恒上报 `engineType=1 / applied_rev=0`。
+  - 真正生效的载荷是请求体中的 `nodes` 数组：单跳 `nodes=[exit]`，双跳 `nodes=[transit, exit]`（顺序不可反），K30 会把每个 node 原样写入 `proxies[]`，并自动为 exit 注入 `dialer-proxy: transit`。顶层字段继续保留现代 + 旧版兼容形态用于回读与兼容。
+  - Rust 请求体构造修复：`extra` / `nodes[]` / 顶层统一递归清洗 null、空串、`"null"`、`"undefined"`、`"none"`、`"~"`，保留 `false` / `0`；自动修复旧缓存中损坏的字符串形态 `ws-opts` / `headers`（如 `"{ path: /3021/index"`、`"{ Host: ... } }"`）；VLESS WS 的 `ws-opts`、`skip-cert-verify`、`reality-opts`、`grpc-opts`、`alpn`、`client-fingerprint` 完整透传到 `nodes[0]`；Hysteria2 保留自签跳过校验参数。
+  - SOCKS5 / HTTP 认证修复：同时写入 `username` 与旧字段 `account`（extra / 顶层 / nodes 保持一致），无用户名时显式写入 `account: ""` 并清除旧认证残留；实测带鉴权 SOCKS5 单跳真机出网成功，`cbs_proxy_get.account` 与代理自身用户名一致。
+  - 新增 VPN 节点中转链路：`k30_proxy_set_from_xiya` 支持可选 `transitRequest`（出口凭据仍只在 Rust 加密状态中读取，不回传前端）；`k30_proxy_set` 支持 `transitProxyId`；绑定界面中转下拉按「VPN 订阅高速节点（过滤 anytls/trojan 与缺字段节点）」与「Xiya 代理库」分组，并展示 `云手机 → 中转节点 → 出口落地 → 互联网` 链路。实测 VLESS Reality 中转 → TH 静态 SOCKS5 出口成功出网，最终出口 IP 为 TH 落地 IP。
+- **K30 代理状态、探测与不可用协议显性告警**：
+  - 出网探测 curl 超时调整为 `--connect-timeout 8 --max-time 12`（ipify 失败回退 icanhazip），单次 shell 请求超时提升至 30s；结果新增 `curlExitCode` / `activeProtocol` / `protocolWarning` / `diagnostic`，`egressOk` 仍是唯一成功依据。
+  - 云手机列表状态检测：已绑定 `anytls` / `trojan` 或已下发配置缺失必要字段（server/port/uuid/ws-path/sni 等）时直接标红「当前绑定协议 K30 不支持，必断网，请更换节点」/「已下发配置缺失必要字段，必断网，请更换节点」，不再显示中性黄色「已下发(未拨测)」。
+  - 前端旧缓存 `rawConfig` 修复：下发前自动恢复 `ws-opts.path` 与 `headers.Host` 并剔除 `flow: "null"`；URI 解析补充 SOCKS5/HTTP(S) 结构化解析（含账密）与 gRPC serviceName；Clash YAML 补充 inline flow 嵌套对象测试。
+  - 协议矩阵调整为内建提示：anytls / trojan 均标记 K30 CBS 1.1.9.3.1 不支持；此前 cached 机场 VLESS 节点在当前网络已失效或握手后关闭属于上游节点问题，非解析字段问题。
+- **实时投屏错误分阶段与降级**：
+  - `EdgeScreenPlayer` 区分 `open_stream_session` 建链失败、WebSocket 断连、WebCodecs 解码失败三类阶段错误并展示失败阶段；保留并强化「一键切换截图兜底模式」按钮。
+  - 新增真机忽略式集成测试 `live_k30_stream_bridge_serves_first_video_frame`，验证 Rust 本地 loopback 桥接连接 `phone-01` 25001/29001 端口并收到首帧二进制视频帧（118 bytes，触控握手 101）。
+- **MCP 目录与文档口径修复**：界面副标题、API 页工具总数统一为 41（25 浏览器/团队 + 16 `edge_*`），API 页补齐 16 个云手机 MCP 工具分组；README/CHANGELOG/质量审计同步至 v0.4.3。
+- **自动化**：新增 SOCKS5/HTTP 账密与脱敏、缓存畸形 ws-opts 修复、VLESS WS / Hysteria2 字段透传、双跳 nodes 顺序、中转请求校验、探测协议诊断、状态标红、探测字段归一化等单元测试；新增真机忽略式 E2E（单跳带账密 SOCKS5、单跳 Hysteria2 自签、单跳 VLESS WS + TLS 自签、双跳 VLESS Reality → TH SOCKS5、本地桥接首帧）并在本地实机通过。Team Server 协议与版本仍为 **v0.7.1**，本版桌面端无需升级服务端。
+
 ## 0.4.2（2026-12-19）
 
 - **K30 云手机代理断网根治（基于 K30 CBS 1.1.9.3.1 真机实测）**：

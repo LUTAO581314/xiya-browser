@@ -145,14 +145,58 @@ pub(crate) fn delete_host_in(
     Ok(hosts)
 }
 
+/// 将前端构建的中转请求（例如 VPN 订阅节点）转为 K30 `transit` 结构。
+pub(crate) fn proxy_request_to_transit(
+    req: &K30ProxyRequest,
+) -> Result<K30ProxyTransit, K30Error> {
+    if req.transit.is_some() {
+        return Err(K30Error::invalid_input("中转节点不能再嵌套 transit"));
+    }
+    let proxy_type = req
+        .proxy_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| K30Error::invalid_input("中转节点必须提供结构化 proxyType/server/port"))?;
+    let server = req
+        .server
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| K30Error::invalid_input("中转节点必须提供结构化 proxyType/server/port"))?;
+    let port = req
+        .port
+        .filter(|value| *value > 0)
+        .ok_or_else(|| K30Error::invalid_input("中转节点必须提供结构化 proxyType/server/port"))?;
+    if req.proxy_url.is_some() {
+        return Err(K30Error::invalid_input("中转节点不支持 proxyUrl，请使用结构化字段"));
+    }
+    let mapped_type = super::models::map_proxy_type(proxy_type)?;
+    Ok(K30ProxyTransit {
+        name: req.name.clone(),
+        proxy_type: mapped_type,
+        server: server.to_string(),
+        port,
+        extra: req.extra.clone(),
+    })
+}
+
 /// 从 Xiya 已保存代理库构建 K30 `cbs_proxy_set` 请求（不跨 `.await` 持锁）。
-pub(crate) fn build_xiya_proxy_request_in(
+/// 出口凭据始终从加密状态读取；可选 `transit_request` 允许前端传入 VPN 订阅节点作为中转。
+pub(crate) fn build_xiya_proxy_request_with_transit_in(
     ctx: &AppContext,
     proxy_id: &str,
     transit_proxy_id: Option<&str>,
+    transit_request: Option<&K30ProxyRequest>,
     bypass_ip_list: Vec<String>,
     bypass_domain_list: Vec<String>,
 ) -> Result<K30ProxyRequest, K30Error> {
+    let effective_transit_id = transit_proxy_id.map(str::trim).filter(|s| !s.is_empty());
+    if effective_transit_id.is_some() && transit_request.is_some() {
+        return Err(K30Error::invalid_input(
+            "不能同时指定 Xiya 中转节点与自定义中转请求",
+        ));
+    }
     let (exit, transit): (ProxyConfig, Option<ProxyConfig>) = {
         let guard = ctx
             .persisted
@@ -167,7 +211,7 @@ pub(crate) fn build_xiya_proxy_request_in(
             .find(|p| p.id == proxy_id)
             .cloned()
             .ok_or_else(|| K30Error::invalid_input(format!("未找到出口代理节点: {proxy_id}")))?;
-        let transit = match transit_proxy_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let transit = match effective_transit_id {
             Some(tid) => Some(
                 state
                     .proxies
@@ -180,7 +224,30 @@ pub(crate) fn build_xiya_proxy_request_in(
         };
         (exit, transit)
     };
-    proxy_config_to_k30_request(&exit, transit.as_ref(), bypass_ip_list, bypass_domain_list)
+    let mut request =
+        proxy_config_to_k30_request(&exit, transit.as_ref(), bypass_ip_list, bypass_domain_list)?;
+    if let Some(transit_req) = transit_request {
+        validate_k30_proxy_request(transit_req)?;
+        request.transit = Some(proxy_request_to_transit(transit_req)?);
+    }
+    Ok(request)
+}
+
+pub(crate) fn build_xiya_proxy_request_in(
+    ctx: &AppContext,
+    proxy_id: &str,
+    transit_proxy_id: Option<&str>,
+    bypass_ip_list: Vec<String>,
+    bypass_domain_list: Vec<String>,
+) -> Result<K30ProxyRequest, K30Error> {
+    build_xiya_proxy_request_with_transit_in(
+        ctx,
+        proxy_id,
+        transit_proxy_id,
+        None,
+        bypass_ip_list,
+        bypass_domain_list,
+    )
 }
 
 fn client_for(ctx: &AppContext, host_id: Option<&str>) -> Result<K30Client, K30Error> {
@@ -312,8 +379,42 @@ pub async fn k30_proxy_set(
     host_id: Option<String>,
     db_id: String,
     request: K30ProxyRequest,
+    transit_proxy_id: Option<String>,
 ) -> Result<Value, String> {
     let client = client_for(&ctx, host_id.as_deref()).map_err(ipc_err)?;
+    let mut request = request;
+    if let Some(transit_id) = transit_proxy_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if request.transit.is_some() {
+            return Err(ipc_err(K30Error::invalid_input(
+                "不能同时指定 Xiya 中转节点与自定义中转请求",
+            )));
+        }
+        let transit = {
+            let guard = ctx
+                .persisted
+                .lock()
+                .map_err(|_| ipc_err(K30Error::storage("状态锁不可用")))?;
+            let state = guard
+                .as_ref()
+                .map_err(|err| ipc_err(K30Error::storage(format!("本地状态不可用: {err}"))))?;
+            state
+                .proxies
+                .iter()
+                .find(|proxy| proxy.id == transit_id)
+                .cloned()
+                .ok_or_else(|| {
+                    ipc_err(K30Error::invalid_input(format!(
+                        "未找到中转代理节点: {transit_id}"
+                    )))
+                })?
+        };
+        request.transit = Some(proxy_config_to_k30_transit(&transit).map_err(ipc_err)?);
+    }
+    validate_k30_proxy_request(&request).map_err(ipc_err)?;
     client.proxy_replace(&db_id, &request).await.map_err(ipc_err)
 }
 
@@ -324,14 +425,16 @@ pub async fn k30_proxy_set_from_xiya(
     db_id: String,
     proxy_id: String,
     transit_proxy_id: Option<String>,
+    transit_request: Option<K30ProxyRequest>,
     bypass_ip_list: Option<Vec<String>>,
     bypass_domain_list: Option<Vec<String>>,
 ) -> Result<Value, String> {
     let client = client_for(&ctx, host_id.as_deref()).map_err(ipc_err)?;
-    let req = build_xiya_proxy_request_in(
+    let req = build_xiya_proxy_request_with_transit_in(
         &ctx,
         &proxy_id,
         transit_proxy_id.as_deref(),
+        transit_request.as_ref(),
         bypass_ip_list.unwrap_or_default(),
         bypass_domain_list.unwrap_or_default(),
     )

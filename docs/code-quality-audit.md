@@ -1,15 +1,15 @@
-# Xiya Browser 代码质量审计与门禁基线（v0.4.2）
+# Xiya Browser 代码质量审计与门禁基线（v0.4.3）
 
 > 本报告由 `python tools/quality/check_quality.py --report docs/code-quality-audit.md` 生成。
 > 指标用于治理趋势与防回退，不等同于完整的安全审计或运行时验证。
 
 ## 1. 基线与门禁状态
 
-- 静态门禁：**通过**（0 个阻断项，21 个提示项）
-- 生产源码：**167** 个文件、**81,695** 行
-- 测试：**392** 个测试用例（Rust 381，Node 11），分布在 11 个独立测试文件（13,410 行）和 42 个含内联测试的 Rust 源文件
+- 静态门禁：**通过**（0 个阻断项，22 个提示项）
+- 生产源码：**168** 个文件、**82,957** 行
+- 测试：**397** 个测试用例（Rust 386，Node 11），分布在 11 个独立测试文件（13,630 行）和 42 个含内联测试的 Rust 源文件
 - 大型文件：30 个超过建议关注阈值 800 行，其中 14 个登记参考行数；行数仅作治理提示，不阻断正常修复
-- 跨文件重复：123 个 8 行重复窗口，覆盖约 1.0% 的规范化生产源码行
+- 跨文件重复：125 个 8 行重复窗口，覆盖约 1.0% 的规范化生产源码行
 - 高风险模式：`.ok()?` 静默丢弃 15 处，`unsafe` 20 处，TODO/FIXME/XXX/HACK 0 处
 
 ## 2. 自动检查范围
@@ -37,23 +37,23 @@
 | 1641 | `apps/team-server/src/hub.rs` | 1627 | 高于参考值（提示） |
 | 1635 | `apps/desktop/src/components/TeamHubView.tsx` | 1635 | 参考值 |
 | 1529 | `apps/team-server/src/api.rs` | 1529 | 参考值 |
-| 1498 | `apps/desktop/src/components/ApiView.tsx` | 1498 | 参考值 |
+| 1520 | `apps/desktop/src/components/ApiView.tsx` | 1498 | 高于参考值（提示） |
 | 1471 | `apps/desktop/src-tauri/src/proxy_bridge.rs` | 1471 | 参考值 |
 | 1425 | `apps/desktop/src-tauri/src/team_hub.rs` | 1288 | 高于参考值（提示） |
 | 1325 | `apps/desktop/src-tauri/src/cookie_bot.rs` | 1325 | 参考值 |
+| 1287 | `apps/desktop/src/components/k30/edgeProxyState.ts` | — | 超软阈值（提示） |
 | 1276 | `apps/desktop/src-tauri/src/team_sync/session_pack/portable.rs` | — | 超软阈值（提示） |
 | 1269 | `apps/desktop/src-tauri/src/relay.rs` | 1255 | 高于参考值（提示） |
 | 1242 | `apps/desktop/src-tauri/src/remote_console/screencast.rs` | 1242 | 参考值 |
 | 1200 | `apps/desktop/src/App.tsx` | — | 超软阈值（提示） |
-| 1183 | `apps/desktop/src/components/k30/edgeProxyState.ts` | — | 超软阈值（提示） |
 | 1155 | `tools/local-api/xiya-agent-sdk.mjs` | — | 超软阈值（提示） |
 | 1154 | `apps/desktop/src-tauri/src/team_sync/snapshot.rs` | — | 超软阈值（提示） |
 | 1094 | `apps/desktop/src-tauri/src/team_resources.rs` | — | 超软阈值（提示） |
 | 1050 | `apps/desktop/src/components/ProfilesView.tsx` | — | 超软阈值（提示） |
+| 1017 | `apps/desktop/src/components/k30/EdgeProxyModal.tsx` | — | 超软阈值（提示） |
 | 1004 | `apps/desktop/src-tauri/src/hygiene.rs` | — | 超软阈值（提示） |
 | 999 | `apps/desktop/src-tauri/src/session_lifecycle.rs` | — | 超软阈值（提示） |
-| 967 | `apps/desktop/src/components/k30/EdgeProxyModal.tsx` | — | 超软阈值（提示） |
-| 947 | `apps/desktop/src-tauri/src/remote_console/http_api.rs` | — | 超软阈值（提示） |
+| 988 | `apps/desktop/src/components/k30/EdgeScreenPlayer.tsx` | — | 超软阈值（提示） |
 
 ## 4. 复杂度热点（Rust 分支代理指标）
 
@@ -96,7 +96,7 @@
 | 重复窗口 | 文件 A | 文件 B |
 |---:|---|---|
 | 33 | `apps/desktop/src-tauri/src/team_hub.rs` | `apps/team-server/src/hub.rs` |
-| 15 | `apps/desktop/src/components/k30/devices/EdgeInstanceGrid.tsx` | `apps/desktop/src/components/k30/devices/EdgeInstanceTable.tsx` |
+| 17 | `apps/desktop/src/components/k30/devices/EdgeInstanceGrid.tsx` | `apps/desktop/src/components/k30/devices/EdgeInstanceTable.tsx` |
 | 14 | `apps/desktop/src-tauri/src/consistency.rs` | `apps/desktop/src-tauri/src/guardrails.rs` |
 | 11 | `apps/desktop/src/components/k30/EdgeDevicesView.tsx` | `apps/desktop/src/components/k30/devices/useEdgeProxyActions.ts` |
 | 9 | `apps/desktop/src/components/ExtensionsView.tsx` | `apps/desktop/src/components/proxies/ProxyRow.tsx` |
@@ -131,7 +131,7 @@
 
 - 生产源码 TODO/FIXME/HACK/XXX：**0** 处。
 - 启发式单引用私有 Rust 函数：**3** 个。
-- 启发式单引用导出 TypeScript/JavaScript 符号：**11** 个。
+- 启发式单引用导出 TypeScript/JavaScript 符号：**12** 个。
 - 该启发式会跳过 `#[cfg(test)]` 模块，但仍可能漏报宏生成或跨平台条件编译符号；最终以 CI 的 Rust 编译告警与人工复核为准。
 
 - Rust: `apps/desktop/src-tauri/src/team_sync/session_pack/portable.rs:364 `secure_store_rejects_unavailable_service``
@@ -139,15 +139,16 @@
 - Rust: `apps/desktop/src-tauri/src/team_sync/session_pack/portable.rs:384 `secure_store_verifies_created_key``
 - TS/JS: `apps/desktop/src/api/k30.ts:31 `k30ListImages``
 - TS/JS: `apps/desktop/src/api/k30.ts:36 `k30ListAdi``
-- TS/JS: `apps/desktop/src/api/k30.ts:160 `k30FetchSubscription``
-- TS/JS: `apps/desktop/src/api/k30.ts:177 `k30SaveVpnNodes``
-- TS/JS: `apps/desktop/src/api/k30.ts:314 `k30ListStreamSessions``
+- TS/JS: `apps/desktop/src/api/k30.ts:168 `k30FetchSubscription``
+- TS/JS: `apps/desktop/src/api/k30.ts:185 `k30SaveVpnNodes``
+- TS/JS: `apps/desktop/src/api/k30.ts:322 `k30ListStreamSessions``
 - TS/JS: `apps/desktop/src/api/profiles.ts:193 `deleteProfile``
 - TS/JS: `apps/desktop/src/api/system.ts:72 `listExtensions``
 - TS/JS: `apps/desktop/src/api/system.ts:107 `listKernels``
 - TS/JS: `apps/desktop/src/api/team.ts:88 `teamSyncPull``
 - TS/JS: `apps/desktop/src/components/k30/edgeFormatters.ts:6 `redactProxyDisplay``
-- TS/JS: `apps/desktop/src/components/k30/edgeProxyState.ts:793 `buildK30ProxyRequestFromXiyaProxy``
+- TS/JS: `apps/desktop/src/components/k30/edgeProxyPayload.ts:295 `vpnNodeRawConfig``
+- TS/JS: `apps/desktop/src/components/k30/edgeProxyState.ts:859 `buildK30ProxyRequestFromXiyaProxy``
 
 ## 8. 优先整改清单
 
@@ -171,9 +172,10 @@ CI 在 `.github/workflows/ci.yml` 的 `quality-gate` 任务中执行静态门禁
 ## 提示项
 
 - apps/desktop/src/App.tsx: 1200 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
-- apps/desktop/src/components/k30/EdgeProxyModal.tsx: 967 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
-- apps/desktop/src/components/k30/edgeProxyState.ts: 1183 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
-- apps/desktop/src/components/k30/EdgeScreenPlayer.tsx: 924 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
+- apps/desktop/src/components/ApiView.tsx: 1520 lines is above advisory reference 1498 (non-blocking); review whether a focused extraction is warranted
+- apps/desktop/src/components/k30/EdgeProxyModal.tsx: 1017 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
+- apps/desktop/src/components/k30/edgeProxyState.ts: 1287 lines is above advisory review threshold 1200 (non-blocking)
+- apps/desktop/src/components/k30/EdgeScreenPlayer.tsx: 988 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
 - apps/desktop/src/components/NewProfileModal.tsx: 879 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
 - apps/desktop/src/components/ProfilesView.tsx: 1050 lines exceeds advisory soft limit 800; consider a focused module split when touching this file
 - apps/desktop/src-tauri/src/hygiene.rs: 1004 lines exceeds advisory soft limit 800; consider a focused module split when touching this file

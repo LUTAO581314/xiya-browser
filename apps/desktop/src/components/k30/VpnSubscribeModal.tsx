@@ -209,7 +209,7 @@ export function VpnSubscribeModal({ open, onClose, onSaved, onNotify }: VpnSubsc
                 <div className="rounded-lg border border-[var(--warning)]/40 bg-[var(--warning-soft)] px-3 py-2 text-[11px] text-[var(--warning)] flex items-start gap-2">
                   <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
                   <span>
-                    当前订阅不含当前 K30 固件可用的协议（<code>ss / vmess / vless / hysteria2 / socks5 / http</code>；anytls 已确认不可用，trojan 为实验性）。可尝试向服务商索取 v2ray/ss 格式订阅，或直接使用「网络代理」中的 SOCKS5/HTTP 节点。
+          当前订阅不含当前 K30 固件可用的协议（<code>ss / vmess / vless / hysteria2 / socks5 / http</code>；anytls / trojan 已确认不可用）。可尝试向服务商索取 v2ray/ss 格式订阅，或直接使用「网络代理」中的 SOCKS5/HTTP 节点。
                   </span>
                 </div>
               )}

@@ -118,12 +118,12 @@ const GUIDE_STEPS: GuideStep[] = [
     id: 'remote',
     badge: '06',
     navLabel: '06 · 25-MCP与远控',
-    title: '25 工具闭环 MCP、隐身拟人 SDK 与远程监工台 3.0',
+    title: '41 工具闭环 MCP、隐身拟人 SDK 与远程监工台 3.0',
     subtitle: '无 Runtime.enable 隐身控页、Webhook 告警直达与双端零边框反向中继接管',
     image: '/guide/guide-remote.png',
     imageAlt: 'Xiya Browser v0.3.5 远程监工、反向中继与 Webhook 告警真实截图',
     points: [
-      '「API → 本地 API 与 MCP」提供 Local REST API、25 工具闭环 MCP 端点及 tools/local-api/xiya-agent-sdk.mjs：支持无 Runtime.enable 的 AXTree 采集与沙盒目录文件上传、含 IndexedDB 的完整 StorageState 迁徙、WindMouse/高斯点击/对数正态打字与全键位输入、以及 Cookie Bot 养号巡检。',
+      '「API → 本地 API 与 MCP」提供 Local REST API、41 工具闭环 MCP 端点及 tools/local-api/xiya-agent-sdk.mjs：支持无 Runtime.enable 的 AXTree 采集与沙盒目录文件上传、含 IndexedDB 的完整 StorageState 迁徙、WindMouse/高斯点击/对数正态打字与全键位输入、以及 Cookie Bot 养号巡检。',
       '当 AI 自动化触发验证码或风控时，自动标记 NEEDS_HUMAN_TAKEOVER 并通过飞书 / 企业微信 / Telegram / Bark Webhook 秒级推送含直达链接的手机告警。',
       '「API → 远程监工」自动过滤 Karing TUN / WSL 等虚拟网卡并生成 Tailscale / 局域网访问胶囊，配合经 Team Server 的反向中继（/relay/<hostId>/remote）与远程监工台 3.0（满屏视口、悬停/边缘收纳条与多标签管理），出门用手机浏览器即可实时划滑块完成人工接管。'
     ],
@@ -269,7 +269,7 @@ export function HelpGuideModal({ onClose }: Props) {
             </div>
 
             <p className="leading-relaxed text-[var(--text)]">
-              你好，我是<strong>卢涛</strong>。这款 <strong>Xiya Browser（希雅指纹浏览器）</strong> 是由<strong>我们团队</strong>自主研发并开源维护的多账号防关联桌面浏览器。我们做这款软件的初衷非常纯粹——<strong>主要为了做外贸</strong>：在日常外贸获客、LinkedIn / WhatsApp / Facebook / TikTok 海外社媒矩阵运营、跨境独立站及多平台账号管理中，市面商用指纹浏览器往往按窗口高价收费，且账号 Cookie 存放在第三方云端存在隐私风险。因此我们团队打磨了这套<strong>本机配置加密与零遥测、内置 FingerprintChromium 148 与 Proxy Kill-Switch 断流硬熔断、支持 25 工具闭环 MCP、1H1G 自托管全量同步及团队协同派单</strong>的外贸浏览器，希望能帮更多外贸同行降本增效。
+              你好，我是<strong>卢涛</strong>。这款 <strong>Xiya Browser（希雅指纹浏览器）</strong> 是由<strong>我们团队</strong>自主研发并开源维护的多账号防关联桌面浏览器。我们做这款软件的初衷非常纯粹——<strong>主要为了做外贸</strong>：在日常外贸获客、LinkedIn / WhatsApp / Facebook / TikTok 海外社媒矩阵运营、跨境独立站及多平台账号管理中，市面商用指纹浏览器往往按窗口高价收费，且账号 Cookie 存放在第三方云端存在隐私风险。因此我们团队打磨了这套<strong>本机配置加密与零遥测、内置 FingerprintChromium 148 与 Proxy Kill-Switch 断流硬熔断、支持 41 工具闭环 MCP、1H1G 自托管全量同步及团队协同派单</strong>的外贸浏览器，希望能帮更多外贸同行降本增效。
             </p>
 
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-3 text-[11px]">
@@ -283,7 +283,7 @@ export function HelpGuideModal({ onClose }: Props) {
               <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] p-2.5 flex items-start gap-2">
                 <Cpu className="h-4 w-4 text-[var(--accent)] shrink-0 mt-0.5" aria-hidden="true" />
                 <div>
-                  <div className="font-semibold text-[var(--text)]">FingerprintChromium 148 + Kill-Switch + 25 MCP</div>
+                  <div className="font-semibold text-[var(--text)]">FingerprintChromium 148 + Kill-Switch + 41 MCP</div>
                   <div className="text-[var(--muted)]">断流硬熔断防直连、无 Runtime.enable 隐身控页与 AI 护栏</div>
                 </div>
               </div>

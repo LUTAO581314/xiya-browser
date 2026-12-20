@@ -229,21 +229,33 @@ const PROXY_TOP_LEVEL_PROTECTED_KEYS: [&str; 16] = [
 const PROXY_NODE_PROTECTED_KEYS: [&str; 6] =
     ["name", "ip", "server", "port", "proxyName", "type"];
 
-/// `extra` 中的空值：null、空字符串/纯空白、字面量 `"null"` / `"undefined"`（大小写不敏感）。
+fn is_blank_extra_text(text: &str) -> bool {
+    let trimmed = text.trim();
+    trimmed.is_empty()
+        || trimmed == "~"
+        || trimmed.eq_ignore_ascii_case("null")
+        || trimmed.eq_ignore_ascii_case("undefined")
+        || trimmed.eq_ignore_ascii_case("none")
+}
+
+/// `extra` 中的空值：null、空字符串/纯空白、字面量 `"null"` / `"undefined"` / `"none"` / `"~"`。
 fn is_blank_extra_value(value: &Value) -> bool {
     match value {
         Value::Null => true,
-        Value::String(text) => {
-            let trimmed = text.trim();
-            trimmed.is_empty()
-                || trimmed.eq_ignore_ascii_case("null")
-                || trimmed.eq_ignore_ascii_case("undefined")
-        }
+        Value::String(text) => is_blank_extra_text(text),
         _ => false,
     }
 }
 
-/// 递归清理 `extra` 值：嵌套对象丢弃空值键，数组过滤空值元素。
+fn is_blank_container(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => map.is_empty(),
+        Value::Array(items) => items.is_empty(),
+        _ => false,
+    }
+}
+
+/// 递归清理 `extra` 值：嵌套对象丢弃空值键，数组过滤空值元素，并丢弃清空后的容器。
 pub(crate) fn sanitize_extra_value(value: &Value) -> Value {
     match value {
         Value::Object(map) => {
@@ -252,7 +264,11 @@ pub(crate) fn sanitize_extra_value(value: &Value) -> Value {
                 if key.is_empty() || is_blank_extra_value(val) {
                     continue;
                 }
-                out.insert(key.clone(), sanitize_extra_value(val));
+                let cleaned = sanitize_extra_value(val);
+                if is_blank_container(&cleaned) {
+                    continue;
+                }
+                out.insert(key.clone(), cleaned);
             }
             Value::Object(out)
         }
@@ -261,23 +277,237 @@ pub(crate) fn sanitize_extra_value(value: &Value) -> Value {
                 .iter()
                 .filter(|item| !is_blank_extra_value(item))
                 .map(sanitize_extra_value)
+                .filter(|item| !is_blank_container(item))
                 .collect(),
         ),
         other => other.clone(),
     }
 }
 
+/// 从旧缓存中损坏的类 YAML 字符串里提取单个标量字段，例如
+/// `{ path: /3021/index` 或 `{ Host: example.com } }`。
+fn extract_scalar_field(raw: &str, field: &str) -> Option<String> {
+    let lower = raw.to_ascii_lowercase();
+    let needle = field.to_ascii_lowercase();
+    let mut from = 0usize;
+    while let Some(pos) = lower[from..].find(&needle) {
+        let idx = from + pos;
+        let after = &raw[idx + field.len()..];
+        let trimmed = after.trim_start();
+        if let Some(rest) = trimmed.strip_prefix(':') {
+            let value = rest.trim_start();
+            let end = value
+                .find(|c: char| c.is_whitespace() || matches!(c, ',' | '}' | ']' | '{' | '['))
+                .unwrap_or(value.len());
+            let candidate = value[..end].trim_matches(|c| c == '"' || c == '\'');
+            if !candidate.is_empty() && !is_blank_extra_text(candidate) {
+                return Some(candidate.to_string());
+            }
+        }
+        from = idx + field.len();
+    }
+    None
+}
+
+fn merge_headers(
+    target: &mut Map<String, Value>,
+    source: &Value,
+) {
+    match source {
+        Value::Object(map) => {
+            for (key, val) in map {
+                if key.is_empty() || is_blank_extra_value(val) {
+                    continue;
+                }
+                let already = target
+                    .keys()
+                    .any(|existing| existing.eq_ignore_ascii_case(key));
+                if !already {
+                    target.insert(key.clone(), val.clone());
+                }
+            }
+        }
+        Value::String(text) => {
+            if let Some(host) = extract_scalar_field(text, "host") {
+                if !target.keys().any(|key| key.eq_ignore_ascii_case("host")) {
+                    target.insert("Host".to_string(), Value::String(host));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 修复旧缓存节点：把字符串形态的 `ws-opts` / `headers` 归一化为 mihomo 原生对象，
+/// 无 `flow` 等占位串，确保 K30 FFI 的 `nodes[0]` 可直接作为 mihomo proxy 配置。
+fn normalize_ws_extra(extra: &mut Map<String, Value>) {
+    let network = extra
+        .get("network")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let original_ws = extra.remove("ws-opts");
+    let mut ws_opts: Map<String, Value> = Map::new();
+    let mut path: Option<String> = None;
+    let mut headers = Map::new();
+    let mut had_ws_opts = false;
+
+    match original_ws {
+        Some(Value::Object(map)) => {
+            had_ws_opts = true;
+            for (key, val) in map {
+                if key.is_empty() || is_blank_extra_value(&val) {
+                    continue;
+                }
+                if key == "path" {
+                    if let Some(text) = val.as_str() {
+                        if !is_blank_extra_text(text) {
+                            path = Some(text.trim().to_string());
+                        }
+                    }
+                    continue;
+                }
+                if key == "headers" {
+                    merge_headers(&mut headers, &val);
+                    continue;
+                }
+                ws_opts.insert(key, val);
+            }
+        }
+        Some(Value::String(text)) => {
+            had_ws_opts = true;
+            if let Some(found) = extract_scalar_field(&text, "path") {
+                path = Some(found);
+            }
+            if let Some(host) = extract_scalar_field(&text, "host") {
+                headers.insert("Host".to_string(), Value::String(host));
+            }
+        }
+        _ => {}
+    }
+
+    if path.is_none() {
+        if let Some(found) = extra
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !is_blank_extra_text(text))
+        {
+            path = Some(found.to_string());
+        }
+    }
+    let legacy_headers = extra.remove("headers");
+    if let Some(value) = legacy_headers.as_ref() {
+        merge_headers(&mut headers, value);
+    }
+    if let Some(found) = path {
+        ws_opts.insert("path".to_string(), Value::String(found));
+    }
+    if !headers.is_empty() {
+        ws_opts.insert("headers".to_string(), Value::Object(headers));
+    }
+    if had_ws_opts || (network == "ws" && !ws_opts.is_empty()) {
+        if !ws_opts.is_empty() {
+            extra.insert("ws-opts".to_string(), Value::Object(ws_opts));
+        }
+    }
+}
+
+fn normalize_auth_extra(proxy_type: &str, extra: &mut Map<String, Value>) {
+    let lower = proxy_type.trim().to_ascii_lowercase();
+    if !matches!(lower.as_str(), "socks5" | "http" | "https") {
+        return;
+    }
+    let username = extra
+        .get("username")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToString::to_string);
+    match username {
+        Some(user) => {
+            extra.insert("username".to_string(), Value::String(user.clone()));
+            extra.insert("account".to_string(), Value::String(user));
+        }
+        None => {
+            extra.remove("username");
+            extra.remove("password");
+            extra.insert("account".to_string(), Value::String(String::new()));
+        }
+    }
+}
+
+fn protocol_names(proxy_type: &str) -> (String, String) {
+    let trimmed = proxy_type.trim();
+    if trimmed.eq_ignore_ascii_case("ss") || trimmed.eq_ignore_ascii_case("shadowsocks") {
+        ("ss".to_string(), "shadowsocks".to_string())
+    } else {
+        (trimmed.to_string(), trimmed.to_string())
+    }
+}
+
+fn sanitize_protocol_extra(
+    extra: Option<&Map<String, Value>>,
+    proxy_type: &str,
+) -> Map<String, Value> {
+    let mut cleaned: Map<String, Value> = extra
+        .map(|extra| {
+            extra
+                .iter()
+                .filter(|(key, val)| {
+                    !key.is_empty()
+                        && !PROXY_TOP_LEVEL_PROTECTED_KEYS.contains(&key.as_str())
+                        && !is_blank_extra_value(val)
+                })
+                .map(|(key, val)| (key.clone(), sanitize_extra_value(val)))
+                .filter(|(_, val)| !is_blank_container(val))
+                .collect()
+        })
+        .unwrap_or_default();
+    normalize_ws_extra(&mut cleaned);
+    normalize_auth_extra(proxy_type, &mut cleaned);
+    cleaned
+}
+
+fn build_proxy_node(
+    display_name: &str,
+    proxy_type: &str,
+    server: &str,
+    port: u16,
+    extra_entries: &[(String, Value)],
+) -> Value {
+    let (legacy_type, legacy_proxy_name) = protocol_names(proxy_type);
+    let mut node = Map::new();
+    node.insert("name".to_string(), Value::String(display_name.to_string()));
+    node.insert("server".to_string(), Value::String(server.to_string()));
+    node.insert("ip".to_string(), Value::String(server.to_string()));
+    node.insert("port".to_string(), Value::from(port));
+    node.insert(
+        "proxyName".to_string(),
+        Value::String(legacy_proxy_name),
+    );
+    node.insert("type".to_string(), Value::String(legacy_type));
+    for (key, val) in extra_entries {
+        if PROXY_NODE_PROTECTED_KEYS.contains(&key.as_str()) {
+            continue;
+        }
+        node.insert(key.clone(), val.clone());
+    }
+    Value::Object(node)
+}
+
 /// 构造 K30 `cbs_proxy_set` 请求体。
 ///
-/// 实机（CBS 1.1.9.3.1）上仅现代结构化字段对 VLESS / hysteria2 不生效，需要同时携带旧版兼容字段：
-/// - 顶层：保留现代 `name` / `proxyType` / `server` / `port` / `extra` / `transit` 等字段，
-///   额外补充 `proxyName` / `type` / `ip`，默认 `udp: true`、`udpDisabled: false`；
-/// - `extra` 先递归清理空值（null / 空字符串 / `"null"` / `"undefined"`）并剔除与保留字段冲突的键，
-///   再将协议字段同时展开到顶层（不覆盖受保护的现代/兼容字段）与 `nodes[0]`；
-/// - `nodes[0]`：`{ name, server, ip, port, proxyName, type, ...extra }`；
-/// - `transit` 保持现代结构并序列化为 `type` 字段。
-/// - shadowsocks 兼容实机已验证形态：现代 `proxyType` 保持请求原值（如 `ss` / `shadowsocks`），
-///   旧版 `type` 与 `nodes[0].type` 使用 `ss`，`proxyName` 与 `nodes[0].proxyName` 使用 `shadowsocks`。
+/// 实机（CBS 1.1.9.3.1，bridge 网络为 engineType=1 的 FFI 单实例 mihomo）验证：
+/// - `mihomo.json` 的 `proxies[0]` 直接取自 `nodes[0]`，因此 `nodes` 必须携带
+///   mihomo 原生字段（`ws-opts` / `skip-cert-verify` / `username` 等）；
+/// - 链式代理时 `nodes` 顺序为 `[transit, exit]`，K30 会为 exit 自动写入 `dialer-proxy`；
+/// - 顶层继续保留现代字段与旧版兼容字段（`proxyName` / `type` / `ip` 等）用于回读与兼容；
+/// - `extra` 递归剔除 null / 空串 / `"null"` / `"undefined"` / `"none"` / `"~"`；
+/// - `socks5` / `http` 同时写入 `username` 与 `account`，无用户名时显式清空 `account`；
+/// - shadowsocks 兼容实机已验证形态：`proxyType` 保持请求原值，旧版 `type` 与
+///   `nodes[].type` 使用 `ss`，`proxyName` 与 `nodes[].proxyName` 使用 `shadowsocks`。
 ///
 /// 仅 `proxyUrl` 模式（无结构化 `proxyType/server/port`）时保持原样，不伪造兼容节点。
 /// 构造前统一校验请求，确保任何调用方都无法绕过入口校验。
@@ -311,37 +541,22 @@ pub fn build_k30_proxy_set_body(req: &K30ProxyRequest) -> Result<Value, K30Error
         .filter(|s| !s.is_empty())
         .unwrap_or(proxy_type)
         .to_string();
-    let is_shadowsocks =
-        proxy_type.eq_ignore_ascii_case("ss") || proxy_type.eq_ignore_ascii_case("shadowsocks");
-    let (legacy_type, legacy_proxy_name): (String, String) = if is_shadowsocks {
-        ("ss".to_string(), "shadowsocks".to_string())
-    } else {
-        (proxy_type.to_string(), proxy_type.to_string())
-    };
+    let (legacy_type, legacy_proxy_name) = protocol_names(proxy_type);
 
-    // 递归清理 extra，并剔除会与顶层现代/兼容字段冲突的键（与前端 buildK30ProxyRequestFromVpnNode 行为一致）。
-    let sanitized_extra: Map<String, Value> = req
-        .extra
-        .as_ref()
-        .map(|extra| {
-            extra
-                .iter()
-                .filter(|(key, val)| {
-                    !key.is_empty()
-                        && !PROXY_TOP_LEVEL_PROTECTED_KEYS.contains(&key.as_str())
-                        && !is_blank_extra_value(val)
-                })
-                .map(|(key, val)| (key.clone(), sanitize_extra_value(val)))
-                .collect()
-        })
-        .unwrap_or_default();
+    let sanitized_extra = sanitize_protocol_extra(req.extra.as_ref(), proxy_type);
     if sanitized_extra.is_empty() {
         obj.remove("extra");
     } else {
-        obj.insert("extra".to_string(), Value::Object(sanitized_extra.clone()));
+        obj.insert(
+            "extra".to_string(),
+            Value::Object(sanitized_extra.clone()),
+        );
     }
+    let extra_entries: Vec<(String, Value)> = sanitized_extra
+        .iter()
+        .map(|(key, val)| (key.clone(), val.clone()))
+        .collect();
 
-    // 使用 entry 保证绝不覆盖调用方已有的 name / proxyType / server / port。
     obj.entry("name".to_string())
         .or_insert_with(|| Value::String(display_name.clone()));
     obj.entry("proxyName".to_string())
@@ -354,11 +569,6 @@ pub fn build_k30_proxy_set_body(req: &K30ProxyRequest) -> Result<Value, K30Error
     obj.entry("udpDisabled".to_string())
         .or_insert(Value::Bool(false));
 
-    let extra_entries: Vec<(String, Value)> = sanitized_extra
-        .iter()
-        .map(|(key, val)| (key.clone(), val.clone()))
-        .collect();
-
     for (key, val) in &extra_entries {
         if PROXY_TOP_LEVEL_PROTECTED_KEYS.contains(&key.as_str()) {
             continue;
@@ -368,22 +578,75 @@ pub fn build_k30_proxy_set_body(req: &K30ProxyRequest) -> Result<Value, K30Error
         }
     }
 
-    let mut node = Map::new();
-    node.insert("name".to_string(), Value::String(display_name));
-    node.insert("server".to_string(), Value::String(server.to_string()));
-    node.insert("ip".to_string(), Value::String(server.to_string()));
-    node.insert("port".to_string(), Value::from(port));
-    node.insert(
-        "proxyName".to_string(),
-        Value::String(legacy_proxy_name.clone()),
-    );
-    node.insert("type".to_string(), Value::String(legacy_type.clone()));
-    for (key, val) in extra_entries {
-        if PROXY_NODE_PROTECTED_KEYS.contains(&key.as_str()) {
-            continue;
+    // 顶层账号字段必须与 extra / nodes[0] 一致；无用户名时显式清空 account。
+    if matches!(proxy_type.to_ascii_lowercase().as_str(), "socks5" | "http" | "https") {
+        match sanitized_extra.get("account") {
+            Some(Value::String(account)) if !account.is_empty() => {
+                obj.insert("account".to_string(), Value::String(account.clone()));
+                obj.insert("username".to_string(), Value::String(account.clone()));
+                if let Some(password) = sanitized_extra.get("password") {
+                    obj.insert("password".to_string(), password.clone());
+                } else {
+                    obj.remove("password");
+                }
+            }
+            _ => {
+                obj.insert("account".to_string(), Value::String(String::new()));
+                obj.remove("username");
+                obj.remove("password");
+            }
         }
-        node.insert(key, val);
     }
-    obj.insert("nodes".to_string(), Value::Array(vec![Value::Object(node)]));
+
+    let exit_node = build_proxy_node(&display_name, proxy_type, server, port, &extra_entries);
+    let mut nodes = Vec::new();
+    if let Some(transit) = req.transit.as_ref() {
+        let transit_type = transit.proxy_type.trim();
+        let transit_server = transit.server.trim();
+        let transit_port = transit.port;
+        let base_transit_name = transit
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("{display_name}-transit"));
+        let transit_name = if base_transit_name == display_name {
+            format!("{base_transit_name}-transit")
+        } else {
+            base_transit_name
+        };
+        let transit_extra = sanitize_protocol_extra(transit.extra.as_ref(), transit_type);
+        let transit_entries: Vec<(String, Value)> = transit_extra
+            .iter()
+            .map(|(key, val)| (key.clone(), val.clone()))
+            .collect();
+        let transit_node = build_proxy_node(
+            &transit_name,
+            transit_type,
+            transit_server,
+            transit_port,
+            &transit_entries,
+        );
+        let (transit_legacy_type, _) = protocol_names(transit_type);
+        let mut transit_value = Map::new();
+        transit_value.insert("name".to_string(), Value::String(transit_name.clone()));
+        transit_value.insert(
+            "type".to_string(),
+            Value::String(transit_legacy_type),
+        );
+        transit_value.insert(
+            "server".to_string(),
+            Value::String(transit_server.to_string()),
+        );
+        transit_value.insert("port".to_string(), Value::from(transit_port));
+        if !transit_extra.is_empty() {
+            transit_value.insert("extra".to_string(), Value::Object(transit_extra));
+        }
+        obj.insert("transit".to_string(), Value::Object(transit_value));
+        nodes.push(transit_node);
+    }
+    nodes.push(exit_node);
+    obj.insert("nodes".to_string(), Value::Array(nodes));
     Ok(value)
 }

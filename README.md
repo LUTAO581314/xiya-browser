@@ -1,7 +1,7 @@
 # Xiya Browser（希雅浏览器）
 
 <p>
-  <img src="https://img.shields.io/badge/version-v0.4.2-4f8cff?style=flat-square" alt="Version v0.4.2" />
+  <img src="https://img.shields.io/badge/version-v0.4.3-4f8cff?style=flat-square" alt="Version v0.4.3" />
   <img src="https://img.shields.io/badge/license-AGPL--3.0-22c55e?style=flat-square" alt="License AGPL-3.0" />
   <img src="https://img.shields.io/badge/platform-Windows%20x64%20%2B%20Linux%20x64%20%2B%20macOS%20ARM64-0078d4?style=flat-square" alt="Windows x64, Linux x64, macOS ARM64" />
   <img src="https://img.shields.io/badge/stack-Tauri%202%20%2B%20Rust%20%2B%20React-f59e0b?style=flat-square" alt="Tauri 2 + Rust + React" />
@@ -11,7 +11,7 @@
 
 **Xiya Browser** 是一套开源、免费、可商用的 **PC 多账号指纹浏览器 + 云手机（VMOS Edge K30）统一控制台**，基于 **Tauri 2 + Rust + React** 构建，底层浏览器内核锁定通过 M0 全项实测的 **FingerprintChromium `148.0.7778.215`**。
 
-单机形态提供隔离指纹环境、**41 工具闭环 Local REST API / MCP**、物理级 AI 拟人化护栏、**云手机实时 H.264/WebCodecs 投屏与一键群控控制台**以及 **多订阅 VPN / 机场订阅导入与 TCP 测速**；团队形态提供 **自托管 E2EE 团队协作**与**零公网端口**的 PC / 云手机远程监工台反向中继（**Team Server v0.7.1，`v0.4.2` 无需升级服务端**）。
+单机形态提供隔离指纹环境、**41 工具闭环 Local REST API / MCP**、物理级 AI 拟人化护栏、**云手机实时 H.264/WebCodecs 投屏与一键群控控制台**以及 **多订阅 VPN / 机场订阅导入与 TCP 测速**；团队形态提供 **自托管 E2EE 团队协作**与**零公网端口**的 PC / 云手机远程监工台反向中继（**Team Server v0.7.1，`v0.4.3` 无需升级服务端**）。
 
 ## 核心能力总览
 
@@ -40,16 +40,18 @@ flowchart LR
 
 ## 快速下载与安装
 
-前往 [GitHub Releases 最新版本](https://github.com/LUTAO581314/xiya-browser/releases/latest) 下载桌面端安装包（当前桌面端版本 **v0.3.10**，配套 **Team Server v0.7.1** 独立发版）。
+前往 [GitHub Releases 最新版本](https://github.com/LUTAO581314/xiya-browser/releases/latest) 下载桌面端安装包（当前桌面端版本 **v0.4.3**，配套 **Team Server v0.7.1** 独立发版）。
 
-### 桌面端 v0.3.10 安装包
+### 桌面端 v0.4.3 安装包
 
 | 文件 | 平台 | 说明 |
 |---|---|---|
-| `Xiya-Browser-0.3.10-windows-x64.msi` | Windows x64 | 一体化桌面安装包，内置 `FingerprintChromium 148.0.7778.215` 与许可证声明，安装后从开始菜单启动 |
-| `Xiya-Browser-0.3.10-macos-arm64.dmg` | macOS 12+ Apple Silicon | 临时签名，尚未通过 Apple 公证；**不支持 Intel** |
-| `Xiya-Browser-0.3.10-linux-x64.deb` | Ubuntu 24.04 x64 | 安装、依赖、备份与安全边界见 [docs/unix-desktop.md](docs/unix-desktop.md) |
-| `SHA256SUMS.txt` | 全平台 | 统一 SHA-256 校验文件，可用 `Get-FileHash -Algorithm SHA256` 或 `sha256sum -c` 核对 |
+| [`Xiya-Browser-0.4.3-windows-x64.msi`](https://github.com/LUTAO581314/xiya-browser/releases/download/v0.4.3/Xiya-Browser-0.4.3-windows-x64.msi) | Windows x64 | 一体化桌面安装包，内置 `FingerprintChromium 148.0.7778.215` 与许可证声明，安装后从开始菜单启动 |
+| [`Xiya-Browser-0.4.3-macos-arm64.dmg`](https://github.com/LUTAO581314/xiya-browser/releases/download/v0.4.3/Xiya-Browser-0.4.3-macos-arm64.dmg) | macOS 12+ Apple Silicon | 临时签名，尚未通过 Apple 公证；**不支持 Intel** |
+| [`Xiya-Browser-0.4.3-linux-x64.deb`](https://github.com/LUTAO581314/xiya-browser/releases/download/v0.4.3/Xiya-Browser-0.4.3-linux-x64.deb) | Ubuntu 24.04 x64 | 安装、依赖、备份与安全边界见 [docs/unix-desktop.md](docs/unix-desktop.md) |
+| [`SHA256SUMS.txt`](https://github.com/LUTAO581314/xiya-browser/releases/download/v0.4.3/SHA256SUMS.txt) | 全平台 | 统一 SHA-256 校验文件，可用 `Get-FileHash -Algorithm SHA256` 或 `sha256sum -c` 核对 |
+
+> K30 云手机代理实测说明：CBS `1.1.9.3.1` 的 bridge 实例实际由 `engineType=1` 的 FFI 单实例 mihomo 承载；`cbs_proxy_get` 恒报 `engineType=1 / applied_rev=0` 仅作诊断。真实生效字段是请求中的 `nodes`（单跳 `[exit]`，双跳 `[transit, exit]`，K30 自动为 exit 注入 `dialer-proxy`）；本版已修复 `ws-opts` / `skip-cert-verify` / SOCKS5 `username` 等字段透传，并支持「VPN 订阅节点中转 → 静态 SOCKS5 落地」双跳链路。
 
 内置的 `canvas-text-fix` 扩展会校准 Chromium 148 上被指纹噪声缩小的 `measureText` 文本宽度，保留 Canvas 指纹伪装的同时保证文字排版正常。
 

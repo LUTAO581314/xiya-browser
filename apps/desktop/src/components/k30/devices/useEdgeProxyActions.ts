@@ -213,7 +213,7 @@ export function useEdgeProxyActions({
     ];
     if (compatPool.length === 0) {
       notify(
-        '没有可用于分配的 K30 兼容代理或 VPN 节点（anytls 已确认不可用、trojan 为实验性未验证，均自动跳过）',
+        '没有可用于分配的 K30 兼容代理或 VPN 节点（anytls / trojan 已确认不可用，均自动跳过）',
         'error'
       );
       return;

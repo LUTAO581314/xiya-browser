@@ -620,8 +620,15 @@ fn proxy_set_body_contains_modern_and_legacy_dual_shape() {
     assert!(body["extra"].get("proxyName").is_none());
     assert!(body["extra"].get("ip").is_none());
     assert!(body["extra"].get("nodes").is_none());
-    // nodes[0] 兼容节点
-    let node = &body["nodes"][0];
+    // transit 链式请求：nodes 顺序为 [transit, exit]，exit 位于末尾
+    assert_eq!(body["nodes"].as_array().map(Vec::len), Some(2));
+    let transit_node = &body["nodes"][0];
+    assert_eq!(transit_node["name"], "relay");
+    assert_eq!(transit_node["server"], "198.51.100.5");
+    assert_eq!(transit_node["port"], 1080);
+    assert_eq!(transit_node["type"], "socks5");
+    // exit 节点兼容字段
+    let node = &body["nodes"][1];
     assert_eq!(node["name"], "node-1");
     assert_eq!(node["ip"], "203.0.113.10");
     assert_eq!(node["server"], "203.0.113.10");
@@ -784,6 +791,168 @@ fn proxy_set_body_drops_extra_when_all_values_blank() {
     assert!(body.get("tls").is_none());
     assert_eq!(body["nodes"][0]["type"], "vless");
     assert_eq!(body["nodes"][0]["proxyName"], "vless");
+}
+
+#[test]
+fn proxy_set_body_socks_http_auth_sets_account_and_redacts_password() {
+    for proxy_type in ["socks5", "http"] {
+        let mut extra = serde_json::Map::new();
+        extra.insert("username".to_string(), serde_json::json!("proxy-user"));
+        extra.insert("password".to_string(), serde_json::json!("super-secret-pass"));
+        let req = K30ProxyRequest {
+            name: Some("auth-node".to_string()),
+            proxy_type: Some(proxy_type.to_string()),
+            server: Some("203.0.113.5".to_string()),
+            port: Some(1080),
+            extra: Some(extra),
+            ..Default::default()
+        };
+        let body = build_k30_proxy_set_body(&req).expect("构造带账密请求体");
+        for container in [&body, &body["extra"], &body["nodes"][0]] {
+            assert_eq!(container["username"], "proxy-user");
+            assert_eq!(container["account"], "proxy-user");
+            assert_eq!(container["password"], "super-secret-pass");
+        }
+        let redacted = redact_proxy_request(&req).to_string();
+        assert!(
+            !redacted.contains("super-secret-pass"),
+            "脱敏视图不得回显密码: {redacted}"
+        );
+        let body_redacted = redact_json_secrets(&body).to_string();
+        assert!(
+            !body_redacted.contains("super-secret-pass"),
+            "请求体脱敏不得回显密码: {body_redacted}"
+        );
+
+        let mut no_user_extra = serde_json::Map::new();
+        no_user_extra.insert("password".to_string(), serde_json::json!("stale-pass"));
+        let no_user = K30ProxyRequest {
+            name: Some("no-auth-node".to_string()),
+            proxy_type: Some(proxy_type.to_string()),
+            server: Some("203.0.113.6".to_string()),
+            port: Some(1080),
+            extra: Some(no_user_extra),
+            ..Default::default()
+        };
+        let no_user_body = build_k30_proxy_set_body(&no_user).expect("构造无账密请求体");
+        for container in [&no_user_body, &no_user_body["extra"], &no_user_body["nodes"][0]] {
+            assert_eq!(container["account"], "");
+            assert!(container.get("username").is_none());
+            assert!(container.get("password").is_none());
+        }
+        assert_eq!(no_user_body["extra"]["account"], "");
+    }
+}
+
+#[test]
+fn proxy_set_body_normalizes_cached_vless_ws_and_preserves_modern_fields() {
+    let mut extra = serde_json::Map::new();
+    extra.insert(
+        "uuid".to_string(),
+        serde_json::json!("11111111-2222-3333-4444-555555555555"),
+    );
+    extra.insert("network".to_string(), serde_json::json!("ws"));
+    extra.insert("tls".to_string(), serde_json::json!(true));
+    extra.insert("servername".to_string(), serde_json::json!("sni.example.com"));
+    extra.insert("flow".to_string(), serde_json::json!("null"));
+    extra.insert("insecure".to_string(), serde_json::json!("~"));
+    extra.insert("empty".to_string(), serde_json::json!(""));
+    extra.insert("skip-cert-verify".to_string(), serde_json::json!(true));
+    extra.insert("client-fingerprint".to_string(), serde_json::json!("chrome"));
+    extra.insert("ws-opts".to_string(), serde_json::json!("{ path: /3021/index"));
+    extra.insert(
+        "headers".to_string(),
+        serde_json::json!("{ Host: sm-kr1.ilovecncertcc.bid } }"),
+    );
+    extra.insert(
+        "alpn".to_string(),
+        serde_json::json!(["h2", "~", "none", "", "http/1.1"]),
+    );
+    let req = K30ProxyRequest {
+        name: Some("韩国 CDN".to_string()),
+        proxy_type: Some("vless".to_string()),
+        server: Some("cdn.example.com".to_string()),
+        port: Some(443),
+        extra: Some(extra),
+        transit: Some(K30ProxyTransit {
+            name: Some("hy2-relay".to_string()),
+            proxy_type: "hysteria2".to_string(),
+            server: "relay.example.com".to_string(),
+            port: 5001,
+            extra: Some(serde_json::Map::from_iter([
+                (
+                    "password".to_string(),
+                    serde_json::json!("relay-secret"),
+                ),
+                ("sni".to_string(), serde_json::json!("api.push.apple.com")),
+                ("skip-cert-verify".to_string(), serde_json::json!(true)),
+                ("obfs".to_string(), serde_json::json!("salamander")),
+                ("obfs-password".to_string(), serde_json::json!("obfs-secret")),
+            ])),
+        }),
+        ..Default::default()
+    };
+    let body = build_k30_proxy_set_body(&req).expect("构造 VLESS WS 请求体");
+    let text = body.to_string();
+    assert!(!text.contains("\"flow\""), "不得下发流控占位符: {text}");
+    assert!(!text.contains("\"insecure\""));
+    assert!(!text.contains("\"empty\""));
+    assert_eq!(body["extra"]["skip-cert-verify"], true);
+    assert_eq!(body["extra"]["client-fingerprint"], "chrome");
+    assert_eq!(body["extra"]["alpn"], serde_json::json!(["h2", "http/1.1"]));
+    assert_eq!(body["extra"]["ws-opts"]["path"], "/3021/index");
+    assert_eq!(
+        body["extra"]["ws-opts"]["headers"]["Host"],
+        "sm-kr1.ilovecncertcc.bid"
+    );
+    assert_eq!(body["nodes"][1]["ws-opts"]["path"], "/3021/index");
+    assert_eq!(
+        body["nodes"][1]["ws-opts"]["headers"]["Host"],
+        "sm-kr1.ilovecncertcc.bid"
+    );
+    assert_eq!(body["nodes"][1]["skip-cert-verify"], true);
+    // 双跳链：nodes[0] 为中转 hysteria2，nodes[1] 为出口 VLESS
+    assert_eq!(body["nodes"].as_array().map(Vec::len), Some(2));
+    let transit_node = &body["nodes"][0];
+    assert_eq!(transit_node["name"], "hy2-relay");
+    assert_eq!(transit_node["type"], "hysteria2");
+    assert_eq!(transit_node["password"], "relay-secret");
+    assert_eq!(transit_node["sni"], "api.push.apple.com");
+    assert_eq!(transit_node["skip-cert-verify"], true);
+    assert_eq!(transit_node["obfs"], "salamander");
+    assert_eq!(transit_node["obfs-password"], "obfs-secret");
+    assert_eq!(body["transit"]["type"], "hysteria2");
+    assert_eq!(body["transit"]["extra"]["skip-cert-verify"], true);
+}
+
+#[test]
+fn commands_proxy_request_to_transit_validates_structured_fields() {
+    use super::commands::proxy_request_to_transit;
+
+    let req = K30ProxyRequest {
+        name: Some("VPN relay".to_string()),
+        proxy_type: Some("shadowsocks".to_string()),
+        server: Some("relay.example.com".to_string()),
+        port: Some(443),
+        extra: Some(serde_json::Map::from_iter([(
+            "password".to_string(),
+            serde_json::json!("secret"),
+        )])),
+        ..Default::default()
+    };
+    let transit = proxy_request_to_transit(&req).expect("结构化中转应可转换");
+    assert_eq!(transit.name.as_deref(), Some("VPN relay"));
+    assert_eq!(transit.proxy_type, "ss");
+    assert_eq!(transit.server, "relay.example.com");
+    assert_eq!(transit.port, 443);
+
+    let proxy_url_only = K30ProxyRequest {
+        proxy_url: Some("socks5://u:p@1.2.3.4:1080".to_string()),
+        ..Default::default()
+    };
+    let err = proxy_request_to_transit(&proxy_url_only).expect_err("proxyUrl 中转应拒绝");
+    assert_eq!(err.code, K30ErrorCode::InvalidInput);
+    assert!(!err.message.contains(":p@"));
 }
 
 #[test]
@@ -1756,8 +1925,8 @@ fn build_probe_shell_command_uses_sync_marker_and_fallback_without_credentials()
     assert_eq!(cmd, PROBE_SHELL_COMMAND);
     assert!(cmd.contains("https://api.ipify.org"));
     assert!(cmd.contains("https://icanhazip.com"));
-    assert!(cmd.contains("--max-time 6"));
-    assert!(cmd.contains("--connect-timeout 3"));
+    assert!(cmd.contains("--max-time 12"));
+    assert!(cmd.contains("--connect-timeout 8"));
     assert!(cmd.contains("if [ \"$C\" -ne 0 ] || [ -z \"$V\" ]"));
     assert!(cmd.contains("printf 'XIYA_PROBE:%d:%s\\n'"));
     assert!(cmd.contains("tr -d '\\r\\n '"));
@@ -1768,6 +1937,45 @@ fn build_probe_shell_command_uses_sync_marker_and_fallback_without_credentials()
     assert!(!cmd.contains("token="), "同步探测不应包含回调 token");
     assert!(!cmd.contains("http://127.0.0.1"), "同步探测不应包含本机回调地址");
     assert!(!cmd.contains("192.168."), "同步探测不应包含局域网回调地址");
+}
+
+#[test]
+fn probe_protocol_diagnostics_flag_unsupported_protocols() {
+    use super::probe::{
+        active_protocol_from_data, protocol_warning_for,
+    };
+
+    let anytls = serde_json::json!({
+        "proxy_config": {
+            "name": "2x专线-日本-1",
+            "proxyType": "anytls",
+            "nodes": [{ "type": "anytls" }],
+            "enabled": true
+        }
+    });
+    let protocol = active_protocol_from_data(anytls.as_object().expect("对象"));
+    assert_eq!(protocol.as_deref(), Some("anytls"));
+    let warning = protocol_warning_for(protocol.as_deref()).expect("anytls 应提示不兼容");
+    assert!(warning.contains("ANYTLS"));
+    assert!(warning.contains("必断网"));
+
+    let trojan = serde_json::json!({
+        "proxy_config": { "nodes": [{ "type": "trojan" }] }
+    });
+    let protocol = active_protocol_from_data(trojan.as_object().expect("对象"));
+    assert_eq!(protocol.as_deref(), Some("trojan"));
+    assert!(
+        protocol_warning_for(protocol.as_deref())
+            .expect("trojan 应提示不兼容")
+            .contains("必断网")
+    );
+
+    let hy2 = serde_json::json!({
+        "proxy_config": { "sni": "api.push.apple.com", "nodes": [{ "type": "hysteria2" }] }
+    });
+    let protocol = active_protocol_from_data(hy2.as_object().expect("对象"));
+    assert_eq!(protocol.as_deref(), Some("hysteria2"));
+    assert!(protocol_warning_for(protocol.as_deref()).is_none());
 }
 
 #[test]
@@ -2245,8 +2453,20 @@ async fn live_k30_proxy_replace_and_egress_probe() {
         .get("egressIp")
         .and_then(Value::as_str)
         .unwrap_or("-");
+    let latency_ms = probe
+        .get("latencyMs")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let active_protocol = probe
+        .get("activeProtocol")
+        .and_then(Value::as_str)
+        .unwrap_or("-");
+    let diagnostic = probe
+        .get("diagnostic")
+        .and_then(Value::as_str)
+        .unwrap_or("-");
     println!(
-        "k30 egress probe: status={status} egressOk={egress_ok} egressIp={egress_ip} exitIp={} error={error:?}",
+        "k30 egress probe: status={status} egressOk={egress_ok} egressIp={egress_ip} exitIp={} latencyMs={latency_ms} protocol={active_protocol} diagnostic={diagnostic:?} error={error:?}",
         exit_ip.as_deref().unwrap_or("-"),
     );
     assert_eq!(status, "egress_verified");
