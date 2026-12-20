@@ -262,6 +262,15 @@ export async function k30ExecShell(hostId: string | undefined, dbId: string, cmd
   return invoke('k30_exec_shell', { hostId: hostId ?? null, dbId, cmd });
 }
 
+export async function k30RelayInput(
+  hostId: string | undefined,
+  dbId: string,
+  input: Record<string, unknown>
+): Promise<unknown> {
+  if (!isTauriRuntime()) throw new Error('执行输入需要在 Tauri 桌面端中执行');
+  return invoke('k30_relay_input', { hostId: hostId ?? null, dbId, input });
+}
+
 export async function k30GpsInject(
   hostId: string | undefined,
   dbId: string,
@@ -340,4 +349,10 @@ export async function k30ListStreamSessions(): Promise<
 > {
   if (!isTauriRuntime()) return [];
   return invoke('k30_list_stream_sessions');
+}
+
+export async function k30StreamRelayRtt(sessionId: string): Promise<number | null> {
+  if (!isTauriRuntime()) return null;
+  const value = await invoke<number | null>('k30_stream_relay_rtt', { sessionId });
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }

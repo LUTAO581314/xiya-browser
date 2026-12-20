@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
@@ -81,6 +81,52 @@ struct ActiveBridgeSession {
     info: K30StreamSessionInfo,
     shutdown_tx: watch::Sender<bool>,
     created_at: Instant,
+    rtt_probe: Option<Arc<RelayRttProbe>>,
+}
+
+#[derive(Clone, Copy)]
+struct RelayRttSample {
+    ms: u64,
+    at: Instant,
+}
+
+/// Last measured relay WebSocket ping/pong RTT for one stream session.
+#[derive(Default)]
+struct RelayRttProbe {
+    sample: Mutex<Option<RelayRttSample>>,
+}
+
+impl RelayRttProbe {
+    fn record(&self, ms: u64) {
+        match self.sample.lock() {
+            Ok(mut guard) => {
+                *guard = Some(RelayRttSample {
+                    ms,
+                    at: Instant::now(),
+                });
+            }
+            Err(_) => {}
+        }
+    }
+
+    fn clear(&self) {
+        match self.sample.lock() {
+            Ok(mut guard) => {
+                *guard = None;
+            }
+            Err(_) => {}
+        }
+    }
+
+    fn snapshot(&self, max_age: Duration) -> Option<u64> {
+        let guard = match self.sample.lock() {
+            Ok(guard) => guard,
+            Err(_) => return None,
+        };
+        guard
+            .filter(|sample| sample.at.elapsed() <= max_age)
+            .map(|sample| sample.ms)
+    }
 }
 
 #[derive(Default)]
@@ -293,6 +339,7 @@ async fn bridge_local_and_upstream<L, U>(
     local: L,
     upstream: U,
     mut shutdown: watch::Receiver<bool>,
+    rtt_probe: Option<Arc<RelayRttProbe>>,
 ) where
     L: futures_util::Stream<Item = Result<WsMessage, tokio_tungstenite::tungstenite::Error>>
         + futures_util::Sink<WsMessage, Error = tokio_tungstenite::tungstenite::Error>
@@ -303,6 +350,10 @@ async fn bridge_local_and_upstream<L, U>(
 {
     let (mut local_sink, mut local_stream) = local.split();
     let (mut upstream_sink, mut upstream_stream) = upstream.split();
+    let mut ping_interval = tokio::time::interval(Duration::from_secs(1));
+    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut ping_seq = 0u64;
+    let mut pending_ping: Option<(Instant, Vec<u8>)> = None;
     loop {
         tokio::select! {
             changed = shutdown.changed() => {
@@ -358,6 +409,19 @@ async fn bridge_local_and_upstream<L, U>(
                         }
                     }
                     Some(Ok(WsMessage::Pong(payload))) => {
+                        if payload.starts_with(b"xiya-rtt:") {
+                            let matched = pending_ping
+                                .as_ref()
+                                .is_some_and(|(_, expected)| expected == &payload);
+                            if matched {
+                                if let Some((sent, _)) = pending_ping.take() {
+                                    if let Some(probe) = rtt_probe.as_ref() {
+                                        probe.record(sent.elapsed().as_millis() as u64);
+                                    }
+                                }
+                            }
+                            continue;
+                        }
                         if local_sink.send(WsMessage::Pong(payload)).await.is_err() {
                             break;
                         }
@@ -370,7 +434,28 @@ async fn bridge_local_and_upstream<L, U>(
                     Some(Err(_)) => break,
                 }
             }
+            _ = ping_interval.tick(), if rtt_probe.is_some() => {
+                if let Some((sent, _)) = pending_ping.as_ref() {
+                    if sent.elapsed() < Duration::from_secs(2) {
+                        continue;
+                    }
+                    if let Some(probe) = rtt_probe.as_ref() {
+                        probe.clear();
+                    }
+                }
+                let mut payload = b"xiya-rtt:".to_vec();
+                ping_seq = ping_seq.wrapping_add(1);
+                payload.extend_from_slice(&ping_seq.to_be_bytes());
+                let sent_at = Instant::now();
+                if upstream_sink.send(WsMessage::Ping(payload.clone())).await.is_err() {
+                    break;
+                }
+                pending_ping = Some((sent_at, payload));
+            }
         }
+    }
+    if let Some(probe) = rtt_probe.as_ref() {
+        probe.clear();
     }
     let _ = local_sink.send(WsMessage::Close(None)).await;
     let _ = upstream_sink.send(WsMessage::Close(None)).await;
@@ -384,6 +469,7 @@ async fn spawn_relay_ws_forwarder(
     team_token: String,
     mut shutdown_rx: watch::Receiver<bool>,
     release: Option<(AppContext, RelayHostRef, String, String)>,
+    rtt_probe: Option<Arc<RelayRttProbe>>,
 ) -> Result<u16, K30Error> {
     let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
     let listener = TcpListener::bind(bind_addr)
@@ -411,6 +497,7 @@ async fn spawn_relay_ws_forwarder(
                     let token = team_token.clone();
                     let conn_shutdown = shutdown_rx.clone();
                     let release_for_conn = release.clone();
+                    let rtt_for_conn = rtt_probe.clone();
                     tokio::spawn(async move {
                         let _ = tcp.set_nodelay(true);
                         let touch_mode = release_for_conn.is_some();
@@ -516,7 +603,8 @@ async fn spawn_relay_ws_forwarder(
                                 Err(_) => return,
                             }
                         };
-                        bridge_local_and_upstream(local_ws, upstream, conn_shutdown).await;
+                        bridge_local_and_upstream(local_ws, upstream, conn_shutdown, rtt_for_conn)
+                            .await;
                     });
                 }
             }
@@ -662,7 +750,7 @@ impl K30StreamBridgeManager {
             lock_holder: None,
         };
 
-        self.insert_session(info.clone(), shutdown_tx)?;
+        self.insert_session(info.clone(), shutdown_tx, None)?;
         Ok(info)
     }
 
@@ -670,6 +758,7 @@ impl K30StreamBridgeManager {
         &self,
         info: K30StreamSessionInfo,
         shutdown_tx: watch::Sender<bool>,
+        rtt_probe: Option<Arc<RelayRttProbe>>,
     ) -> Result<(), K30Error> {
         let mut map = self
             .sessions
@@ -696,6 +785,7 @@ impl K30StreamBridgeManager {
                 info,
                 shutdown_tx,
                 created_at: Instant::now(),
+                rtt_probe,
             },
         );
         Ok(())
@@ -782,6 +872,11 @@ impl K30StreamBridgeManager {
 
         let logical_host_id = format!("relay::{}::{}", target.relay_host_id, target.edge_host_id);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let relay_rtt_probe = if touch_only {
+            None
+        } else {
+            Some(Arc::new(RelayRttProbe::default()))
+        };
         let video_url = if touch_only {
             None
         } else {
@@ -800,6 +895,7 @@ impl K30StreamBridgeManager {
                     session.token.clone(),
                     shutdown_rx.clone(),
                     None,
+                    relay_rtt_probe.clone(),
                 )
                 .await?,
             ),
@@ -831,6 +927,7 @@ impl K30StreamBridgeManager {
                     db_id.to_string(),
                     session.username.clone(),
                 )),
+                None,
             )
             .await
             {
@@ -860,8 +957,28 @@ impl K30StreamBridgeManager {
             read_only_reason,
             lock_holder,
         };
-        self.insert_session(info.clone(), shutdown_tx)?;
+        self.insert_session(info.clone(), shutdown_tx, relay_rtt_probe)?;
         Ok(info)
+    }
+
+    /// Latest ping/pong RTT (ms) for a relay stream session, or `None` when
+    /// the session is unknown, direct, idle, or the sample is stale.
+    pub fn relay_rtt_ms(&self, session_id: &str) -> Result<Option<u64>, K30Error> {
+        let target = session_id.trim();
+        if target.is_empty() {
+            return Ok(None);
+        }
+        let map = self
+            .sessions
+            .lock()
+            .map_err(|_| K30Error::storage("投屏桥接会话锁不可用"))?;
+        let Some(session) = map.get(target) else {
+            return Ok(None);
+        };
+        Ok(session
+            .rtt_probe
+            .as_ref()
+            .and_then(|probe| probe.snapshot(Duration::from_secs(4))))
     }
 
     pub fn close_session(&self, session_id: &str) -> Result<bool, K30Error> {
@@ -1079,6 +1196,7 @@ mod tests {
             "team-secret-token".to_string(),
             shutdown_rx,
             None,
+            None,
         )
         .await
         .expect("start relay forwarder");
@@ -1103,6 +1221,64 @@ mod tests {
             !uri.contains("team-secret-token"),
             "token must not be in URL: {uri}"
         );
+        let _ = local_ws.close(None).await;
+        let _ = shutdown_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+    }
+
+    #[tokio::test]
+    async fn relay_rtt_probe_measures_upstream_ping_pong() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::sync::watch;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let upstream = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock team server");
+        let upstream_addr = upstream.local_addr().expect("mock addr");
+        let server_task = tokio::spawn(async move {
+            let (tcp, _) = upstream.accept().await.expect("accept mock ws");
+            let ws = tokio_tungstenite::accept_async(tcp)
+                .await
+                .expect("accept ws");
+            let (mut sink, mut incoming) = ws.split();
+            while let Some(message) = incoming.next().await {
+                match message {
+                    Ok(Message::Ping(payload)) => {
+                        if sink.send(Message::Pong(payload)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(Message::Close(_)) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        });
+
+        let probe = Arc::new(RelayRttProbe::default());
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let local_port = spawn_relay_ws_forwarder(
+            format!("ws://{upstream_addr}/team-relay-test"),
+            "team-secret-token".to_string(),
+            shutdown_rx,
+            None,
+            Some(probe.clone()),
+        )
+        .await
+        .expect("start relay forwarder");
+        let (mut local_ws, _) =
+            tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{local_port}"))
+                .await
+                .expect("connect local relay bridge");
+        let mut measured = None;
+        for _ in 0..40 {
+            if let Some(ms) = probe.snapshot(Duration::from_secs(2)) {
+                measured = Some(ms);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(measured.is_some(), "relay ping/pong RTT was not measured");
         let _ = local_ws.close(None).await;
         let _ = shutdown_tx.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;

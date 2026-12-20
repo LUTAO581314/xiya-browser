@@ -57,7 +57,7 @@ const BIN_KIND_HOST_TO_VIEWER_TEXT: u8 = 0x04;
 const BIN_KIND_VIEWER_TO_HOST_ORDERED_BIN: u8 = 0x05;
 const BIN_KIND_HOST_TO_VIEWER_ORDERED_BIN: u8 = 0x06;
 /// Bounded ordered link budgets (shared by both directions).
-pub(crate) const ORDERED_MAX_FRAMES: usize = 256;
+pub(crate) const ORDERED_MAX_FRAMES: usize = 512;
 pub(crate) const ORDERED_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// A continuously full ordered queue is closed instead of growing without bound.
 pub(crate) const ORDERED_SLOW_TIMEOUT: Duration = Duration::from_secs(5);

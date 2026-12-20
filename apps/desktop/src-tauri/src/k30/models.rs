@@ -60,6 +60,8 @@ pub enum K30ErrorCode {
     Storage,
     TeamRelayUpgradeRequired,
     RemoteRoleForbidden,
+    RemoteAdminRequired,
+    EdgeRelayUnsupported,
     EdgeLockConflict,
 }
 

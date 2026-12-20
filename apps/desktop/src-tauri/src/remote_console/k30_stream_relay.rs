@@ -66,7 +66,9 @@ async fn connect_k30_upstream(
     let url = format!("ws://{upstream_host}:{upstream_port}");
     match tokio::time::timeout(
         UPSTREAM_CONNECT_TIMEOUT,
-        tokio_tungstenite::connect_async(url),
+        // Disable Nagle on the loopback/LAN K30 hop so small touch frames and
+        // keyframes are not delayed by coalescing.
+        tokio_tungstenite::connect_async_with_config(url, None, true),
     )
     .await
     {

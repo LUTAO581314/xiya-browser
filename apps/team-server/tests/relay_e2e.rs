@@ -1327,7 +1327,7 @@ async fn relay_edge_ordered_slow_consumer_is_closed_without_blocking_other_calls
     let recorded = Arc::new(Mutex::new(Vec::new()));
     let ws_frames = Arc::new(Mutex::new(Vec::new()));
     let up_bin = Arc::new(Mutex::new(Vec::new()));
-    // 600 * 32 KiB = ~19.2 MiB, exceeding both the 256-frame and 16 MiB limits.
+    // 600 * 32 KiB = ~19.2 MiB, exceeding both the 512-frame and 16 MiB limits.
     let host = spawn_shared_edge_host(
         &server.addr,
         &owner,

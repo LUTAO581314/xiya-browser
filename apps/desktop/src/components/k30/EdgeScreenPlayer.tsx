@@ -88,7 +88,9 @@ export function EdgeScreenPlayer({
     readOnly: boolean;
     readOnlyReason: string | null;
     lockHolder: string | null;
+    sessionId: string | null;
   } | null>(null);
+  const [relayRttMs, setRelayRttMs] = useState<number | null>(null);
 
   // 降级截图模式状态
   const [fallbackImg, setFallbackImg] = useState<string>('');
@@ -118,6 +120,12 @@ export function EdgeScreenPlayer({
   // 拉取 ADB 信息
   useEffect(() => {
     let active = true;
+    if (hostId && hostId.startsWith('relay::')) {
+      setAdbCmd('');
+      return () => {
+        active = false;
+      };
+    }
     api
       .k30AdbInfo(hostId, dbId)
       .then((res) => {
@@ -200,7 +208,8 @@ export function EdgeScreenPlayer({
           relayMode: Boolean(session.relayMode),
           readOnly: Boolean(session.readOnly),
           readOnlyReason: session.readOnlyReason ?? null,
-          lockHolder: session.lockHolder ?? null
+          lockHolder: session.lockHolder ?? null,
+          sessionId: session.sessionId
         });
         masterSessionRef.current = session;
 
@@ -355,6 +364,38 @@ export function EdgeScreenPlayer({
     };
   }, [hostId, dbId, mode, reconnectNonce, closeAllSlaveSessions]);
 
+  useEffect(() => {
+    if (
+      mode !== 'live' ||
+      connStatus !== 'connected' ||
+      !relayMeta?.relayMode ||
+      !relayMeta.sessionId
+    ) {
+      setRelayRttMs(null);
+      return;
+    }
+    let cancelled = false;
+    const sessionId = relayMeta.sessionId;
+    const poll = async () => {
+      try {
+        const value = await api.k30StreamRelayRtt(sessionId);
+        if (!cancelled) {
+          setRelayRttMs(
+            typeof value === 'number' && Number.isFinite(value) ? Math.round(value) : null
+          );
+        }
+      } catch {
+        if (!cancelled) setRelayRttMs(null);
+      }
+    };
+    void poll();
+    const timer = window.setInterval(() => void poll(), 1000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [mode, connStatus, relayMeta?.relayMode, relayMeta?.sessionId]);
+
   // 群控主从同步：仅在已连接的 live 模式下动态维护从机 touch 桥接
   const slaveIdsKey = groupSlaves
     .filter((s) => s.dbId !== dbId && s.status === 'running')
@@ -498,7 +539,20 @@ export function EdgeScreenPlayer({
     return () => window.clearInterval(timer);
   }, [mode, hostId, dbId, fetchFallbackShot]);
 
-  // 通用按键动作（优先走实时流 SDK，降级走 shell）
+  // Team relay sessions use the guarded /input endpoint for fallback
+  // screenshot controls; direct hosts keep the existing loopback shell path.
+  const sendFallbackInput = async (
+    payload: Record<string, unknown>,
+    shellCmd: string
+  ) => {
+    if (hostId && hostId.startsWith('relay::')) {
+      await api.k30RelayInput(hostId, dbId, payload);
+    } else {
+      await api.k30ExecShell(hostId, dbId, shellCmd);
+    }
+  };
+
+  // 通用按键动作（优先走实时流 SDK，降级走受控 input；直连宿主保留原 shell 路径）
   const sendNavKey = async (kind: 'back' | 'home' | 'menu' | 'volUp' | 'volDown' | 'power') => {
     if (mode === 'live' && clientRef.current && connStatus === 'connected') {
       const c = clientRef.current;
@@ -519,7 +573,10 @@ export function EdgeScreenPlayer({
       power: 26
     };
     try {
-      await api.k30ExecShell(hostId, dbId, `input keyevent ${keyMap[kind]}`);
+      await sendFallbackInput(
+        { kind: 'keyevent', keyCode: keyMap[kind] },
+        `input keyevent ${keyMap[kind]}`
+      );
       window.setTimeout(() => void fetchFallbackShot(), 350);
     } catch (err) {
       onNotify(parseK30Error(err).message, 'error');
@@ -536,7 +593,7 @@ export function EdgeScreenPlayer({
     }
     const escaped = text.replace(/'/g, "'\\''").replace(/ /g, '%s');
     try {
-      await api.k30ExecShell(hostId, dbId, `input text '${escaped}'`);
+      await sendFallbackInput({ kind: 'text', text }, `input text '${escaped}'`);
       setTextInput('');
       window.setTimeout(() => void fetchFallbackShot(), 350);
     } catch (err) {
@@ -575,6 +632,10 @@ export function EdgeScreenPlayer({
   };
 
   const handleCopyAdb = async () => {
+    if (hostId && hostId.startsWith('relay::')) {
+      onNotify('团队中继模式不支持 ADB 连接，请由宿主机本机或局域网内使用', 'error');
+      return;
+    }
     const text = adbCmd || (instance.adbPort ? `adb connect ${instance.hostIp || ''}:${instance.adbPort}` : '');
     if (!text) {
       onNotify('暂未获取到 ADB 连接命令', 'error');
@@ -622,8 +683,12 @@ export function EdgeScreenPlayer({
       dist > 14
         ? `input swipe ${start.x} ${start.y} ${endX} ${endY} 280`
         : `input tap ${endX} ${endY}`;
+    const payload =
+      dist > 14
+        ? { kind: 'swipe', x: start.x, y: start.y, x2: endX, y2: endY, durationMs: 280 }
+        : { kind: 'tap', x: endX, y: endY };
     try {
-      await api.k30ExecShell(hostId, dbId, cmd);
+      await sendFallbackInput(payload, cmd);
       window.setTimeout(() => void fetchFallbackShot(), 350);
     } catch (err) {
       onNotify(parseK30Error(err).message, 'error');
@@ -762,6 +827,13 @@ export function EdgeScreenPlayer({
             <div style={{ fontSize: 10.5, color: 'var(--muted)', display: 'flex', gap: 6 }}>
               <span style={{ color: statusBadge.color, fontWeight: 600 }}>● {statusBadge.text}</span>
               {stats?.decoderType && <span>{stats.decoderType}</span>}
+              {relayMeta?.relayMode && mode === 'live' && (
+                <span
+                  title="成员端本地桥接 ↔ Team Server 的 WebSocket 往返时延（RTT），不含宿主机/K30 与浏览器解码渲染"
+                >
+                  中继延迟 {relayRttMs !== null ? `${relayRttMs} ms` : '— ms'}
+                </span>
+              )}
               {instance.proxyLabel && (
                 <span
                   title={`${instance.proxyLabel}${

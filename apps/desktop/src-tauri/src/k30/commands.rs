@@ -783,6 +783,30 @@ pub async fn k30_exec_shell(
 }
 
 #[tauri::command]
+pub async fn k30_relay_input(
+    ctx: State<'_, AppContext>,
+    host_id: Option<String>,
+    db_id: String,
+    input: Value,
+) -> Result<Value, String> {
+    let Some(target) = relay_target(host_id.as_deref()).map_err(ipc_err)? else {
+        return Err(ipc_err(K30Error::invalid_input(
+            "仅团队中继模式使用受控输入接口",
+        )));
+    };
+    relay_request_data(
+        &ctx,
+        &target,
+        reqwest::Method::POST,
+        &format!("/instances/{db_id}/input"),
+        &[],
+        Some(&input),
+    )
+    .await
+    .map_err(ipc_err)
+}
+
+#[tauri::command]
 pub async fn k30_gps_inject(
     ctx: State<'_, AppContext>,
     host_id: Option<String>,
@@ -889,5 +913,12 @@ pub async fn k30_list_stream_sessions(
 ) -> Result<Vec<super::stream_bridge::K30StreamSessionInfo>, String> {
     super::stream_bridge::global_stream_bridge()
         .list_sessions()
+        .map_err(ipc_err)
+}
+
+#[tauri::command]
+pub fn k30_stream_relay_rtt(session_id: String) -> Result<Option<u64>, String> {
+    super::stream_bridge::global_stream_bridge()
+        .relay_rtt_ms(&session_id)
         .map_err(ipc_err)
 }

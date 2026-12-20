@@ -125,6 +125,10 @@ fn map_relay_error(status: reqwest::StatusCode, value: &Value, fallback: &str) -
         "REMOTE_ROLE_FORBIDDEN" => {
             K30Error::new(K30ErrorCode::RemoteRoleForbidden, message)
         }
+        "REMOTE_ADMIN_REQUIRED" => K30Error::new(K30ErrorCode::RemoteAdminRequired, message),
+        "EDGE_RELAY_UNSUPPORTED" => {
+            K30Error::new(K30ErrorCode::EdgeRelayUnsupported, message)
+        }
         "EDGE_LOCK_CONFLICT" => K30Error::new(K30ErrorCode::EdgeLockConflict, message),
         "ordered_stream_unsupported" | "team_server_upgrade_required" => {
             K30Error::new(K30ErrorCode::TeamRelayUpgradeRequired, message)

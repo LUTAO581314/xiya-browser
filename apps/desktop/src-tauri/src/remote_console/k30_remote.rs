@@ -69,6 +69,41 @@ fn role_forbidden_response() -> Response {
     )
 }
 
+fn admin_required_response() -> Response {
+    json_response(
+        StatusCode::FORBIDDEN,
+        json!({
+            "ok": false,
+            "error": {
+                "code": "REMOTE_ADMIN_REQUIRED",
+                "message": "仅团队 owner/admin 可执行云手机 Shell 命令"
+            }
+        }),
+    )
+}
+
+fn relay_adb_unsupported_response() -> Response {
+    json_response(
+        StatusCode::FORBIDDEN,
+        json!({
+            "ok": false,
+            "error": {
+                "code": "EDGE_RELAY_UNSUPPORTED",
+                "message": "团队中继模式不支持 ADB 连接：宿主内网地址不会下发给成员，请改由宿主机本机或局域网内使用 ADB"
+            }
+        }),
+    )
+}
+
+fn relay_adb_blocked(identity: Option<&TeamIdentity>) -> bool {
+    identity.is_some()
+}
+
+fn team_role_allows_shell(role: &str) -> bool {
+    let normalized = role.trim();
+    normalized.eq_ignore_ascii_case("owner") || normalized.eq_ignore_ascii_case("admin")
+}
+
 fn authorize_edge(state: &ServerState, headers: &HeaderMap) -> Result<Option<TeamIdentity>, Response> {
     if let Some(identity) = resolve_team_identity(headers) {
         return Ok(Some(identity));
@@ -628,6 +663,8 @@ fn k30_error_response(err: K30Error) -> Response {
             | K30ErrorCode::ProxyClearedRebindFailed
             | K30ErrorCode::TeamRelayUpgradeRequired => StatusCode::BAD_GATEWAY,
         K30ErrorCode::RemoteRoleForbidden => StatusCode::FORBIDDEN,
+        K30ErrorCode::RemoteAdminRequired => StatusCode::FORBIDDEN,
+        K30ErrorCode::EdgeRelayUnsupported => StatusCode::FORBIDDEN,
         K30ErrorCode::EdgeLockConflict => StatusCode::CONFLICT,
         K30ErrorCode::Storage => StatusCode::INTERNAL_SERVER_ERROR,
     };
@@ -1092,14 +1129,17 @@ async fn api_edge_adb(
         Ok(identity) => identity,
         Err(response) => return response,
     };
+    if relay_adb_blocked(identity.as_ref()) {
+        return relay_adb_unsupported_response();
+    }
+    if let Err(response) = require_edge_write(&state, identity.as_ref()) {
+        return response;
+    }
     let (_, client) =
         match resolve_client_for(&state.ctx, query.host_id.as_deref(), identity.as_ref()) {
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    if let Err(response) = require_edge_write(&state, identity.as_ref()) {
-        return response;
-    }
     match client.adb_info(&db_id).await {
         Ok(data) => json_response(StatusCode::OK, json!({ "ok": true, "data": data })),
         Err(err) => k30_error_response(err),
@@ -1620,6 +1660,37 @@ async fn api_edge_shell(
     if let Err(response) = require_edge_write(&state, identity.as_ref()) {
         return response;
     }
+    if let Some(identity) = identity.as_ref() {
+        if !team_role_allows_shell(&identity.role) {
+            return admin_required_response();
+        }
+    } else {
+        let role = match state.ctx.read(|persisted| {
+            if !persisted.team.enabled {
+                return Ok(None);
+            }
+            Ok(Some(persisted.team.role.clone()))
+        }) {
+            Ok(role) => role,
+            Err(_) => {
+                return json_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({
+                        "ok": false,
+                        "error": {
+                            "code": "TEAM_STATE_UNAVAILABLE",
+                            "message": "无法读取团队角色状态，已拒绝 Shell 操作"
+                        }
+                    }),
+                );
+            }
+        };
+        if let Some(role) = role {
+            if !team_role_allows_shell(&role) {
+                return admin_required_response();
+            }
+        }
+    }
     let payload: EdgeShellBody = match parse_body(&body) {
         Ok(p) => p,
         Err(resp) => return resp,
@@ -1733,6 +1804,35 @@ mod tests {
         assert!(!serialized.contains("proxy-pass"));
         assert!(!serialized.contains("some-uuid"));
         assert!(!serialized.contains("device-pass"));
+    }
+
+    #[test]
+    fn relay_adb_and_shell_permissions_are_restricted() {
+        let owner = TeamIdentity {
+            user_id: "u1".to_string(),
+            username: "owner".to_string(),
+            role: "owner".to_string(),
+        };
+        let operator = TeamIdentity {
+            user_id: "u2".to_string(),
+            username: "operator".to_string(),
+            role: "operator".to_string(),
+        };
+        let viewer = TeamIdentity {
+            user_id: "u3".to_string(),
+            username: "viewer".to_string(),
+            role: "viewer".to_string(),
+        };
+        assert!(relay_adb_blocked(Some(&owner)));
+        assert!(relay_adb_blocked(Some(&viewer)));
+        assert!(!relay_adb_blocked(None));
+        assert!(team_role_allows_shell("owner"));
+        assert!(team_role_allows_shell("ADMIN"));
+        assert!(!team_role_allows_shell("operator"));
+        assert!(!team_role_allows_shell("viewer"));
+        assert!(owner.is_admin());
+        assert!(!operator.is_admin());
+        assert!(!viewer.is_admin());
     }
 
     #[test]

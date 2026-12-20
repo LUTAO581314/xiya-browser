@@ -46,7 +46,7 @@ const BIN_KIND_HOST_TO_SERVER_TEXT: u8 = 0x04;
 const BIN_KIND_SERVER_TO_HOST_ORDERED_BIN: u8 = 0x05;
 const BIN_KIND_HOST_TO_SERVER_ORDERED_BIN: u8 = 0x06;
 const BIN_HEADER_LEN: usize = 9;
-const ORDERED_MAX_FRAMES: usize = 256;
+const ORDERED_MAX_FRAMES: usize = 512;
 const ORDERED_MAX_BYTES: usize = 16 * 1024 * 1024;
 const ORDERED_SLOW_TIMEOUT: Duration = Duration::from_secs(5);
 
