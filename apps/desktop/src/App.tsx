@@ -847,10 +847,10 @@ export default function App() {
             type="button"
             onClick={() => updateSettings({ ...settings, theme: settings.theme === 'darkA' ? 'lightD' : 'darkA' })}
             className="xiya-btn-secondary px-2.5 py-1 text-xs"
-            title={settings.theme === 'darkA' ? '切换到日照 D 浅色主题' : '切换到暗夜 A 深色主题'}
+            title={settings.theme === 'darkA' ? '切换到浅色主题' : '切换到深色主题'}
           >
             {settings.theme === 'darkA' ? <Sun className="w-3.5 h-3.5 text-[var(--warning)]" /> : <Moon className="w-3.5 h-3.5 text-[var(--accent)]" />}
-            <span className="hidden lg:inline">{settings.theme === 'darkA' ? '日照 D' : '暗夜 A'}</span>
+            <span className="hidden lg:inline">{settings.theme === 'darkA' ? '浅色' : '深色'}</span>
           </button>
         </div>
       </header>
@@ -858,24 +858,24 @@ export default function App() {
       {/* Main Split: Grouped Sidebar (w-52) + Workspace */}
       <div className="flex-1 flex min-h-0">
         <aside
-          className="w-52 border-r border-[var(--border)] p-3 flex flex-col gap-3 shrink-0"
+          className="w-56 border-r border-[var(--border)] p-2.5 flex flex-col gap-2 shrink-0 min-h-0 overflow-y-auto"
           style={{ background: 'var(--bg-sidebar)', backdropFilter: 'var(--blur)' }}
         >
-          <div className="space-y-1">
+          <div className="space-y-1 shrink-0">
             <div className="px-2.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--muted)]">
               核心工作台
             </div>
             {CORE_NAV_TABS.map(renderNavItem)}
           </div>
 
-          <div className="space-y-1">
+          <div className="space-y-1 shrink-0">
             <div className="px-2.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--muted)]">
               协同与自动化
             </div>
             {collabTabs.map(renderNavItem)}
           </div>
 
-          <div className="mt-auto pt-3 border-t border-[var(--border)] space-y-2">
+          <div className="mt-auto pt-2 border-t border-[var(--border)] space-y-1.5 shrink-0">
             <div className="xiya-subtle p-2.5 space-y-1.5 text-[11px]">
               <div className="flex items-center justify-between gap-1.5">
                 <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text-secondary)]">
@@ -883,14 +883,23 @@ export default function App() {
                   {dpapiProtected ? 'DPAPI 加密 · 零遥测' : api.isTauri() ? '配置加密 · 零遥测' : '零遥测 · 本地存储'}
                 </span>
               </div>
-              <div className="flex items-center justify-between gap-1.5 text-[var(--muted)] font-mono">
-                <span className="inline-flex items-center gap-1 truncate">
+              <div className="flex items-center justify-between gap-1.5 text-[var(--muted)]">
+                <span className="inline-flex items-center gap-1 min-w-0">
                   <Cpu className="w-3 h-3 shrink-0" aria-hidden="true" />
-                  Chromium {settings.kernelVersion}
+                  <span className="font-mono">Chromium</span>
                 </span>
-                <span style={{ color: activeKernelInfo?.installed ? 'var(--success)' : 'var(--warning)' }}>
+                <span
+                  className="shrink-0 whitespace-nowrap"
+                  style={{ color: activeKernelInfo?.installed ? 'var(--success)' : 'var(--warning)' }}
+                >
                   {activeKernelInfo?.installed ? '就绪' : '未安装'}
                 </span>
+              </div>
+              <div
+                className="pl-4 font-mono text-[10px] text-[var(--muted)] whitespace-nowrap"
+                title={`Chromium ${settings.kernelVersion}`}
+              >
+                {settings.kernelVersion}
               </div>
             </div>
 
