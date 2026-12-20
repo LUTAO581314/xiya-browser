@@ -46,7 +46,7 @@ Xiya Browser 的选择是：**把执行底座做成开源、免费、可商用�
 
 - **PC 指纹浏览器**：内置 **FingerprintChromium 148**（`148.0.7778.215`），为每个环境生成独立用户目录、独立 `--fingerprint` 种子、6 源 GeoIP 多数投票时区/语言对齐，以及本地代理硬熔断（Proxy Kill-Switch）——代理失效时直接阻断，绝不回退真实本地 IP。
 - **VMOS Edge K30 物理云手机**：把局域网内的 K30 边缘实机接入同一个控制台，统一管理实例生命周期（创建/启停/重启/克隆/重置/一键新机/ADB）、**H.264 实时投屏（1~4 路并排）、原生多指触控与一键群控**。
-- **一机一双跳纯净 IP**：云手机实例使用 shared-mihomo TPROXY 透明代理（fail-close、容器禁 IPv6）；支持「VPN 订阅节点作为高速中转 `transit` + 静态住宅 SOCKS5 作为落地出口」双跳链路，并可通过真实出网拨测显示**出口 IP、归属国家/地区/城市、延迟与失败原因**。
+- **一机一双跳纯净 IP**：云手机实例使用 K30 内置 mihomo TPROXY 透明代理（每实例独立 FFI mihomo；fail-close、容器禁 IPv6）；支持「VPN 订阅节点作为高速中转 `transit` + 静态住宅 SOCKS5 作为落地出口」双跳链路，并可通过真实出网拨测显示**出口 IP、归属国家/地区/城市、延迟与失败原因**。
 - **宿主机运维可视化**：K30 的 CPU / 内存 / **主存储 `/userdata`** / 温度 / Swap 水位 / 实例数一屏可见；Swap 按压力分级提示（zram 场景优先停闲置云机，不建议盲目扩容）；内置「批量测出网」。
 
 ### 2. 原生 AI 自动化“机械手”（41 工具 MCP）
@@ -59,7 +59,7 @@ Xiya Browser 的选择是：**把执行底座做成开源、免费、可商用�
 ### 3. 数据私有的低成本团队协作
 
 - **1 核 1G 自托管**：Team Server 纯 Rust 单二进制 + SQLite，1 核 1G Linux VPS 一键安装；桌面端也可本机一键开服。
-- **端到端加密（E2EE）**：服务端不接收 Vault Key 或明文 Cookie；桌面端以 AES-256-GCM 加密白名单会话文件；**团队快照只同步 Cookies 与站点存储白名单，不同步浏览器保存的密码数据库 `Login Data` 与 `Web Data`**。
+- **端到端加密（E2EE）**：服务端不接收 Vault Key 或明文 Cookie；桌面端以 AES-256-GCM 加密白名单会话文件；**团队快照只同步会话白名单数据（Cookies、历史记录 History、书签 Bookmarks、Visited Links、Local Storage / Session Storage / IndexedDB、扩展设置与 Preferences），不同步浏览器保存的密码数据库 `Login Data` 与 `Web Data`**。
 - **防撞号与可追溯**：环境独占锁（TTL 90s + 心跳续租）、4 角色 RBAC、29 类责任追踪审计 + CSV 导出、微信一键邀请码接入。
 - **零公网端口远程监工台 3.0**：PC 与云手机远程面板（`/remote/api/edge/*`），优先经 Team Server `ws_bin_v1` 反向中继让主机主动外连；**无需把 K30 的 `18182` / `18185` 暴露到公网**。
 
@@ -82,7 +82,7 @@ Xiya Browser 的选择是：**把执行底座做成开源、免费、可商用�
 | **PC + 手机一体化** | 通常只覆盖 PC 浏览器 | 通常只覆盖手机 | 需自己分别拼接两套方案 | **同一控制台统一 PC 指纹环境 + K30 物理云手机 + H.264 投屏群控** |
 | **AI 原生防封接入** | 少有原生 MCP/拟人化操作 | 接口分散或需另购 | 有页面自动化，但缺指纹隔离、频控与人工接管 | **41 工具 MCP + 无 Runtime.enable AXTree + 物理拟人轨迹 + 频控护栏 + 人工接管闭环** |
 | **断网防漏真 IP** | 部分产品有代理检测，能力不一 | 多数靠云端网络策略 | 需自己实现代理校验与失败阻断 | **PC 端 Rust 代理桥硬熔断（Kill-Switch）+ 云手机 TPROXY fail-close + 真实出网拨测** |
-| **团队私有化协作** | 多数为 SaaS 协作，数据在第三方 | 多数绑定服务商平台 | 基本没有团队锁/审计/派单 | **自托管 Team Server（1H1G）+ E2EE 同步 + 90s 独占锁 + 29 类审计 + 零公网端口反向中继** |
+| **团队私有化协作** | 多数为 SaaS 协作，数据在第三方 | 多数绑定服务商平台 | 基本没有团队锁/审计/派单 | **自托管 Team Server（1H1G）+ E2EE 同步 + 90s 独占锁 + 29 类责任追踪审计 + 零公网端口反向中继** |
 
 > 注：以上为产品能力/架构层面的客观对比，不构成对任何具体商业产品的报价或法律评价；实际选型请以各厂商最新报价与条款为准。
 
@@ -140,8 +140,8 @@ Xiya Browser 的选择是：**把执行底座做成开源、免费、可商用�
 <a id="team"></a>
 ## 自托管团队协作（Team Server v0.7.1）
 
-- **Team Server**（`apps/team-server`，纯 Rust 单二进制 + 内嵌 SQLite，AGPL-3.0）：4 角色 RBAC（服务端强制）、Argon2id 密码、Session Token 仅存 SHA-256、环境独占锁（TTL 90s + 心跳续租 + 管理员强制解锁）、乐观锁（`expectedRevision`）、29 类责任审计 + CSV 导出。
-- **明确同步边界**：服务端绝不接收 Vault Key 或明文 Cookie；桌面端使用 AES-256-GCM 加密白名单会话文件（Cookies / Local Storage / Session Storage / IndexedDB / Preferences）。**浏览器「保存的密码」（`Login Data`）与 `Web Data` 不属于团队会话快照，始终保留在各设备本机**。
+- **Team Server**（`apps/team-server`，纯 Rust 单二进制 + 内嵌 SQLite，AGPL-3.0）：4 角色 RBAC（服务端强制）、Argon2id 密码、Session Token 仅存 SHA-256、环境独占锁（TTL 90s + 心跳续租 + 管理员强制解锁）、乐观锁（`expectedRevision`）、29 类责任追踪审计 + CSV 导出。
+- **明确同步边界**：服务端绝不接收 Vault Key 或明文 Cookie；桌面端使用 AES-256-GCM 加密白名单会话文件（Cookies / History / Bookmarks / Visited Links / Local Storage / Session Storage / IndexedDB / Preferences 等）。**浏览器「保存的密码」（`Login Data`）与 `Web Data` 不属于团队会话快照，始终保留在各设备本机**。
 - **跨平台 Cookie 便携传输**：Cookies 上传前在内存 SQLite 副本中转换为便携格式，解包时先在内存中按目标系统重新加密再原子暂存；Linux 使用桌面 Secret Service（服务不可用时拒绝启动，不降级 basic store），旧 `v10` Cookie 仅用于兼容迁移读取并保留原数据。
 - **默认关闭与一键开服**：默认 `team.enabled = false`；「团队管理 → 连接与同步」内置免命令行一键启停内嵌 Team 服务。
 
@@ -167,7 +167,7 @@ curl http://127.0.0.1:18900/health
 ```
 
 - 数据卷：Docker 命名卷 `xiya-team-data`（`team.db` + `blobs/` 密文快照），建议定期备份；改用宿主机目录 `./data:/data` 时需先在 Linux 上执行 `mkdir -p ./data && sudo chown -R 10001:10001 ./data`。
-- 环境变量：`XIYA_TEAM_BIND`（默认 `0.0.0.0:18900`）、`XIYA_TEAM_DATA_DIR`（默认 `/data`）、`XIYA_LOCK_TTL_SECS`（默认 `90`）、`XIYA_MAX_SNAPSHOT_MB`（默认 `50`）。
+- 环境变量：`XIYA_TEAM_BIND`（默认 `0.0.0.0:18900`）、`XIYA_TEAM_DATA_DIR`（默认 `/data`）、`XIYA_LOCK_TTL_SECS`（默认 `90`）、`XIYA_MAX_SNAPSHOT_MB`（服务端默认 `50`；1C1G 安装脚本写入 `32`）。
 - 源码直跑：`cargo run --release --manifest-path apps/team-server/Cargo.toml`。
 
 ## 远程监工与反向中继启用步骤
@@ -219,14 +219,14 @@ node --test apps/desktop/scripts/test-k30-pure-helpers.mjs
 ### 更多技术细节（展开查看）
 
 <details>
-<summary><strong>M1–M5 能力明细与安全边界</strong></summary>
+<summary><strong>底层能力明细与安全边界</strong></summary>
 
-- **M1 单机指纹浏览器**：双主题 UI（暗夜 / 日照）、无限本地隔离环境、动态自定义分组、固定 `--fingerprint` 种子、7 标签详情抽屉；Rust 本地代理桥为每环境分配动态无密码本地端口，透明转发至带账密的上游 HTTP / SOCKS5 代理；启动前并发比对 6 家地理库（`ipwho.is` / `ip-api.com` / `ipinfo.io` / `geojs.io` / `ipquery.io` / `country.is`）按多数投票对齐时区/语言；代理连通性失败即阻断启动，启用硬代理熔断后转发桥返回 `502 X-Xiya-Kill-Switch: engaged`，绝不回退直连。Chrome 扩展库 & 内核清单：导入已解压 MV3 扩展并按平台自动挂载；`kernel/manifest.json` 记录推荐版本与下载 SHA-256。本机加密存储：Windows 走 DPAPI，Linux 走 Secret Service，macOS 走 `--use-mock-keychain`；内置六项环境自检与保留 Cookie / 登录态的无损清洗；内置 `canvas-text-fix` 扩展校准 Chromium 148 上被指纹噪声缩小的 `measureText` 文本宽度。
-- **M2+ Local REST API / MCP & 物理级 AI 拟人化**：41 工具 MCP（25 浏览器/团队 + 16 云手机 `edge_*`）；AI 频控护栏按环境配置每小时/每日动作上限、每日启动上限、静默时段与自动冷却；遇到掉线、2FA/SMS、CAPTCHA/Turnstile 或限流弹窗时立即触发 `NEEDS_HUMAN_TAKEOVER` 并推送 Webhook。详见 [docs/local-api.md](docs/local-api.md)。
-- **M3 自托管 E2EE 团队协作**：见上方「自托管团队协作」；服务端不接收 Vault Key 或明文 Cookie；`Login Data` / `Web Data` 不在团队快照范围内。
-- **M4 远程监工台 3.0**：主机内置远程监工服务默认关闭，仅监听本机 / 局域网 / Tailscale；常量时间口令比对 + IP 限流 + `HttpOnly; SameSite=Strict` 会话 Cookie；单文件内嵌 HTML（`remote_ui.html`），零外部 CDN；PC 浏览器缩略图巡检墙、`XYF1` 二进制帧推送、触屏/键鼠/中文输入透传、标签页切换、清晰度调节与 5 渠道手机 Webhook 告警（飞书 / 企业微信 / Telegram / Bark / 自定义）。
-- **M5 反向中继（PC + 云手机）**：主机仅监听 `127.0.0.1:18950`，通过团队 Token 主动外连 `/api/v1/relay/host`，公网零端口暴露；直连 `/remote` 与中继 `/relay/<hostId>/remote` 复用同一份前端页面；云手机远程接管挂载 `/remote/api/edge/*`，自动剔除 `adi_pass` 并脱敏代理凭据，`/proxies` 仅返回不含账密的节点摘要。
-- **K30 云手机代理口径**：CBS `1.1.9.3.1` bridge 实例实际由 `engineType=1` 的 FFI 单实例 mihomo 承载；`cbs_proxy_get` 恒报 `engineType=1 / applied_rev=0` 仅作诊断；真实生效字段是请求中的 `nodes`（单跳 `[exit]`，双跳 `[transit, exit]`，K30 自动为 exit 注入 `dialer-proxy`）；已修复 `ws-opts` / `skip-cert-verify` / SOCKS5 `username` 等字段透传，并支持「VPN 订阅节点中转 → 静态 SOCKS5 落地」双跳链路。
+- **单机指纹浏览器**：双主题 UI（暗夜 / 日照）、无限本地隔离环境、动态自定义分组、固定 `--fingerprint` 种子、7 标签详情抽屉；Rust 本地代理桥为每环境分配动态无密码本地端口，透明转发至带账密的上游 HTTP / SOCKS5 代理；启动前并发比对 6 家地理库（`ipwho.is` / `ip-api.com` / `ipinfo.io` / `geojs.io` / `ipquery.io` / `country.is`）按多数投票对齐时区/语言；代理连通性失败即阻断启动，启用硬代理熔断后转发桥返回 `502 X-Xiya-Kill-Switch: engaged`，绝不回退直连。Chrome 扩展库 & 内核清单：导入已解压 MV3 扩展并按平台自动挂载；`kernel/manifest.json` 记录推荐版本与下载 SHA-256。本机加密存储：Windows 走 DPAPI，Linux 走 Secret Service，macOS 走 `--use-mock-keychain`；内置六项环境自检与保留 Cookie / 登录态的无损清洗；内置 `canvas-text-fix` 扩展校准 Chromium 148 上被指纹噪声缩小的 `measureText` 文本宽度。
+- **Local REST API / MCP & 物理级 AI 拟人化**：41 工具 MCP（25 浏览器/团队 + 16 云手机 `edge_*`）；AI 频控护栏按环境配置每小时/每日动作上限、每日启动上限、静默时段与自动冷却；遇到掉线、2FA/SMS、CAPTCHA/Turnstile 或限流弹窗时立即触发 `NEEDS_HUMAN_TAKEOVER` 并推送 Webhook。详见 [docs/local-api.md](docs/local-api.md)。
+- **自托管 E2EE 团队协作**：见上方「自托管团队协作」；服务端不接收 Vault Key 或明文 Cookie；`Login Data` / `Web Data` 不在团队快照范围内。
+- **远程监工台 3.0**：主机内置远程监工服务默认关闭，仅监听本机 / 局域网 / Tailscale；常量时间口令比对 + IP 限流 + `HttpOnly; SameSite=Strict` 会话 Cookie；单文件内嵌 HTML（`remote_ui.html`），零外部 CDN；PC 浏览器缩略图巡检墙、`XYF1` 二进制帧推送、触屏/键鼠/中文输入透传、标签页切换、清晰度调节与 5 渠道手机 Webhook 告警（飞书 / 企业微信 / Telegram / Bark / 自定义）。
+- **反向中继（PC + 云手机）**：主机仅监听 `127.0.0.1:18950`，通过团队 Token 主动外连 `/api/v1/relay/host`，公网零端口暴露；直连 `/remote` 与中继 `/relay/<hostId>/remote` 复用同一份前端页面；云手机远程接管挂载 `/remote/api/edge/*`，自动剔除 `adi_pass` 并脱敏代理凭据，`/proxies` 仅返回不含账密的节点摘要。
+- **K30 云手机代理口径**：CBS `1.1.9.3.1` bridge 实例实际由 `engineType=1` 的 FFI 单实例 mihomo 承载（并非 `shared-mihomo`，每实例独立 `mihomo.json`）；`cbs_proxy_get` 恒报 `engineType=1 / applied_rev=0` 仅作诊断；真实生效字段是请求中的 `nodes`（单跳 `[exit]`，双跳 `[transit, exit]`，K30 自动为 exit 注入 `dialer-proxy`）；已修复 `ws-opts` / `skip-cert-verify` / SOCKS5 `username` 等字段透传，并支持「VPN 订阅节点中转 → 静态 SOCKS5 落地」双跳链路。
 - **应用更新与多语言字体兼容**：检查更新对照 GitHub Releases 最新版本；Windows x64 支持下载并校验 SHA-256；多语言字体兼容默认开启，使用系统字体回退，避免字体过滤导致中日韩及南亚/东南亚文字方框。
 - **诚实限制声明**：macOS 包临时签名、未通过 Apple 公证、不支持 Intel；Linux Cookie 依赖 Secret Service；当前 VPN 节点用于云手机内置 mihomo，PC Chromium 仍走 HTTP / SOCKS5 代理桥；不要将 K30 的 `18182` / `18185` 暴露公网。
 

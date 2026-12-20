@@ -30,7 +30,7 @@ export const GUIDE_STEPS: GuideStep[] = [
     image: '/guide/guide-profiles.png',
     imageAlt: 'Xiya Browser 环境配置与 AI 防风控护栏界面截图',
     points: [
-      '顶部 KPI 快捷筛选条（全部 / 运行中 / 人工接管 / 团队共享）配合 Ctrl+N 新建环境、Ctrl+K 快速搜索，高频切号一目了然；点击行内右侧即展开 7 标签粘性 ProfileDrawer（概览、指纹、网络、启动、数据、安全、活动）。',
+      '顶部 KPI 快捷筛选条（全部环境 / 运行中 / 待人工接管 / 团队共享）配合 Ctrl+N 新建环境、Ctrl+K 快速搜索，高频切号一目了然；点击行内右侧即展开 7 标签粘性 ProfileDrawer（概览、指纹、网络、启动、数据、安全、活动）。',
       '内置「按绑定代理自动生成指纹」与 Kernel 148 高熵跨平台一致性体检（check_profile_consistency），自动校验 OS / UA / WebGL / 语言 / 时区对齐；开启「后台失焦/可见性保活欺骗（Focus/Visibility Spoof）」防止挂机被平台降权。',
       '「安全」标签页提供实时配额消耗台账进度条（小时动作 / 今日动作 / 今日启动上限）、按环境时区生效的静默休息时段（Circadian Quiet Hours），以及遇风控自动触发 NEEDS_HUMAN_TAKEOVER 人工接管与一键重置冷却。'
     ],
@@ -45,7 +45,7 @@ export const GUIDE_STEPS: GuideStep[] = [
     image: '/guide/guide-proxies.png',
     imageAlt: 'Xiya Browser 网络代理健康看板、VPN 订阅导入与国别测活界面截图',
     points: [
-      '顶部 4 卡代理健康 KPI（全部 / 可用 / 异常 / 未测活）实时呈现节点质量；批量粘贴导入自动解析 socks5:// / http:// 及多种账号密码格式，支持「按代理 IP 自动同步时区 / 语言 / 地理坐标」及期望国家防串线校验。',
+      '顶部 5 卡代理健康 KPI（代理节点 / 测活可用 / 平均延迟 / VPN 订阅节点 / 国家 / 已绑云机）与「全部 / 可用 / 失败 / 未测」筛选条实时呈现节点质量；批量粘贴导入自动解析 socks5:// / http:// 及多种账号密码格式，支持「按代理 IP 自动同步时区 / 语言 / 地理坐标」及期望国家防串线校验。',
       '支持粘贴 VPN / 机场订阅链接（仅允许 http:// 或 https://，拒绝 file:// 与回环地址）、明文 URI、Base64、Clash 单行/多行块级 YAML；节点加密保存在本机。当前 VPN 节点用于云手机内置 mihomo，PC Chromium 仍走 HTTP / SOCKS5 代理桥。',
       '「网络代理」行内可把代理 / VPN 节点批量绑定到多台云手机并默认附带局域网直连白名单；在云手机场景可配置「高速中转 transit + 静态住宅落地 exit」双跳：VPN 订阅节点作为中转、静态 SOCKS5 作为出口，K30 自动注入 dialer-proxy，落地 IP 更干净、链路更稳。',
       '内置 Proxy Kill-Switch（断流硬熔断）与「无有效代理禁止启动」门禁：内置 Rust 本地代理桥在运行前或运行中检测到出口失效时硬阻断流量，严防真实本地 IP 暴露给海外平台；云手机代理为 fail-close，失败时不回退宿主机直连。'
@@ -63,9 +63,9 @@ export const GUIDE_STEPS: GuideStep[] = [
     points: [
       '在左侧栏「云手机」添加局域网内的 VMOS Edge K30（示例：http://192.168.1.106:18182），即可查看在线心跳、CPU / 内存 / 主存储（/userdata）/ 温度 / 实例数，创建、启停、重启、克隆、一键新机、重置与复制 ADB 命令。',
       'H.264 实时投屏工作台支持 1~4 路并排、原生多指触控与一键群控，经本地 Loopback WS 桥安全透传；无需把 K30 的 18182 / 18185 暴露到公网。',
-      '一机一 IP 的 shared-mihomo TPROXY 透明代理（fail-close、容器禁 IPv6），在「代理节点（点击快选）」中切换单跳或双跳代理：先用「VPN 订阅节点」作为 transit 高速中转，再用静态住宅 SOCKS5 作为落地出口；批量绑定时可一键应用到多台。',
+      '一机一 IP 的 K30 内置 mihomo TPROXY 透明代理（每实例独立 FFI mihomo，fail-close、容器禁 IPv6），在「代理节点（点击快选）」中切换单跳或双跳代理：先用「VPN 订阅节点」作为 transit 高速中转，再用静态住宅 SOCKS5 作为落地出口；批量绑定时可一键应用到多台。',
       '通过 `k30_proxy_probe_egress` 做真实出网拨测，结果显示出口 IP、归属国家/地区/城市、延迟与失败原因；工具栏「批量测出网」按队列并发 2 自动轮询，区分「已下发(未拨测) / 正常 / 失败」，并把固件 `engineType=1 / appliedRev=0` 的 legacy 回读保留为黄色诊断提示（以真实拨测为准）。',
-      '宿主机运维提示：CBS 的 `mmc_*` 字段在主存储卡片上展示，标注为「主存储 (/userdata)」，可能是系统 NVMe SSD 或板载 eMMC；仅挂载额外扩展数据盘时才显示扩展盘状态。Swap 满时按内存水位分级提示：zram 场景优先停掉闲置云机，不建议盲目扩容 zram。'
+      '宿主机运维提示：CBS 的 `mmc_*` 字段在主存储卡片上展示，标注为「主存储 (/userdata)」，可能是系统 NVMe SSD 或板载 eMMC；未挂载额外扩展盘时显示 trial 提示，挂载后显示扩展数据盘状态。Swap 满时按内存水位分级提示：zram 场景优先停掉闲置云机，不建议盲目扩容 zram。'
     ],
     tip: '安全与实操：切勿将 K30 的 18182 / 18185 端口映射到公网；远程查看请走 Tailscale 私有网络或 Team Server 反向中继。切换代理节点请在界面中使用「代理节点 / 测出网」完成，不要手动点「停止代理」——停止代理会恢复宿主机直连（fail-open）；遇到旧版代理 409 冲突时请按弹窗确认后再清理切换。'
   },
@@ -88,14 +88,14 @@ export const GUIDE_STEPS: GuideStep[] = [
     id: 'team',
     badge: '05',
     navLabel: '05 · 团队与审计',
-    title: '本机一键 Team 服务、1H1G 部署与五维责任审计',
-    subtitle: '微信邀请码秒接入、全量有状态同步、独占锁防撞号与 5D 审计追溯',
+    title: '本机一键 Team 服务、1H1G 部署与 29 类责任追踪审计',
+    subtitle: '微信邀请码秒接入、全量有状态同步、独占锁防撞号与 29 类责任追踪审计',
     image: '/guide/guide-team.png',
     imageAlt: 'Xiya Browser 本机 Team 服务与团队管理界面截图',
     points: [
       '零门槛开服：在「团队管理 → 连接与同步」点击「在本机运行 Team 服务」即可拉起内置 Team Server（v0.7.1，默认 18900 端口），也支持通过 install-linux-1c1g.sh 在 1核1G Linux VPS 一键部署静态二进制服务端。',
       '管理员创建成员后自动生成微信 1-Click 邀请消息（xiya-team://v1/...），同事整段粘贴即可自动登录、写入零知识 Team Vault Key 并拉取授权分组资源。',
-      `有状态同步涵盖 Cookies、历史记录（History）、书签、站点存储、绑定代理与扩展：关闭浏览器（含窗口 [X]、删除环境或退出应用）自动回传会话快照，另一台设备下次启动时拉起。每 ${METADATA_SYNC_INTERVAL_SEC} 秒后台同步的是环境配置、代理与扩展，不包含正在打开的 Cookie/历史快照。环境档案中的账号会随配置加密同步；浏览器里保存的密码数据库（Login Data / Web Data）不会进入团队快照，并保留在本机。Linux Cookie 密钥由桌面 Secret Service 保护；服务不可用时不会降级到 basic 密码存储。配合环境独占锁（TTL ${LEASE_TTL_SEC}s / ${LEASE_HEARTBEAT_INTERVAL_SEC}s 心跳续租）与 29 类责任追踪日志表（含 UTF-8 BOM CSV 报表导出），减少多人撞号与操作扯皮。`
+      `有状态同步涵盖 Cookies、历史记录（History）、书签、站点存储、绑定代理与扩展：关闭浏览器（含窗口 [X]、删除环境或退出应用）自动回传会话快照，另一台设备下次启动时拉起。每 ${METADATA_SYNC_INTERVAL_SEC} 秒后台同步的是环境配置、代理与扩展，不包含正在打开的 Cookie/历史快照。环境档案中的账号会随配置加密同步；浏览器里保存的密码数据库（Login Data / Web Data）不会进入团队快照，并保留在本机。Linux Cookie 密钥由桌面 Secret Service 保护；服务不可用时不会降级到 basic 密码存储。配合环境独占锁（TTL ${LEASE_TTL_SEC}s / ${LEASE_HEARTBEAT_INTERVAL_SEC}s 心跳续租）与 29 类责任追踪审计表（含 UTF-8 BOM CSV 报表导出），减少多人撞号与操作扯皮。`
     ],
     tip: '外贸团队建议：1 台主力主机开服 + Tailscale 组网，或 1 台百元级 1H1G 轻量服务器即可支撑全团队端到端加密协同。'
   },

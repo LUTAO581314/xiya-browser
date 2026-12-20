@@ -1,13 +1,13 @@
 # Linux 与 macOS 桌面端
 
-这两个版本使用独立的桌面安装包，保留 v0.3.6 的团队协议。已有 Team Server v0.7.1 不需要升级。
+这两个版本使用独立的桌面安装包（当前为 Xiya Browser **v0.4.3**），团队协议兼容 Team Server v0.7.1；已有 Team Server v0.7.1 不需要升级。
 
 ## Linux x64
 
 面向 Ubuntu 24.04 桌面版。在下载目录中运行以下命令。安装后从应用菜单启动 Xiya Browser，使用普通用户运行。安装包将应用及内核安装到 `/opt/xiya-browser`，并通过 AppArmor 为固定路径下的 Chromium 启用其沙箱需要的用户命名空间。文件选择器使用 Zenity。
 
 ```sh
-sudo apt install ./Xiya-Browser-0.3.6-linux-x64.deb
+sudo apt install ./Xiya-Browser-0.4.3-linux-x64.deb
 ```
 
 ## macOS Apple Silicon
@@ -18,7 +18,7 @@ sudo apt install ./Xiya-Browser-0.3.6-linux-x64.deb
 
 macOS 上 Chromium 默认把 Cookie 的 `os_crypt` 密钥放在系统 Keychain；本应用继续使用 `--use-mock-keychain` 以支持团队 Cookie 快照。Linux 使用 `--password-store=gnome-libsecret`，并在启动前确保 Chromium 的 Safe Storage 密钥已存入桌面 Secret Service。需要可用的 D-Bus 会话、Secret Service/keyring 与 `secret-tool`（通常由发行版的 `libsecret-tools` 包提供）；缺少服务、无法读取或无法持久化密钥时会明确拒绝启动，不回退到 basic 密码存储。
 
-团队快照只同步运行登录态所需的 Cookies、站点存储及其他白名单会话数据；Chromium 的 `Login Data`（已保存密码）和 `Web Data` 不会上传或覆盖接收端本地文件。新快照不携带 Windows `os_crypt` 主密钥；旧快照中的密钥仅用于在内存中转换旧版 Windows Cookie，不会导入或覆盖接收端自己的 `Local State` 密钥。Cookie 数据库由 SQLite online backup 复制到内存后转换，任何未知格式、损坏数据、错误密钥或无法迁移的有效记录都会使整个快照失败，不会以部分成功上传。解包会在内存中重新加密 Cookie 后才写入原子暂存目录。旧 Linux basic-store `v10` Cookie 只用于读取兼容，仍使用固定 `peanuts` 派生密钥，因此不应视为本机安全加密；新 Linux Cookie 使用 Secret Service 的 Safe Storage 密钥（Chromium `v11`）。若 keyring 未解锁或浏览器内核不支持所请求的 libsecret 后端，应先修复系统 keyring，而不要手动改用 basic。
+团队快照只同步运行登录态所需的 Cookies、历史记录、书签、站点存储及其他白名单会话数据；Chromium 的 `Login Data`（已保存密码）和 `Web Data` 不会上传或覆盖接收端本地文件。新快照不携带 Windows `os_crypt` 主密钥；旧快照中的密钥仅用于在内存中转换旧版 Windows Cookie，不会导入或覆盖接收端自己的 `Local State` 密钥。Cookie 数据库由 SQLite online backup 复制到内存后转换，任何未知格式、损坏数据、错误密钥或无法迁移的有效记录都会使整个快照失败，不会以部分成功上传。解包会在内存中重新加密 Cookie 后才写入原子暂存目录。旧 Linux basic-store `v10` Cookie 只用于读取兼容，仍使用固定 `peanuts` 派生密钥，因此不应视为本机安全加密；新 Linux Cookie 使用 Secret Service 的 Safe Storage 密钥（Chromium `v11`）。若 keyring 未解锁或浏览器内核不支持所请求的 libsecret 后端，应先修复系统 keyring，而不要手动改用 basic。
 
 macOS 的 mock keychain 密钥是确定性的，不应视为本机秘密；请依赖磁盘加密与系统账户权限。Linux 不再使用固定口令。升级时，检测到的旧 basic-store `v10` Cookie 会在启动前经内存转换，并通过解包的原子暂存/回滚流程迁移到 Secret Service；未知格式、损坏数据或缺失密钥会中止启动并保留原始文件。迁移前请确保系统 keyring 已解锁且可用。
 
