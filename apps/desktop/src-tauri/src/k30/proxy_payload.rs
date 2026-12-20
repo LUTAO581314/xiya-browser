@@ -139,7 +139,7 @@ fn validate_k30_proxy_type_field(raw: &str, label: &str) -> Result<(), K30Error>
     }
     if !is_allowed_k30_proxy_type(raw) {
         return Err(K30Error::invalid_input(format!(
-            "{label}不支持的代理类型，仅支持 {}",
+            "{label}类型不支持，仅支持 {}",
             K30_ALLOWED_PROXY_TYPES.join("/")
         )));
     }
