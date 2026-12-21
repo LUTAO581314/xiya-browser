@@ -34,6 +34,17 @@ pub struct IpCheckResult {
     pub geo_conflict: bool,
     #[serde(default)]
     pub geo_note: Option<String>,
+    #[serde(default)]
+    pub via_relay: bool,
+    #[serde(default)]
+    pub relay_name: Option<String>,
+    #[serde(default)]
+    pub sources_count: u32,
+    /// "full" | "partial" | "conflict" | "unknown"
+    #[serde(default)]
+    pub geo_confidence: String,
+    #[serde(default)]
+    pub conflicts: Vec<crate::egress::EgressConflict>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,6 +105,8 @@ pub struct ProxyConfig {
     #[serde(default)]
     pub expected_country: String,
     pub last_check: Option<IpCheckResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<crate::proxy_relay::ProxyRelayConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -108,6 +121,8 @@ pub struct ProxyView {
     pub has_password: bool,
     pub expected_country: String,
     pub last_check: Option<IpCheckResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<crate::proxy_relay::ProxyRelayView>,
 }
 
 impl From<&ProxyConfig> for ProxyView {
@@ -122,6 +137,7 @@ impl From<&ProxyConfig> for ProxyView {
             has_password: !p.password.is_empty(),
             expected_country: p.expected_country.clone(),
             last_check: p.last_check.clone(),
+            relay: crate::proxy_relay::relay_view(p.relay.as_ref()),
         }
     }
 }
@@ -342,6 +358,15 @@ pub struct PersistedState {
     /// 云手机全局默认出口节点（支持从 Xiya 代理池或 VPN 节点库指定）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub k30_default_edge_proxy: Option<crate::k30::vpn::K30GlobalDefaultProxy>,
+    /// Persisted latest K30 egress probe results (no credentials).
+    #[serde(default)]
+    pub k30_probe_results: Vec<crate::k30::probe_store::K30EdgeProbeRecord>,
+    /// Persisted K30 binding references for one-IP/one-proxy conflict detection.
+    #[serde(default)]
+    pub k30_edge_bindings: Vec<crate::k30::probe_store::K30EdgeBindingRecord>,
+    /// Persisted K30 GPS injections for geo consistency warnings.
+    #[serde(default)]
+    pub k30_gps_records: Vec<crate::k30::probe_store::K30GpsRecord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -384,6 +409,8 @@ pub struct AppStateResponse {
     pub kernels: Vec<KernelInfo>,
     pub data_dir: String,
     pub dpapi_protected: bool,
+    #[serde(default)]
+    pub mcp_tool_count: usize,
 }
 
 fn default_true() -> bool {

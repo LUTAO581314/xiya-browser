@@ -4,6 +4,8 @@ import type { K30GlobalDefaultProxy, K30VpnNode } from '../../../utils/vpnParser
 import { EdgeNodePicker } from '../EdgeNodePicker';
 import {
   computeK30ProxyStatus,
+  detectK30ProxyConfigProblem,
+  formatK30ProxyTag,
   matchInstanceToNode,
   statusTone,
   type K30InstanceAction,
@@ -63,6 +65,20 @@ export function EdgeInstanceGrid({
         const matchedKey = matched ? `${matched.source}:${matched.id}` : null;
         const thumb = thumbnails[inst.dbId];
         const checked = selectedIds.includes(inst.dbId);
+        const probe = proxyProbes[inst.dbId];
+        const proxyStatus = computeK30ProxyStatus(probe, {
+          engineType: inst.proxyEngineType,
+          appliedRev: inst.proxyAppliedRev,
+          protocol: inst.proxyType,
+          proxyRaw: inst.proxyRaw
+        });
+        const proxyConfigProblem = detectK30ProxyConfigProblem(inst.proxyRaw, inst.proxyType);
+        const proxyTag = formatK30ProxyTag({
+          proxyLabel: inst.proxyLabel,
+          status: proxyStatus,
+          probe,
+          fallbackLabel: proxyConfigProblem?.message
+        });
 
         return (
           <div
@@ -102,29 +118,27 @@ export function EdgeInstanceGrid({
                 <span className="font-semibold text-[var(--text)] truncate">{inst.userName}</span>
                 <span className="text-[10px] font-mono text-[var(--muted)]">{inst.adbPort ? `:${inst.adbPort}` : ''}</span>
               </div>
-              <EdgeNodePicker
-                currentLabel={inst.proxyLabel}
-                hasTransit={inst.hasTransit}
-                matchedKey={matchedKey}
-                proxies={proxies}
-                vpnNodes={vpnNodes}
-                globalDefault={globalDefault}
-                busy={busyProxyIds.includes(inst.dbId)}
-                compact
-                onSelectProxy={(p) => void onBindProxy(inst.dbId, p)}
-                onSelectVpn={(v) => void onBindVpn(inst.dbId, v)}
-                onClear={() => onClearProxy(inst.dbId)}
-              />
+              <div className="min-w-0 [&>button]:!max-w-full [&>button]:!w-full">
+                <EdgeNodePicker
+                  currentLabel={inst.proxyLabel ? proxyTag : ''}
+                  hasTransit={inst.hasTransit}
+                  matchedKey={matchedKey}
+                  proxies={proxies}
+                  vpnNodes={vpnNodes}
+                  globalDefault={globalDefault}
+                  busy={busyProxyIds.includes(inst.dbId)}
+                  compact
+                  onSelectProxy={(p) => void onBindProxy(inst.dbId, p)}
+                  onSelectVpn={(v) => void onBindVpn(inst.dbId, v)}
+                  onClear={() => onClearProxy(inst.dbId)}
+                />
+              </div>
               {inst.proxyLabel && (
                 <ProxyEgressBadge
-                  status={computeK30ProxyStatus(proxyProbes[inst.dbId], {
-                    engineType: inst.proxyEngineType,
-                    appliedRev: inst.proxyAppliedRev,
-                    protocol: inst.proxyType,
-                    proxyRaw: inst.proxyRaw
-                  })}
+                  status={proxyStatus}
                   probing={probingIds.includes(inst.dbId)}
                   busy={busyProxyIds.includes(inst.dbId)}
+                  hideLabel
                   onProbe={() =>
                     scheduleProbe(hostId, inst.dbId, {
                       announce: true,

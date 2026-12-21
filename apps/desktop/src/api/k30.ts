@@ -3,6 +3,17 @@ import { isTauriRuntime } from './shared';
 
 // VMOS Edge K30 边缘实机管理接口
 
+/** 可选拨测开关：支持直接传 boolean 或 `{ skipProbe: boolean }` 形式，未提供时由后端按默认自动拨测。 */
+export type K30SkipProbeOption = boolean | { skipProbe?: boolean };
+
+function resolveSkipProbeOption(option?: K30SkipProbeOption): boolean | undefined {
+  if (typeof option === 'boolean') return option;
+  if (option && typeof option === 'object' && typeof option.skipProbe === 'boolean') {
+    return option.skipProbe;
+  }
+  return undefined;
+}
+
 export async function k30ListHosts(): Promise<import('../components/k30/edgeUtils').K30HostConfig[]> {
   if (!isTauriRuntime()) return [];
   return invoke('k30_list_hosts');
@@ -114,14 +125,17 @@ export async function k30ProxySet(
   hostId: string | null | undefined,
   dbId: string,
   request: import('../components/k30/edgeUtils').K30ProxyRequest,
-  transitProxyId?: string | null
+  transitProxyId?: string | null,
+  skipProbe?: K30SkipProbeOption
 ): Promise<Record<string, unknown>> {
   if (!isTauriRuntime()) throw new Error('设置 K30 代理需要在 Tauri 桌面端中执行');
+  const resolvedSkipProbe = resolveSkipProbeOption(skipProbe);
   return invoke('k30_proxy_set', {
     hostId: hostId ?? null,
     dbId,
     request,
-    transitProxyId: transitProxyId ?? null
+    transitProxyId: transitProxyId ?? null,
+    ...(resolvedSkipProbe !== undefined ? { skipProbe: resolvedSkipProbe } : {})
   });
 }
 
@@ -132,9 +146,11 @@ export async function k30ProxySetFromXiya(
   transitProxyId?: string | null,
   bypassIpList?: string[],
   bypassDomainList?: string[],
-  transitRequest?: import('../components/k30/edgeUtils').K30ProxyRequest | null
+  transitRequest?: import('../components/k30/edgeUtils').K30ProxyRequest | null,
+  skipProbe?: K30SkipProbeOption
 ): Promise<Record<string, unknown>> {
   if (!isTauriRuntime()) throw new Error('从 Xiya 代理库绑定需要在 Tauri 桌面端中执行');
+  const resolvedSkipProbe = resolveSkipProbeOption(skipProbe);
   return invoke('k30_proxy_set_from_xiya', {
     hostId: hostId ?? null,
     dbId,
@@ -142,7 +158,8 @@ export async function k30ProxySetFromXiya(
     transitProxyId: transitProxyId ?? null,
     transitRequest: transitRequest ?? null,
     bypassIpList: bypassIpList ?? [],
-    bypassDomainList: bypassDomainList ?? []
+    bypassDomainList: bypassDomainList ?? [],
+    ...(resolvedSkipProbe !== undefined ? { skipProbe: resolvedSkipProbe } : {})
   });
 }
 
@@ -158,10 +175,17 @@ export async function k30ProxyStop(
 export async function k30ProxySwitchFromLegacy(
   hostId: string | null | undefined,
   dbId: string,
-  request: import('../components/k30/edgeUtils').K30ProxyRequest
+  request: import('../components/k30/edgeUtils').K30ProxyRequest,
+  skipProbe?: K30SkipProbeOption
 ): Promise<Record<string, unknown>> {
   if (!isTauriRuntime()) throw new Error('切换 K30 代理引擎需要在 Tauri 桌面端中执行');
-  return invoke('k30_proxy_switch_from_legacy', { hostId: hostId ?? null, dbId, request });
+  const resolvedSkipProbe = resolveSkipProbeOption(skipProbe);
+  return invoke('k30_proxy_switch_from_legacy', {
+    hostId: hostId ?? null,
+    dbId,
+    request,
+    ...(resolvedSkipProbe !== undefined ? { skipProbe: resolvedSkipProbe } : {})
+  });
 }
 
 export async function k30ControlForward(
@@ -181,16 +205,17 @@ export async function k30ControlForward(
   });
 }
 
-export async function k30FetchSubscription(url: string): Promise<string> {
+export async function k30FetchSubscription(url: string, proxyId?: string): Promise<string> {
   if (!isTauriRuntime()) throw new Error('拉取 VPN 订阅需要在 Tauri 桌面端中执行');
-  return invoke<string>('k30_fetch_subscription', { url });
+  return invoke<string>('k30_fetch_subscription', { url, proxyId: proxyId ?? null });
 }
 
 export async function k30FetchSubscriptionMeta(
-  url: string
+  url: string,
+  proxyId?: string
 ): Promise<import('../utils/vpnParser').SubscriptionFetchMeta> {
   if (!isTauriRuntime()) throw new Error('拉取 VPN 订阅需要在 Tauri 桌面端中执行');
-  return invoke('k30_fetch_subscription_meta', { url });
+  return invoke('k30_fetch_subscription_meta', { url, proxyId: proxyId ?? null });
 }
 
 export async function k30ListVpnNodes(): Promise<import('../utils/vpnParser').K30VpnNode[]> {

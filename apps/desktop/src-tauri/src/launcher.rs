@@ -2221,6 +2221,7 @@ mod tests {
             password: String::new(),
             expected_country: "US".into(),
             last_check: None,
+            relay: None,
         };
         assert!(!is_fresh_proxy_check(&px, now));
 
@@ -2306,6 +2307,7 @@ mod tests {
             password: String::new(),
             expected_country: String::new(),
             last_check: None,
+            relay: None,
         };
 
         let mut p = base.clone();
@@ -2355,6 +2357,7 @@ mod tests {
             password: String::new(),
             expected_country: String::new(),
             last_check: None,
+            relay: None,
         };
 
         // No check yet -> falls back to proxy inferred country IN

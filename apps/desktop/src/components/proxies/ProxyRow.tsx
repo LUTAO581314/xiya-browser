@@ -1,6 +1,16 @@
-import { Activity, CloudUpload, Pencil, Smartphone, Star, Trash2 } from 'lucide-react';
+import { Activity, AlertTriangle, CloudUpload, Network, Pencil, Smartphone, Star, Trash2 } from 'lucide-react';
 import type { ProxyView } from '../../types';
 import { inferProxyCountry, normalizeCountryCode } from '../../utils/proxyParser';
+import {
+  RELAY_K30_HINT,
+  formatConflictTooltip,
+  geoConfidenceLabel,
+  relayExitModeShortLabel,
+  relayIsDirectMode,
+  relayNodeSummary,
+  relayPrimaryDisplayName,
+  relaySummaryTooltip
+} from './relayUi';
 
 function latencyBadgeStyle(latencyMs: number): { color: string; background: string } {
   if (latencyMs < 300) return { color: 'var(--success)', background: 'var(--success-soft)' };
@@ -62,23 +72,82 @@ export function ProxyRow({
     normalizeCountryCode(proxy.expectedCountry) ||
     inferProxyCountry({ host: proxy.host, username: proxy.username, expectedCountry: proxy.expectedCountry });
 
+  const lastCheck = proxy.lastCheck;
+  const relay = proxy.relay ?? null;
+  const relayDirect = relay ? relayIsDirectMode(relay.exitMode) : false;
+  const relayBadgeLabel = relay ? relayPrimaryDisplayName(relay) : '';
+  const relayModeLabel = relay ? relayExitModeShortLabel(relay.exitMode) : '';
+  const conflicts =
+    lastCheck && Array.isArray(lastCheck.conflicts) ? lastCheck.conflicts : [];
+  const sourcesCount =
+    typeof lastCheck?.sourcesCount === 'number' && Number.isFinite(lastCheck.sourcesCount)
+      ? lastCheck.sourcesCount
+      : null;
+  const geoConfidence = lastCheck?.geoConfidence;
+  const geoConflictBadge =
+    Boolean(lastCheck?.ok) && (Boolean(lastCheck?.geoConflict) || geoConfidence === 'conflict');
+  const geoPartialBadge =
+    Boolean(lastCheck?.ok) && !geoConflictBadge && geoConfidence === 'partial';
+  const geoSummaryTitle = [
+    countryCode ? `国家/地区：${countryCode}` : '国家/地区：未知',
+    `地理置信度：${geoConfidenceLabel(geoConfidence)}`,
+    sourcesCount !== null ? `来源数：${sourcesCount}` : null,
+    lastCheck?.geoNote || null
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  const viaRelay = Boolean(lastCheck?.viaRelay);
+  const viaRelayLabel = (lastCheck?.relayName || relay?.primaryName || '').trim();
+  const conflictsTitle = conflicts.map((conflict) => formatConflictTooltip(conflict)).join('\n\n');
+
   return (
     <tr>
       <td className="py-2.5 px-3">
         <div className="space-y-1 min-w-0">
           <div className="flex flex-wrap items-center gap-1.5">
             <span className="font-semibold text-[var(--text)]">{proxy.label}</span>
+            {relay && (
+              <span
+                className="xiya-badge font-medium cursor-help"
+                style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+                title={relaySummaryTooltip(relay)}
+              >
+                <Network className="w-3 h-3" />
+                Relay: {relayBadgeLabel} · {relayModeLabel}
+              </span>
+            )}
             {teamResourceCreators.has(proxy.id) && (
               <span className="xiya-badge bg-[var(--bg-chip)] text-[var(--muted)]">
                 团队 @{teamResourceCreators.get(proxy.id)}
               </span>
             )}
           </div>
-          <div className="font-mono text-[11px] text-[var(--muted)] truncate max-w-[280px]">
-            {proxy.host}:{proxy.port}
-            {proxy.username ? ` · ${proxy.username}` : ''}
-            {proxy.hasPassword ? ' · 已存密' : ''}
-          </div>
+          {relay ? (
+            <>
+              <div
+                className="font-mono text-[11px] text-[var(--muted)] truncate max-w-[320px]"
+                title={relaySummaryTooltip(relay)}
+              >
+                主 Relay {relayNodeSummary(relay.primaryName, relay.primaryServer, relay.primaryPort)}
+                {relay.backupName || relay.backupServer || relay.hasBackupUri
+                  ? ` · 备用 ${relayNodeSummary(relay.backupName, relay.backupServer, relay.backupPort)}`
+                  : ''}
+              </div>
+              <div className="font-mono text-[11px] text-[var(--muted)] truncate max-w-[320px]">
+                {relayDirect
+                  ? '出口：DIRECT（由 Relay 服务端按节点 UUID 决定）'
+                  : `出口：${proxy.proxyType.toUpperCase()} ${proxy.host}:${proxy.port}${
+                      proxy.username ? ` · ${proxy.username}` : ''
+                    }${proxy.hasPassword ? ' · 已存密' : ''}`}
+              </div>
+            </>
+          ) : (
+            <div className="font-mono text-[11px] text-[var(--muted)] truncate max-w-[280px]">
+              {proxy.host}:{proxy.port}
+              {proxy.username ? ` · ${proxy.username}` : ''}
+              {proxy.hasPassword ? ' · 已存密' : ''}
+            </div>
+          )}
           {canShare && sharing && (
             <div className="flex flex-wrap items-center gap-1.5 pt-1">
               <span className="text-[var(--muted)]">目标分组：</span>
@@ -134,32 +203,75 @@ export function ProxyRow({
         </span>
       </td>
       <td className="py-2.5 px-3 whitespace-nowrap">
-        <div className="flex items-center gap-1.5 flex-wrap">
-          {countryCode && (
-            <span
-              className="xiya-badge font-mono font-semibold"
-              style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
-            >
-              {countryCode}
-            </span>
-          )}
-          {proxy.lastCheck?.ok && proxy.lastCheck.exitIp ? (
-            <span className="font-mono text-[11px] text-[var(--text-secondary)] tabular-nums">
-              {proxy.lastCheck.exitIp}
-            </span>
-          ) : proxy.expectedCountry ? (
-            <span className="text-[11px] text-[var(--muted)]">期望 {proxy.expectedCountry}</span>
-          ) : (
-            <span className="text-[11px] text-[var(--muted)]">—</span>
-          )}
-          {proxy.lastCheck?.ok && proxy.lastCheck.geoConflict && (
-            <span
-              className="xiya-badge font-medium cursor-help"
-              style={{ background: 'var(--warning-soft)', color: 'var(--warning)' }}
-              title={proxy.lastCheck.geoNote || '不同地理库对该出口 IP 归属判定不一致'}
-            >
-              地理库分歧
-            </span>
+        <div className="space-y-1">
+          <div className="flex items-center gap-1.5 flex-wrap">
+            {countryCode && (
+              <span
+                className="xiya-badge font-mono font-semibold cursor-help"
+                style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+                title={geoSummaryTitle}
+              >
+                {countryCode}
+              </span>
+            )}
+            {lastCheck?.ok && lastCheck.exitIp ? (
+              <span className="font-mono text-[11px] text-[var(--text-secondary)] tabular-nums">
+                {lastCheck.exitIp}
+              </span>
+            ) : proxy.expectedCountry ? (
+              <span className="text-[11px] text-[var(--muted)]">期望 {proxy.expectedCountry}</span>
+            ) : (
+              <span className="text-[11px] text-[var(--muted)]">—</span>
+            )}
+            {geoConflictBadge && (
+              <span
+                className="xiya-badge font-medium cursor-help"
+                style={{ background: 'var(--warning-soft)', color: 'var(--warning)' }}
+                title={
+                  lastCheck?.geoNote ||
+                  `不同地理库对该出口 IP 归属判定不一致${
+                    sourcesCount !== null ? `（${sourcesCount} 个来源）` : ''
+                  }`
+                }
+              >
+                地理库分歧
+              </span>
+            )}
+            {geoPartialBadge && (
+              <span
+                className="xiya-badge font-medium cursor-help"
+                style={{ background: 'var(--warning-soft)', color: 'var(--warning)' }}
+                title={`地理置信度有限（partial）${
+                  sourcesCount !== null ? `：仅 ${sourcesCount} 个来源返回结果` : ''
+                }`}
+              >
+                地理置信度有限
+              </span>
+            )}
+          </div>
+          {(viaRelay || conflicts.length > 0) && (
+            <div className="flex items-center gap-1.5 flex-wrap">
+              {viaRelay && (
+                <span
+                  className="xiya-badge cursor-help"
+                  style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+                  title={`本次测活经 Relay 出口${viaRelayLabel ? `：${viaRelayLabel}` : ''}`}
+                >
+                  <Network className="w-3 h-3" />
+                  经 Relay{viaRelayLabel ? ` · ${viaRelayLabel}` : ''}
+                </span>
+              )}
+              {conflicts.length > 0 && (
+                <span
+                  className="xiya-badge font-medium cursor-help"
+                  style={{ background: 'var(--warning-soft)', color: 'var(--warning)' }}
+                  title={conflictsTitle || '检测到出口冲突'}
+                >
+                  <AlertTriangle className="w-3 h-3" />
+                  出口冲突（{conflicts.length}）
+                </span>
+              )}
+            </div>
           )}
         </div>
       </td>
@@ -231,33 +343,49 @@ export function ProxyRow({
               共享
             </button>
           )}
-          <button
-            type="button"
-            onClick={() => onSetGlobalDefault(proxy)}
-            className="xiya-btn xiya-btn-ghost p-1 cursor-pointer"
-            title={
-              isGlobalDefault
-                ? '当前云手机全局默认节点'
-                : '设为云手机全局默认节点'
-            }
-          >
-            <Star
-              className={`w-3.5 h-3.5 ${
-                isGlobalDefault
-                  ? 'text-[var(--accent)] fill-[var(--accent)]'
-                  : 'text-[var(--muted)]'
-              }`}
-            />
-          </button>
-          <button
-            type="button"
-            onClick={() => onBindEdge(proxy)}
-            className="xiya-btn xiya-btn-ghost inline-flex items-center gap-1 px-2 py-1 font-medium cursor-pointer"
-            title="一键绑定该代理到云手机（支持 transit 链式代理）"
-          >
-            <Smartphone className="w-3.5 h-3.5" />
-            云手机
-          </button>
+          <span className="inline-flex" title={relay ? RELAY_K30_HINT : undefined}>
+            <button
+              type="button"
+              disabled={Boolean(relay)}
+              onClick={() => {
+                if (!relay) onSetGlobalDefault(proxy);
+              }}
+              className="xiya-btn xiya-btn-ghost p-1 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+              title={
+                relay
+                  ? RELAY_K30_HINT
+                  : isGlobalDefault
+                    ? '当前云手机全局默认节点'
+                    : '设为云手机全局默认节点'
+              }
+            >
+              <Star
+                className={`w-3.5 h-3.5 ${
+                  isGlobalDefault
+                    ? 'text-[var(--accent)] fill-[var(--accent)]'
+                    : 'text-[var(--muted)]'
+                }`}
+              />
+            </button>
+          </span>
+          <span className="inline-flex" title={relay ? RELAY_K30_HINT : undefined}>
+            <button
+              type="button"
+              disabled={Boolean(relay)}
+              onClick={() => {
+                if (!relay) onBindEdge(proxy);
+              }}
+              className="xiya-btn xiya-btn-ghost inline-flex items-center gap-1 px-2 py-1 font-medium cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+              title={
+                relay
+                  ? RELAY_K30_HINT
+                  : '一键绑定该代理到云手机（支持 transit 链式代理）'
+              }
+            >
+              <Smartphone className="w-3.5 h-3.5" />
+              云手机
+            </button>
+          </span>
           <button
             type="button"
             disabled={testDisabled}

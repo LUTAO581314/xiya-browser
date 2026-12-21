@@ -178,7 +178,24 @@ pub(crate) fn get_app_version(app: AppHandle) -> String {
 #[tauri::command]
 pub(crate) async fn check_app_update(app: AppHandle) -> Result<AppUpdateStatus, String> {
     let current = &app.package_info().version;
-    release_status(current, fetch_latest_release(current).await?)
+    let result = release_status(current, fetch_latest_release(current).await?);
+    match &result {
+        Ok(status) => crate::logging::info(
+            "updates",
+            "check_update",
+            serde_json::json!({
+                "current": status.current_version,
+                "latest": status.latest_version,
+                "updateAvailable": status.update_available,
+            }),
+        ),
+        Err(error) => crate::logging::warn(
+            "updates",
+            "check_update_failed",
+            serde_json::json!({"error": crate::logging::redact_text(error)}),
+        ),
+    }
+    result
 }
 
 fn github_https(url: &Url, allowed_hosts: &[&str]) -> bool {
@@ -486,6 +503,11 @@ pub(crate) async fn install_app_update(
     version: String,
     progress: Channel<UpdateDownloadProgress>,
 ) -> Result<String, String> {
+    crate::logging::info(
+        "updates",
+        "install_update_started",
+        serde_json::json!({"version": version.clone()}),
+    );
     let kind = host_installer_kind().ok_or("一键更新仅支持 Windows x64 与 macOS Apple Silicon")?;
     let in_progress = INSTALL_IN_PROGRESS
         .try_lock()
@@ -546,6 +568,14 @@ pub(crate) async fn install_app_update(
             }
         }
     }
+    .map(|message| {
+        crate::logging::info(
+            "updates",
+            "install_update_ready",
+            serde_json::json!({"version": version.clone()}),
+        );
+        message
+    })
 }
 
 #[tauri::command]

@@ -39,6 +39,11 @@ mod rest;
 use rest::rest;
 mod k30_routes;
 mod k30_mcp;
+
+/// Single source of truth for the number of online MCP tools exposed by tools/list.
+pub(crate) fn mcp_tool_count() -> usize {
+    tools::tools().len() + k30_mcp::edge_tools().len()
+}
 #[cfg(test)]
 use rest::session_summary;
 
@@ -193,6 +198,7 @@ pub struct Status {
     allow_proxy_origins: Vec<String>,
     address: Option<String>,
     error: Option<String>,
+    mcp_tool_count: usize,
 }
 
 impl Status {
@@ -205,6 +211,7 @@ impl Status {
             allow_proxy_origins: settings.allow_proxy_origins,
             address: runtime.port.map(|port| format!("http://127.0.0.1:{port}")),
             error: runtime.error.clone(),
+            mcp_tool_count: mcp_tool_count(),
         }
     }
 }

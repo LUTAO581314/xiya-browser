@@ -754,6 +754,7 @@
                 password: "secret-password".into(),
                 expected_country: "US".into(),
                 last_check: None,
+                relay: None,
             });
             Ok(())
         })

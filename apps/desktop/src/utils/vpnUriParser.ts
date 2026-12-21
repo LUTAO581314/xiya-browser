@@ -30,6 +30,8 @@ export interface SubscriptionFetchMeta {
   content: string;
   userinfo: string;
   contentType: string;
+  viaRelay?: boolean;
+  relayName?: string | null;
 }
 
 export interface K30GlobalDefaultProxy {

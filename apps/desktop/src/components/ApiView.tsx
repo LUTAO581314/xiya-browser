@@ -20,6 +20,7 @@ interface Props {
   profiles: Profile[];
   runningSessions: RunningSessionView[];
   soundAlert: boolean;
+  mcpToolCount?: number;
   onCloseProfile: (id: string) => Promise<void>;
   onTakeoverChange: (session: RunningSessionView, needsHuman: boolean) => void;
   initialTab?: 'api' | 'sessions' | 'remote' | null;
@@ -152,6 +153,8 @@ const mcpToolGroups: { title: string; badge: string; tools: [string, string][] }
   }
 ];
 
+const listedMcpToolCount = mcpToolGroups.reduce((sum, group) => sum + group.tools.length, 0);
+
 function SessionTabs({ profileId, pid }: { profileId: string; pid: number }) {
   const [open, setOpen] = useState(false);
   const [tabs, setTabs] = useState<SessionTabSummary[] | null>(null);
@@ -217,6 +220,7 @@ export function ApiView({
   profiles,
   runningSessions,
   soundAlert,
+  mcpToolCount: mcpToolCountProp,
   onCloseProfile,
   onTakeoverChange,
   initialTab,
@@ -284,6 +288,7 @@ export function ApiView({
   }
 
   const address = status?.address;
+  const mcpToolCount = status?.mcpToolCount ?? mcpToolCountProp ?? 0;
   const mcpUrl = address ? `${address}/mcp` : '';
   const mcpConfig = address ? JSON.stringify({
     mcpServers: { xiya: { url: `${address}/mcp`, headers: { Authorization: 'Bearer <在此粘贴本地 Token>' } } }
@@ -301,7 +306,7 @@ const session = await response.json();
 const wsEndpoint = session.data.wsEndpoint;
 
 // 2) 官方 Node.js Agent SDK（tools/local-api/xiya-agent-sdk.mjs）：
-//    内置自动端口发现、41 工具闭环、WindMouse/高斯点击/对数正态输入 + 团队派单自动发布闭环
+//    内置自动端口发现、MCP 工具闭环、WindMouse/高斯点击/对数正态输入 + 团队派单自动发布闭环
 import { createXiyaAgentClient } from './tools/local-api/xiya-agent-sdk.mjs';
 const client = createXiyaAgentClient();
 const posts = await client.listTeamPosts({ status: 'pending', limit: 10 });
@@ -400,7 +405,7 @@ console.log(await page.title());` : '';
                   {address ? '本地 API 运行中' : '本地 API 已停止'}
                 </span>
                 <span className="xiya-badge bg-[var(--accent-soft)] border border-[var(--accent-border)] text-[var(--accent)] tabular-nums">
-                  41 工具 MCP 闭环
+                  {mcpToolCount > 0 ? `${mcpToolCount} 工具 MCP 闭环` : 'MCP 工具闭环'}
                 </span>
               </div>
               {address && <span className="text-xs text-[var(--muted)]">实际端口写入数据目录中的 <code>api.port</code></span>}
@@ -547,20 +552,22 @@ console.log(await page.title());` : '';
           {address && (
             <section className="xiya-card-interactive space-y-2 p-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <strong>MCP Streamable HTTP（41 工具闭环）</strong>
+                <strong>MCP Streamable HTTP{mcpToolCount > 0 ? `（${mcpToolCount} 工具闭环）` : '（工具闭环）'}</strong>
                 <button type="button" className={button} disabled={busy} onClick={() => void copy(mcpConfig, '已复制 MCP 配置')}>复制配置</button>
               </div>
               <pre className="xiya-subtle overflow-x-auto p-3 text-xs font-mono">{mcpConfig}</pre>
             </section>
           )}
 
-          {/* 41-Tool MCP 2x2 Grid */}
+          {/* MCP Tools Grid */}
           <section className="xiya-card space-y-3 p-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
-                <h2 className="font-semibold">41 项闭环 MCP 工具目录 &amp; 官方 Agent SDK</h2>
+                <h2 className="font-semibold">
+                  {mcpToolCount > 0 ? `${mcpToolCount} 项` : ''}闭环 MCP 工具目录 &amp; 官方 Agent SDK
+                </h2>
                 <span className="xiya-badge tabular-nums bg-[var(--accent-soft)] border border-[var(--accent-border)] text-[var(--accent)]">
-                  41 工具
+                  {mcpToolCount > 0 ? `${mcpToolCount} 工具` : 'MCP 工具'}
                 </span>
               </div>
               <code className="xiya-badge font-mono bg-[var(--bg-chip)] border border-[var(--border)] text-xs text-[var(--muted)]">
@@ -569,6 +576,12 @@ console.log(await page.title());` : '';
             </div>
             <p className="text-xs text-[var(--muted)]">
               支持通过 <code>/mcp</code> 或官方零依赖 ES 模块 <code>tools/local-api/xiya-agent-sdk.mjs</code>（<code>createXiyaAgentClient</code> + WindMouse/Gaussian/LogNormal/Inertial 拟人化工具 + 团队视频派单与文件注入）实现拉单、下载媒体、拟人发布与回填全闭环。
+              v0.5.2 统一 Relay + Exit 出口模型同时覆盖浏览器与云手机。
+            </p>
+            <p className="text-xs text-[var(--muted)]">
+              {mcpToolCount > 0
+                ? `MCP 端点当前提供 ${mcpToolCount} 个在线工具；下方为常用工具分组（列出 ${listedMcpToolCount} 项）。`
+                : `下方为常用工具分组（列出 ${listedMcpToolCount} 项）。`}
             </p>
             <div className="grid gap-3 md:grid-cols-2">
               {mcpToolGroups.map((group) => (

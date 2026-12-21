@@ -1,5 +1,26 @@
 # 更新记录
 
+## 0.5.2（2026-12-21）
+
+- **统一 Relay + Exit 网络模型（零本机 VPN 依赖）**：
+  - 浏览器代理新增 `Relay + Exit` 模型：主/备 Relay 支持 `VLESS + Reality`（`xtls-rprx-vision`），支持 Relay 直出（`direct`，由 Relay 服务端按 `auth_user` 选择出口）与链式落地（`chain`，经 Relay 连接 SOCKS5/HTTP Exit）。
+  - 新增受管 `sing-box` 伴随进程（固定版本 1.14.8，SHA-256 校验，仅回环随机端口 + 随机 SOCKS5 认证，配置文件仅写本机受控目录并在就绪后清理，退出/异常自动回收，无 TUN/系统代理/管理员权限依赖）。
+  - `proxy_bridge` 继续保留 502 kill-switch（`X-Xiya-Kill-Switch: engaged`）与 SSRF 防护；Relay/Exit 断开或伴随进程退出时 fail-close，绝不回退本机直连。
+  - `test_proxy`/`ip_geo` 支持经 Relay 探测，返回 `viaRelay`、`relayName`、`sourcesCount`、`geoConfidence`（`full`/`partial`/`conflict`）与冲突告警 `conflicts`；单源超时不再静默变绿。
+  - VPN 订阅拉取支持经已配置 Relay 的代理（Tauri 命令新增可选 `proxyId`）。
+- **K30 云手机防漏与绑定闭环**：
+  - `edge_proxy_set` 支持 VPN 订阅节点库 `relayNodeId` / `exitNodeId`（VLESS + Reality 直接绑定或 Relay+Exit 双跳）与可选 `skipProbe`；默认绑定成功后自动执行真实出网拨测并持久化 `latestProbe`（`egressOk`、`exitIp`、`exitCountry`、`latencyMs`、`checkedAt`、`errorCode`）。
+  - `edge_proxy_get`、实例列表与 UI 水合最新拨测结果；仅 `egressOk=true` 显示绿灯，控制面 `healthy=true` 不再造成假阳性；绑定/停止自动失效旧探针。
+  - 新增一机一 IP 冲突检测（跨 K30 实例与浏览器环境、相同出口 IP/代理/绑定配置）与出口国家 vs 云机国家/时区/语言一致性告警（提示人工确认后对齐，不静默修改）。
+  - 保留 `engineType=1` 先清理旧绑定再下发的安全顺序与 `engineType=2` 原子覆盖。
+  - 订阅节点 TCP 测速文案明确标注“仅端口可达，不代表协议可用或真实出网”。
+- **UI / MCP / 日志**：
+  - 侧边栏 `API` 徽章与 API/帮助页改为读取后端实时在线 MCP 工具数（不再写死 `25 MCP`/`41`）。
+  - 修复左下角状态栏在窄/矮窗口下的截断与换行、设置按钮裁切；K30 表格代理列统一为 `节点名 · exitIp · 延迟 · 状态`，镜像列固定宽度并可 hover/复制完整值。
+  - 统一非法代理类型错误文案为“不支持的代理类型”；保持 `edge_create_instance.userProp` 与 `edge_update_user_prop.userProp` 的对象/字符串双形态一致；MCP `export_cookies` 去重并明确推荐 `export_storage_state`。
+  - 新增结构化脱敏运行日志 `data/logs/xiya.log`（JSON Lines，2 MiB × 5 轮转，记录启动、更新、代理/Relay 失败、K30 拨测失败与 panic，自动脱敏 Token/UUID/Reality 密钥/密码/Cookie）。
+- **兼容性**：桌面端 **v0.5.2**；Team Server 保持 **v0.8.0**，无需升级服务端；旧版 `ProxyConfig` / K30 绑定自动兼容（新增字段均为可选并带默认值）。
+
 ## 0.5.1（2026-12-20）
 
 - **云手机界面防闪修复（v0.5.0 实测反馈）**：

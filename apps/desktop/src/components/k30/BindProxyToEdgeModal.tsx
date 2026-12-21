@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Check, Loader2, Shield, Smartphone, X } from 'lucide-react';
 import { api } from '../../api';
-import type { ProxyView } from '../../types';
+import type { EgressConflict, ProxyView } from '../../types';
 import type { K30GlobalDefaultProxy, K30VpnNode } from '../../utils/vpnParser';
 import {
   isK30ProtocolUsable,
@@ -14,7 +14,10 @@ import {
   type K30HostConfig,
   type K30InstanceView,
   buildK30ProxyRequestFromVpnNode,
+  conflictsFromInstance,
+  conflictsFromProbe,
   defaultBypassIpsForHost,
+  extractEgressConflicts,
   normalizeInstanceRow,
   normalizeProxyProbeResult,
   parseCommaLines,
@@ -58,6 +61,7 @@ export function BindProxyToEdgeModal({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [conflictIds, setConflictIds] = useState<string[]>([]);
+  const [bindWarnings, setBindWarnings] = useState<EgressConflict[]>([]);
   const [setAsGlobal, setSetAsGlobal] = useState(false);
   useEscapeToClose(open, submitting, onClose);
   const probeGuardRef = useRef<ProbeSequenceGuard | null>(null);
@@ -103,6 +107,7 @@ export function BindProxyToEdgeModal({
     setTransitRef('');
     setSelectedIds([]);
     setConflictIds([]);
+    setBindWarnings([]);
     setError(null);
     setSetAsGlobal(false);
     setBypassIps('');
@@ -173,12 +178,110 @@ export function BindProxyToEdgeModal({
     return null;
   }, [transitRef, vpnTransitOptions, proxyTransitOptions]);
 
+  // 绑定前一机一 IP 预检：基于已加载实例的 proxyLabel / 代理身份 / latestProbe.exitIp
+  const bindConflictPreview = useMemo(() => {
+    const messages: string[] = [];
+    if (!proxy && !vpnNode) return messages;
+    const targetLabel = (proxy ? proxy.label : vpnNode ? vpnNode.name : '').trim();
+    const targetHost = (proxy ? proxy.host : vpnNode?.server ?? '').trim().toLowerCase();
+    const targetPort = proxy ? proxy.port || 0 : vpnNode?.port || 0;
+    const selectedSet = new Set(selectedIds);
+    const matchesTarget = (inst: K30InstanceView): boolean => {
+      const label = (inst.proxyLabel || '').trim();
+      if (label && targetLabel && label === targetLabel) return true;
+      const server = (inst.proxyServer || '').trim().toLowerCase();
+      const port = inst.proxyPort || 0;
+      return Boolean(
+        server && targetHost && port && targetPort && server === targetHost && port === targetPort
+      );
+    };
+    const boundToTarget = instances.filter(matchesTarget);
+    const othersOnTarget = boundToTarget.filter((inst) => !selectedSet.has(inst.dbId));
+    const selectedInstances = instances.filter((inst) => selectedSet.has(inst.dbId));
+
+    if (selectedIds.length > 1) {
+      messages.push(
+        `所选 ${selectedIds.length} 台云手机将共用同一出口节点「${targetLabel || '未命名'}」，可能共享出口 IP，建议一机一节点。`
+      );
+    }
+    if (othersOnTarget.length > 0) {
+      messages.push(
+        `出口节点「${targetLabel || '未命名'}」已被其他 ${othersOnTarget.length} 台云手机占用（${othersOnTarget
+          .map((inst) => inst.userName || inst.dbId)
+          .join('、')}），继续绑定将共享出口 IP。`
+      );
+    }
+    const lastCheckExitIp =
+      proxy?.lastCheck?.ok === true ? (proxy.lastCheck.exitIp ?? '').trim() : '';
+    const probeExitIp = (inst: K30InstanceView): string =>
+      inst.latestProbe?.egressOk === true ? (inst.latestProbe.exitIp ?? '').trim() : '';
+    const candidateExitIps = new Set<string>();
+    if (lastCheckExitIp) candidateExitIps.add(lastCheckExitIp);
+    for (const inst of boundToTarget) {
+      const ip = probeExitIp(inst);
+      if (ip) candidateExitIps.add(ip);
+    }
+    if (candidateExitIps.size > 0) {
+      for (const ip of candidateExitIps) {
+        const sharers = instances.filter((inst) => {
+          if (selectedSet.has(inst.dbId)) return false;
+          return probeExitIp(inst) === ip;
+        });
+        if (sharers.length > 0) {
+          messages.push(
+            `出口 IP ${ip} 已被其他云手机占用（${sharers
+              .map((inst) => inst.userName || inst.dbId)
+              .join('、')}），继续绑定可能共享出口 IP。`
+          );
+        }
+      }
+    }
+    if (selectedInstances.length > 1) {
+      const exitIpOwners = new Map<string, string[]>();
+      for (const inst of selectedInstances) {
+        const ip = probeExitIp(inst);
+        if (!ip) continue;
+        const list = exitIpOwners.get(ip) ?? [];
+        list.push(inst.userName || inst.dbId);
+        exitIpOwners.set(ip, list);
+      }
+      for (const [ip, owners] of exitIpOwners) {
+        if (owners.length > 1) {
+          messages.push(
+            `所选云手机中存在相同出口 IP ${ip}（${owners.join('、')}），绑定后将共享出口 IP。`
+          );
+        }
+      }
+    }
+    const knownMessages = new Set(messages);
+    for (const inst of instances) {
+      if (!selectedSet.has(inst.dbId) && !matchesTarget(inst)) continue;
+      for (const conflict of conflictsFromInstance(inst)) {
+        const text = (conflict.message || '').trim();
+        if (text && !knownMessages.has(text)) {
+          knownMessages.add(text);
+          messages.push(text);
+        }
+      }
+    }
+    return messages;
+  }, [proxy, vpnNode, instances, selectedIds]);
+
   if (!open || (!proxy && !vpnNode)) return null;
   const activeLabel = proxy ? proxy.label : vpnNode ? vpnNode.name : '';
   const activeType = proxy ? proxy.proxyType : vpnNode ? vpnNode.protocol : '';
   const k30Compat = isK30SupportedProtocol(activeType);
   const protocolWarning = k30ProtocolWarning(activeType);
   const protocolBlocked = protocolWarning?.level === 'unsupported';
+  const conflictNotices: string[] = [];
+  for (const msg of bindConflictPreview) {
+    const trimmed = msg.trim();
+    if (trimmed && !conflictNotices.includes(trimmed)) conflictNotices.push(trimmed);
+  }
+  for (const conflict of bindWarnings) {
+    const trimmed = (conflict.message || '').trim();
+    if (trimmed && !conflictNotices.includes(trimmed)) conflictNotices.push(trimmed);
+  }
 
   const triggerEgressProbe = (
     targetHostId: string,
@@ -202,6 +305,13 @@ export function BindProxyToEdgeModal({
           if (!result) {
             onNotify(`「${label}」出网拨测返回格式无法识别`, 'error');
             return;
+          }
+          const conflicts = conflictsFromProbe(result);
+          if (conflicts.length > 0) {
+            onNotify(
+              `一机一 IP 告警「${label}」：${conflicts[0].message}${conflicts.length > 1 ? `（共 ${conflicts.length} 项）` : ''}`,
+              'error'
+            );
           }
           if (!result.egressOk) {
             onNotify(`「${label}」出网不通 (${result.error || 'EGRESS_FAILED'})`, 'error');
@@ -243,6 +353,8 @@ export function BindProxyToEdgeModal({
     const bound: Array<{ dbId: string; seq: number }> = [];
     const newConflicts: string[] = [];
     const failed: string[] = [];
+    const returnedConflicts: EgressConflict[] = [];
+    const conflictKeys = new Set<string>();
     const guard = probeGuardRef.current!;
     guard.setActiveHost(hostId);
 
@@ -252,8 +364,9 @@ export function BindProxyToEdgeModal({
         if (switchLegacyFirst) {
           await api.k30ProxyStop(hostId, dbId, true);
         }
+        let response: Record<string, unknown> | null = null;
         if (vpnNode) {
-          await api.k30ProxySet(
+          response = await api.k30ProxySet(
             hostId,
             dbId,
             buildK30ProxyRequestFromVpnNode(
@@ -261,18 +374,33 @@ export function BindProxyToEdgeModal({
               selectedTransit?.kind === 'vpn' ? selectedTransit.node : null,
               bypassIpList
             ),
-            proxyTransitId
+            proxyTransitId,
+            { skipProbe: true }
           );
         } else if (proxy) {
-          await api.k30ProxySetFromXiya(
+          response = await api.k30ProxySetFromXiya(
             hostId,
             dbId,
             proxy.id,
             proxyTransitId,
             bypassIpList,
             [],
-            vpnTransitRequest
+            vpnTransitRequest,
+            { skipProbe: true }
           );
+        }
+        for (const conflict of extractEgressConflicts(response)) {
+          const key = [
+            conflict.kind,
+            conflict.severity,
+            conflict.exitIp ?? '',
+            conflict.proxyId ?? '',
+            conflict.message,
+            (conflict.endpoints ?? []).join(',')
+          ].join('|');
+          if (conflictKeys.has(key)) continue;
+          conflictKeys.add(key);
+          returnedConflicts.push(conflict);
         }
         okCount++;
         bound.push({ dbId, seq: bindSeq });
@@ -288,6 +416,7 @@ export function BindProxyToEdgeModal({
 
     setSubmitting(false);
     setConflictIds(newConflicts);
+    setBindWarnings(returnedConflicts);
 
     if (okCount > 0) {
       const globalDefaultEligible =
@@ -306,6 +435,12 @@ export function BindProxyToEdgeModal({
         }
       }
       onNotify(`已将节点「${activeLabel}」绑定至 ${okCount} 台云手机`, 'success');
+      if (returnedConflicts.length > 0) {
+        onNotify(
+          `一机一 IP 告警：${returnedConflicts[0].message}${returnedConflicts.length > 1 ? `（共 ${returnedConflicts.length} 项）` : ''}`,
+          'error'
+        );
+      }
       for (const item of bound) triggerEgressProbe(hostId, item.dbId, activeLabel, item.seq);
       void loadInstances(hostId);
     }
@@ -313,7 +448,7 @@ export function BindProxyToEdgeModal({
       setError(`以下 ${newConflicts.length} 台云手机正在使用旧版代理，可点击下方按钮一键切换。`);
     } else if (failed.length > 0) {
       setError(failed.join('；'));
-    } else if (okCount === targetIds.length) {
+    } else if (okCount === targetIds.length && returnedConflicts.length === 0) {
       onClose();
     }
   };
@@ -363,6 +498,23 @@ export function BindProxyToEdgeModal({
           </div>
         )}
 
+        {conflictNotices.length > 0 && (
+          <div
+            role="alert"
+            className="rounded-lg border border-[var(--warning)]/50 bg-[var(--warning-soft)] px-3 py-2 text-xs text-[var(--warning)] space-y-1"
+          >
+            <div className="flex items-start gap-2 font-medium">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>一机一 IP 告警：</span>
+            </div>
+            <ul className="list-disc pl-8 space-y-0.5">
+              {conflictNotices.map((msg, idx) => (
+                <li key={`${idx}-${msg}`}>{msg}</li>
+              ))}
+            </ul>
+          </div>
+        )}
+
         {hosts.length === 0 && !loading ? (
           <div className="xiya-subtle rounded-lg p-4 text-xs text-[var(--text-secondary)] space-y-1.5">
             <div className="font-medium text-[var(--text)]">尚未配置云手机宿主机</div>
@@ -378,6 +530,7 @@ export function BindProxyToEdgeModal({
                   onChange={(e) => {
                     const next = e.target.value;
                     setHostId(next);
+                    setBindWarnings([]);
                     const nextHost = hosts.find((h) => h.id === next);
                     setBypassIps(defaultBypassIpsForHost(nextHost?.baseUrl ?? '').join(', '));
                     void loadInstances(next);

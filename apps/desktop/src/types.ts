@@ -36,6 +36,45 @@ export interface IpCheckResult {
   sources?: GeoSourceVote[];
   geoConflict?: boolean;
   geoNote?: string | null;
+  viaRelay?: boolean;
+  relayName?: string | null;
+  sourcesCount?: number;
+  geoConfidence?: 'full' | 'partial' | 'conflict' | 'unknown' | string;
+  conflicts?: EgressConflict[];
+}
+
+export interface EgressConflict {
+  kind: string;
+  severity: string;
+  message: string;
+  endpoints?: string[];
+  exitIp?: string | null;
+  proxyId?: string | null;
+}
+
+export interface GeoWarning {
+  code: string;
+  message: string;
+}
+
+export interface ProxyRelayView {
+  exitMode: 'relay' | 'chain' | string;
+  primaryName: string;
+  primaryServer: string;
+  primaryPort: number;
+  backupName?: string | null;
+  backupServer?: string | null;
+  backupPort?: number | null;
+  hasPrimaryUri: boolean;
+  hasBackupUri: boolean;
+}
+
+export interface ProxyRelayInput {
+  primaryUri?: string;
+  backupUri?: string;
+  primaryName?: string;
+  backupName?: string;
+  exitMode?: 'relay' | 'chain' | string;
 }
 
 export interface ProfileGuardrails {
@@ -83,6 +122,7 @@ export interface ProxyView {
   hasPassword: boolean;
   expectedCountry: string;
   lastCheck?: IpCheckResult | null;
+  relay?: ProxyRelayView | null;
 }
 
 export interface ExtensionItem {
@@ -196,6 +236,7 @@ export interface LocalApiStatus {
   allowProxyOrigins: string[];
   address: string | null;
   error: string | null;
+  mcpToolCount?: number;
 }
 
 export interface SessionTabSummary {
@@ -229,6 +270,7 @@ export interface AppStateResponse {
   kernels: KernelInfo[];
   dataDir: string;
   dpapiProtected: boolean;
+  mcpToolCount?: number;
 }
 
 export interface CreateProfileInput {
@@ -279,12 +321,14 @@ export interface CreateProfileInput {
 
 export interface CreateProxyInput {
   label: string;
-  proxyType: 'http' | 'socks5';
+  proxyType: 'http' | 'socks5' | 'direct' | string;
   host: string;
   port: number;
   username?: string;
   password?: string;
   expectedCountry?: string;
+  relay?: ProxyRelayInput | null;
+  removeRelay?: boolean;
 }
 
 export interface ExportedCookies {

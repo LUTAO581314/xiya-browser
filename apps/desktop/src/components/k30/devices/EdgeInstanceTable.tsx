@@ -7,6 +7,8 @@ import { EdgeNodePicker } from '../EdgeNodePicker';
 import {
   buildVmosMcpConfigSnippet,
   computeK30ProxyStatus,
+  detectK30ProxyConfigProblem,
+  formatK30ProxyTag,
   matchInstanceToNode,
   statusTone,
   type K30InstanceAction,
@@ -103,8 +105,8 @@ export function EdgeInstanceTable({
                 状态
               </th>
               <th className="py-2.5 px-2 font-medium">机型 / Android</th>
-              <th className="py-2.5 px-2 font-medium min-w-[280px] whitespace-nowrap">代理节点（点击快选）</th>
-              <th className="py-2.5 px-2 font-medium min-w-[220px] whitespace-nowrap">镜像版本</th>
+              <th className="py-2.5 px-2 font-medium w-[380px] min-w-[320px] max-w-[420px] whitespace-nowrap">代理节点（点击快选）</th>
+              <th className="py-2.5 px-2 font-medium w-[200px] max-w-[200px] whitespace-nowrap">镜像版本</th>
               <th className="py-2.5 px-2 font-medium cursor-pointer" onClick={() => onToggleSort('createdAt')}>
                 创建时间
               </th>
@@ -124,6 +126,20 @@ export function EdgeInstanceTable({
                 const matched = matchInstanceToNode(inst, proxies, vpnNodes);
                 const matchedKey = matched ? `${matched.source}:${matched.id}` : null;
                 const adbCmd = inst.adbPort ? `${hostIp}:${inst.adbPort}` : '-';
+                const probe = proxyProbes[inst.dbId];
+                const proxyStatus = computeK30ProxyStatus(probe, {
+                  engineType: inst.proxyEngineType,
+                  appliedRev: inst.proxyAppliedRev,
+                  protocol: inst.proxyType,
+                  proxyRaw: inst.proxyRaw
+                });
+                const proxyConfigProblem = detectK30ProxyConfigProblem(inst.proxyRaw, inst.proxyType);
+                const proxyTag = formatK30ProxyTag({
+                  proxyLabel: inst.proxyLabel,
+                  status: proxyStatus,
+                  probe,
+                  fallbackLabel: proxyConfigProblem?.message
+                });
 
                 return (
                   <tr key={inst.dbId} className="border-b border-[var(--border)]/60 hover:bg-[var(--bg-subtle)]/40">
@@ -172,11 +188,11 @@ export function EdgeInstanceTable({
                       <div className="text-[var(--text)]">{inst.adiName}</div>
                       <div className="text-[10px] text-[var(--muted)]">Android {inst.aospVersion}</div>
                     </td>
-                    <td className="py-2 px-2 min-w-[280px]">
-                      <div className="flex flex-col gap-1">
-                        <div className="flex items-center gap-1.5">
+                    <td className="py-2 px-2 w-[380px] min-w-[320px] max-w-[420px]">
+                      <div className="flex items-center gap-1.5 min-w-0 max-w-[380px]">
+                        <div className={inst.proxyLabel ? 'min-w-0 flex-1 [&>button]:!max-w-full [&>button]:!w-full' : 'min-w-0'}>
                           <EdgeNodePicker
-                            currentLabel={inst.proxyLabel}
+                            currentLabel={inst.proxyLabel ? proxyTag : ''}
                             hasTransit={inst.hasTransit}
                             matchedKey={matchedKey}
                             proxies={proxies}
@@ -191,14 +207,10 @@ export function EdgeInstanceTable({
                         </div>
                         {inst.proxyLabel && (
                           <ProxyEgressBadge
-                            status={computeK30ProxyStatus(proxyProbes[inst.dbId], {
-                              engineType: inst.proxyEngineType,
-                              appliedRev: inst.proxyAppliedRev,
-                              protocol: inst.proxyType,
-                              proxyRaw: inst.proxyRaw
-                            })}
+                            status={proxyStatus}
                             probing={probingIds.includes(inst.dbId)}
                             busy={busyProxyIds.includes(inst.dbId)}
+                            hideLabel
                             onProbe={() =>
                               scheduleProbe(hostId, inst.dbId, {
                                 announce: true,
@@ -209,8 +221,24 @@ export function EdgeInstanceTable({
                         )}
                       </div>
                     </td>
-                    <td className="py-2 px-2 whitespace-nowrap font-mono text-[10px] text-[var(--muted)]" title={inst.image}>
-                      {inst.image || '-'}
+                    <td className="py-2 px-2 w-[200px] max-w-[200px]">
+                      <div
+                        className="w-[180px] max-w-[180px] truncate font-mono text-[10px] text-[var(--muted)]"
+                        title={inst.image || '-'}
+                      >
+                        {inst.image ? (
+                          <button
+                            type="button"
+                            className="block w-full max-w-[180px] truncate text-left font-mono text-[10px] text-[var(--muted)] hover:text-[var(--text)] hover:underline cursor-pointer"
+                            title={`${inst.image}（点击复制）`}
+                            onClick={() => void onCopyText(inst.image, '镜像版本')}
+                          >
+                            {inst.image}
+                          </button>
+                        ) : (
+                          '-'
+                        )}
+                      </div>
                     </td>
                     <td className="py-2 px-2 whitespace-nowrap font-mono text-[10px] text-[var(--muted)]">
                       {inst.createdAt || '-'}

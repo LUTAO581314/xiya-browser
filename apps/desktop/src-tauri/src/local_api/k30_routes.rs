@@ -4,7 +4,12 @@ use serde_json::{json, Value};
 use super::rest::query_param;
 use super::{respond, success, HttpResponse};
 use crate::k30::client::K30Client;
-use crate::k30::commands::{build_xiya_proxy_request_in, list_hosts_in, resolve_host_in};
+use crate::k30::commands::{
+    attach_probes_to_instances, attach_probes_to_overview, bind_request_in,
+    build_xiya_proxy_request_in, get_proxy_in, list_hosts_in, probe_and_persist_in,
+    resolve_host_in, resolve_vpn_node_in, stop_proxy_in, BindingMeta,
+};
+use crate::k30::egress::{build_relay_exit_request, vpn_node_to_proxy_request};
 use crate::k30::models::{
     sanitize_instance_json, K30CreateInstanceInput, K30Error, K30ErrorCode, K30InstanceAction,
     K30ProxyRequest,
@@ -78,6 +83,7 @@ pub(super) async fn handle_edge_rest(
                                 *item = sanitize_instance_json(item);
                             }
                         }
+                        attach_probes_to_overview(ctx, host_id.as_deref(), &mut data);
                         success(data)
                     }
                     Err(err) => k30_http_error(err),
@@ -89,7 +95,9 @@ pub(super) async fn handle_edge_rest(
             match client_for(ctx, host_id.as_deref()) {
                 Ok(client) => match client.list_instances().await {
                     Ok(list) => {
-                        let sanitized: Vec<Value> = list.iter().map(sanitize_instance_json).collect();
+                        let mut sanitized: Vec<Value> =
+                            list.iter().map(sanitize_instance_json).collect();
+                        attach_probes_to_instances(ctx, host_id.as_deref(), &mut sanitized);
                         success(json!(sanitized))
                     }
                     Err(err) => k30_http_error(err),
@@ -156,53 +164,141 @@ pub(super) async fn handle_edge_rest(
             }
         }
         ("GET", ["", "api", "v1", "edge", "instances", db_id, "proxy"]) => {
-            match client_for(ctx, host_id.as_deref()) {
-                Ok(client) => match client.proxy_get(db_id).await {
-                    Ok(data) => success(data),
-                    Err(err) => k30_http_error(err),
-                },
+            match get_proxy_in(ctx, host_id.as_deref(), db_id).await {
+                Ok(data) => success(data),
                 Err(err) => k30_http_error(err),
             }
         }
         ("POST", ["", "api", "v1", "edge", "instances", db_id, "proxy"]) => {
-            let req_res = if let Some(proxy_id) = body.get("proxyId").and_then(Value::as_str) {
+            let skip_probe = body
+                .get("skipProbe")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let switch_legacy = body
+                .get("switchFromLegacy")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let relay_node_id = body
+                .get("relayNodeId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let exit_node_id = body
+                .get("exitNodeId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let node_binding = relay_node_id.is_some() || exit_node_id.is_some();
+            let (req_res, meta, transit_id): (Result<K30ProxyRequest, K30Error>, BindingMeta, Option<String>) =
+                if node_binding {
+                    let relay = match relay_node_id.as_deref() {
+                        Some(id) => match resolve_vpn_node_in(ctx, id) {
+                            Ok(node) => Some(node),
+                            Err(err) => return Some(k30_http_error(err)),
+                        },
+                        None => None,
+                    };
+                    let exit = match exit_node_id.as_deref() {
+                        Some(id) => match resolve_vpn_node_in(ctx, id) {
+                            Ok(node) => Some(node),
+                            Err(err) => return Some(k30_http_error(err)),
+                        },
+                        None => None,
+                    };
+                    let built = match (relay.as_ref(), exit.as_ref()) {
+                        (Some(relay), Some(exit)) => build_relay_exit_request(relay, exit),
+                        (Some(relay), None) => vpn_node_to_proxy_request(relay),
+                        (None, Some(exit)) => vpn_node_to_proxy_request(exit),
+                        (None, None) => Err(K30Error::invalid_input(
+                            "请提供 relayNodeId 或 exitNodeId",
+                        )),
+                    };
+                    let label = built.as_ref().ok().and_then(|r| r.name.clone());
+                    (
+                        built,
+                        BindingMeta {
+                            relay_node_id,
+                            exit_node_id,
+                            label,
+                            ..Default::default()
+                        },
+                        None,
+                    )
+                } else if let Some(proxy_id) = body.get("proxyId").and_then(Value::as_str) {
                 let transit_id = body.get("transitProxyId").and_then(Value::as_str);
-                build_xiya_proxy_request_in(
-                    ctx,
-                    proxy_id,
-                    transit_id,
-                    parse_string_list(body, "bypassIpList"),
-                    parse_string_list(body, "bypassDomainList"),
-                )
-            } else {
-                serde_json::from_value::<K30ProxyRequest>(body.clone()).map_err(|err| {
-                    K30Error::invalid_input(format!("代理配置参数无效: {err}"))
-                })
-            };
+                    (
+                        build_xiya_proxy_request_in(
+                            ctx,
+                            proxy_id,
+                            transit_id,
+                            parse_string_list(body, "bypassIpList"),
+                            parse_string_list(body, "bypassDomainList"),
+                        ),
+                        BindingMeta {
+                            proxy_id: Some(proxy_id.to_string()),
+                            label: Some(proxy_id.to_string()),
+                            ..Default::default()
+                        },
+                        transit_id.map(ToString::to_string),
+                    )
+                } else {
+                    let mut clean = body.clone();
+                    if let Some(obj) = clean.as_object_mut() {
+                        for key in [
+                            "hostId",
+                            "skipProbe",
+                            "switchFromLegacy",
+                            "relayNodeId",
+                            "exitNodeId",
+                        ] {
+                            obj.remove(key);
+                        }
+                    }
+                    let built = serde_json::from_value::<K30ProxyRequest>(clean).map_err(|err| {
+                        K30Error::invalid_input(format!("代理配置参数无效: {err}"))
+                    });
+                    let label = built.as_ref().ok().and_then(|r| r.name.clone());
+                    (
+                        built,
+                        BindingMeta {
+                            label,
+                            ..Default::default()
+                        },
+                        None,
+                    )
+                };
             let req = match req_res {
                 Ok(r) => r,
                 Err(err) => return Some(k30_http_error(err)),
             };
-            match client_for(ctx, host_id.as_deref()) {
-                Ok(client) => {
-                    // K30 CBS 1.1.9.3.1 requires clearing both bindings before
-                    // a rebind; `switchFromLegacy` remains accepted for compat.
-                    let out = client.proxy_replace(db_id, &req).await;
-                    match out {
-                        Ok(data) => success(data),
-                        Err(err) => k30_http_error(err),
-                    }
-                }
+            match bind_request_in(
+                ctx,
+                host_id.as_deref(),
+                db_id,
+                req,
+                transit_id.as_deref(),
+                switch_legacy,
+                skip_probe,
+                meta,
+            )
+            .await
+            {
+                Ok(data) => success(data),
+                Err(err) => k30_http_error(err),
+            }
+        }
+        ("POST", ["", "api", "v1", "edge", "instances", db_id, "proxy", "probe"]) => {
+            match probe_and_persist_in(ctx, host_id.as_deref(), db_id).await {
+                Ok(data) => success(data),
                 Err(err) => k30_http_error(err),
             }
         }
         ("POST", ["", "api", "v1", "edge", "instances", db_id, "proxy", "stop"]) => {
             let legacy = body.get("legacy").and_then(Value::as_bool).unwrap_or(false);
-            match client_for(ctx, host_id.as_deref()) {
-                Ok(client) => match client.proxy_stop(db_id, legacy).await {
-                    Ok(data) => success(data),
-                    Err(err) => k30_http_error(err),
-                },
+            match stop_proxy_in(ctx, host_id.as_deref(), db_id, legacy).await {
+                Ok(data) => success(data),
                 Err(err) => k30_http_error(err),
             }
         }

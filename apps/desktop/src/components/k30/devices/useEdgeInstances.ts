@@ -4,6 +4,7 @@ import type { K30GlobalDefaultProxy, K30VpnNode } from '../../../utils/vpnParser
 import {
   BoundedProbeQueue,
   ProbeSequenceGuard,
+  conflictsFromProbe,
   defaultBypassIpsForHost,
   enrichInstanceWithProxy,
   k30ProbeResultFromError,
@@ -32,6 +33,39 @@ import {
 import type { EdgeNotify, ScheduleProbeOptions } from './types';
 
 const PROBE_CONCURRENCY = 2;
+
+function probeCheckedAtValue(probe: K30ProxyProbeResult | null | undefined): number | null {
+  const raw = probe?.checkedAt;
+  return typeof raw === 'number' && Number.isFinite(raw) ? raw : null;
+}
+
+function conflictsSignature(conflicts: { kind: string; exitIp?: string | null; proxyId?: string | null; message: string }[]): string {
+  return conflicts
+    .map((c) => `${c.kind}|${c.exitIp ?? ''}|${c.proxyId ?? ''}|${c.message}`)
+    .join('||');
+}
+
+function removeConflictSignatureIfUnused(
+  notifiedByDb: Map<string, string>,
+  notifiedSignatures: Set<string>,
+  signature: string
+): void {
+  for (const value of notifiedByDb.values()) {
+    if (value === signature) return;
+  }
+  notifiedSignatures.delete(signature);
+}
+
+function forgetConflictNotification(
+  notifiedByDb: Map<string, string>,
+  notifiedSignatures: Set<string>,
+  dbId: string
+): void {
+  const previous = notifiedByDb.get(dbId);
+  if (!previous) return;
+  notifiedByDb.delete(dbId);
+  removeConflictSignatureIfUnused(notifiedByDb, notifiedSignatures, previous);
+}
 
 export function useEdgeInstances(notify: EdgeNotify) {
   const [hosts, setHosts] = useState<K30HostConfig[]>([]);
@@ -89,6 +123,8 @@ export function useEdgeInstances(notify: EdgeNotify) {
   const instancesHostIdRef = useRef('');
   const thumbsAttemptedHostRef = useRef<string | null>(null);
   const thumbsRequestSeqRef = useRef(0);
+  const notifiedConflictRef = useRef<Map<string, string>>(new Map());
+  const notifiedConflictSignaturesRef = useRef<Set<string>>(new Set());
   const probeGuardRef = useRef<ProbeSequenceGuard | null>(null);
   if (!probeGuardRef.current) probeGuardRef.current = new ProbeSequenceGuard();
   const probeQueueRef = useRef<BoundedProbeQueue | null>(null);
@@ -184,7 +220,19 @@ export function useEdgeInstances(notify: EdgeNotify) {
         setProxyProbes((prev) => {
           const next: Record<string, K30ProxyProbeResult> = {};
           for (const inst of enriched) {
-            if (inst.proxyLabel && prev[inst.dbId]) next[inst.dbId] = prev[inst.dbId];
+            if (!inst.proxyLabel) continue;
+            const existing = prev[inst.dbId];
+            const latest = inst.latestProbe ?? null;
+            if (existing) {
+              const existingAt = probeCheckedAtValue(existing);
+              const latestAt = probeCheckedAtValue(latest);
+              next[inst.dbId] =
+                latest && latestAt !== null && (existingAt === null || latestAt > existingAt)
+                  ? latest
+                  : existing;
+            } else if (latest) {
+              next[inst.dbId] = latest;
+            }
           }
           return next;
         });
@@ -217,6 +265,8 @@ export function useEdgeInstances(notify: EdgeNotify) {
     // 切换宿主机时清空拨测结果与排队任务，并使旧宿主机的在途拨测全部失效
     probeQueueRef.current?.clearPending();
     probeGuardRef.current?.setActiveHost(activeHostKey);
+    notifiedConflictRef.current.clear();
+    notifiedConflictSignaturesRef.current.clear();
     setProxyProbes({});
     setProbingIds([]);
     // 缩略图按宿主机维度重新尝试：清理旧宿主机画面缓存并重置自动尝试标记
@@ -315,6 +365,11 @@ export function useEdgeInstances(notify: EdgeNotify) {
       delete next[dbId];
       return next;
     });
+    forgetConflictNotification(
+      notifiedConflictRef.current,
+      notifiedConflictSignaturesRef.current,
+      dbId
+    );
     setProbingIds((prev) => (prev.includes(dbId) ? prev.filter((id) => id !== dbId) : prev));
   }, []);
 
@@ -395,6 +450,33 @@ export function useEdgeInstances(notify: EdgeNotify) {
             if (!isProbeCurrent(hostId, dbId, seq)) return;
             setProxyProbes((prev) => ({ ...prev, [dbId]: result }));
             setProbingIds((prev) => prev.filter((id) => id !== dbId));
+            const conflicts = conflictsFromProbe(result);
+            if (conflicts.length > 0) {
+              const signature = conflictsSignature(conflicts);
+              const previous = notifiedConflictRef.current.get(dbId);
+              if (previous && previous !== signature) {
+                notifiedConflictRef.current.delete(dbId);
+                removeConflictSignatureIfUnused(
+                  notifiedConflictRef.current,
+                  notifiedConflictSignaturesRef.current,
+                  previous
+                );
+              }
+              notifiedConflictRef.current.set(dbId, signature);
+              if (!notifiedConflictSignaturesRef.current.has(signature)) {
+                notifiedConflictSignaturesRef.current.add(signature);
+                notifyRef.current(
+                  `一机一 IP 告警${label ? `「${label}」` : ''}：${conflicts[0].message}${conflicts.length > 1 ? `（共 ${conflicts.length} 项）` : ''}`,
+                  'error'
+                );
+              }
+            } else {
+              forgetConflictNotification(
+                notifiedConflictRef.current,
+                notifiedConflictSignaturesRef.current,
+                dbId
+              );
+            }
             if (announce) {
               if (result.egressOk) {
                 notifyRef.current(

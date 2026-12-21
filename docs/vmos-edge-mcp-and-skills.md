@@ -1,6 +1,6 @@
 # VMOS Edge 原生 MCP SSE 与官方 Skills 轻量复用指南
 
-> Xiya Browser `v0.5.0` 采用**轻量双 MCP 协同架构**：不向桌面端打包重型 LangChain / `better-sqlite3` 依赖，而是让任意 AI Agent / `ai-huoke` 同时连接：
+> Xiya Browser `v0.5.2` 采用**轻量双 MCP 协同架构**：不向桌面端打包重型 LangChain / `better-sqlite3` 依赖，而是让任意 AI Agent / `ai-huoke` 同时连接：
 > 1. **Xiya 41 工具 MCP**：负责宿主机管理、建机/克隆/一键新机、透明代理（K30 内置 mihomo TPROXY，每实例独立 FFI mihomo + `transit` 链式 + 真实出网拨测）、PC 指纹浏览器与团队派单。
 > 2. **VMOS Edge 每台云机原生 Control MCP SSE**：直接暴露 Android 官方 UI 节点树检查、控件点击/输入、页面观察与自动化原语。
 
@@ -29,7 +29,7 @@
 }
 ```
 
-> **安全红线**：`18182` 与 `18185` 端口仅限受信任局域网内访问，严禁直接暴露到公网。远程团队协作请通过 Xiya 反向中继（`/relay/<hostId>/remote`）。团队共享云手机（v0.5.0 新增）需将 Team Server 同步升级到 v0.8.0，成员经 `ws_bin_v2` 有序无损通道看 H.264 投屏/触控；1 路 H.264 建议带宽 ≥2 Mbps，小带宽可降级截图操控；`viewer` 只读且 `touch` 返回 `403 REMOTE_ROLE_FORBIDDEN`，`operator` 持 90s TTL 独占锁；老 Team Server v0.7.1 会返回 `requires Team Server v0.8.0` 结构化升级提示。
+> **安全红线**：`18182` 与 `18185` 端口仅限受信任局域网内访问，严禁直接暴露到公网。远程团队协作请通过 Xiya 反向中继（`/relay/<hostId>/remote`）。团队共享云手机（v0.5.2 新增）需将 Team Server 同步升级到 v0.8.0，成员经 `ws_bin_v2` 有序无损通道看 H.264 投屏/触控；1 路 H.264 建议带宽 ≥2 Mbps，小带宽可降级截图操控；`viewer` 只读且 `touch` 返回 `403 REMOTE_ROLE_FORBIDDEN`，`operator` 持 90s TTL 独占锁；老 Team Server v0.7.1 会返回 `requires Team Server v0.8.0` 结构化升级提示。
 
 ---
 

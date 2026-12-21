@@ -112,7 +112,7 @@ const TAB_HEADERS: Record<MainTabId, { title: string; subtitle: string }> = {
   },
   api: {
     title: 'API',
-    subtitle: '本地 REST API、41 工具 MCP 接入、运行会话人工接管与远程监工'
+    subtitle: '本地 REST API、MCP 工具接入、运行会话人工接管与远程监工'
   },
   settings: {
     title: '设置',
@@ -314,6 +314,7 @@ export default function App() {
   }
 
   const { settings, groups, profiles, proxies, extensions, runningSessions, kernels, dataDir, dpapiProtected } = appState;
+  const mcpToolCount = appState.mcpToolCount ?? 0;
   const resources = teamCatalog?.scope === teamCatalogScope ? teamCatalog.resources : [];
   const resourceCreators = (kind: TeamResourceKind) => {
     const map = new Map<string, string>();
@@ -700,7 +701,7 @@ export default function App() {
     if (tab.id === 'profiles') countChip = profiles.length;
     else if (tab.id === 'proxies') countChip = proxies.length;
     else if (tab.id === 'extensions') countChip = extensions.length;
-    else if (tab.id === 'api') countChip = '41 MCP';
+    else if (tab.id === 'api') countChip = mcpToolCount > 0 ? `${mcpToolCount} MCP` : 'MCP';
 
     return (
       <button
@@ -877,35 +878,42 @@ export default function App() {
       {/* Main Split: Grouped Sidebar (w-52) + Workspace */}
       <div className="flex-1 flex min-h-0">
         <aside
-          className="w-56 border-r border-[var(--border)] p-2.5 flex flex-col gap-2 shrink-0 min-h-0 overflow-y-auto"
+          className="w-56 border-r border-[var(--border)] p-2.5 flex flex-col gap-2 shrink-0 min-h-0 overflow-hidden"
           style={{ background: 'var(--bg-sidebar)', backdropFilter: 'var(--blur)' }}
         >
-          <div className="space-y-1 shrink-0">
-            <div className="px-2.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--muted)]">
-              核心工作台
+          <div className="flex-1 min-h-0 overflow-y-auto space-y-2">
+            <div className="space-y-1">
+              <div className="px-2.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--muted)]">
+                核心工作台
+              </div>
+              {CORE_NAV_TABS.map(renderNavItem)}
             </div>
-            {CORE_NAV_TABS.map(renderNavItem)}
+
+            <div className="space-y-1">
+              <div className="px-2.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--muted)]">
+                协同与自动化
+              </div>
+              {collabTabs.map(renderNavItem)}
+            </div>
           </div>
 
-          <div className="space-y-1 shrink-0">
-            <div className="px-2.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--muted)]">
-              协同与自动化
-            </div>
-            {collabTabs.map(renderNavItem)}
-          </div>
-
-          <div className="mt-auto pt-2 border-t border-[var(--border)] space-y-1.5 shrink-0">
+          <div className="pt-2 border-t border-[var(--border)] space-y-1.5 shrink-0">
             <div className="xiya-subtle p-2.5 space-y-1.5 text-[11px]">
-              <div className="flex items-center justify-between gap-1.5">
-                <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text-secondary)]">
-                  <ShieldCheck className="w-3.5 h-3.5 text-[var(--success)]" aria-hidden="true" />
-                  {dpapiProtected ? 'DPAPI 加密 · 零遥测' : api.isTauri() ? '配置加密 · 零遥测' : '零遥测 · 本地存储'}
+              <div className="flex items-center justify-between gap-1.5 min-w-0">
+                <span
+                  className="inline-flex items-center gap-1.5 min-w-0 font-medium text-[var(--text-secondary)] whitespace-nowrap"
+                  title={dpapiProtected ? 'DPAPI 加密 · 零遥测' : api.isTauri() ? '配置加密 · 零遥测' : '零遥测 · 本地存储'}
+                >
+                  <ShieldCheck className="w-3.5 h-3.5 shrink-0 text-[var(--success)]" aria-hidden="true" />
+                  <span className="truncate whitespace-nowrap">
+                    {dpapiProtected ? 'DPAPI 加密 · 零遥测' : api.isTauri() ? '配置加密 · 零遥测' : '零遥测 · 本地存储'}
+                  </span>
                 </span>
               </div>
-              <div className="flex items-center justify-between gap-1.5 text-[var(--muted)]">
+              <div className="flex items-center justify-between gap-1.5 min-w-0 text-[var(--muted)]">
                 <span className="inline-flex items-center gap-1 min-w-0">
                   <Cpu className="w-3 h-3 shrink-0" aria-hidden="true" />
-                  <span className="font-mono">Chromium</span>
+                  <span className="font-mono truncate">Chromium</span>
                 </span>
                 <span
                   className="shrink-0 whitespace-nowrap"
@@ -914,24 +922,26 @@ export default function App() {
                   {activeKernelInfo?.installed ? '就绪' : '未安装'}
                 </span>
               </div>
-              <div
-                className="pl-4 font-mono text-[10px] text-[var(--muted)] whitespace-nowrap"
-                title={`Chromium ${settings.kernelVersion}`}
-              >
-                {settings.kernelVersion}
+              <div className="flex items-center pl-4 min-w-0">
+                <span
+                  className="min-w-0 truncate font-mono text-[10px] text-[var(--muted)]"
+                  title={`Chromium ${settings.kernelVersion}`}
+                >
+                  {settings.kernelVersion}
+                </span>
               </div>
             </div>
 
             <button
               type="button"
               onClick={() => setActiveTab('settings')}
-              className="xiya-btn relative w-full flex items-center justify-between gap-2 px-2.5 py-2 text-xs font-medium cursor-pointer hover:bg-[var(--bg-hover)]"
+              className="xiya-btn relative w-full shrink-0 flex items-center justify-between gap-2 px-2.5 py-2 text-xs font-medium cursor-pointer hover:bg-[var(--bg-hover)]"
               style={{
                 background: activeTab === 'settings' ? 'var(--accent-soft)' : undefined,
                 color: activeTab === 'settings' ? 'var(--text)' : 'var(--muted)'
               }}
             >
-              <span className="flex items-center gap-2">
+              <span className="flex items-center gap-2 min-w-0">
                 <span
                   className="w-1 h-4 rounded-full shrink-0"
                   style={{
@@ -944,7 +954,7 @@ export default function App() {
                   className="w-4 h-4 shrink-0"
                   style={{ color: activeTab === 'settings' ? 'var(--accent)' : undefined }}
                 />
-                <span>设置</span>
+                <span className="truncate">设置</span>
               </span>
             </button>
           </div>
@@ -1051,6 +1061,7 @@ export default function App() {
               profiles={profiles}
               runningSessions={runningSessions}
               soundAlert={settings.soundCaptchaAlert}
+              mcpToolCount={mcpToolCount}
               onCloseProfile={handleCloseProfile}
               onTakeoverChange={handleTakeoverChange}
               initialTab={apiInitialTab}
@@ -1155,7 +1166,7 @@ export default function App() {
       )}
 
       {showHelp && (
-        <HelpGuideModal onClose={() => setShowHelp(false)} />
+        <HelpGuideModal onClose={() => setShowHelp(false)} mcpToolCount={mcpToolCount} />
       )}
 
       {confirmation && (

@@ -263,6 +263,7 @@ async fn desktop_resource_round_trip_over_team_server() {
                     password: String::new(),
                     expected_country: String::new(),
                     last_check: None,
+                    relay: None,
                 });
             }
             state.extensions.push(ExtensionItem {

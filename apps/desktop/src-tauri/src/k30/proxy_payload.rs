@@ -138,10 +138,58 @@ fn validate_k30_proxy_type_field(raw: &str, label: &str) -> Result<(), K30Error>
         return Err(K30Error::invalid_input(format!("{label}缺少 proxyType")));
     }
     if !is_allowed_k30_proxy_type(raw) {
+        let prefix = if label.starts_with("中转") {
+            "中转节点"
+        } else {
+            ""
+        };
         return Err(K30Error::invalid_input(format!(
-            "{label}类型不支持，仅支持 {}",
+            "{prefix}不支持的代理类型，仅支持 {}",
             K30_ALLOWED_PROXY_TYPES.join("/")
         )));
+    }
+    Ok(())
+}
+
+fn extra_string<'a>(extra: Option<&'a Map<String, Value>>, keys: &[&str]) -> Option<&'a str> {
+    let extra = extra?;
+    keys.iter().find_map(|key| {
+        extra
+            .get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    })
+}
+
+fn validate_k30_protocol_required_fields(
+    proxy_type: &str,
+    extra: Option<&Map<String, Value>>,
+    label: &str,
+) -> Result<(), K30Error> {
+    let kind = proxy_type.trim().to_ascii_lowercase();
+    if kind == "vless" {
+        let Some(reality) = extra
+            .and_then(|obj| obj.get("reality-opts"))
+            .and_then(Value::as_object)
+        else {
+            return Ok(());
+        };
+        if extra_string(Some(reality), &["public-key", "public_key"]).is_none() {
+            return Err(K30Error::invalid_input(format!(
+                "{label}的 Reality 缺少 public-key"
+            )));
+        }
+        if extra_string(extra, &["servername", "sni"]).is_none() {
+            return Err(K30Error::invalid_input(format!(
+                "{label}的 Reality 缺少 servername"
+            )));
+        }
+        if extra_string(extra, &["uuid"]).is_none() {
+            return Err(K30Error::invalid_input(format!(
+                "{label}缺少 VLESS 必填字段 uuid"
+            )));
+        }
     }
     Ok(())
 }
@@ -189,6 +237,11 @@ pub fn validate_k30_proxy_request(req: &K30ProxyRequest) -> Result<(), K30Error>
                 Some(port) if port > 0 => {}
                 _ => return Err(K30Error::invalid_input("代理 port 必须为 1-65535")),
             }
+            validate_k30_protocol_required_fields(
+                proxy_type,
+                req.extra.as_ref(),
+                "代理",
+            )?;
         }
     }
     if let Some(transit) = &req.transit {
@@ -199,6 +252,11 @@ pub fn validate_k30_proxy_request(req: &K30ProxyRequest) -> Result<(), K30Error>
         if transit.port == 0 {
             return Err(K30Error::invalid_input("中转代理 port 必须为 1-65535"));
         }
+        validate_k30_protocol_required_fields(
+            &transit.proxy_type,
+            transit.extra.as_ref(),
+            "中转代理",
+        )?;
     }
     Ok(())
 }
