@@ -35,6 +35,12 @@ import { ProxyImportPanel } from './proxies/ProxyImportPanel';
 import { ProxyKpiStrip } from './proxies/ProxyKpiStrip';
 import { ProxyRow } from './proxies/ProxyRow';
 import { ProxyToolbar } from './proxies/ProxyToolbar';
+import {
+  RELAY_K30_HINT,
+  buildBatchProxyTestNotice,
+  buildSingleProxyTestNotice,
+  isIpCheckResult
+} from './proxies/relayUi';
 
 interface Props {
   proxies: ProxyView[];
@@ -88,6 +94,7 @@ export function ProxiesView({
   if (!probeGuardRef.current) probeGuardRef.current = new ProbeSequenceGuard();
   const probeQueueRef = useRef<BoundedProbeQueue | null>(null);
   if (!probeQueueRef.current) probeQueueRef.current = new BoundedProbeQueue(2);
+  const prevTestingAllRef = useRef(testingAll);
 
   const reloadEdgeBindings = async () => {
     try {
@@ -144,6 +151,14 @@ export function ProxiesView({
       probeQueueRef.current?.clearPending();
     };
   }, []);
+
+  useEffect(() => {
+    const wasTesting = prevTestingAllRef.current;
+    prevTestingAllRef.current = testingAll;
+    if (!wasTesting || testingAll) return;
+    const notice = buildBatchProxyTestNotice(proxies);
+    if (notice && onNotify) onNotify(notice.message, notice.tone);
+  }, [testingAll, proxies, onNotify]);
 
   const { boundPhonesByProxyId, boundPhonesByVpnId } = useMemo(() => {
     const byProxy: Record<string, string[]> = {};
@@ -229,6 +244,13 @@ export function ProxiesView({
     if (!globalDefault || !edgeHostId || edgeInstances.length === 0) {
       if (onNotify) onNotify('请先确保已配置云手机宿主机与全局默认节点', 'info');
       return;
+    }
+    if (globalDefault.source === 'proxy') {
+      const defaultProxy = proxies.find((x) => x.id === globalDefault.id);
+      if (defaultProxy?.relay) {
+        if (onNotify) onNotify(RELAY_K30_HINT, 'error');
+        return;
+      }
     }
     const hostId = edgeHostId;
     let hostBaseUrl = edgeHostBaseUrl;
@@ -362,7 +384,12 @@ export function ProxiesView({
         px.username,
         px.expectedCountry,
         px.lastCheck?.country ?? '',
-        px.lastCheck?.exitIp ?? ''
+        px.lastCheck?.exitIp ?? '',
+        px.lastCheck?.relayName ?? '',
+        px.relay?.primaryName ?? '',
+        px.relay?.primaryServer ?? '',
+        px.relay?.backupName ?? '',
+        px.relay ? (px.relay.exitMode === 'relay' ? 'relay direct' : 'relay chain') : ''
       ].some((v) => v.toLowerCase().includes(q));
     });
   }, [proxies, search, statusFilter]);
@@ -385,12 +412,18 @@ export function ProxiesView({
   const handleTest = async (id: string) => {
     setTestingId(id);
     try {
-      await onTestProxy(id);
+      const result = await onTestProxy(id);
+      if (isIpCheckResult(result) && onNotify) {
+        const notice = buildSingleProxyTestNotice(
+          result,
+          proxies.find((px) => px.id === id)
+        );
+        if (notice) onNotify(notice.message, notice.tone);
+      }
     } finally {
       setTestingId(null);
     }
   };
-
   const openSharePrompt = (px: ProxyView) => {
     if (sharingProxyId === px.id) {
       setSharingProxyId(null);
@@ -414,6 +447,10 @@ export function ProxiesView({
   };
 
   const handleSetGlobalDefault = (px: ProxyView) => {
+    if (px.relay) {
+      if (onNotify) onNotify(RELAY_K30_HINT, 'error');
+      return;
+    }
     void api
       .k30SetGlobalDefaultProxy({
         source: 'proxy',
@@ -428,6 +465,14 @@ export function ProxiesView({
       .catch((err) => {
       if (onNotify) onNotify(`设置失败：${formatReadableError(err)}`, 'error');
       });
+  };
+
+  const handleBindEdge = (px: ProxyView) => {
+    if (px.relay) {
+      if (onNotify) onNotify(RELAY_K30_HINT, 'error');
+      return;
+    }
+    setBindingEdgeProxy(px);
   };
 
   const filterTabs: { id: ProxyStatusFilter; label: string; count: number }[] = [
@@ -544,9 +589,11 @@ export function ProxiesView({
                     }}
                     onCancelShare={() => setSharingProxyId(null)}
                     onOpenSharePrompt={openSharePrompt}
-                    isGlobalDefault={globalDefault?.source === 'proxy' && globalDefault.id === px.id}
+                    isGlobalDefault={
+                      !px.relay && globalDefault?.source === 'proxy' && globalDefault.id === px.id
+                    }
                     onSetGlobalDefault={handleSetGlobalDefault}
-                    onBindEdge={setBindingEdgeProxy}
+                    onBindEdge={handleBindEdge}
                     onTest={handleTest}
                     testDisabled={testingAll || Boolean(testingId)}
                     testing={testingId === px.id}
@@ -564,7 +611,7 @@ export function ProxiesView({
         open={bindingEdgeProxy !== null || bindingVpnNode !== null}
         proxy={bindingEdgeProxy}
         vpnNode={bindingVpnNode}
-        proxies={proxies}
+        proxies={proxies.filter((p) => !p.relay)}
         vpnNodes={vpnNodes}
         probeQueue={probeQueueRef.current}
         onClose={() => {

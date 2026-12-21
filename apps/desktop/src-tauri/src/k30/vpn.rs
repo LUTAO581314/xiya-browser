@@ -96,6 +96,11 @@ pub struct SubscriptionFetchResult {
     pub userinfo: String,
     #[serde(default)]
     pub content_type: String,
+    /// True when fetched through a configured Relay tunnel (no system VPN dependency).
+    #[serde(default)]
+    pub via_relay: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_name: Option<String>,
 }
 
 /// 云手机全局默认出口节点引用。
@@ -176,6 +181,17 @@ pub fn validate_subscription_url(raw: &str) -> Result<String, K30Error> {
 
 /// 拉取远程 VPN / 机场订阅文本及 `Subscription-Userinfo` 响应头（不打印含 token 的完整 URL，且逐跳校验重定向）。
 pub async fn fetch_subscription_meta(raw_url: &str) -> Result<SubscriptionFetchResult, K30Error> {
+    fetch_subscription_meta_with_proxy(raw_url, None, None).await
+}
+
+/// Fetch subscription metadata, optionally through a configured Xiya Relay proxy.
+/// When `proxy` contains a Relay config, a temporary sing-box tunnel is used and
+/// dropped before returning; failures never fall back to a direct connection.
+pub async fn fetch_subscription_meta_with_proxy(
+    raw_url: &str,
+    proxy: Option<&crate::models::ProxyConfig>,
+    data_dir: Option<&std::path::Path>,
+) -> Result<SubscriptionFetchResult, K30Error> {
     let safe_url = validate_subscription_url(raw_url)?;
     let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
         if attempt.previous().len() >= 5 {
@@ -186,7 +202,36 @@ pub async fn fetch_subscription_meta(raw_url: &str) -> Result<SubscriptionFetchR
         }
         attempt.follow()
     });
-    let client = reqwest::Client::builder()
+    let mut _tunnel: Option<crate::relay_sidecar::RelayTunnel> = None;
+    let mut via_relay = false;
+    let mut relay_name = None;
+    let mut builder = reqwest::Client::builder();
+    if let Some(proxy) = proxy.filter(|proxy| proxy.relay.is_some()) {
+        let dir = data_dir
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(crate::storage::resolve_data_dir);
+        match crate::relay_sidecar::RelayTunnel::start_with_data_dir(proxy, &dir).await {
+            Ok(tunnel) => {
+                via_relay = true;
+                relay_name = Some(tunnel.relay_name.clone());
+                let url = format!("socks5h://127.0.0.1:{}", tunnel.port);
+                let mut rq_proxy = reqwest::Proxy::all(&url)
+                    .map_err(|_| K30Error::invalid_input("Relay 本地入口格式无效"))?;
+                if !tunnel.username.is_empty() || !tunnel.password.is_empty() {
+                    rq_proxy = rq_proxy.basic_auth(&tunnel.username, &tunnel.password);
+                }
+                builder = builder.proxy(rq_proxy);
+                _tunnel = Some(tunnel);
+            }
+            Err(err) => {
+                return Err(K30Error::network(format!(
+                    "拉取订阅失败：Relay 隧道不可用（已 fail-close，未回退直连）: {}",
+                    crate::logging::redact_text(&err)
+                )));
+            }
+        }
+    }
+    let client = builder
         .timeout(Duration::from_secs(SUBSCRIPTION_TIMEOUT_SECS))
         .redirect(redirect_policy)
         .user_agent("clash-meta/1.18")
@@ -232,6 +277,8 @@ pub async fn fetch_subscription_meta(raw_url: &str) -> Result<SubscriptionFetchR
         content,
         userinfo,
         content_type,
+        via_relay,
+        relay_name,
     })
 }
 
@@ -663,13 +710,53 @@ pub async fn probe_vpn_nodes_in(
 }
 
 #[tauri::command]
-pub async fn k30_fetch_subscription(url: String) -> Result<String, String> {
-    fetch_subscription_text(&url).await.map_err(ipc_err)
+pub async fn k30_fetch_subscription(
+    ctx: State<'_, AppContext>,
+    url: String,
+    proxy_id: Option<String>,
+) -> Result<String, String> {
+    let proxy = lookup_fetch_proxy_in(&ctx, proxy_id.as_deref()).map_err(ipc_err)?;
+    let meta = fetch_subscription_meta_with_proxy(&url, proxy.as_ref(), Some(&ctx.data_dir))
+        .await
+        .map_err(ipc_err)?;
+    Ok(meta.content)
 }
 
 #[tauri::command]
-pub async fn k30_fetch_subscription_meta(url: String) -> Result<SubscriptionFetchResult, String> {
-    fetch_subscription_meta(&url).await.map_err(ipc_err)
+pub async fn k30_fetch_subscription_meta(
+    ctx: State<'_, AppContext>,
+    url: String,
+    proxy_id: Option<String>,
+) -> Result<SubscriptionFetchResult, String> {
+    let proxy = lookup_fetch_proxy_in(&ctx, proxy_id.as_deref()).map_err(ipc_err)?;
+    fetch_subscription_meta_with_proxy(&url, proxy.as_ref(), Some(&ctx.data_dir))
+        .await
+        .map_err(ipc_err)
+}
+
+fn lookup_fetch_proxy_in(
+    ctx: &AppContext,
+    proxy_id: Option<&str>,
+) -> Result<Option<crate::models::ProxyConfig>, K30Error> {
+    let Some(proxy_id) = proxy_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let proxy = ctx
+        .read(|state| {
+            state
+                .proxies
+                .iter()
+                .find(|proxy| proxy.id == proxy_id)
+                .cloned()
+                .ok_or_else(|| format!("未找到代理节点: {proxy_id}"))
+        })
+        .map_err(K30Error::storage)?;
+    if proxy.relay.is_none() {
+        return Err(K30Error::invalid_input(
+            "订阅经 Relay 拉取需要选择已配置 Relay 的代理节点",
+        ));
+    }
+    Ok(Some(proxy))
 }
 
 #[tauri::command]

@@ -4,9 +4,14 @@ use uuid::Uuid;
 
 use super::client::K30Client;
 use super::models::*;
+use super::probe_store::{
+    self, error_probe_record, K30EdgeBindingRecord, K30EdgeProbeRecord, K30GpsRecord,
+};
 use super::relay_client::{
     self, parse_relay_host_id, relay_request_data, RelayHostRef, TeamRelayHostsResult,
 };
+use super::vpn::K30VpnNode;
+use crate::egress::EgressConflict;
 use crate::models::ProxyConfig;
 use crate::storage::save_state;
 use crate::AppContext;
@@ -289,6 +294,503 @@ fn relay_overview_value(mut value: Value, target: &RelayHostRef) -> Value {
     value
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct BindingMeta {
+    pub proxy_id: Option<String>,
+    pub relay_node_id: Option<String>,
+    pub exit_node_id: Option<String>,
+    pub label: Option<String>,
+}
+
+/// Stable host key for persisted probe/binding records (local host id or relay::<relay>::<edge>).
+pub(crate) fn probe_host_key_in(ctx: &AppContext, host_id: Option<&str>) -> String {
+    if let Ok(Some(target)) = relay_target(host_id) {
+        return relay_client::logical_relay_host_id(&target.relay_host_id, &target.edge_host_id)
+            .unwrap_or_else(|| {
+                format!(
+                    "relay::{}::{}",
+                    target.relay_host_id, target.edge_host_id
+                )
+            });
+    }
+    resolve_host_in(ctx, host_id)
+        .map(|host| host.id)
+        .unwrap_or_else(|_| host_id.unwrap_or("default").trim().to_string())
+}
+
+pub(crate) fn resolve_vpn_node_in(
+    ctx: &AppContext,
+    node_id: &str,
+) -> Result<K30VpnNode, K30Error> {
+    ctx.read(|state| {
+        state
+            .k30_vpn_nodes
+            .iter()
+            .find(|node| node.id == node_id)
+            .cloned()
+            .ok_or_else(|| format!("未找到 VPN 节点: {node_id}"))
+    })
+    .map_err(|message| K30Error::invalid_input(message))
+}
+
+fn request_fingerprint(request: &K30ProxyRequest) -> String {
+    serde_json::to_value(request)
+        .map(|value| probe_store::binding_fingerprint(&value))
+        .unwrap_or_default()
+}
+
+fn put_fields(value: &mut Value, fields: &Value) {
+    if let Some(obj) = value.as_object_mut() {
+        if let Some(fields_obj) = fields.as_object() {
+            for (key, val) in fields_obj {
+                obj.insert(key.clone(), val.clone());
+            }
+        }
+    }
+    if let Some(data) = value.get_mut("data").and_then(Value::as_object_mut) {
+        if let Some(fields_obj) = fields.as_object() {
+            for (key, val) in fields_obj {
+                data.insert(key.clone(), val.clone());
+            }
+        }
+    }
+}
+
+fn augment_bind_value(
+    value: &mut Value,
+    record: Option<&K30EdgeProbeRecord>,
+    probe_value: Option<&Value>,
+    skipped: bool,
+    conflicts: &[EgressConflict],
+) {
+    let fields = json!({
+        "probeSkipped": skipped,
+        "latestProbe": record,
+        "probe": probe_value,
+        "warnings": conflicts,
+        "egressConflicts": conflicts,
+    });
+    put_fields(value, &fields);
+}
+
+async fn run_probe_k30_in(
+    ctx: &AppContext,
+    host_id: Option<&str>,
+    db_id: &str,
+) -> Result<Value, K30Error> {
+    if let Some(target) = relay_target(host_id)? {
+        return relay_request_data(
+            ctx,
+            &target,
+            reqwest::Method::POST,
+            &format!("/instances/{db_id}/proxy/probe"),
+            &[],
+            Some(&json!({})),
+        )
+        .await;
+    }
+    let client = client_for(ctx, host_id)?;
+    client.proxy_probe_egress(db_id).await
+}
+
+/// Probe, persist the latest result, and return the probe JSON augmented with conflicts.
+pub(crate) async fn probe_and_persist_in(
+    ctx: &AppContext,
+    host_id: Option<&str>,
+    db_id: &str,
+) -> Result<Value, K30Error> {
+    let host_key = probe_host_key_in(ctx, host_id);
+    let binding = ctx
+        .read(|state| {
+            Ok(state
+                .k30_edge_bindings
+                .iter()
+                .find(|b| b.host_key == host_key && b.db_id == db_id)
+                .cloned())
+        })
+        .ok()
+        .flatten();
+    let fingerprint = binding
+        .as_ref()
+        .map(|b| b.binding_fingerprint.clone())
+        .unwrap_or_default();
+    let proxy_id = binding.as_ref().and_then(|b| b.proxy_id.as_deref());
+    let (mut probe_value, record) = match run_probe_k30_in(ctx, host_id, db_id).await {
+        Ok(value) => {
+            let record = probe_store::probe_record_from_value(&host_key, db_id, &value, &fingerprint);
+            (value, record)
+        }
+        Err(err) => {
+            let record = error_probe_record(
+                &host_key,
+                db_id,
+                "PROBE_FAILED",
+                &err.message,
+                &fingerprint,
+            );
+            let mut value = serde_json::to_value(&record).unwrap_or_else(|_| json!({}));
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert("egressOk".to_string(), Value::Bool(false));
+                obj.insert("exitIp".to_string(), Value::Null);
+                obj.insert("latencyMs".to_string(), json!(0));
+                obj.insert("errorCode".to_string(), json!("PROBE_FAILED"));
+                obj.insert("status".to_string(), json!("egress_failed"));
+            }
+            (value, record)
+        }
+    };
+    probe_store::save_probe_in(ctx, record.clone())?;
+    if !record.egress_ok {
+        crate::logging::warn(
+            "k30_proxy",
+            "egress_probe_failed",
+            json!({
+                "status": record.status,
+                "errorCode": record.error_code,
+                "protocol": record.active_protocol,
+            }),
+        );
+    }
+    let conflicts = ctx
+        .read(|state| {
+            Ok(probe_store::detect_conflicts(
+                state,
+                &host_key,
+                db_id,
+                record.exit_ip.as_deref(),
+                proxy_id,
+            ))
+        })
+        .unwrap_or_default();
+    let fields = json!({
+        "checkedAt": record.checked_at,
+        "persisted": true,
+        "conflicts": conflicts,
+        "warnings": conflicts,
+        "egressConflicts": conflicts,
+    });
+    put_fields(&mut probe_value, &fields);
+    Ok(probe_value)
+}
+
+async fn finalize_bind_in(
+    ctx: &AppContext,
+    host_id: Option<&str>,
+    db_id: &str,
+    mut bind_value: Value,
+    skip_probe: bool,
+    request: &K30ProxyRequest,
+    meta: BindingMeta,
+) -> Result<Value, K30Error> {
+    let host_key = probe_host_key_in(ctx, host_id);
+    let fingerprint = request_fingerprint(request);
+    let binding = K30EdgeBindingRecord {
+        host_key: host_key.clone(),
+        db_id: db_id.to_string(),
+        proxy_id: meta.proxy_id.clone(),
+        relay_node_id: meta.relay_node_id.clone(),
+        exit_node_id: meta.exit_node_id.clone(),
+        label: meta.label.clone().or_else(|| request.name.clone()),
+        binding_fingerprint: fingerprint.clone(),
+        updated_at: probe_store::now_unix_secs(),
+    };
+    // A new binding invalidates any previous probe before we persist new state.
+    ctx.change(|state| {
+        state
+            .k30_probe_results
+            .retain(|r| !(r.host_key == host_key && r.db_id == db_id));
+        state
+            .k30_edge_bindings
+            .retain(|r| !(r.host_key == host_key && r.db_id == db_id));
+        state.k30_edge_bindings.push(binding.clone());
+        Ok(())
+    })
+    .map_err(K30Error::storage)?;
+
+    if skip_probe {
+        let conflicts = ctx
+            .read(|state| {
+                Ok(probe_store::detect_conflicts(
+                    state,
+                    &host_key,
+                    db_id,
+                    None,
+                    meta.proxy_id.as_deref(),
+                ))
+            })
+            .unwrap_or_default();
+        augment_bind_value(&mut bind_value, None, None, true, &conflicts);
+        return Ok(bind_value);
+    }
+
+    match run_probe_k30_in(ctx, host_id, db_id).await {
+        Ok(probe_value) => {
+            let record =
+                probe_store::probe_record_from_value(&host_key, db_id, &probe_value, &fingerprint);
+            probe_store::save_probe_in(ctx, record.clone())?;
+            let conflicts = ctx
+                .read(|state| {
+                    Ok(probe_store::detect_conflicts(
+                        state,
+                        &host_key,
+                        db_id,
+                        record.exit_ip.as_deref(),
+                        meta.proxy_id.as_deref(),
+                    ))
+                })
+                .unwrap_or_default();
+            augment_bind_value(
+                &mut bind_value,
+                Some(&record),
+                Some(&probe_value),
+                false,
+                &conflicts,
+            );
+        }
+        Err(err) => {
+            let record = error_probe_record(
+                &host_key,
+                db_id,
+                "PROBE_FAILED",
+                &err.message,
+                &fingerprint,
+            );
+            probe_store::save_probe_in(ctx, record.clone())?;
+            let conflicts = ctx
+                .read(|state| {
+                    Ok(probe_store::detect_conflicts(
+                        state,
+                        &host_key,
+                        db_id,
+                        None,
+                        meta.proxy_id.as_deref(),
+                    ))
+                })
+                .unwrap_or_default();
+            let probe_value = serde_json::to_value(&record).unwrap_or_else(|_| json!({}));
+            augment_bind_value(
+                &mut bind_value,
+                Some(&record),
+                Some(&probe_value),
+                false,
+                &conflicts,
+            );
+        }
+    }
+    Ok(bind_value)
+}
+
+/// Unified local/relay bind + optional auto-probe orchestration (MCP/REST/Tauri).
+pub(crate) async fn bind_request_in(
+    ctx: &AppContext,
+    host_id: Option<&str>,
+    db_id: &str,
+    mut request: K30ProxyRequest,
+    transit_proxy_id: Option<&str>,
+    switch_legacy: bool,
+    skip_probe: bool,
+    meta: BindingMeta,
+) -> Result<Value, K30Error> {
+    if let Some(target) = relay_target(host_id)? {
+        validate_k30_proxy_request(&request)?;
+        let mut payload = serde_json::to_value(&request)
+            .map_err(|err| K30Error::invalid_input(err.to_string()))?;
+        if let Some(object) = payload.as_object_mut() {
+            if let Some(transit_id) = transit_proxy_id
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                object.insert(
+                    "transitProxyId".to_string(),
+                    Value::String(transit_id.to_string()),
+                );
+            }
+        }
+        let value = relay_request_data(
+            ctx,
+            &target,
+            reqwest::Method::POST,
+            &format!("/instances/{db_id}/proxy"),
+            &[],
+            Some(&payload),
+        )
+        .await?;
+        return finalize_bind_in(ctx, host_id, db_id, value, skip_probe, &request, meta).await;
+    }
+    if let Some(transit_id) = transit_proxy_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if request.transit.is_some() {
+            return Err(K30Error::invalid_input(
+                "不能同时指定 Xiya 中转节点与自定义中转请求",
+            ));
+        }
+        let transit = {
+            let guard = ctx
+                .persisted
+                .lock()
+                .map_err(|_| K30Error::storage("状态锁不可用"))?;
+            let state = guard
+                .as_ref()
+                .map_err(|err| K30Error::storage(format!("本地状态不可用: {err}")))?;
+            state
+                .proxies
+                .iter()
+                .find(|proxy| proxy.id == transit_id)
+                .cloned()
+                .ok_or_else(|| K30Error::invalid_input(format!("未找到中转代理节点: {transit_id}")))?
+        };
+        request.transit = Some(proxy_config_to_k30_transit(&transit)?);
+    }
+    validate_k30_proxy_request(&request)?;
+    let client = client_for(ctx, host_id)?;
+    let value = if switch_legacy {
+        client.switch_from_legacy_proxy(db_id, &request).await?
+    } else {
+        client.proxy_replace(db_id, &request).await?
+    };
+    finalize_bind_in(ctx, host_id, db_id, value, skip_probe, &request, meta).await
+}
+
+pub(crate) async fn get_proxy_in(
+    ctx: &AppContext,
+    host_id: Option<&str>,
+    db_id: &str,
+) -> Result<Value, K30Error> {
+    let mut value = if let Some(target) = relay_target(host_id)? {
+        relay_request_data(
+            ctx,
+            &target,
+            reqwest::Method::GET,
+            &format!("/instances/{db_id}/proxy"),
+            &[],
+            None,
+        )
+        .await?
+    } else {
+        let client = client_for(ctx, host_id)?;
+        client.proxy_get(db_id).await?
+    };
+    let host_key = probe_host_key_in(ctx, host_id);
+    probe_store::attach_latest_probe(ctx, &host_key, db_id, &mut value);
+    Ok(value)
+}
+
+pub(crate) async fn stop_proxy_in(
+    ctx: &AppContext,
+    host_id: Option<&str>,
+    db_id: &str,
+    legacy: bool,
+) -> Result<Value, K30Error> {
+    let value = if let Some(target) = relay_target(host_id)? {
+        relay_request_data(
+            ctx,
+            &target,
+            reqwest::Method::POST,
+            &format!("/instances/{db_id}/proxy/stop"),
+            &[],
+            Some(&json!({"legacy": legacy})),
+        )
+        .await?
+    } else {
+        let client = client_for(ctx, host_id)?;
+        client.proxy_stop(db_id, legacy).await?
+    };
+    let host_key = probe_host_key_in(ctx, host_id);
+    probe_store::invalidate_host_in(ctx, &host_key, Some(db_id))?;
+    Ok(value)
+}
+
+/// Hydrate K30 instance rows with persisted latest probe and live conflict warnings.
+pub(crate) fn attach_probes_to_instances(
+    ctx: &AppContext,
+    host_id: Option<&str>,
+    items: &mut [Value],
+) {
+    let host_key = probe_host_key_in(ctx, host_id);
+    let snapshot = ctx
+        .read(|state| {
+            let records = state
+                .k30_probe_results
+                .iter()
+                .filter(|r| r.host_key == host_key)
+                .cloned()
+                .collect::<Vec<_>>();
+            let bindings = state
+                .k30_edge_bindings
+                .iter()
+                .filter(|b| b.host_key == host_key)
+                .cloned()
+                .collect::<Vec<_>>();
+            let conflicts = records
+                .iter()
+                .map(|record| {
+                    let proxy_id = bindings
+                        .iter()
+                        .find(|b| b.db_id == record.db_id)
+                        .and_then(|b| b.proxy_id.as_deref());
+                    (
+                        record.db_id.clone(),
+                        probe_store::detect_conflicts(
+                            state,
+                            &host_key,
+                            &record.db_id,
+                            record.exit_ip.as_deref(),
+                            proxy_id,
+                        ),
+                    )
+                })
+                .collect::<Vec<_>>();
+            Ok((records, conflicts))
+        })
+        .unwrap_or_default();
+    for item in items {
+        let Some(obj) = item.as_object_mut() else {
+            continue;
+        };
+        let db_id = obj
+            .get("db_id")
+            .or_else(|| obj.get("dbId"))
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let Some(db_id) = db_id else {
+            continue;
+        };
+        if let Some(record) = snapshot.0.iter().find(|r| r.db_id == db_id) {
+            obj.insert(
+                "latestProbe".to_string(),
+                serde_json::to_value(record).unwrap_or(Value::Null),
+            );
+        } else {
+            obj.insert("latestProbe".to_string(), Value::Null);
+        }
+        if let Some((_, conflicts)) = snapshot.1.iter().find(|(id, _)| id == &db_id) {
+            obj.insert(
+                "egressConflicts".to_string(),
+                serde_json::to_value(conflicts).unwrap_or_else(|_| json!([])),
+            );
+        }
+    }
+}
+
+pub(crate) fn attach_probes_to_overview(
+    ctx: &AppContext,
+    host_id: Option<&str>,
+    value: &mut Value,
+) {
+    if let Some(items) = value.get_mut("instances").and_then(Value::as_array_mut) {
+        attach_probes_to_instances(ctx, host_id, items);
+    }
+    if let Some(items) = value
+        .get_mut("data")
+        .and_then(|data| data.get_mut("instances"))
+        .and_then(Value::as_array_mut)
+    {
+        attach_probes_to_instances(ctx, host_id, items);
+    }
+}
+
 #[tauri::command]
 pub async fn k30_list_hosts(ctx: State<'_, AppContext>) -> Result<Vec<K30HostConfig>, String> {
     list_hosts_in(&ctx).map_err(ipc_err)
@@ -341,10 +843,14 @@ pub async fn k30_host_overview(
         )
         .await
         .map_err(ipc_err)?;
-        return Ok(relay_overview_value(value, &target));
+        let mut value = relay_overview_value(value, &target);
+        attach_probes_to_overview(&ctx, host_id.as_deref(), &mut value);
+        return Ok(value);
     }
     let client = client_for(&ctx, host_id.as_deref()).map_err(ipc_err)?;
-    client.host_overview().await.map_err(ipc_err)
+    let mut value = client.host_overview().await.map_err(ipc_err)?;
+    attach_probes_to_overview(&ctx, host_id.as_deref(), &mut value);
+    Ok(value)
 }
 
 #[tauri::command]
@@ -415,17 +921,21 @@ pub async fn k30_list_instances(
         )
         .await
         .map_err(ipc_err)?;
-        return match value {
-            Value::Array(items) => Ok(items),
-            Value::Object(mut object) => Ok(object
+        let mut items = match value {
+            Value::Array(items) => items,
+            Value::Object(mut object) => object
                 .remove("instances")
                 .and_then(|value| value.as_array().cloned())
-                .unwrap_or_default()),
-            _ => Ok(Vec::new()),
+                .unwrap_or_default(),
+            _ => Vec::new(),
         };
+        attach_probes_to_instances(&ctx, host_id.as_deref(), &mut items);
+        return Ok(items);
     }
     let client = client_for(&ctx, host_id.as_deref()).map_err(ipc_err)?;
-    client.list_instances().await.map_err(ipc_err)
+    let mut items = client.list_instances().await.map_err(ipc_err)?;
+    attach_probes_to_instances(&ctx, host_id.as_deref(), &mut items);
+    Ok(items)
 }
 
 #[tauri::command]
@@ -531,20 +1041,9 @@ pub async fn k30_proxy_get(
     host_id: Option<String>,
     db_id: String,
 ) -> Result<Value, String> {
-    if let Some(target) = relay_target(host_id.as_deref()).map_err(ipc_err)? {
-        return relay_request_data(
-            &ctx,
-            &target,
-            reqwest::Method::GET,
-            &format!("/instances/{db_id}/proxy"),
-            &[],
-            None,
-        )
+    get_proxy_in(&ctx, host_id.as_deref(), &db_id)
         .await
-        .map_err(ipc_err);
-    }
-    let client = client_for(&ctx, host_id.as_deref()).map_err(ipc_err)?;
-    client.proxy_get(&db_id).await.map_err(ipc_err)
+        .map_err(ipc_err)
 }
 
 #[tauri::command]
@@ -554,65 +1053,24 @@ pub async fn k30_proxy_set(
     db_id: String,
     request: K30ProxyRequest,
     transit_proxy_id: Option<String>,
+    skip_probe: Option<bool>,
 ) -> Result<Value, String> {
-    if let Some(target) = relay_target(host_id.as_deref()).map_err(ipc_err)? {
-        let mut payload = serde_json::to_value(&request)
-            .map_err(|err| ipc_err(K30Error::invalid_input(err.to_string())))?;
-        if let Some(object) = payload.as_object_mut() {
-            if let Some(transit_id) = transit_proxy_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-            {
-                object.insert("transitProxyId".to_string(), Value::String(transit_id.to_string()));
-            }
-        }
-        return relay_request_data(
-            &ctx,
-            &target,
-            reqwest::Method::POST,
-            &format!("/instances/{db_id}/proxy"),
-            &[],
-            Some(&payload),
-        )
-        .await
-        .map_err(ipc_err);
-    }
-    let client = client_for(&ctx, host_id.as_deref()).map_err(ipc_err)?;
-    let mut request = request;
-    if let Some(transit_id) = transit_proxy_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        if request.transit.is_some() {
-            return Err(ipc_err(K30Error::invalid_input(
-                "不能同时指定 Xiya 中转节点与自定义中转请求",
-            )));
-        }
-        let transit = {
-            let guard = ctx
-                .persisted
-                .lock()
-                .map_err(|_| ipc_err(K30Error::storage("状态锁不可用")))?;
-            let state = guard
-                .as_ref()
-                .map_err(|err| ipc_err(K30Error::storage(format!("本地状态不可用: {err}"))))?;
-            state
-                .proxies
-                .iter()
-                .find(|proxy| proxy.id == transit_id)
-                .cloned()
-                .ok_or_else(|| {
-                    ipc_err(K30Error::invalid_input(format!(
-                        "未找到中转代理节点: {transit_id}"
-                    )))
-                })?
-        };
-        request.transit = Some(proxy_config_to_k30_transit(&transit).map_err(ipc_err)?);
-    }
-    validate_k30_proxy_request(&request).map_err(ipc_err)?;
-    client.proxy_replace(&db_id, &request).await.map_err(ipc_err)
+    let meta = BindingMeta {
+        label: request.name.clone(),
+        ..Default::default()
+    };
+    bind_request_in(
+        &ctx,
+        host_id.as_deref(),
+        &db_id,
+        request,
+        transit_proxy_id.as_deref(),
+        false,
+        skip_probe.unwrap_or(false),
+        meta,
+    )
+    .await
+    .map_err(ipc_err)
 }
 
 #[tauri::command]
@@ -625,7 +1083,13 @@ pub async fn k30_proxy_set_from_xiya(
     transit_request: Option<K30ProxyRequest>,
     bypass_ip_list: Option<Vec<String>>,
     bypass_domain_list: Option<Vec<String>>,
+    skip_probe: Option<bool>,
 ) -> Result<Value, String> {
+    let meta = BindingMeta {
+        proxy_id: Some(proxy_id.clone()),
+        label: Some(proxy_id.clone()),
+        ..Default::default()
+    };
     if let Some(target) = relay_target(host_id.as_deref()).map_err(ipc_err)? {
         if transit_request.is_some() {
             return Err(ipc_err(K30Error::invalid_input(
@@ -638,7 +1102,7 @@ pub async fn k30_proxy_set_from_xiya(
             "bypassIpList": bypass_ip_list.unwrap_or_default(),
             "bypassDomainList": bypass_domain_list.unwrap_or_default(),
         });
-        return relay_request_data(
+        let value = relay_request_data(
             &ctx,
             &target,
             reqwest::Method::POST,
@@ -647,9 +1111,23 @@ pub async fn k30_proxy_set_from_xiya(
             Some(&payload),
         )
         .await
+        .map_err(ipc_err)?;
+        let request = K30ProxyRequest {
+            name: Some(proxy_id.clone()),
+            ..Default::default()
+        };
+        return finalize_bind_in(
+            &ctx,
+            host_id.as_deref(),
+            &db_id,
+            value,
+            skip_probe.unwrap_or(false),
+            &request,
+            meta,
+        )
+        .await
         .map_err(ipc_err);
     }
-    let client = client_for(&ctx, host_id.as_deref()).map_err(ipc_err)?;
     let req = build_xiya_proxy_request_with_transit_in(
         &ctx,
         &proxy_id,
@@ -659,7 +1137,18 @@ pub async fn k30_proxy_set_from_xiya(
         bypass_domain_list.unwrap_or_default(),
     )
     .map_err(ipc_err)?;
-    client.proxy_replace(&db_id, &req).await.map_err(ipc_err)
+    bind_request_in(
+        &ctx,
+        host_id.as_deref(),
+        &db_id,
+        req,
+        None,
+        false,
+        skip_probe.unwrap_or(false),
+        meta,
+    )
+    .await
+    .map_err(ipc_err)
 }
 
 #[tauri::command]
@@ -668,20 +1157,9 @@ pub async fn k30_proxy_probe_egress(
     host_id: Option<String>,
     db_id: String,
 ) -> Result<Value, String> {
-    if let Some(target) = relay_target(host_id.as_deref()).map_err(ipc_err)? {
-        return relay_request_data(
-            &ctx,
-            &target,
-            reqwest::Method::POST,
-            &format!("/instances/{db_id}/proxy/probe"),
-            &[],
-            Some(&json!({})),
-        )
+    probe_and_persist_in(&ctx, host_id.as_deref(), &db_id)
         .await
-        .map_err(ipc_err);
-    }
-    let client = client_for(&ctx, host_id.as_deref()).map_err(ipc_err)?;
-    client.proxy_probe_egress(&db_id).await.map_err(ipc_err)
+        .map_err(ipc_err)
 }
 
 #[tauri::command]
@@ -691,21 +1169,7 @@ pub async fn k30_proxy_stop(
     db_id: String,
     legacy: Option<bool>,
 ) -> Result<Value, String> {
-    if let Some(target) = relay_target(host_id.as_deref()).map_err(ipc_err)? {
-        return relay_request_data(
-            &ctx,
-            &target,
-            reqwest::Method::POST,
-            &format!("/instances/{db_id}/proxy/stop"),
-            &[],
-            Some(&json!({ "legacy": legacy.unwrap_or(false) })),
-        )
-        .await
-        .map_err(ipc_err);
-    }
-    let client = client_for(&ctx, host_id.as_deref()).map_err(ipc_err)?;
-    client
-        .proxy_stop(&db_id, legacy.unwrap_or(false))
+    stop_proxy_in(&ctx, host_id.as_deref(), &db_id, legacy.unwrap_or(false))
         .await
         .map_err(ipc_err)
 }
@@ -716,26 +1180,24 @@ pub async fn k30_proxy_switch_from_legacy(
     host_id: Option<String>,
     db_id: String,
     request: K30ProxyRequest,
+    skip_probe: Option<bool>,
 ) -> Result<Value, String> {
-    if let Some(target) = relay_target(host_id.as_deref()).map_err(ipc_err)? {
-        let payload = serde_json::to_value(&request)
-            .map_err(|err| ipc_err(K30Error::invalid_input(err.to_string())))?;
-        return relay_request_data(
-            &ctx,
-            &target,
-            reqwest::Method::POST,
-            &format!("/instances/{db_id}/proxy"),
-            &[],
-            Some(&payload),
-        )
-        .await
-        .map_err(ipc_err);
-    }
-    let client = client_for(&ctx, host_id.as_deref()).map_err(ipc_err)?;
-    client
-        .switch_from_legacy_proxy(&db_id, &request)
-        .await
-        .map_err(ipc_err)
+    let meta = BindingMeta {
+        label: request.name.clone(),
+        ..Default::default()
+    };
+    bind_request_in(
+        &ctx,
+        host_id.as_deref(),
+        &db_id,
+        request,
+        None,
+        true,
+        skip_probe.unwrap_or(false),
+        meta,
+    )
+    .await
+    .map_err(ipc_err)
 }
 
 #[tauri::command]
@@ -819,7 +1281,24 @@ pub async fn k30_gps_inject(
         )));
     }
     let client = client_for(&ctx, host_id.as_deref()).map_err(ipc_err)?;
-    client.gps_inject(&db_id, &payload).await.map_err(ipc_err)
+    let value = client.gps_inject(&db_id, &payload).await.map_err(ipc_err)?;
+    if let (Some(latitude), Some(longitude)) = (
+        payload.get("latitude").and_then(Value::as_f64),
+        payload.get("longitude").and_then(Value::as_f64),
+    ) {
+        let host_key = probe_host_key_in(&ctx, host_id.as_deref());
+        let _ = probe_store::save_gps_in(
+            &ctx,
+            K30GpsRecord {
+                host_key,
+                db_id: db_id.clone(),
+                latitude,
+                longitude,
+                updated_at: probe_store::now_unix_secs(),
+            },
+        );
+    }
+    Ok(value)
 }
 
 #[tauri::command]

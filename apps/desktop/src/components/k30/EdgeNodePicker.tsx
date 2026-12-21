@@ -9,6 +9,9 @@ import {
   formatLatencyTone
 } from '../../utils/vpnParser';
 
+const TCP_LATENCY_HINT = 'TCP 建连延迟（仅端口可达，不代表协议可用或真实出网）';
+const TCP_SPEED_HINT = 'TCP 建连测速（仅端口可达，不代表协议可用或真实出网）';
+
 type Props = {
   currentLabel: string;
   hasTransit?: boolean;
@@ -260,6 +263,9 @@ export function EdgeNodePicker({
               />
           仅看 K30 可用协议（SOCKS5 / Shadowsocks / VLESS / Hysteria2 / HTTP；anytls / trojan 已停用）
             </label>
+            <div style={{ fontSize: 10, color: 'var(--muted)', lineHeight: 1.4 }}>
+              {TCP_SPEED_HINT}；延迟为 TCP 建连延迟
+            </div>
           </div>
 
           <div style={{ flex: 1, overflowY: 'auto', padding: 4 }}>
@@ -324,7 +330,11 @@ export function EdgeNodePicker({
                       key={`vn-${n.id}`}
                       type="button"
                       disabled={!usable}
-                      title={support.warning?.message || support.reason || n.name}
+                      title={
+                        support.warning?.message ||
+                        support.reason ||
+                        `${n.name} · ${TCP_LATENCY_HINT}`
+                      }
                       style={rowStyle(active, false, !usable)}
                       onClick={() => pickVpn(n)}
                     >
@@ -332,8 +342,11 @@ export function EdgeNodePicker({
                         {n.name}
                       </span>
                       <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
-                        <span style={{ fontSize: 10, color: lat.colorVar, fontFamily: 'monospace' }}>
-                          {lat.text}
+                        <span
+                          title={TCP_LATENCY_HINT}
+                          style={{ fontSize: 10, color: lat.colorVar, fontFamily: 'monospace' }}
+                        >
+                          {lat.ok ? `TCP ${lat.text}` : lat.text}
                         </span>
                         {!support.supported ? (
                           <span style={{ fontSize: 10, color: 'var(--warning)' }}>不支持</span>

@@ -47,7 +47,7 @@ export const GUIDE_STEPS: GuideStep[] = [
     points: [
       '顶部 5 卡代理健康 KPI（代理节点 / 测活可用 / 平均延迟 / VPN 订阅节点 / 国家 / 已绑云机）与「全部 / 可用 / 失败 / 未测」筛选条实时呈现节点质量；批量粘贴导入自动解析 socks5:// / http:// 及多种账号密码格式，支持「按代理 IP 自动同步时区 / 语言 / 地理坐标」及期望国家防串线校验。',
       '支持粘贴 VPN / 机场订阅链接（仅允许 http:// 或 https://，拒绝 file:// 与回环地址）、明文 URI、Base64、Clash 单行/多行块级 YAML；节点加密保存在本机。当前 VPN 节点用于云手机内置 mihomo，PC Chromium 仍走 HTTP / SOCKS5 代理桥。',
-      '「网络代理」行内可把代理 / VPN 节点批量绑定到多台云手机并默认附带局域网直连白名单；在云手机场景可配置「高速中转 transit + 静态住宅落地 exit」双跳：VPN 订阅节点作为中转、静态 SOCKS5 作为出口，K30 自动注入 dialer-proxy，落地 IP 更干净、链路更稳。',
+      '「网络代理」行内可把代理 / VPN 节点批量绑定到多台云手机并默认附带局域网直连白名单；在云手机场景可配置「高速中转 transit + 静态住宅落地 exit」双跳：VPN 订阅节点作为中转、静态 SOCKS5 作为出口，K30 自动注入 dialer-proxy，落地 IP 更干净、链路更稳。v0.5.2 起提供统一的 Relay + Exit 出口模型（Relay 节点可选 relay 直出或 chain 链式本地落地），浏览器与云手机共用同一套出口配置。',
       '内置 Proxy Kill-Switch（断流硬熔断）与「无有效代理禁止启动」门禁：内置 Rust 本地代理桥在运行前或运行中检测到出口失效时硬阻断流量，严防真实本地 IP 暴露给海外平台；云手机代理为 fail-close，失败时不回退宿主机直连。'
     ],
     tip: '外贸实操建议：高价值店铺与开发号建议填写「期望出口国家代码」，并优先采用「订阅中转 + 静态住宅 SOCKS5 落地」双跳；注意 anytls / trojan 在当前 K30 CBS 固件不兼容，界面会红标提示，请更换为 vless / hysteria2 / shadowsocks / vmess / socks5 / http。'
@@ -118,14 +118,14 @@ export const GUIDE_STEPS: GuideStep[] = [
   {
     id: 'remote',
     badge: '07',
-    navLabel: '07 · 41-MCP与远控',
-    title: '41 工具闭环 MCP、隐身拟人 SDK 与远程监工台 3.0',
+    navLabel: '07 · MCP与远控',
+    title: '闭环 MCP 工具、隐身拟人 SDK 与远程监工台 3.0',
     subtitle: '无 Runtime.enable 隐身控页、VMOS 原生云机 MCP、Webhook 告警与双端零边框反向中继接管',
     image: '/guide/guide-remote.png',
-    imageAlt: 'Xiya Browser 本地 API、41 工具 MCP、远程监工与 Team Server 反向中继界面截图',
+    imageAlt: 'Xiya Browser 本地 API、MCP 工具、远程监工与 Team Server 反向中继界面截图',
     points: [
-      '「API → 本地 API 与 MCP」提供 Local REST API 与 41 工具闭环 MCP 端点：25 个浏览器 / 团队 / AI 拟人化工具 + 16 个云手机 `edge_*` 工具（含真实出网拨测、H.264 截图、ADB、Shell、GPS 注入、批量 APK/文件上传、系统属性修改），并自动附带官方 VMOS 原生 Control MCP SSE 地址。',
-      '官方零依赖 SDK `tools/local-api/xiya-agent-sdk.mjs` 与 41 工具 MCP：支持无 Runtime.enable 的 AXTree 采集、沙盒目录文件上传、含 IndexedDB 的 StorageState 迁徙、WindMouse / 高斯点击 / 对数正态打字 / 全键位输入以及 Cookie Bot 养号巡检。',
+      '「API → 本地 API 与 MCP」提供 Local REST API 与闭环 MCP 端点：浏览器 / 团队 / AI 拟人化工具与云手机 `edge_*` 工具（含真实出网拨测、H.264 截图、ADB、Shell、GPS 注入、批量 APK/文件上传、系统属性修改），并自动附带官方 VMOS 原生 Control MCP SSE 地址；在线工具总数以本地 API 状态返回为准。',
+      '官方零依赖 SDK `tools/local-api/xiya-agent-sdk.mjs` 与闭环 MCP：支持无 Runtime.enable 的 AXTree 采集、沙盒目录文件上传、含 IndexedDB 的 StorageState 迁徙、WindMouse / 高斯点击 / 对数正态打字 / 全键位输入以及 Cookie Bot 养号巡检。',
       '当 AI 自动化触发验证码或风控时，自动标记 NEEDS_HUMAN_TAKEOVER 并通过飞书 / 企业微信 / Telegram / Bark Webhook 秒级推送含直达链接的手机告警。',
       '「API → 远程监工」提供 PC 浏览器缩略图巡检墙与云手机（边缘实机）面板（/remote/api/edge/*：截图、启停、绑定代理），配合「经 Team Server 反向中继」（/relay/<hostId>/remote）与远程监工台 3.0，出门用手机浏览器即可实时接管，无需在公网暴露任何端口。'
     ],

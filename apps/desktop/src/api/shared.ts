@@ -54,5 +54,7 @@ export const fallbackState: AppStateResponse = {
     }
   ],
   dataDir: '%LOCALAPPDATA%\\XiyaBrowser\\data',
-  dpapiProtected: false
+  dpapiProtected: false,
+  // Web preview has no Tauri backend; desktop builds receive the live count from get_app_state.
+  mcpToolCount: 41
 };

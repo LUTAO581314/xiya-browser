@@ -74,6 +74,59 @@ export function statusTone(status: string): { label: string; colorVar: string; l
   }
 }
 
+/** 统一 K30 代理标签分隔符：`节点名 · exitIp · 延迟 · 状态`。 */
+export const K30_PROXY_TAG_SEPARATOR = ' · ';
+
+export interface K30ProxyTagInput {
+  /** 节点名 / 代理显示名；为空时回退为「未绑定」。 */
+  proxyLabel?: string | null;
+  /** computeK30ProxyStatus 的结构化结果。 */
+  status?: {
+    state?: 'egress_ok' | 'unprobed' | 'egress_failed' | string | null;
+    label?: string | null;
+  } | null;
+  /** 最近一次真实出网拨测结果；缺失字段用 `-` 占位。 */
+  probe?: {
+    egressOk?: boolean | null;
+    exitIp?: string | null;
+    latencyMs?: number | null;
+  } | null;
+  /** 配置异常（协议不支持 / 缺失字段）保留文案，优先于通用「出网不通」。 */
+  fallbackLabel?: string | null;
+}
+
+/**
+ * 生成统一的 K30 代理标签：`节点名 · exitIp · 延迟 · 状态`。
+ * - 已通：`<label> · <exitIp 或 -> · <latencyMs>ms · 已通`（latencyMs 缺失或 <=0 时显示 `-`）
+ * - 未拨测：`<label> · - · - · 未拨测`
+ * - 失败：`<label> · - · - · 出网不通`（提供 fallbackLabel 时保留该文案）
+ * - 节点名为空回退为「未绑定」；未知/空状态按未拨测展示
+ */
+export function formatK30ProxyTag(input: K30ProxyTagInput = {}): string {
+  const label = (input.proxyLabel ?? '').trim() || '未绑定';
+  const probe = input.probe ?? null;
+  const fallbackLabel = (input.fallbackLabel ?? '').trim();
+  const state = input.status?.state ?? null;
+  const succeeded = state === 'egress_ok' || probe?.egressOk === true;
+  if (succeeded) {
+    const exitIp = (probe?.exitIp ?? '').trim() || '-';
+    const latencyMs =
+      typeof probe?.latencyMs === 'number' &&
+      Number.isFinite(probe.latencyMs) &&
+      probe.latencyMs > 0
+        ? `${Math.round(probe.latencyMs)}ms`
+        : '-';
+    return [label, exitIp, latencyMs, '已通'].join(K30_PROXY_TAG_SEPARATOR);
+  }
+  if (state === 'egress_failed' || probe?.egressOk === false) {
+    return [label, '-', '-', fallbackLabel || '出网不通'].join(K30_PROXY_TAG_SEPARATOR);
+  }
+  if (fallbackLabel) {
+    return [label, '-', '-', fallbackLabel].join(K30_PROXY_TAG_SEPARATOR);
+  }
+  return [label, '-', '-', '未拨测'].join(K30_PROXY_TAG_SEPARATOR);
+}
+
 /** 格式化 MB 数值为易读容量字符串。 */
 export function formatMb(mb: unknown): string {
   const num = typeof mb === 'number' ? mb : typeof mb === 'string' ? Number(mb) : NaN;

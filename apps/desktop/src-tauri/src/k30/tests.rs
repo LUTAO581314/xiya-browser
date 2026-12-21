@@ -115,6 +115,7 @@ fn proxy_config_to_k30_request_single_hop_socks5() {
         password: "pass1".to_string(),
         expected_country: "US".to_string(),
         last_check: None,
+        relay: None,
     };
     let req = proxy_config_to_k30_request(&exit, None, vec![], vec![]).expect("合法配置");
     assert_eq!(req.proxy_type.as_deref(), Some("socks5"));
@@ -139,6 +140,7 @@ fn proxy_config_to_k30_request_chained() {
         password: "p1".to_string(),
         expected_country: "US".to_string(),
         last_check: None,
+        relay: None,
     };
     let transit = ProxyConfig {
         id: "p2".to_string(),
@@ -150,6 +152,7 @@ fn proxy_config_to_k30_request_chained() {
         password: "p2".to_string(),
         expected_country: "HK".to_string(),
         last_check: None,
+        relay: None,
     };
     let req = proxy_config_to_k30_request(&exit, Some(&transit), vec![], vec![])
         .expect("合法链式配置");

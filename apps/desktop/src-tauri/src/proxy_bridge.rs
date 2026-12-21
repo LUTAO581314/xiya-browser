@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -23,6 +23,7 @@ const MAX_HEADER_BYTES: u64 = 65536;
 pub struct ProxyBridgeHandle {
     pub local_port: u16,
     pub upstream_failures: Arc<AtomicU32>,
+    relay: Option<crate::relay_sidecar::RelayTunnel>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     cancel_tx: Option<watch::Sender<bool>>,
 }
@@ -33,6 +34,9 @@ impl ProxyBridgeHandle {
     }
 
     pub fn stop(&mut self) {
+        if let Some(mut relay) = self.relay.take() {
+            relay.stop();
+        }
         if let Some(tx) = self.cancel_tx.take() {
             let _ = tx.send(true);
         }
@@ -77,12 +81,47 @@ pub(crate) fn is_forbidden_proxy_target(host: &str) -> bool {
 }
 
 pub async fn start_proxy_bridge(proxy: ProxyConfig) -> Result<ProxyBridgeHandle, String> {
-    start_proxy_bridge_with_policy(proxy, false).await
+    if proxy.relay.is_some() {
+        let tunnel = crate::relay_sidecar::RelayTunnel::start(&proxy)
+            .await
+            .map_err(|err| {
+                crate::logging::warn(
+                    "proxy_bridge",
+                    "relay_start_failed",
+                    serde_json::json!({"proxyId": proxy.id, "error": crate::logging::redact_text(&err)}),
+                );
+                err
+            })?;
+        let alive = Arc::clone(&tunnel.alive);
+        let synthetic = ProxyConfig {
+            id: proxy.id.clone(),
+            label: proxy.label.clone(),
+            proxy_type: "socks5".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: tunnel.port,
+            username: tunnel.username.clone(),
+            password: tunnel.password.clone(),
+            expected_country: proxy.expected_country.clone(),
+            last_check: None,
+            relay: None,
+        };
+        let mut handle =
+            start_proxy_bridge_with_policy(synthetic, false, Some(alive)).await?;
+        handle.relay = Some(tunnel);
+        crate::logging::info(
+            "proxy_bridge",
+            "relay_bridge_started",
+            serde_json::json!({"proxyId": proxy.id, "localPort": handle.local_port}),
+        );
+        return Ok(handle);
+    }
+    start_proxy_bridge_with_policy(proxy, false, None).await
 }
 
 async fn start_proxy_bridge_with_policy(
     proxy: ProxyConfig,
     allow_loopback_target: bool,
+    upstream_ok: Option<Arc<AtomicBool>>,
 ) -> Result<ProxyBridgeHandle, String> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -112,11 +151,12 @@ async fn start_proxy_bridge_with_policy(
                             };
                             let cfg = proxy.clone();
                             let failures = Arc::clone(&failures_loop);
+                            let upstream_ok = upstream_ok.clone();
                             let mut conn_cancel = cancel_rx.clone();
                             tokio::spawn(async move {
                                 let _permit = permit;
                                 tokio::select! {
-                                    _ = handle_client_connection(stream, cfg, failures, allow_loopback_target) => {}
+                                    _ = handle_client_connection(stream, cfg, failures, allow_loopback_target, upstream_ok) => {}
                                     _ = async {
                                         loop {
                                             if *conn_cancel.borrow() || conn_cancel.changed().await.is_err() {
@@ -137,6 +177,7 @@ async fn start_proxy_bridge_with_policy(
     Ok(ProxyBridgeHandle {
         local_port,
         upstream_failures,
+        relay: None,
         shutdown_tx: Some(tx),
         cancel_tx: Some(cancel_tx),
     })
@@ -526,6 +567,11 @@ async fn write_kill_switch_502(
     detail: &str,
 ) {
     failures.fetch_add(1, Ordering::Relaxed);
+    crate::logging::warn(
+        "proxy_bridge",
+        "kill_switch_502",
+        serde_json::json!({"detail": crate::logging::redact_text(detail)}),
+    );
     let body = format!("Xiya Proxy Kill-Switch engaged: {detail}");
     let resp = format!(
         "HTTP/1.1 502 Bad Gateway\r\nX-Xiya-Kill-Switch: engaged\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -541,6 +587,7 @@ async fn handle_client_connection(
     proxy: ProxyConfig,
     upstream_failures: Arc<AtomicU32>,
     allow_loopback_target: bool,
+    upstream_ok: Option<Arc<AtomicBool>>,
 ) -> Result<(), String> {
     let (raw_buf, hdr_end) = timeout(CLIENT_HEADER_TIMEOUT, read_until_header_end(&mut client))
         .await
@@ -555,11 +602,21 @@ async fn handle_client_connection(
     let remaining = &raw_buf[hdr_end..];
 
     let is_socks5 = proxy.proxy_type.eq_ignore_ascii_case("socks5");
+    let relay_dead = || {
+        upstream_ok
+            .as_ref()
+            .is_some_and(|flag| !flag.load(Ordering::Acquire))
+    };
 
     if method.eq_ignore_ascii_case("CONNECT") {
         let (host, port) = parse_host_port(target, 443)?;
         if !allow_loopback_target && is_forbidden_proxy_target(&host) {
             let err = format!("已拦截经代理访问本机/链路本地地址 ({host})");
+            write_kill_switch_502(&mut client, &upstream_failures, &err).await;
+            return Err(err);
+        }
+        if relay_dead() {
+            let err = "Relay 隧道已断开，已阻止直连（kill-switch）".to_string();
             write_kill_switch_502(&mut client, &upstream_failures, &err).await;
             return Err(err);
         }
@@ -657,6 +714,11 @@ async fn handle_client_connection(
     let host = url.host_str().ok_or("明文 HTTP 请求缺少主机")?;
     if !allow_loopback_target && is_forbidden_proxy_target(host) {
         let err = format!("已拦截经代理访问本机/链路本地地址 ({host})");
+        write_kill_switch_502(&mut client, &upstream_failures, &err).await;
+        return Err(err);
+    }
+    if relay_dead() {
+        let err = "Relay 隧道已断开，已阻止直连（kill-switch）".to_string();
         write_kill_switch_502(&mut client, &upstream_failures, &err).await;
         return Err(err);
     }
@@ -1015,6 +1077,14 @@ pub(crate) fn aggregate_geo_hits(
         Some(notes.join(" "))
     };
 
+    let sources_count = sources.len() as u32;
+    let geo_confidence = if geo_conflict {
+        "conflict"
+    } else if sources_count < GEO_PROVIDERS.len() as u32 {
+        "partial"
+    } else {
+        "full"
+    };
     Some(IpCheckResult {
         ok: true,
         exit_ip,
@@ -1028,18 +1098,66 @@ pub(crate) fn aggregate_geo_hits(
         sources,
         geo_conflict,
         geo_note,
+        via_relay: false,
+        relay_name: None,
+        sources_count,
+        geo_confidence: geo_confidence.to_string(),
+        conflicts: Vec::new(),
     })
 }
 
 pub async fn check_proxy_ip(proxy: &ProxyConfig) -> IpCheckResult {
+    let data_dir = crate::storage::resolve_data_dir();
+    check_proxy_ip_in_dir(proxy, &data_dir).await
+}
+
+pub async fn check_proxy_ip_in_dir(
+    proxy: &ProxyConfig,
+    data_dir: &std::path::Path,
+) -> IpCheckResult {
     let started = Instant::now();
     let checked_at = chrono::Utc::now().to_rfc3339();
-    let scheme = if proxy.proxy_type.eq_ignore_ascii_case("socks5") {
-        "socks5h"
+    let mut _tunnel: Option<crate::relay_sidecar::RelayTunnel> = None;
+    let mut via_relay = false;
+    let mut relay_name: Option<String> = None;
+    let (proxy_url, auth_user, auth_pass) = if proxy.relay.is_some() {
+        match crate::relay_sidecar::RelayTunnel::start_with_data_dir(proxy, data_dir).await {
+            Ok(tunnel) => {
+                via_relay = true;
+                relay_name = Some(tunnel.relay_name.clone());
+                let url = format!("socks5h://127.0.0.1:{}", tunnel.port);
+                let creds = (tunnel.username.clone(), tunnel.password.clone());
+                _tunnel = Some(tunnel);
+                (url, creds.0, creds.1)
+            }
+            Err(err) => {
+                crate::logging::error(
+                    "proxy_bridge",
+                    "relay_tunnel_failed",
+                    serde_json::json!({"proxyId": proxy.id, "error": crate::logging::redact_text(&err)}),
+                );
+                return IpCheckResult {
+                    ok: false,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    checked_at,
+                    error: Some(format!("Relay 隧道启动失败（已 fail-close，未回退直连）: {err}")),
+                    geo_confidence: "unknown".to_string(),
+                    ..Default::default()
+                };
+            }
+        }
     } else {
-        "http"
+        let scheme = if proxy.proxy_type.eq_ignore_ascii_case("socks5") {
+            "socks5h"
+        } else {
+            "http"
+        };
+        (
+            format!("{scheme}://{}", format_authority(&proxy.host, proxy.port)),
+            proxy.username.clone(),
+            proxy.password.clone(),
+        )
     };
-    let proxy_url = format!("{scheme}://{}", format_authority(&proxy.host, proxy.port));
     let mut rq_proxy = match reqwest::Proxy::all(&proxy_url) {
         Ok(p) => p,
         Err(e) => {
@@ -1052,8 +1170,8 @@ pub async fn check_proxy_ip(proxy: &ProxyConfig) -> IpCheckResult {
             }
         }
     };
-    if !proxy.username.is_empty() || !proxy.password.is_empty() {
-        rq_proxy = rq_proxy.basic_auth(&proxy.username, &proxy.password);
+    if !auth_user.is_empty() || !auth_pass.is_empty() {
+        rq_proxy = rq_proxy.basic_auth(&auth_user, &auth_pass);
     }
 
     let client = match reqwest::Client::builder()
@@ -1111,15 +1229,41 @@ pub async fn check_proxy_ip(proxy: &ProxyConfig) -> IpCheckResult {
         }
     }
 
-    if let Some(consensus) = aggregate_geo_hits(&hits, &proxy.expected_country, &checked_at) {
+    if let Some(mut consensus) = aggregate_geo_hits(&hits, &proxy.expected_country, &checked_at) {
+        consensus.via_relay = via_relay;
+        consensus.relay_name = relay_name.clone();
+        if consensus.geo_confidence == "partial" || consensus.geo_confidence == "conflict" {
+            crate::logging::warn(
+                "proxy_bridge",
+                "geo_probe_partial_or_conflict",
+                serde_json::json!({
+                    "proxyId": proxy.id,
+                    "sourcesCount": consensus.sources_count,
+                    "geoConfidence": consensus.geo_confidence,
+                    "viaRelay": via_relay,
+                }),
+            );
+        }
         return consensus;
     }
 
+    crate::logging::warn(
+        "proxy_bridge",
+        "proxy_probe_failed",
+        serde_json::json!({
+            "proxyId": proxy.id,
+            "viaRelay": via_relay,
+            "error": summarize_geo_probe_failures(&failures, GEO_PROVIDERS.len()),
+        }),
+    );
     IpCheckResult {
         ok: false,
         latency_ms: started.elapsed().as_millis() as u64,
         checked_at,
         error: Some(summarize_geo_probe_failures(&failures, GEO_PROVIDERS.len())),
+        via_relay,
+        relay_name,
+        geo_confidence: "conflict".to_string(),
         ..Default::default()
     }
 }
@@ -1353,8 +1497,9 @@ mod tests {
             password: "p1".to_string(),
             expected_country: "".to_string(),
             last_check: None,
+            relay: None,
         };
-        let mut bridge = start_proxy_bridge_with_policy(proxy_cfg, true).await.unwrap();
+        let mut bridge = start_proxy_bridge_with_policy(proxy_cfg, true, None).await.unwrap();
 
         // 4. Connect like Chromium (`--proxy-server=http://127.0.0.1:<bridge_port>`)
         let mut browser_sim = TcpStream::connect(local_socket_addr(bridge.local_port))
@@ -1398,8 +1543,9 @@ mod tests {
             password: String::new(),
             expected_country: String::new(),
             last_check: None,
+            relay: None,
         };
-        let mut bridge = start_proxy_bridge_with_policy(proxy_cfg, true).await.unwrap();
+        let mut bridge = start_proxy_bridge_with_policy(proxy_cfg, true, None).await.unwrap();
         assert_eq!(bridge.upstream_failure_count(), 0);
 
         let mut client = TcpStream::connect(local_socket_addr(bridge.local_port))
@@ -1438,6 +1584,7 @@ mod tests {
             password: String::new(),
             expected_country: String::new(),
             last_check: None,
+            relay: None,
         };
         let mut bridge = start_proxy_bridge(proxy_cfg).await.unwrap();
         let mut client = TcpStream::connect(local_socket_addr(bridge.local_port))
@@ -1679,6 +1826,7 @@ mod tests {
             password: String::new(),
             expected_country: String::new(),
             last_check: None,
+            relay: None,
         };
         let result = timeout(Duration::from_secs(15), check_proxy_ip(&proxy))
             .await

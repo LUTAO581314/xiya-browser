@@ -1,6 +1,6 @@
 import type { Dispatch, SetStateAction } from 'react';
 import { api } from '../../../api';
-import type { ProxyView } from '../../../types';
+import type { EgressConflict, ProxyView } from '../../../types';
 import {
   isInfoNode,
   isK30SupportedProtocol,
@@ -10,6 +10,7 @@ import {
 } from '../../../utils/vpnParser';
 import {
   buildK30ProxyRequestFromVpnNode,
+  extractEgressConflicts,
   k30ProbeResultFromError,
   parseK30Error,
   type K30HostConfig,
@@ -17,6 +18,32 @@ import {
   type K30ProxyProbeResult
 } from '../edgeUtils';
 import type { EdgeNotify, ScheduleProbeOptions } from './types';
+
+function conflictKey(conflict: EgressConflict): string {
+  return [
+    conflict.kind,
+    conflict.severity,
+    conflict.exitIp ?? '',
+    conflict.proxyId ?? '',
+    conflict.message,
+    (conflict.endpoints ?? []).join(',')
+  ].join('|');
+}
+
+function appendUniqueConflicts(target: EgressConflict[], incoming: EgressConflict[]): void {
+  const seen = new Set(target.map(conflictKey));
+  for (const conflict of incoming) {
+    const key = conflictKey(conflict);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    target.push(conflict);
+  }
+}
+
+function conflictNotice(label: string, conflicts: EgressConflict[]): string {
+  const first = conflicts[0];
+  return `一机一 IP 告警${label ? `「${label}」` : ''}：${first?.message || '检测到出口/代理复用冲突'}${conflicts.length > 1 ? `（共 ${conflicts.length} 项）` : ''}`;
+}
 
 interface UseEdgeProxyActionsOptions {
   proxies: ProxyView[];
@@ -66,11 +93,22 @@ export function useEdgeProxyActions({
     const bindSeq = beginBindProbe(hostId, dbId);
     setBusyProxyIds((prev) => [...prev, dbId]);
     try {
-      await api.k30ProxySetFromXiya(hostId, dbId, proxy.id, null, bypass, []);
+      const response = await api.k30ProxySetFromXiya(
+        hostId,
+        dbId,
+        proxy.id,
+        null,
+        bypass,
+        [],
+        null,
+        { skipProbe: true }
+      );
+      const conflicts = extractEgressConflicts(response);
       if (isProbeCurrent(hostId, dbId, bindSeq)) clearProbeDisplay(hostId, dbId);
       notify(`已绑定「${proxy.label}」，正在拨测出网…`, 'success');
+      if (conflicts.length > 0) notify(conflictNotice(proxy.label, conflicts), 'error');
       await loadOverview(hostId);
-      scheduleProbe(hostId, dbId, { seq: bindSeq });
+      scheduleProbe(hostId, dbId, { seq: bindSeq, label: proxy.label });
     } catch (err) {
       const parsed = parseK30Error(err);
       if (parsed.code === 'LEGACY_PROXY_CONFLICT') {
@@ -117,11 +155,19 @@ export function useEdgeProxyActions({
     const bindSeq = beginBindProbe(hostId, dbId);
     setBusyProxyIds((prev) => [...prev, dbId]);
     try {
-      await api.k30ProxySet(hostId, dbId, buildK30ProxyRequestFromVpnNode(node, null, bypass));
+      const response = await api.k30ProxySet(
+        hostId,
+        dbId,
+        buildK30ProxyRequestFromVpnNode(node, null, bypass),
+        null,
+        { skipProbe: true }
+      );
+      const conflicts = extractEgressConflicts(response);
       if (isProbeCurrent(hostId, dbId, bindSeq)) clearProbeDisplay(hostId, dbId);
       notify(`已绑定「${node.name}」，正在拨测出网…`, 'success');
+      if (conflicts.length > 0) notify(conflictNotice(node.name, conflicts), 'error');
       await loadOverview(hostId);
-      scheduleProbe(hostId, dbId, { seq: bindSeq });
+      scheduleProbe(hostId, dbId, { seq: bindSeq, label: node.name });
     } catch (err) {
       notify(`绑定失败：${parseK30Error(err).message}`, 'error');
     } finally {
@@ -154,6 +200,7 @@ export function useEdgeProxyActions({
     let ok = 0;
     let fail = 0;
     const bound: Array<{ dbId: string; seq: number }> = [];
+    const conflicts: EgressConflict[] = [];
     for (const dbId of targetIds) {
       const bindSeq = beginBindProbe(hostId, dbId);
       try {
@@ -167,18 +214,28 @@ export function useEdgeProxyActions({
           if (protocolWarning?.level === 'unsupported') {
             throw new Error(protocolWarning.message);
           }
-          await api.k30ProxySet(hostId, dbId, buildK30ProxyRequestFromVpnNode(v, null, bypass));
+          const response = await api.k30ProxySet(
+            hostId,
+            dbId,
+            buildK30ProxyRequestFromVpnNode(v, null, bypass),
+            null,
+            { skipProbe: true }
+          );
+          appendUniqueConflicts(conflicts, extractEgressConflicts(response));
         } else {
           const p = proxies.find((x) => x.id === globalDefault.id);
           if (!p) throw new Error('全局代理节点已不存在');
-          await api.k30ProxySetFromXiya(
+          const response = await api.k30ProxySetFromXiya(
             hostId,
             dbId,
             p.id,
             globalDefault.transitProxyId || null,
             bypass,
-            []
+            [],
+            null,
+            { skipProbe: true }
           );
+          appendUniqueConflicts(conflicts, extractEgressConflicts(response));
         }
         ok++;
         bound.push({ dbId, seq: bindSeq });
@@ -191,6 +248,7 @@ export function useEdgeProxyActions({
       `全局节点「${globalDefault.label}」应用完成：成功 ${ok} 台${fail > 0 ? `，失败 ${fail} 台` : ''}`,
       fail > 0 ? 'error' : 'success'
     );
+    if (conflicts.length > 0) notify(conflictNotice(globalDefault.label, conflicts), 'error');
     await loadOverview(hostId);
     for (const item of bound) scheduleProbe(hostId, item.dbId, { seq: item.seq });
   };
@@ -222,19 +280,33 @@ export function useEdgeProxyActions({
     let ok = 0;
     let fail = 0;
     const bound: Array<{ dbId: string; seq: number }> = [];
+    const conflicts: EgressConflict[] = [];
     for (let i = 0; i < targets.length; i++) {
       const inst = targets[i];
       const item = assignMode === 'single' ? compatPool[0] : compatPool[i % compatPool.length];
       const bindSeq = beginBindProbe(hostId, inst.dbId);
       try {
         if (item.kind === 'proxy') {
-          await api.k30ProxySetFromXiya(hostId, inst.dbId, item.p.id, null, bypass, []);
-        } else {
-          await api.k30ProxySet(
+          const response = await api.k30ProxySetFromXiya(
             hostId,
             inst.dbId,
-            buildK30ProxyRequestFromVpnNode(item.v, null, bypass)
+            item.p.id,
+            null,
+            bypass,
+            [],
+            null,
+            { skipProbe: true }
           );
+          appendUniqueConflicts(conflicts, extractEgressConflicts(response));
+        } else {
+          const response = await api.k30ProxySet(
+            hostId,
+            inst.dbId,
+            buildK30ProxyRequestFromVpnNode(item.v, null, bypass),
+            null,
+            { skipProbe: true }
+          );
+          appendUniqueConflicts(conflicts, extractEgressConflicts(response));
         }
         ok++;
         bound.push({ dbId: inst.dbId, seq: bindSeq });
@@ -247,6 +319,7 @@ export function useEdgeProxyActions({
       `批量分配完成：成功 ${ok} 台${fail > 0 ? `，失败 ${fail} 台` : ''}`,
       fail > 0 ? 'error' : 'success'
     );
+    if (conflicts.length > 0) notify(conflictNotice('', conflicts), 'error');
     await loadOverview(hostId);
     for (const item of bound) scheduleProbe(hostId, item.dbId, { seq: item.seq });
   };

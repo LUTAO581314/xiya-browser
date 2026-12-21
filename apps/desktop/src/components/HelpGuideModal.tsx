@@ -17,6 +17,7 @@ import {
 
 interface Props {
   onClose: () => void;
+  mcpToolCount?: number;
 }
 
 const APP_VERSION = typeof pkg.version === 'string' && pkg.version.trim() ? pkg.version.trim() : '0.0.0';
@@ -36,10 +37,13 @@ async function copyEmail(text: string): Promise<void> {
   document.body.removeChild(area);
 }
 
-export function HelpGuideModal({ onClose }: Props) {
+export function HelpGuideModal({ onClose, mcpToolCount }: Props) {
   const [copied, setCopied] = useState(false);
   const [activeStepId, setActiveStepId] = useState<string>('about');
   const [zoomImage, setZoomImage] = useState<{ src: string; alt: string } | null>(null);
+  const mcpCount = typeof mcpToolCount === 'number' && Number.isFinite(mcpToolCount) && mcpToolCount > 0
+    ? Math.floor(mcpToolCount)
+    : 0;
 
   useEffect(() => {
     if (!zoomImage) return;
@@ -95,7 +99,7 @@ export function HelpGuideModal({ onClose }: Props) {
                 希雅指纹浏览器（Xiya Browser v{APP_VERSION}）· 使用说明与实战指南
               </h2>
               <p className="text-[var(--muted)]">
-                卢涛团队自主研发 · 专为外贸多账号防关联、云手机群控、团队协同派单与 41-MCP AI 自动化打造
+                卢涛团队自主研发 · 专为外贸多账号防关联、云手机群控、团队协同派单与{mcpCount > 0 ? ` ${mcpCount} 工具` : ''} MCP AI 自动化打造
               </p>
             </div>
           </div>
@@ -159,7 +163,7 @@ export function HelpGuideModal({ onClose }: Props) {
             </div>
 
             <p className="leading-relaxed text-[var(--text)]">
-              你好，我是<strong>卢涛</strong>。这款 <strong>Xiya Browser（希雅指纹浏览器）</strong> 是由<strong>我们团队</strong>自主研发并开源维护的外贸工作台。我们做这款软件的初衷非常纯粹——<strong>主要为了做外贸</strong>：在日常外贸获客、LinkedIn / WhatsApp / Facebook / TikTok 海外社媒矩阵运营、跨境独立站及多平台账号管理中，市面商用指纹浏览器往往按窗口高价收费，商业云手机按月租赁，且账号 Cookie 存放在第三方云端存在隐私风险。因此我们团队打磨了这套<strong>PC 指纹浏览器 + VMOS Edge K30 物理云手机 + 双跳透明代理 + 41 工具 AI 自动化闭环 + 自托管 E2EE 团队协作</strong>的一体化工作台，坚持<strong>本地配置加密与零遥测、Proxy Kill-Switch 断流硬熔断、1H1G 低成本私有部署与人工接管可控</strong>，希望帮更多外贸同行<strong>省钱、守住数据安全、把 PC 与手机账号管在一起，并让 AI 真正可落地</strong>。
+              你好，我是<strong>卢涛</strong>。这款 <strong>Xiya Browser（希雅指纹浏览器）</strong> 是由<strong>我们团队</strong>自主研发并开源维护的外贸工作台。我们做这款软件的初衷非常纯粹——<strong>主要为了做外贸</strong>：在日常外贸获客、LinkedIn / WhatsApp / Facebook / TikTok 海外社媒矩阵运营、跨境独立站及多平台账号管理中，市面商用指纹浏览器往往按窗口高价收费，商业云手机按月租赁，且账号 Cookie 存放在第三方云端存在隐私风险。因此我们团队打磨了这套<strong>PC 指纹浏览器 + VMOS Edge K30 物理云手机 + 双跳透明代理 + {mcpCount > 0 ? `${mcpCount} 工具 ` : ''}AI 自动化闭环 + 自托管 E2EE 团队协作</strong>的一体化工作台，坚持<strong>本地配置加密与零遥测、Proxy Kill-Switch 断流硬熔断、1H1G 低成本私有部署与人工接管可控</strong>，希望帮更多外贸同行<strong>省钱、守住数据安全、把 PC 与手机账号管在一起，并让 AI 真正可落地</strong>。
             </p>
 
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-3 text-[11px]">
@@ -180,8 +184,8 @@ export function HelpGuideModal({ onClose }: Props) {
               <div className="rounded-lg border border-[var(--border)] bg-[var(--bg-surface)] p-2.5 flex items-start gap-2">
                 <Users className="h-4 w-4 text-[var(--accent)] shrink-0 mt-0.5" aria-hidden="true" />
                 <div>
-                  <div className="font-semibold text-[var(--text)]">41 MCP AI 闭环 + 1H1G 私有团队</div>
-                  <div className="text-[var(--muted)]">25 浏览器/团队 + 16 云手机工具，遇验证码/风控硬拦截转人工接管；自托管 Team Server 独占锁防撞号与 29 类审计。</div>
+                  <div className="font-semibold text-[var(--text)]">{mcpCount > 0 ? `${mcpCount} 工具 ` : ''}MCP AI 闭环 + 1H1G 私有团队</div>
+                  <div className="text-[var(--muted)]">浏览器 / 团队 / 云手机工具统一接入{mcpCount > 0 ? `（当前 ${mcpCount} 项）` : ''}，遇验证码/风控硬拦截转人工接管；自托管 Team Server 独占锁防撞号与 29 类审计。</div>
                 </div>
               </div>
             </div>

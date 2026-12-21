@@ -28,6 +28,8 @@ import {
 } from '../../utils/vpnSubscriptionHints';
 import { formatReadableError } from '../../utils/readableError';
 
+const TCP_SPEED_HINT = 'TCP 建连测速（仅端口可达，不代表协议可用或真实出网）';
+
 interface VpnNodesPanelProps {
   nodes: K30VpnNode[];
   subscriptions: K30VpnSubscription[];
@@ -139,7 +141,10 @@ export function VpnNodesPanel({
       const ok = next.filter(
         (n) => targets.includes(n.id) && n.latencyMs !== null && n.latencyMs !== undefined
       ).length;
-      onNotify(`测速完成：${ok} / ${targets.length} 个节点可达`, ok > 0 ? 'success' : 'error');
+      onNotify(
+        `TCP 建连测速完成：${ok} / ${targets.length} 个节点端口可达（不代表协议可用或真实出网）`,
+        ok > 0 ? 'success' : 'error'
+      );
     } catch (err) {
       onNotify(`测速失败：${formatReadableError(err)}`, 'error');
     } finally {
@@ -154,9 +159,12 @@ export function VpnNodesPanel({
       onNodesChange(next);
       const updated = next.find((n) => n.id === node.id);
       if (updated?.latencyMs !== null && updated?.latencyMs !== undefined) {
-        onNotify(`${node.name}：${updated.latencyMs}ms`, 'success');
+        onNotify(
+          `${node.name}：TCP 建连延迟 ${updated.latencyMs}ms（仅端口可达，不代表协议可用或真实出网）`,
+          'success'
+        );
       } else {
-        onNotify(`${node.name}：${updated?.probeError || '连接超时'}`, 'error');
+        onNotify(`${node.name}：TCP 建连失败（${updated?.probeError || '连接超时'}）`, 'error');
       }
     } catch (err) {
       onNotify(`测速失败：${formatReadableError(err)}`, 'error');
@@ -241,12 +249,14 @@ export function VpnNodesPanel({
           <span className="text-[11px] text-[var(--muted)]">
             K30 可用 {compatCount} 个 · 加密保存在本机
           </span>
+          <span className="text-[11px] text-[var(--muted)]">测速为 TCP 建连测速（仅端口可达，不代表协议可用或真实出网）</span>
         </div>
         <div className="flex items-center gap-1.5">
           <button
             type="button"
             className="xiya-btn xiya-btn-secondary py-1 px-2.5 text-xs cursor-pointer"
             disabled={testingBatch}
+            title={TCP_SPEED_HINT}
             onClick={() => void handleBatchTest()}
           >
             {testingBatch ? (
@@ -254,7 +264,7 @@ export function VpnNodesPanel({
             ) : (
               <Zap className="w-3.5 h-3.5" />
             )}
-            {testingBatch ? '测速中…' : '一键测速'}
+            {testingBatch ? 'TCP 测速中…' : 'TCP 建连测速'}
           </button>
           <button
             type="button"
@@ -427,17 +437,19 @@ export function VpnNodesPanel({
           <button
             type="button"
             className={chipClass(sortByLatency)}
+            title="按 TCP 建连延迟排序（仅端口可达，不代表协议可用或真实出网）"
             onClick={() => setSortByLatency((v) => !v)}
           >
             <ArrowUpDown className="w-3 h-3 inline mr-1" />
-            按延迟排序
+            按 TCP 延迟排序
           </button>
           <button
             type="button"
             className={chipClass(onlyAvailable)}
+            title={`仅显示 TCP 端口可达节点（${TCP_SPEED_HINT}）`}
             onClick={() => setOnlyAvailable((v) => !v)}
           >
-            仅看可用
+            仅看 TCP 可达
           </button>
           <button
             type="button"
@@ -519,8 +531,9 @@ export function VpnNodesPanel({
                   <span
                     className="xiya-badge text-[10px] font-mono shrink-0"
                     style={{ color: latency.colorVar }}
+                    title="TCP 建连延迟（仅端口可达，不代表协议可用或真实出网）"
                   >
-                    {isTesting ? '测速中' : latency.text}
+                    {isTesting ? 'TCP 测速中' : `TCP ${latency.text}`}
                   </span>
                 </div>
 
@@ -552,7 +565,7 @@ export function VpnNodesPanel({
                     <button
                       type="button"
                       className="xiya-btn xiya-btn-ghost p-1 cursor-pointer"
-                      title="TCP 延迟测速"
+                      title={TCP_SPEED_HINT}
                       disabled={isTesting}
                       onClick={() => void handleSingleTest(node)}
                     >

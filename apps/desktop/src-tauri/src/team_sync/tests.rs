@@ -416,6 +416,9 @@ fn pull_payload_meets_local_merge_path() {
         k30_vpn_nodes: vec![],
         k30_vpn_subscriptions: vec![],
         k30_default_edge_proxy: None,
+        k30_probe_results: vec![],
+        k30_edge_bindings: vec![],
+        k30_gps_records: vec![],
     };
     merge_profile_into(&mut state.profiles, &mut state.groups, profile);
     assert_eq!(state.profiles.len(), 1);

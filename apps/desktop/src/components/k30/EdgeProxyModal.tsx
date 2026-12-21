@@ -20,9 +20,14 @@ import type { ProxyView } from '../../types';
 import { getK30ProtocolSupport, type K30VpnNode } from '../../utils/vpnParser';
 import {
   buildK30ProxyRequestFromVpnNode,
+  computeK30GeoWarnings,
+  conflictsFromInstance,
+  conflictsFromProbe,
   defaultBypassIpsForHost,
+  extractEgressConflicts,
   k30ProbeResultFromError,
   normalizeProxyProbeResult,
+  unwrapEnvelope,
   type K30InstanceView,
   type K30ProxyProbeResult,
   type K30ProxyRequest,
@@ -71,6 +76,16 @@ function proxyLabel(p: any): string {
   const port = p?.port;
   const addr = host && port ? `${host}:${port}` : host;
   return [name, proto, addr].filter(Boolean).join(' · ');
+}
+
+function formatProbeCheckedAt(value: number | null | undefined): string {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return '-';
+  const ms = value > 1e12 ? value : value * 1000;
+  try {
+    return new Date(ms).toLocaleString();
+  } catch {
+    return String(value);
+  }
 }
 
 export default function EdgeProxyModal({
@@ -162,6 +177,26 @@ export default function EdgeProxyModal({
     }
   }, [current]);
 
+  const currentProbeInfo = useMemo(() => {
+    const data = unwrapEnvelope(current);
+    const hasLatestInResponse = Boolean(data && 'latestProbe' in data);
+    const probe = hasLatestInResponse
+      ? normalizeProxyProbeResult(data?.latestProbe)
+      : instance?.latestProbe ?? null;
+    const conflictMessages: string[] = [];
+    const pushMessages = (list: Array<{ message?: string }> | undefined | null) => {
+      for (const item of list ?? []) {
+        const msg = (item?.message ?? '').trim();
+        if (msg && !conflictMessages.includes(msg)) conflictMessages.push(msg);
+      }
+    };
+    pushMessages(extractEgressConflicts(current));
+    if (probe) pushMessages(conflictsFromProbe(probe));
+    if (instance) pushMessages(conflictsFromInstance(instance));
+    const geoWarnings = computeK30GeoWarnings(probe, instance);
+    return { probe, conflictMessages, geoWarnings };
+  }, [current, instance]);
+
   const proxyName = (id: string) => {
     const p = (proxies as any[]).find((x) => x?.id === id);
     return p ? proxyLabel(p) : '未选择';
@@ -235,11 +270,20 @@ export default function EdgeProxyModal({
         } else {
           onNotify(`「${label}」出网不通 (${result.error || 'EGRESS_FAILED'})`, 'error');
         }
+        const conflicts = conflictsFromProbe(result);
+        if (conflicts.length > 0) {
+          onNotify(
+            `一机一 IP 告警「${label}」：${conflicts[0].message}${conflicts.length > 1 ? `（共 ${conflicts.length} 项）` : ''}`,
+            'error'
+          );
+        }
+        void refreshCurrent();
       })
       .catch((err) => {
         const failure = k30ProbeResultFromError(err);
         onProbeResult?.(dbId, failure);
         onNotify(`「${label}」出网拨测失败：${parseK30Error(err).message}`, 'error');
+        void refreshCurrent();
       });
   };
 
@@ -301,12 +345,13 @@ export default function EdgeProxyModal({
           proxyRelayId || null,
           parseCommaLines(xiyaBypassIps),
           parseCommaLines(xiyaBypassDomains),
-          transitRequest
+          transitRequest,
+          { skipProbe: true }
         );
       } else if (kind === 'uri') {
-        await api.k30ProxySet(hostId, dbId, buildUriPayload());
+        await api.k30ProxySet(hostId, dbId, buildUriPayload(), null, { skipProbe: true });
       } else {
-        await api.k30ProxySet(hostId, dbId, buildAdvancedRequest());
+        await api.k30ProxySet(hostId, dbId, buildAdvancedRequest(), null, { skipProbe: true });
       }
       const probeLabel =
         kind === 'xiya'
@@ -349,12 +394,15 @@ export default function EdgeProxyModal({
           proxyRelayId || null,
           parseCommaLines(xiyaBypassIps),
           parseCommaLines(xiyaBypassDomains),
-          transitRequest
+          transitRequest,
+          { skipProbe: true }
         );
       } else if (legacyTab === 'uri') {
-        await api.k30ProxySwitchFromLegacy(hostId, dbId, buildUriPayload());
+        await api.k30ProxySwitchFromLegacy(hostId, dbId, buildUriPayload(), { skipProbe: true });
       } else {
-        await api.k30ProxySwitchFromLegacy(hostId, dbId, buildAdvancedRequest());
+        await api.k30ProxySwitchFromLegacy(hostId, dbId, buildAdvancedRequest(), {
+          skipProbe: true
+        });
       }
       setConflict(null);
       const probeLabel =
@@ -500,6 +548,54 @@ export default function EdgeProxyModal({
                 {loadingCurrent ? '读取中…' : '刷新'}
               </button>
             </div>
+            {currentProbeInfo.probe && (
+              <div className="mb-2 space-y-1 rounded-md border border-[var(--border)] bg-[var(--bg-subtle)] p-2 text-[11px] text-[var(--text-secondary)]">
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                  <span
+                    className="font-medium"
+                    style={{
+                      color: currentProbeInfo.probe.egressOk
+                        ? 'var(--success)'
+                        : 'var(--danger)'
+                    }}
+                  >
+                    {currentProbeInfo.probe.egressOk
+                      ? '最近拨测：出网已通'
+                      : `最近拨测：出网不通${currentProbeInfo.probe.error ? ` (${currentProbeInfo.probe.error})` : ''}`}
+                  </span>
+                  <span>
+                    出口 IP：
+                    <span className="font-mono">
+                      {currentProbeInfo.probe.exitIp?.trim() || '-'}
+                    </span>
+                  </span>
+                  <span>出口国家：{currentProbeInfo.probe.exitCountry?.trim() || '-'}</span>
+                  <span>
+                    延迟：
+                    {typeof currentProbeInfo.probe.latencyMs === 'number' &&
+                    Number.isFinite(currentProbeInfo.probe.latencyMs) &&
+                    currentProbeInfo.probe.latencyMs > 0
+                      ? `${Math.round(currentProbeInfo.probe.latencyMs)}ms`
+                      : '-'}
+                  </span>
+                  <span>拨测时间：{formatProbeCheckedAt(currentProbeInfo.probe.checkedAt)}</span>
+                </div>
+                {currentProbeInfo.conflictMessages.length > 0 && (
+                  <div className="space-y-0.5" style={{ color: 'var(--warning)' }}>
+                    {currentProbeInfo.conflictMessages.map((msg, idx) => (
+                      <div key={`conflict-${idx}`}>⚠ 冲突：{msg}</div>
+                    ))}
+                  </div>
+                )}
+                {currentProbeInfo.geoWarnings.length > 0 && (
+                  <div className="space-y-0.5" style={{ color: 'var(--warning)' }}>
+                    {currentProbeInfo.geoWarnings.map((warning) => (
+                      <div key={warning.code}>⚠ {warning.message}</div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
             {loadingCurrent && !current ? (
               <div className="flex items-center gap-2 text-xs text-[var(--muted)]">
                 <Loader2 className="h-3.5 w-3.5 animate-spin" /> 正在读取…
@@ -919,11 +1015,18 @@ export default function EdgeProxyModal({
               >
                 <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" style={{ color: 'var(--warning)' }} />
                 <span>
-                  注意：当前为 <span className="font-mono">engineType=2</span>（TPROXY）模式，
+                  注意：绑定由后端按固件引擎类型执行——
+                  <span className="font-mono">engineType=1</span>（legacy 引擎）采用
+                  <span className="font-medium">「先清理旧绑定再下发」</span>
+                  的分步切换，切换瞬间可能短暂断网；
+                  <span className="font-mono">engineType=2</span>（TPROXY）为
+                  <span className="font-medium">原子覆盖</span>
+                  ，无需先停止旧代理。另：<span className="font-mono">cbs_proxy_get</span> 返回的{' '}
+                  <span className="font-mono">healthy=true</span> 仅代表控制面已下发，
                   <span className="font-medium" style={{ color: 'var(--warning)' }}>
-                   不支持 bypassPackageList（按包名绕过）
+                    不等于真实出网可用
                   </span>
-                  ，仅可通过 IP / 域名列表进行绕过。
+                  ，请以「真实出网拨测」结果为准。
                 </span>
               </div>
 

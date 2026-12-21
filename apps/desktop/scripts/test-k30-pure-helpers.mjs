@@ -58,6 +58,7 @@ const vpnParserFile = transpileToTemp('src/utils/vpnParser.ts', 'vpnParser.mjs')
 const edgeUtilsFile = transpileToTemp('src/components/k30/edgeUtils.ts', 'edgeUtils.mjs');
 const vpnParser = await import(pathToFileURL(vpnParserFile).href);
 const edgeUtils = await import(pathToFileURL(edgeUtilsFile).href);
+const edgeProxyState = await import(pathToFileURL(path.join(tmpDir, 'edgeProxyState.mjs')).href);
 const readableError = await import(pathToFileURL(path.join(tmpDir, 'readableError.mjs')).href);
 const vpnHints = await import(pathToFileURL(path.join(tmpDir, 'vpnSubscriptionHints.mjs')).href);
 const localTeamUrls = await import(pathToFileURL(path.join(tmpDir, 'localTeamUrls.mjs')).href);
@@ -1509,4 +1510,207 @@ test('EdgeScreenPlayer updates rounded RTT only when value changes', () => {
   assert.match(playerSource, /const relayRttMsRef = useRef<number \| null>\(null\)/);
   assert.match(playerSource, /if \(relayRttMsRef\.current === next\) return;/);
   assert.match(playerSource, /Math\.round\(value\)/);
+});
+
+test('formatK30ProxyTag unifies node label, exit IP, latency and status', () => {
+  const okProbe = {
+    controlPlaneHealthy: true,
+    engineType: 2,
+    appliedRev: 5,
+    egressOk: true,
+    exitIp: '203.0.113.10',
+    latencyMs: 42.4,
+    error: null
+  };
+  const okStatus = edgeUtils.computeK30ProxyStatus(okProbe);
+  assert.equal(
+    edgeUtils.formatK30ProxyTag({
+      proxyLabel: 'US-Residential-01',
+      status: okStatus,
+      probe: okProbe
+    }),
+    'US-Residential-01 · 203.0.113.10 · 42ms · 已通'
+  );
+
+  // Long node names stay in a single ordered tag; latency is rounded.
+  const longLabel = 'LONG-NODE-NAME-香港-住宅专线-01-very-long-label';
+  const longTag = edgeUtils.formatK30ProxyTag({
+    proxyLabel: longLabel,
+    status: okStatus,
+    probe: { ...okProbe, exitIp: '198.51.100.200', latencyMs: 123.6 }
+  });
+  assert.equal(longTag, `${longLabel} · 198.51.100.200 · 124ms · 已通`);
+  assert.equal(longTag.split(' · ').length, 4);
+
+  // Empty exit IP and non-positive latency must use '-' instead of fabricating values.
+  assert.equal(
+    edgeUtils.formatK30ProxyTag({
+      proxyLabel: 'No-IP',
+      status: okStatus,
+      probe: { ...okProbe, exitIp: '  ', latencyMs: 0 }
+    }),
+    'No-IP · - · - · 已通'
+  );
+  assert.equal(
+    edgeUtils.formatK30ProxyTag({
+      proxyLabel: 'No-Latency',
+      status: okStatus,
+      probe: { ...okProbe, exitIp: null, latencyMs: Number.NaN }
+    }),
+    'No-Latency · - · - · 已通'
+  );
+
+  // Not probed yet.
+  assert.equal(
+    edgeUtils.formatK30ProxyTag({
+      proxyLabel: 'Unprobed-Node',
+      status: edgeUtils.computeK30ProxyStatus(null),
+      probe: null
+    }),
+    'Unprobed-Node · - · - · 未拨测'
+  );
+
+  // Failed probe collapses to the concise failed state.
+  const failedProbe = {
+    ...okProbe,
+    egressOk: false,
+    exitIp: null,
+    latencyMs: 0,
+    error: 'EGRESS_TIMEOUT'
+  };
+  assert.equal(
+    edgeUtils.formatK30ProxyTag({
+      proxyLabel: 'Failed-Node',
+      status: edgeUtils.computeK30ProxyStatus(failedProbe),
+      probe: failedProbe
+    }),
+    'Failed-Node · - · - · 出网不通'
+  );
+  // Probe-only input (no status object) also derives the failed state safely.
+  assert.equal(
+    edgeUtils.formatK30ProxyTag({ proxyLabel: 'Failed-Node', probe: failedProbe }),
+    'Failed-Node · - · - · 出网不通'
+  );
+
+  // Unsupported protocol / config problems keep their fallback label instead of "出网不通".
+  const anytlsRaw = { proxyType: 'anytls', server: 'edge.example.com', port: 443 };
+  const anytlsProblem = edgeUtils.detectK30ProxyConfigProblem(anytlsRaw, 'anytls');
+  assert.ok(anytlsProblem);
+  assert.equal(
+    edgeUtils.formatK30ProxyTag({
+      proxyLabel: 'AnyTLS-Node',
+      status: edgeUtils.computeK30ProxyStatus(null, { protocol: 'anytls', proxyRaw: anytlsRaw }),
+      probe: null,
+      fallbackLabel: anytlsProblem.message
+    }),
+    `AnyTLS-Node · - · - · ${anytlsProblem.message}`
+  );
+
+  // Missing label / unknown state degrade to safe defaults.
+  assert.equal(
+    edgeUtils.formatK30ProxyTag({ proxyLabel: '   ', status: null, probe: null }),
+    '未绑定 · - · - · 未拨测'
+  );
+  assert.equal(edgeUtils.formatK30ProxyTag({}), '未绑定 · - · - · 未拨测');
+  assert.equal(
+    edgeUtils.formatK30ProxyTag({
+      proxyLabel: 'Unknown-State',
+      status: { state: 'mystery' },
+      probe: null
+    }),
+    'Unknown-State · - · - · 未拨测'
+  );
+});
+
+test('K30 proxy status is green only from verified egress, never control-plane healthy', () => {
+  const failed = edgeProxyState.computeK30ProxyStatus({
+    controlPlaneHealthy: true,
+    engineType: 1,
+    appliedRev: 0,
+    egressOk: false,
+    exitIp: null,
+    latencyMs: 10,
+    error: 'CURL_EXIT_7',
+    status: 'egress_failed'
+  });
+  assert.notEqual(failed.state, 'egress_ok');
+  assert.equal(failed.state, 'egress_failed');
+
+  const unprobed = edgeProxyState.computeK30ProxyStatus(null);
+  assert.equal(unprobed.state, 'unprobed');
+
+  const verified = edgeProxyState.computeK30ProxyStatus({
+    controlPlaneHealthy: false,
+    engineType: 1,
+    appliedRev: 0,
+    egressOk: true,
+    exitIp: '203.0.113.10',
+    exitCountry: 'VN',
+    latencyMs: 42,
+    status: 'egress_verified'
+  });
+  assert.equal(verified.state, 'egress_ok');
+  assert.match(verified.label, /203\.0\.113\.10/);
+});
+
+test('K30 geo warnings flag country/timezone/locale mismatch without auto-changing', () => {
+  const probe = {
+    egressOk: true,
+    exitIp: '203.0.113.10',
+    exitCountry: 'VN'
+  };
+  const warnings = edgeProxyState.computeK30GeoWarnings(probe, {
+    country: 'SG',
+    timezone: 'Asia/Singapore',
+    locale: 'zh'
+  });
+  const codes = warnings.map((warning) => warning.code);
+  assert.ok(codes.includes('GEO_COUNTRY_MISMATCH'));
+  assert.ok(codes.includes('GEO_TIMEZONE_MISMATCH'));
+  assert.ok(codes.includes('GEO_LOCALE_MISMATCH'));
+  assert.ok(warnings.every((warning) => warning.message.includes('不会自动修改')));
+
+  const aligned = edgeProxyState.computeK30GeoWarnings(probe, {
+    country: 'VN',
+    timezone: 'Asia/Ho_Chi_Minh',
+    locale: 'vi-VN'
+  });
+  assert.deepEqual(aligned, []);
+
+  // Failed probes must not trigger geo mismatch noise.
+  assert.deepEqual(
+    edgeProxyState.computeK30GeoWarnings({ egressOk: false, exitCountry: 'VN' }, {
+      country: 'SG',
+      timezone: 'Asia/Singapore',
+      locale: 'zh'
+    }),
+    []
+  );
+});
+
+test('K30 probe normalization parses persisted checkedAt and egress conflicts', () => {
+  const probe = edgeProxyState.normalizeProxyProbeResult({
+    egressOk: true,
+    exitIp: '203.0.113.10',
+    exitCountry: 'VN',
+    latencyMs: 42,
+    checkedAt: '1700000000',
+    persisted: true,
+    conflicts: [
+      {
+        kind: 'duplicate_exit_ip',
+        severity: 'warning',
+        message: 'shared exit',
+        endpoints: ['k30:db-1', 'k30:db-2'],
+        exitIp: '203.0.113.10'
+      }
+    ]
+  });
+  assert.ok(probe);
+  assert.equal(probe.egressOk, true);
+  assert.equal(probe.checkedAt, 1700000000);
+  assert.equal(probe.persisted, true);
+  assert.equal(probe.conflicts.length, 1);
+  assert.equal(probe.conflicts[0].kind, 'duplicate_exit_ip');
+  assert.deepEqual(probe.conflicts[0].endpoints, ['k30:db-1', 'k30:db-2']);
 });

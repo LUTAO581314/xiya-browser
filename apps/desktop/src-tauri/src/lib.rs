@@ -1,6 +1,7 @@
 pub mod cdp;
 pub mod consistency;
 pub mod cookie_bot;
+pub mod egress;
 pub mod extensions;
 mod folder_picker;
 pub mod guardrails;
@@ -9,11 +10,14 @@ pub mod hygiene;
 pub mod k30;
 pub mod kernel;
 pub mod launcher;
+mod logging;
 pub mod local_api;
 pub mod local_team_server;
 pub mod models;
 pub mod proxy_bridge;
+pub mod proxy_relay;
 pub mod relay;
+pub mod relay_sidecar;
 pub mod remote_console;
 mod session_lifecycle;
 mod sync_contract;
@@ -131,6 +135,7 @@ async fn get_app_state(ctx: State<'_, AppContext>) -> Result<AppStateResponse, S
         kernels: kernel_list(),
         data_dir: ctx.data_dir.to_string_lossy().into_owned(),
         dpapi_protected,
+        mcp_tool_count: local_api::mcp_tool_count(),
     })
 }
 
@@ -140,10 +145,18 @@ async fn save_settings(
     mut settings: AppSettings,
 ) -> Result<AppSettings, String> {
     settings.local_encryption = crate::storage::uses_dpapi();
-    ctx.change(|state| {
+    let level = settings.debug_log_level.clone();
+    let saved = ctx.change(|state| {
         state.settings = settings.clone();
         Ok(settings)
-    })
+    })?;
+    logging::set_level(&level);
+    logging::info(
+        "settings",
+        "settings_saved",
+        serde_json::json!({"logLevel": level}),
+    );
+    Ok(saved)
 }
 
 #[tauri::command]
@@ -1134,6 +1147,10 @@ pub struct CreateProxyInput {
     pub username: Option<String>,
     pub password: Option<String>,
     pub expected_country: Option<String>,
+    #[serde(default)]
+    pub relay: Option<crate::proxy_relay::RelayInput>,
+    #[serde(default)]
+    pub remove_relay: Option<bool>,
 }
 
 #[tauri::command]
@@ -1210,19 +1227,77 @@ fn proxy_from_input(
     input: CreateProxyInput,
     previous: Option<&ProxyConfig>,
 ) -> Result<ProxyConfig, String> {
+    let proxy_type = input.proxy_type.to_ascii_lowercase();
     let host = input.host.trim();
-    if host.is_empty() || input.port == 0 {
-        return Err("代理主机和端口不能为空".to_string());
+    let previous_relay = previous.and_then(|p| p.relay.clone());
+    let mut relay_cfg = previous_relay.clone();
+    if input.remove_relay == Some(true) {
+        relay_cfg = None;
     }
-    if host
-        .chars()
-        .any(|c| c.is_whitespace() || c.is_control() || "/\\@?#".contains(c))
+    if let Some(relay_input) = input.relay {
+        let exit_mode = relay_input
+            .exit_mode
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .or_else(|| previous_relay.as_ref().map(|r| r.exit_mode.clone()))
+            .unwrap_or_else(crate::proxy_relay::default_exit_mode);
+        if !matches!(exit_mode.as_str(), "relay" | "chain") {
+            return Err("Relay 出口模式仅支持 relay 或 chain".to_string());
+        }
+        let existing_primary = relay_cfg.as_ref().map(|r| r.primary.clone());
+        let existing_backup = relay_cfg.as_ref().and_then(|r| r.backup.clone());
+        let primary = match relay_input
+            .primary_uri
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(uri) => crate::proxy_relay::normalize_relay_node(
+                relay_input.primary_name.as_deref(),
+                uri,
+            )?,
+            None => existing_primary
+                .ok_or_else(|| "启用 Relay 时需要填写主 Relay 的 VLESS + Reality URI".to_string())?,
+        };
+        let backup = match relay_input.backup_uri.as_deref().map(str::trim) {
+            Some("") => None,
+            Some(uri) => Some(crate::proxy_relay::normalize_relay_node(
+                relay_input.backup_name.as_deref(),
+                uri,
+            )?),
+            None => existing_backup,
+        };
+        relay_cfg = Some(crate::proxy_relay::ProxyRelayConfig {
+            primary,
+            backup,
+            exit_mode,
+        });
+    }
+
+    if let Some(relay) = relay_cfg.as_ref() {
+        crate::proxy_relay::validate_relay_config(
+            relay,
+            &relay.exit_mode,
+            &proxy_type,
+            host,
+            input.port,
+        )?;
+    } else {
+        if host.is_empty() || input.port == 0 {
+            return Err("代理主机和端口不能为空".to_string());
+        }
+        if !matches!(proxy_type.as_str(), "http" | "socks5") {
+            return Err("代理协议须为 HTTP 或 SOCKS5".to_string());
+        }
+    }
+    if !host.is_empty()
+        && host
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || "/\\@?#".contains(c))
     {
         return Err("代理主机只需填写域名或 IP 地址".to_string());
-    }
-    let proxy_type = input.proxy_type.to_ascii_lowercase();
-    if !matches!(proxy_type.as_str(), "http" | "socks5") {
-        return Err("代理协议须为 HTTP 或 SOCKS5".to_string());
     }
     let country = input
         .expected_country
@@ -1248,6 +1323,7 @@ fn proxy_from_input(
         }),
         expected_country: country,
         last_check: None,
+        relay: relay_cfg,
     };
     if let Some(old) = previous.filter(|old| same_probe_target(old, &proxy)) {
         proxy.last_check = old.last_check.clone();
@@ -1259,7 +1335,22 @@ fn proxy_from_input(
             .as_ref()
             .and_then(|c| valid_country_code(c.country.as_deref()));
         let label_country = valid_country_code(Some(&proxy.expected_country)).or(cached_country);
-        default_proxy_label(&proxy.proxy_type, &proxy.host, label_country.as_deref())
+        if let Some(relay) = proxy.relay.as_ref() {
+            if proxy.proxy_type == "direct" {
+                let name = if relay.primary.name.trim().is_empty() {
+                    "RELAY DIRECT".to_string()
+                } else {
+                    format!("RELAY {}", relay.primary.name.trim())
+                };
+                format!("{name} {}", relay.primary.server)
+                    .trim()
+                    .to_string()
+            } else {
+                default_proxy_label(&proxy.proxy_type, &proxy.host, label_country.as_deref())
+            }
+        } else {
+            default_proxy_label(&proxy.proxy_type, &proxy.host, label_country.as_deref())
+        }
     } else {
         trimmed_label.to_string()
     };
@@ -1274,6 +1365,7 @@ fn same_probe_target(a: &ProxyConfig, b: &ProxyConfig) -> bool {
         && a.username == b.username
         && a.password == b.password
         && a.expected_country == b.expected_country
+        && a.relay == b.relay
 }
 
 fn update_cached_check(
@@ -1318,7 +1410,15 @@ async fn update_proxy(
             .iter_mut()
             .find(|p| p.id == proxy_id)
             .ok_or_else(|| format!("找不到代理: {proxy_id}"))?;
-        *slot = proxy_from_input(proxy_id, input, Some(slot))?;
+        *slot = proxy_from_input(proxy_id.clone(), input, Some(slot))?;
+        if slot.relay.is_some()
+            && state
+                .k30_default_edge_proxy
+                .as_ref()
+                .is_some_and(|default| default.source == "proxy" && default.id == proxy_id)
+        {
+            state.k30_default_edge_proxy = None;
+        }
         Ok(ProxyView::from(&*slot))
     })
 }
@@ -1332,6 +1432,13 @@ async fn delete_proxy(ctx: State<'_, AppContext>, proxy_id: String) -> Result<()
             if profile.proxy_id.as_deref() == Some(&proxy_id) {
                 profile.proxy_id = None;
             }
+        }
+        if state
+            .k30_default_edge_proxy
+            .as_ref()
+            .is_some_and(|default| default.source == "proxy" && default.id == proxy_id)
+        {
+            state.k30_default_edge_proxy = None;
         }
         Ok(())
     })
@@ -1352,9 +1459,16 @@ async fn test_proxy_in(ctx: &AppContext, proxy_id: String) -> Result<IpCheckResu
             .ok_or_else(|| format!("找不到代理: {proxy_id}"))
     })?;
 
-    let result = check_proxy_ip(&proxy).await;
+    let mut result = check_proxy_ip(&proxy).await;
 
     ctx.change(|state| {
+        if result.ok {
+            result.conflicts = crate::k30::probe_store::detect_browser_conflicts(
+                state,
+                &proxy_id,
+                result.exit_ip.as_deref(),
+            );
+        }
         if !update_cached_check(&mut state.proxies, &proxy, result.clone()) {
             return Err("代理配置已变更，请重新测活".to_string());
         }
@@ -1468,12 +1582,35 @@ async fn open_data_dir(ctx: State<'_, AppContext>) -> Result<(), String> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let data_dir = resolve_data_dir();
+    logging::install_panic_hook();
+    logging::init(&data_dir, "info");
+    logging::info(
+        "app",
+        "startup",
+        serde_json::json!({"version": env!("CARGO_PKG_VERSION")}),
+    );
     let persisted = load_state(&data_dir)
         .and_then(|state| {
             recover_pending_profile_dirs(&data_dir, &state)?;
             Ok(state)
         })
         .map_err(|error| format!("读取本地数据失败：{error}"));
+    match &persisted {
+        Ok(state) => logging::info(
+            "app",
+            "state_loaded",
+            serde_json::json!({
+                "profiles": state.profiles.len(),
+                "proxies": state.proxies.len(),
+                "k30Hosts": state.k30_hosts.len(),
+            }),
+        ),
+        Err(error) => logging::error(
+            "app",
+            "state_load_failed",
+            serde_json::json!({"error": logging::redact_text(error)}),
+        ),
+    }
     let team = Arc::new(team_sync::TeamRuntime::default());
     if let Ok(state) = persisted.as_ref() {
         team.hydrate_dirty_profiles(&state.team.dirty_profile_ids);
@@ -1495,6 +1632,7 @@ pub fn run() {
         .manage(context)
         .manage(cookie_bot::CookieBotManager::default())
         .setup(|app| {
+            logging::info("app", "setup", serde_json::json!({}));
             updates::cleanup_stale_temp_installers();
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move { local_api::start(&handle) });
@@ -1679,6 +1817,7 @@ pub fn run() {
         }
         RunEvent::Exit => {
             let ctx = app_handle.state::<AppContext>();
+            logging::info("app", "exit", serde_json::json!({}));
             ctx.local_api.stop();
             ctx.remote_console.stop();
             ctx.relay.stop();
@@ -1737,6 +1876,8 @@ mod tests {
             username: Some("operator".into()),
             password: password.map(String::from),
             expected_country: Some("JP".into()),
+            relay: None,
+            remove_relay: None,
         }
     }
 
@@ -1951,6 +2092,7 @@ mod tests {
                 password: String::new(),
                 expected_country: String::new(),
                 last_check: None,
+                relay: None,
             },
             ProxyConfig {
                 id: "px-vn".into(),
@@ -1962,6 +2104,7 @@ mod tests {
                 password: String::new(),
                 expected_country: String::new(),
                 last_check: None,
+                relay: None,
             },
             ProxyConfig {
                 id: "px-th".into(),
@@ -1973,6 +2116,7 @@ mod tests {
                 password: String::new(),
                 expected_country: String::new(),
                 last_check: None,
+                relay: None,
             },
         ];
         let ctx = AppContext {

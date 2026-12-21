@@ -94,6 +94,9 @@ pub fn default_state() -> PersistedState {
         k30_vpn_nodes: vec![],
         k30_vpn_subscriptions: vec![],
         k30_default_edge_proxy: None,
+        k30_probe_results: vec![],
+        k30_edge_bindings: vec![],
+        k30_gps_records: vec![],
     }
 }
 
@@ -271,6 +274,7 @@ mod tests {
             password: "legacy-test-password".to_string(),
             expected_country: String::new(),
             last_check: None,
+            relay: None,
         });
         for source in ["state.json", "state.json.tmp"] {
             let temp_dir =

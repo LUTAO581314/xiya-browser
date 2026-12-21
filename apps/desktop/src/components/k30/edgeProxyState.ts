@@ -1,6 +1,7 @@
 // K30 边缘实机 UI 类型定义与纯函数工具
 
 import type { K30VpnNode } from '../../utils/vpnUriParser';
+import type { EgressConflict, GeoWarning } from '../../types';
 import { readK30ExitGeo } from './edgeHostMetrics';
 import {
   detectK30ProxyConfigProblem,
@@ -126,14 +127,24 @@ export interface K30HostOverview {
   warnings: string[];
 }
 
+export interface K30ProbeControlPlane {
+  healthy?: boolean;
+  engineType?: number | null;
+  appliedRev?: number | null;
+  hasActiveProxy?: boolean | null;
+}
+
 export interface K30ProxyProbeResult {
   controlPlaneHealthy: boolean;
   engineType: number;
   appliedRev: number;
   egressOk: boolean;
   exitIp?: string | null;
+  egressIp?: string | null;
   latencyMs: number;
   error?: string | null;
+  errorCode?: string | null;
+  status?: string | null;
   curlExitCode?: number | null;
   activeProtocol?: string | null;
   protocolWarning?: string | null;
@@ -141,6 +152,15 @@ export interface K30ProxyProbeResult {
   exitCountry?: string | null;
   exitRegion?: string | null;
   exitCity?: string | null;
+  controlPlane?: K30ProbeControlPlane | null;
+  checkedAt?: number | null;
+  persisted?: boolean;
+  conflicts?: EgressConflict[];
+  egressConflicts?: EgressConflict[];
+  warnings?: EgressConflict[];
+  hostKey?: string;
+  dbId?: string;
+  bindingFingerprint?: string;
 }
 
 export type K30ProxyStatusState = 'egress_ok' | 'unprobed' | 'egress_failed';
@@ -198,6 +218,11 @@ export interface K30InstanceView {
   proxyRaw: Record<string, unknown> | null;
   proxyEngineType?: number | null;
   proxyAppliedRev?: number | null;
+  latestProbe?: K30ProxyProbeResult | null;
+  egressConflicts?: EgressConflict[];
+  country?: string;
+  locale?: string;
+  timezone?: string;
   raw: Record<string, unknown>;
 }
 
@@ -318,6 +343,85 @@ function asRecord(val: unknown): Record<string, unknown> | null {
     : null;
 }
 
+function sanitizeEgressConflict(raw: unknown): EgressConflict | null {
+  const obj = asRecord(raw);
+  if (!obj) return null;
+  const kind = pickString(obj, ['kind']);
+  const message = pickString(obj, ['message']);
+  if (!kind && !message) return null;
+  const severity = pickString(obj, ['severity']) || 'warning';
+  const endpoints: string[] = [];
+  if (Array.isArray(obj.endpoints)) {
+    for (const item of obj.endpoints) {
+      if (typeof item !== 'string') continue;
+      const trimmed = item.trim();
+      if (trimmed && !endpoints.includes(trimmed)) endpoints.push(trimmed);
+    }
+  }
+  const exitIpRaw = obj.exitIp ?? obj.exit_ip;
+  const exitIp = typeof exitIpRaw === 'string' && exitIpRaw.trim() ? exitIpRaw.trim() : null;
+  const proxyIdRaw = obj.proxyId ?? obj.proxy_id;
+  const proxyId = typeof proxyIdRaw === 'string' && proxyIdRaw.trim() ? proxyIdRaw.trim() : null;
+  return { kind, severity, message, endpoints, exitIp, proxyId };
+}
+
+/** 清洗结构化 EgressConflict 数组（兼容 snake_case 与缺失字段）。 */
+export function sanitizeEgressConflicts(raw: unknown): EgressConflict[] {
+  if (!Array.isArray(raw)) return [];
+  const out: EgressConflict[] = [];
+  for (const item of raw) {
+    const conflict = sanitizeEgressConflict(item);
+    if (conflict) out.push(conflict);
+  }
+  return out;
+}
+
+function egressConflictKey(conflict: EgressConflict): string {
+  return [
+    conflict.kind,
+    conflict.severity,
+    conflict.exitIp ?? '',
+    conflict.proxyId ?? '',
+    conflict.message,
+    (conflict.endpoints ?? []).join(',')
+  ].join('|');
+}
+
+function dedupeEgressConflicts(list: EgressConflict[]): EgressConflict[] {
+  const seen = new Set<string>();
+  const out: EgressConflict[] = [];
+  for (const conflict of list) {
+    const key = egressConflictKey(conflict);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(conflict);
+  }
+  return out;
+}
+
+/**
+ * 从绑定 / 拨测 / 代理查询响应中提取冲突列表（兼容顶层与 {code,data} 信封、
+ * conflicts / egressConflicts / warnings 多种字段名），并去重。
+ */
+export function extractEgressConflicts(raw: unknown): EgressConflict[] {
+  const obj = asRecord(raw);
+  if (!obj) return [];
+  const data = asRecord(obj.data);
+  const sources: unknown[] = [
+    obj.conflicts,
+    obj.egressConflicts,
+    obj.egress_conflicts,
+    obj.warnings,
+    data?.conflicts,
+    data?.egressConflicts,
+    data?.egress_conflicts,
+    data?.warnings
+  ];
+  const merged: EgressConflict[] = [];
+  for (const source of sources) merged.push(...sanitizeEgressConflicts(source));
+  return dedupeEgressConflicts(merged);
+}
+
 /** 将 K30 不同接口返回的实例对象归一化为前端展示行。 */
 export function normalizeInstanceRow(raw: Record<string, unknown>): K30InstanceView {
   const dbId = pickString(raw, ['db_id', 'dbId', 'id', 'container_id', 'name']);
@@ -348,6 +452,17 @@ export function normalizeInstanceRow(raw: Record<string, unknown>): K30InstanceV
   const proxyServer = proxyObj ? pickString(proxyObj, ['server', 'host', 'address']) : '';
   const proxyPort = proxyObj ? pickNumber(proxyObj, ['port']) : 0;
   const proxyType = proxyObj ? pickString(proxyObj, ['proxyType', 'proxy_type', 'type']) : '';
+  const latestProbe = normalizeProxyProbeResult(raw.latestProbe);
+  const egressConflicts = extractEgressConflicts({
+    egressConflicts: raw.egressConflicts ?? raw.egress_conflicts,
+    conflicts: latestProbe?.conflicts
+  });
+  const country =
+    pickString(raw, ['country', 'countryCode', 'country_code', 'Country']) || undefined;
+  const locale =
+    pickString(raw, ['locale', 'Locale', 'language', 'lang']) || undefined;
+  const timezone =
+    pickString(raw, ['timezone', 'timeZone', 'time_zone', 'tz', 'Timezone']) || undefined;
 
   return {
     dbId,
@@ -380,6 +495,11 @@ export function normalizeInstanceRow(raw: Record<string, unknown>): K30InstanceV
     proxyAppliedRev: parseOptionalNumber(
       raw.appliedRev ?? raw.applied_rev ?? proxyObj?.appliedRev ?? proxyObj?.applied_rev
     ),
+    latestProbe,
+    egressConflicts,
+    country,
+    locale,
+    timezone,
     raw
   };
 }
@@ -938,7 +1058,8 @@ function pickLooseBoolean(value: unknown): boolean | null {
  */
 export function normalizeProxyProbeResult(raw: unknown): K30ProxyProbeResult | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  let obj = raw as Record<string, unknown>;
+  const outerObj = raw as Record<string, unknown>;
+  let obj = outerObj;
   if (
     !('egressOk' in obj) &&
     !('egress_ok' in obj) &&
@@ -950,32 +1071,90 @@ export function normalizeProxyProbeResult(raw: unknown): K30ProxyProbeResult | n
   }
   const egressOk = pickLooseBoolean(obj.egressOk ?? obj.egress_ok);
   if (egressOk === null) return null;
+  const controlPlaneRaw = asRecord(obj.controlPlane ?? obj.control_plane);
   const controlPlaneHealthy =
     pickLooseBoolean(
-      obj.controlPlaneHealthy ?? obj.control_plane_healthy ?? obj.healthy
+      obj.controlPlaneHealthy ??
+        obj.control_plane_healthy ??
+        controlPlaneRaw?.healthy ??
+        obj.healthy
     ) === true;
-  const exitRaw = obj.exitIp ?? obj.exit_ip;
+  const exitRaw = obj.exitIp ?? obj.exit_ip ?? obj.egressIp ?? obj.egress_ip;
   const exitIp =
     typeof exitRaw === 'string' && exitRaw.trim() ? exitRaw.trim() : null;
-  const errorRaw = obj.error ?? obj.errorCode ?? obj.error_code;
+  const egressIpRaw = obj.egressIp ?? obj.egress_ip ?? exitRaw;
+  const egressIp =
+    typeof egressIpRaw === 'string' && egressIpRaw.trim() ? egressIpRaw.trim() : null;
+  const errorCodeRaw = obj.errorCode ?? obj.error_code;
+  const errorCode =
+    typeof errorCodeRaw === 'string' && errorCodeRaw.trim()
+      ? errorCodeRaw.trim()
+      : typeof errorCodeRaw === 'number' && Number.isFinite(errorCodeRaw)
+        ? String(errorCodeRaw)
+        : null;
+  const errorRaw = obj.error ?? errorCodeRaw;
   const error =
     typeof errorRaw === 'string' && errorRaw.trim()
       ? errorRaw.trim()
       : errorRaw === null || errorRaw === undefined
         ? null
         : String(errorRaw);
+  const statusRaw = obj.status;
+  const status = typeof statusRaw === 'string' && statusRaw.trim() ? statusRaw.trim() : null;
   const protocolRaw = obj.activeProtocol ?? obj.active_protocol;
   const protocolWarningRaw = obj.protocolWarning ?? obj.protocol_warning;
   const diagnosticRaw = obj.diagnostic;
   const exitGeo = readK30ExitGeo(obj);
+  const checkedAt = parseOptionalNumber(obj.checkedAt ?? obj.checked_at);
+  const persistedRaw = pickLooseBoolean(obj.persisted);
+  const persisted = persistedRaw === null ? undefined : persistedRaw;
+  const collectConflicts = (keys: string[]): EgressConflict[] => {
+    const merged: EgressConflict[] = [];
+    const sources = outerObj === obj ? [obj] : [obj, outerObj];
+    for (const source of sources) {
+      for (const key of keys) merged.push(...sanitizeEgressConflicts(source[key]));
+    }
+    return dedupeEgressConflicts(merged);
+  };
+  const conflicts = collectConflicts([
+    'conflicts',
+    'egressConflicts',
+    'egress_conflicts',
+    'warnings'
+  ]);
+  const egressConflicts = collectConflicts([
+    'egressConflicts',
+    'egress_conflicts',
+    'conflicts',
+    'warnings'
+  ]);
+  const warnings = collectConflicts(['warnings']);
+  const controlPlane: K30ProbeControlPlane | null = controlPlaneRaw
+    ? {
+        healthy: pickLooseBoolean(controlPlaneRaw.healthy) === true,
+        engineType: parseOptionalNumber(
+          controlPlaneRaw.engineType ?? controlPlaneRaw.engine_type
+        ),
+        appliedRev: parseOptionalNumber(
+          controlPlaneRaw.appliedRev ?? controlPlaneRaw.applied_rev
+        ),
+        hasActiveProxy:
+          pickLooseBoolean(
+            controlPlaneRaw.hasActiveProxy ?? controlPlaneRaw.has_active_proxy
+          )
+      }
+    : null;
   return {
     controlPlaneHealthy,
     engineType: parseOptionalNumber(obj.engineType ?? obj.engine_type) ?? -1,
     appliedRev: parseOptionalNumber(obj.appliedRev ?? obj.applied_rev) ?? -1,
     egressOk,
     exitIp,
+    egressIp,
     latencyMs: parseOptionalNumber(obj.latencyMs ?? obj.latency_ms) ?? 0,
     error,
+    errorCode,
+    status,
     curlExitCode:
       parseOptionalNumber(obj.curlExitCode ?? obj.curl_exit_code) ?? null,
     activeProtocol:
@@ -990,7 +1169,18 @@ export function normalizeProxyProbeResult(raw: unknown): K30ProxyProbeResult | n
         : null,
     exitCountry: exitGeo.exitCountry,
     exitRegion: exitGeo.exitRegion,
-    exitCity: exitGeo.exitCity
+    exitCity: exitGeo.exitCity,
+    controlPlane,
+    checkedAt,
+    ...(persisted !== undefined ? { persisted } : {}),
+    conflicts,
+    egressConflicts,
+    warnings,
+    ...(typeof obj.hostKey === 'string' ? { hostKey: obj.hostKey } : {}),
+    ...(typeof obj.dbId === 'string' ? { dbId: obj.dbId } : {}),
+    ...(typeof obj.bindingFingerprint === 'string'
+      ? { bindingFingerprint: obj.bindingFingerprint }
+      : {})
   };
 }
 
@@ -1016,6 +1206,267 @@ export function k30ProbeResultFromError(err: unknown): K30ProxyProbeResult {
     protocolWarning: null,
     diagnostic: null
   };
+}
+
+/** 从拨测结果中提取去重后的结构化冲突（conflicts / egressConflicts / warnings）。 */
+export function conflictsFromProbe(
+  probe: K30ProxyProbeResult | null | undefined
+): EgressConflict[] {
+  if (!probe) return [];
+  const merged: EgressConflict[] = [];
+  for (const list of [probe.conflicts, probe.egressConflicts, probe.warnings]) {
+    merged.push(...sanitizeEgressConflicts(list));
+  }
+  return dedupeEgressConflicts(merged);
+}
+
+/** 从实例行（含持久化 latestProbe）中提取去重后的结构化冲突。 */
+export function conflictsFromInstance(
+  inst: K30InstanceView | null | undefined
+): EgressConflict[] {
+  if (!inst) return [];
+  return dedupeEgressConflicts([
+    ...sanitizeEgressConflicts(inst.egressConflicts),
+    ...conflictsFromProbe(inst.latestProbe)
+  ]);
+}
+
+export interface K30GeoInstanceInfo {
+  country?: string | null;
+  locale?: string | null;
+  timezone?: string | null;
+}
+
+interface K30GeoExpectation {
+  /** 精确匹配的 IANA 时区名。 */
+  timezones?: string[];
+  /** 多时区国家使用的前缀（例如 US 的 America/）。 */
+  timezonePrefixes?: string[];
+  /** 期望的语言主标签（ISO 639-1 小写）。 */
+  locales: string[];
+  timezoneHint: string;
+  localeHint: string;
+}
+
+const K30_GEO_EXPECTATIONS: Record<string, K30GeoExpectation> = {
+  VN: {
+    timezones: ['Asia/Ho_Chi_Minh'],
+    locales: ['vi'],
+    timezoneHint: 'Asia/Ho_Chi_Minh',
+    localeHint: 'vi'
+  },
+  HK: {
+    timezones: ['Asia/Hong_Kong'],
+    locales: ['zh'],
+    timezoneHint: 'Asia/Hong_Kong',
+    localeHint: 'zh'
+  },
+  TH: {
+    timezones: ['Asia/Bangkok'],
+    locales: ['th'],
+    timezoneHint: 'Asia/Bangkok',
+    localeHint: 'th'
+  },
+  IN: {
+    timezones: ['Asia/Kolkata'],
+    locales: ['hi', 'en'],
+    timezoneHint: 'Asia/Kolkata',
+    localeHint: 'hi/en'
+  },
+  SG: {
+    timezones: ['Asia/Singapore'],
+    locales: ['en', 'zh'],
+    timezoneHint: 'Asia/Singapore',
+    localeHint: 'en/zh'
+  },
+  US: {
+    timezonePrefixes: ['America/'],
+    timezones: ['Pacific/Honolulu'],
+    locales: ['en'],
+    timezoneHint: 'America/*',
+    localeHint: 'en'
+  },
+  JP: {
+    timezones: ['Asia/Tokyo'],
+    locales: ['ja'],
+    timezoneHint: 'Asia/Tokyo',
+    localeHint: 'ja'
+  },
+  KR: {
+    timezones: ['Asia/Seoul'],
+    locales: ['ko'],
+    timezoneHint: 'Asia/Seoul',
+    localeHint: 'ko'
+  },
+  GB: {
+    timezones: ['Europe/London'],
+    locales: ['en'],
+    timezoneHint: 'Europe/London',
+    localeHint: 'en'
+  },
+  DE: {
+    timezones: ['Europe/Berlin'],
+    locales: ['de'],
+    timezoneHint: 'Europe/Berlin',
+    localeHint: 'de'
+  },
+  FR: {
+    timezones: ['Europe/Paris'],
+    locales: ['fr'],
+    timezoneHint: 'Europe/Paris',
+    localeHint: 'fr'
+  },
+  TW: {
+    timezones: ['Asia/Taipei'],
+    locales: ['zh'],
+    timezoneHint: 'Asia/Taipei',
+    localeHint: 'zh'
+  },
+  MY: {
+    timezones: ['Asia/Kuala_Lumpur'],
+    locales: ['ms', 'en', 'zh'],
+    timezoneHint: 'Asia/Kuala_Lumpur',
+    localeHint: 'ms/en/zh'
+  },
+  ID: {
+    timezones: ['Asia/Jakarta'],
+    locales: ['id'],
+    timezoneHint: 'Asia/Jakarta',
+    localeHint: 'id'
+  },
+  PH: {
+    timezones: ['Asia/Manila'],
+    locales: ['en', 'tl', 'fil'],
+    timezoneHint: 'Asia/Manila',
+    localeHint: 'en/tl/fil'
+  },
+  IT: {
+    timezones: ['Europe/Rome'],
+    locales: ['it'],
+    timezoneHint: 'Europe/Rome',
+    localeHint: 'it'
+  },
+  ES: {
+    timezones: ['Europe/Madrid'],
+    locales: ['es'],
+    timezoneHint: 'Europe/Madrid',
+    localeHint: 'es'
+  },
+  NL: {
+    timezones: ['Europe/Amsterdam'],
+    locales: ['nl'],
+    timezoneHint: 'Europe/Amsterdam',
+    localeHint: 'nl'
+  },
+  AE: {
+    timezones: ['Asia/Dubai'],
+    locales: ['ar', 'en'],
+    timezoneHint: 'Asia/Dubai',
+    localeHint: 'ar/en'
+  },
+  TR: {
+    timezones: ['Europe/Istanbul'],
+    locales: ['tr'],
+    timezoneHint: 'Europe/Istanbul',
+    localeHint: 'tr'
+  },
+  BR: {
+    timezonePrefixes: ['America/'],
+    locales: ['pt'],
+    timezoneHint: 'America/*',
+    localeHint: 'pt'
+  },
+  CA: {
+    timezonePrefixes: ['America/'],
+    locales: ['en', 'fr'],
+    timezoneHint: 'America/*',
+    localeHint: 'en/fr'
+  },
+  AU: {
+    timezonePrefixes: ['Australia/'],
+    locales: ['en'],
+    timezoneHint: 'Australia/*',
+    localeHint: 'en'
+  },
+  RU: {
+    timezones: [
+      'Europe/Moscow',
+      'Europe/Kaliningrad',
+      'Europe/Samara',
+      'Asia/Yekaterinburg',
+      'Asia/Omsk',
+      'Asia/Novosibirsk',
+      'Asia/Krasnoyarsk',
+      'Asia/Irkutsk',
+      'Asia/Yakutsk',
+      'Asia/Vladivostok',
+      'Asia/Magadan',
+      'Asia/Sakhalin',
+      'Asia/Kamchatka',
+      'Asia/Anadyr'
+    ],
+    locales: ['ru'],
+    timezoneHint: 'Europe/Moscow / Asia/*',
+    localeHint: 'ru'
+  }
+};
+
+function normalizeGeoCountryCode(raw: string | null | undefined): string {
+  const code = (raw || '').trim().toUpperCase();
+  if (code === 'UK') return 'GB';
+  return code;
+}
+
+function timezoneMatchesExpectation(timezone: string, expectation: K30GeoExpectation): boolean {
+  const tz = timezone.trim().toLowerCase();
+  if (expectation.timezones?.some((item) => item.toLowerCase() === tz)) return true;
+  if (expectation.timezonePrefixes?.some((prefix) => tz.startsWith(prefix.toLowerCase()))) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * 云端出口归属国家与云机配置（country / timezone / locale）的一致性提醒。
+ * 仅在真实出网拨测通过且探针带 exitCountry 时检查；只产生提示，不自动修改云机配置。
+ */
+export function computeK30GeoWarnings(
+  probe: K30ProxyProbeResult | null | undefined,
+  instance: K30GeoInstanceInfo | null | undefined
+): GeoWarning[] {
+  const warnings: GeoWarning[] = [];
+  if (!probe || probe.egressOk !== true || !instance) return warnings;
+  const exitCountry = normalizeGeoCountryCode(probe.exitCountry);
+  if (!/^[A-Z]{2}$/.test(exitCountry)) return warnings;
+
+  const instCountry = normalizeGeoCountryCode(instance.country);
+  if (/^[A-Z]{2}$/.test(instCountry) && instCountry !== exitCountry) {
+    warnings.push({
+      code: 'GEO_COUNTRY_MISMATCH',
+      message: `出口国家 ${exitCountry} 与云机配置国家 ${instCountry} 不一致，请手动确认并对齐云机地区或更换出口节点（不会自动修改）`
+    });
+  }
+
+  const expectation = K30_GEO_EXPECTATIONS[exitCountry];
+  if (!expectation) return warnings;
+
+  const timezone = typeof instance.timezone === 'string' ? instance.timezone.trim() : '';
+  if (timezone && !timezoneMatchesExpectation(timezone, expectation)) {
+    warnings.push({
+      code: 'GEO_TIMEZONE_MISMATCH',
+      message: `出口国家 ${exitCountry} 与云机时区 ${timezone} 不一致（建议 ${expectation.timezoneHint}），请手动确认并对齐时区（不会自动修改）`
+    });
+  }
+
+  const locale = typeof instance.locale === 'string' ? instance.locale.trim() : '';
+  const primaryLocale = locale.split(/[-_]/)[0]?.trim().toLowerCase() ?? '';
+  if (primaryLocale && !expectation.locales.includes(primaryLocale)) {
+    warnings.push({
+      code: 'GEO_LOCALE_MISMATCH',
+      message: `出口国家 ${exitCountry} 与云机语言 ${locale} 不一致（建议 ${expectation.locales.join('/')}），请手动确认并对齐语言（不会自动修改）`
+    });
+  }
+  return warnings;
 }
 
 /**

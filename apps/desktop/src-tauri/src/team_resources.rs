@@ -615,6 +615,9 @@ fn preserve_local_profile_fields(profile: &mut Profile, previous: &Profile) {
 
 fn decode_proxy(id: &str, payload: &[u8]) -> Result<ProxyConfig, String> {
     let shared: ProxyConfig = serde_json::from_slice(payload).map_err(|_| "代理配置格式无效")?;
+    if shared.relay.is_some() {
+        return Err("含 Relay 配置的代理暂不支持团队共享".to_string());
+    }
     crate::proxy_from_input(
         id.to_string(),
         CreateProxyInput {
@@ -625,6 +628,8 @@ fn decode_proxy(id: &str, payload: &[u8]) -> Result<ProxyConfig, String> {
             username: Some(shared.username),
             password: Some(shared.password),
             expected_country: Some(shared.expected_country),
+            relay: None,
+            remove_relay: None,
         },
         None,
     )

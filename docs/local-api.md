@@ -1,4 +1,4 @@
-# Xiya Browser 本地接口与 41-MCP 文档（v0.5.0）
+# Xiya Browser 本地接口与 41-MCP 文档（v0.5.2）
 
 Xiya 在桌面端进程内同时提供 **Local REST API (v1)** 与 **MCP (Model Context Protocol, JSON-RPC 2.0 over HTTP)**；成员、独占锁、团队加密同步、Team Hub 媒体协同与团队中继云手机由 `Team Server v0.8.0` 提供（旧版 v0.7.1 不包含 `/api/v1/relay/edge/*` 云手机中继接口）。
 
@@ -82,3 +82,33 @@ node tools/local-api/xiya-client.mjs tools
 node --test tools/local-api/xiya-client.test.mjs
 node --test tools/local-api/xiya-agent-sdk.test.mjs
 ```
+
+---
+
+## 6. v0.5.2 统一 Relay + Exit 与 K30 防漏契约
+
+- **浏览器 Relay + Exit**：`ProxyView.relay` 返回非敏感摘要 `{exitMode, primaryName, primaryServer, primaryPort, backupName?, backupServer?, backupPort?, hasPrimaryUri, hasBackupUri}`；`CreateProxyInput` 支持 `relay: {primaryUri, backupUri?, primaryName?, backupName?, exitMode}` 与 `removeRelay`。`exitMode="relay"` 使用 `proxyType="direct"`（出口由 Relay 服务端按 `authUser` UUID 选择）；`exitMode="chain"` 使用 `proxyType="socks5"|"http"` + Exit 主机/端口/账密。Relay URI 中的 UUID、Reality public-key/short-id 仅保存在加密状态中，任何 MCP/REST 返回、日志、错误与 UI 均不回显。
+- **`test_proxy` / `ip_geo`**：经 Relay 探测时返回 `viaRelay: true`、`relayName`、`sourcesCount`（成功源数）、`geoConfidence`（`full` / `partial` / `conflict` / `unknown`）与 `conflicts`（一机一 IP 冲突告警）。单源超时导致成功源少于基准时标记 `partial`，不得静默改绿。Relay 或 Exit 断开时返回 `ok: false`，绝不再走本机直连。
+- **订阅拉取经 Relay**：`k30_fetch_subscription(url, proxyId?)` / `k30_fetch_subscription_meta(url, proxyId?)` 支持传入已配置 Relay 的代理 ID；`proxyId` 非空时经临时 `sing-box` 隧道拉取，失败 fail-close，结果附 `viaRelay` / `relayName`。
+- **K30 `edge_proxy_set` 新参数**：
+  - `relayNodeId`：引用 VPN 订阅节点库中的 `VLESS + Reality` 节点（单跳 Relay direct）；`relayNodeId` + `exitNodeId` 为 Relay → Exit 双跳；仅 `exitNodeId` 为单跳出口节点。
+  - `skipProbe?: boolean`（默认 `false`）：默认绑定成功后自动调用真实出网拨测并持久化 `latestProbe`；`true` 时跳过拨测，返回 `probeSkipped: true`。
+  - 保留 `engineType=1` 先 `clear_proxy_bindings` 再 `cbs_proxy_set`、`engineType=2` 原子覆盖；保留 `proxyId` / `transitProxyId` / `proxyUrl` / 结构化字段模式，不能与新节点模式混用。
+- **K30 拨测持久化与展示**：`edge_proxy_get` 返回 `latestProbe`（`egressOk`、`exitIp`、`exitCountry`、`latencyMs`、`checkedAt`、`errorCode`、`status`、`controlPlaneHealthy` 等）、`probeStale`、`egressConflicts`；`edge_list_instances` / `edge_host_status` 每个实例附 `latestProbe` 与 `egressConflicts`；`edge_proxy_probe_egress` 写回持久化并返回 `checkedAt`、`persisted`、`conflicts`。绑定变更或 `edge_proxy_stop` 会使旧拨测失效。仅 `egressOk=true` 显示绿色，控制面 `healthy=true` 不等于真实出网成功。
+- **一机一 IP 冲突检测与地理一致性**：同一 `exitIp`、同一代理或同一绑定配置被多个 K30 实例/浏览器环境共享时返回 `duplicate_exit_ip` / `duplicate_proxy` / `duplicate_binding` 警告；`computeK30GeoWarnings` 对出口国家与云机国家/时区/语言不一致给出 `GEO_*` 提示（仅提示人工确认，不自动修改）。订阅节点 TCP 测速文案明确为“TCP 建连测速（仅端口可达，不代表协议可用或真实出网）”。
+- **MCP 工具与导出**：`edge_proxy_set`、`edge_proxy_get` 描述已更新；非法代理协议报错为 `不支持的代理类型，仅支持 ...`；`export_cookies` 仅返回 `cookies`（不再重复 `cookiesJson`），完整浏览器状态请使用 `export_storage_state`。
+- **MCP 工具计数**：`GET /health` 与 `AppStateResponse.mcpToolCount` / `LocalApiStatus.mcpToolCount` 提供实时在线工具数（当前 41），UI 不再写死 `25 MCP` / `41`。
+- **运行日志**：启动、设置变更、更新检查/安装、代理 Relay/探测失败、Kill-Switch 502、K30 拨测失败、panic 均写入 `<data_dir>/logs/xiya.log`（JSON Lines，默认 2 MiB × 5 轮转）；敏感字段与文本自动脱敏，不记录 Token、UUID、Reality 密钥、代理密码或 Cookie 明文。
+
+### `/api/v1/edge/*` REST 路由（与 MCP `edge_*` 对应）
+
+| 方法 | 路由 | 说明 |
+|---|---|---|
+| GET | `/api/v1/edge/hosts` | 列出已配置 K30 宿主机 |
+| GET | `/api/v1/edge/host/status` | 宿主机概览（实例附 `latestProbe`/`egressConflicts`） |
+| GET / POST | `/api/v1/edge/instances` | 列出实例 / 创建实例 |
+| POST | `/api/v1/edge/instances/action` | `run`/`stop`/`reboot`/`reset`/`delete`/`replace_devinfo` |
+| GET / POST | `/api/v1/edge/instances/:db_id/proxy` | 读取脱敏代理状态（含 `latestProbe`）/ 绑定代理（支持 relayNodeId/exitNodeId/skipProbe） |
+| POST | `/api/v1/edge/instances/:db_id/proxy/probe` | 真实出网拨测并持久化 |
+| POST | `/api/v1/edge/instances/:db_id/proxy/stop` | 停止代理并清除旧拨测记录 |
+| GET | `/api/v1/edge/instances/:db_id/screenshot` | 实例截图 |
