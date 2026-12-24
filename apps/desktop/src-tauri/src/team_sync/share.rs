@@ -9,7 +9,8 @@ use super::metadata::register_profile_metadata;
 use super::resources;
 use super::snapshot::{push_profile_snapshot_outcome, PushSnapshotOutcome};
 use super::{
-    build_status, config, ensure_can_register_profile_async, ensure_vault_key_for_admin,
+    build_status, config, ensure_can_upload_own_async, ensure_vault_key_for_publisher,
+    group_allowed, has_allowed_group, is_team_admin, profile_owned_by, team_action_error,
     with_current_team_session, JoinResultsExt, TeamConfig, TeamShareResult,
 };
 use crate::models::Profile;
@@ -94,7 +95,7 @@ pub(crate) async fn team_share_profiles_in(
     profile_ids: Vec<String>,
     group: Option<String>,
 ) -> Result<TeamShareResult, String> {
-    let mut cfg = ensure_can_register_profile_async(ctx, "仅 Owner 或 Admin 可以共享环境到团队").await?;
+    let mut cfg = ensure_can_upload_own_async(ctx, "当前团队角色无权共享环境到团队").await?;
     if profile_ids.is_empty() {
         return Err("请至少选择一个要共享的环境".into());
     }
@@ -106,13 +107,40 @@ pub(crate) async fn team_share_profiles_in(
             return Err("目标分组名称无效（不能为 * 或包含控制字符）".into());
         }
     }
+    ensure_vault_key_for_publisher(ctx, &mut cfg)?;
+    let is_admin = is_team_admin(&cfg.role);
+    if !is_admin {
+        if !has_allowed_group(&cfg) {
+            return Err(team_action_error(
+                "group_not_allowed",
+                "当前账号未授权任何团队分组，请联系管理员分配分组",
+            ));
+        }
+        if let Some(ref g) = group_override {
+            if !group_allowed(&cfg, g) {
+                return Err(team_action_error(
+                    "group_not_allowed",
+                    "无权上传到未授权分组",
+                ));
+            }
+        }
+    }
 
-    ensure_vault_key_for_admin(ctx, &mut cfg)?;
     crate::reap_and_finalize_sessions(ctx).await;
     let running = crate::launcher::list_running_sessions(&ctx.sessions).await;
 
     let client = http_for_cfg(&cfg, 120)?;
     let mut catalog = resources::list_resources(&client, &cfg).await?;
+    let known_profiles = if is_admin {
+        Vec::new()
+    } else {
+        let profiles = fetch_profiles(&client, &cfg).await?;
+        let _ = with_current_team_session(ctx, &cfg, || {
+            ctx.team
+                .set_sync(profiles.clone(), ctx.team.snapshot().locks)
+        });
+        profiles
+    };
     let mut published_deps: HashSet<(resources::ResourceKind, String)> = HashSet::new();
     let mut profiles_shared = 0usize;
     let mut proxies_shared = 0usize;
@@ -121,28 +149,118 @@ pub(crate) async fn team_share_profiles_in(
     let mut errors = Vec::new();
 
     for profile_id in profile_ids {
+        let local = match ctx.read(|state| {
+            state
+                .profiles
+                .iter()
+                .find(|p| p.id == profile_id)
+                .cloned()
+                .ok_or_else(|| format!("找不到环境: {profile_id}"))
+        }) {
+            Ok(profile) => profile,
+            Err(err) => {
+                errors.push(err);
+                continue;
+            }
+        };
+        let profile_name = local.name.clone();
+        let target_group = group_override
+            .clone()
+            .or_else(|| {
+                let g = local.group.trim();
+                if g.is_empty() || g == "*" {
+                    None
+                } else {
+                    Some(g.to_string())
+                }
+            })
+            .unwrap_or_else(|| "default".to_string());
+        let known = known_profiles
+            .iter()
+            .find(|meta| meta.profile_id == profile_id)
+            .cloned();
+        let owns_profile = is_admin || profile_owned_by(&cfg, known.as_ref());
+        if !owns_profile {
+            // 他人创建的环境：不修改本地配置、不发布依赖、不覆盖元数据，仅回传最新快照。
+            if running.iter().any(|session| session.profile_id == profile_id) {
+                skipped.push(format!(
+                    "环境「{}」由他人创建且正在运行，未修改团队配置；关闭浏览器后将回传最新快照",
+                    profile_name
+                ));
+                continue;
+            }
+            match push_profile_snapshot_outcome(ctx, &cfg, &profile_id).await {
+                Ok(PushSnapshotOutcome::Full { message, .. }) => {
+                    profiles_shared += 1;
+                    skipped.push(format!(
+                        "环境「{}」已回传最新快照（未修改他人环境配置）：{message}",
+                        profile_name
+                    ));
+                }
+                Ok(PushSnapshotOutcome::UploadedWithWarning { warning }) => {
+                    profiles_shared += 1;
+                    errors.push(warning);
+                }
+                Ok(PushSnapshotOutcome::MetadataOnlyWithWarning { warning }) => {
+                    profiles_shared += 1;
+                    errors.push(warning);
+                }
+                Err(err) => errors.push(format!("环境「{profile_name}」快照回传失败：{err}")),
+            }
+            continue;
+        }
+        if !is_admin && !group_allowed(&cfg, &target_group) {
+            errors.push(format!(
+                "环境「{profile_name}」共享失败：{}",
+                team_action_error("group_not_allowed", "无权上传到未授权分组")
+            ));
+            continue;
+        }
+        let all_extensions = match ctx.read(|state| Ok(state.extensions.clone())) {
+            Ok(extensions) => extensions,
+            Err(err) => {
+                errors.push(err);
+                continue;
+            }
+        };
+        let (mut ext_ids_out, ext_warnings) =
+            collect_applicable_extension_ids(&local, &target_group, &all_extensions);
+        let mut ext_warnings = ext_warnings;
+        if !is_admin {
+            let mut allowed_ext_ids = Vec::new();
+            for ext_id in ext_ids_out {
+                let scoped = resources::scoped_resource_id(
+                    &ext_id,
+                    &target_group,
+                    &catalog,
+                    resources::ResourceKind::Extension,
+                );
+                let already_shared = catalog.iter().any(|meta| {
+                    meta.kind == resources::ResourceKind::Extension
+                        && meta.resource_id == scoped
+                        && meta.group == target_group
+                });
+                if already_shared {
+                    allowed_ext_ids.push(ext_id);
+                } else {
+                    let ext_name = all_extensions
+                        .iter()
+                        .find(|ext| ext.id == ext_id)
+                        .map(|ext| ext.name.clone())
+                        .unwrap_or_else(|| ext_id.clone());
+                    ext_warnings.push(format!(
+                        "已跳过扩展「{ext_name}」：扩展需由 Owner/Admin 统一共享到团队"
+                    ));
+                }
+            }
+            ext_ids_out = allowed_ext_ids;
+        }
         let prepared = ctx.change(|state| {
             let Some(pos) = state.profiles.iter().position(|p| p.id == profile_id) else {
                 return Err(format!("找不到环境: {profile_id}"));
             };
-            let existing = state.profiles[pos].clone();
-            let profile_name = existing.name.clone();
-            let target_group = group_override
-                .clone()
-                .or_else(|| {
-                    let g = existing.group.trim();
-                    if g.is_empty() || g == "*" {
-                        None
-                    } else {
-                        Some(g.to_string())
-                    }
-                })
-                .unwrap_or_else(|| "default".to_string());
-            let (ext_ids_out, ext_warnings) =
-                collect_applicable_extension_ids(&existing, &target_group, &state.extensions);
-            let proxy_id_out = existing.proxy_id.clone();
-
             let profile = &mut state.profiles[pos];
+            let proxy_id = profile.proxy_id.clone();
             profile.group = target_group.clone();
             profile.extension_ids = ext_ids_out.clone();
             if !state.groups.iter().any(|g| g == &target_group) {
@@ -150,37 +268,44 @@ pub(crate) async fn team_share_profiles_in(
                 state.groups.sort();
             }
             resources::clear_profile_template_revision(state, &cfg.server_url, &profile_id);
-            Ok((profile_name, target_group, proxy_id_out, ext_ids_out, ext_warnings))
+            Ok(proxy_id)
         });
-
-        let (profile_name, target_group, proxy_id_opt, ext_ids, ext_warnings) = match prepared {
-            Ok(v) => v,
+        let proxy_id_opt = match prepared {
+            Ok(proxy_id) => proxy_id,
             Err(err) => {
                 errors.push(err);
                 continue;
             }
         };
+        let ext_ids = ext_ids_out;
         skipped.extend(ext_warnings);
 
         let mut dep_failed = false;
         if let Some(ref proxy_id) = proxy_id_opt {
-            match publish_new_dependency(
-                ctx,
-                &cfg,
-                &client,
-                &mut catalog,
-                &mut published_deps,
-                resources::ResourceKind::Proxy,
-                proxy_id,
-                &target_group,
-            )
-            .await
-            {
-                Ok(true) => proxies_shared += 1,
-                Ok(false) => {}
-                Err(err) => {
-                    errors.push(format!("环境「{profile_name}」依赖代理发布失败：{err}"));
-                    dep_failed = true;
+            let already_shared = catalog.iter().any(|meta| {
+                meta.kind == resources::ResourceKind::Proxy
+                    && resources::canonical_local_id(&meta.resource_id) == proxy_id
+                    && meta.group == target_group
+            });
+            if is_admin || !already_shared {
+                match publish_new_dependency(
+                    ctx,
+                    &cfg,
+                    &client,
+                    &mut catalog,
+                    &mut published_deps,
+                    resources::ResourceKind::Proxy,
+                    proxy_id,
+                    &target_group,
+                )
+                .await
+                {
+                    Ok(true) => proxies_shared += 1,
+                    Ok(false) => {}
+                    Err(err) => {
+                        errors.push(format!("环境「{profile_name}」依赖代理发布失败：{err}"));
+                        dep_failed = true;
+                    }
                 }
             }
         }
@@ -189,27 +314,29 @@ pub(crate) async fn team_share_profiles_in(
             continue;
         }
 
-        for ext_id in &ext_ids {
-            match publish_new_dependency(
-                ctx,
-                &cfg,
-                &client,
-                &mut catalog,
-                &mut published_deps,
-                resources::ResourceKind::Extension,
-                ext_id,
-                &target_group,
-            )
-            .await
-            {
-                Ok(true) => extensions_shared += 1,
-                Ok(false) => {}
-                Err(err) => {
-                    let mut msg = format!("环境「{profile_name}」依赖扩展发布失败：{err}");
-                    if TeamRequestError::text_is_payload_too_large(&err) {
-                        msg.push_str("（检测到服务端 Nginx/反代限制上传大小 HTTP 413，请在 Nginx 配置中添加 client_max_body_size 128m;，已继续共享环境与代理）");
+        if is_admin {
+            for ext_id in &ext_ids {
+                match publish_new_dependency(
+                    ctx,
+                    &cfg,
+                    &client,
+                    &mut catalog,
+                    &mut published_deps,
+                    resources::ResourceKind::Extension,
+                    ext_id,
+                    &target_group,
+                )
+                .await
+                {
+                    Ok(true) => extensions_shared += 1,
+                    Ok(false) => {}
+                    Err(err) => {
+                        let mut msg = format!("环境「{profile_name}」依赖扩展发布失败：{err}");
+                        if TeamRequestError::text_is_payload_too_large(&err) {
+                            msg.push_str("（检测到服务端 Nginx/反代限制上传大小 HTTP 413，请在 Nginx 配置中添加 client_max_body_size 128m;，已继续共享环境与代理）");
+                        }
+                        errors.push(msg);
                     }
-                    errors.push(msg);
                 }
             }
         }
@@ -278,12 +405,17 @@ pub(crate) async fn team_share_profiles_in(
             }
         } else {
             match push_profile_snapshot_outcome(ctx, &cfg, &profile_id).await {
-                Ok(PushSnapshotOutcome::Full(msg)) => {
+                Ok(PushSnapshotOutcome::Full {
+                    message: msg,
+                    metadata_only,
+                }) => {
                     profiles_shared += 1;
-                    if msg.contains("尚未启动") {
+                    if metadata_only {
                         skipped.push(format!(
                             "环境「{profile_name}」已共享完整配置（尚无本地会话目录，启动并关闭一次后自动上传 Cookie/历史快照）"
                         ));
+                    } else {
+                        let _ = msg;
                     }
                 }
                 Ok(PushSnapshotOutcome::UploadedWithWarning { warning }) => {

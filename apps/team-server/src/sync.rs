@@ -9,7 +9,7 @@ use crate::locks::{self, LeaseDto};
 use crate::state;
 
 const PROFILE_COLUMNS: &str = "profile_id, group_name, revision, encrypted_metadata,
-    snapshot_revision, snapshot_sha256, snapshot_size, updated_by, updated_at";
+    snapshot_revision, snapshot_sha256, snapshot_size, updated_by, updated_at, created_by";
 
 #[derive(Debug, Clone)]
 pub struct Profile {
@@ -22,6 +22,7 @@ pub struct Profile {
     pub snapshot_size: i64,
     pub updated_by: String,
     pub updated_at: String,
+    pub created_by: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -35,6 +36,7 @@ pub struct ProfileMeta {
     pub snapshot_size: i64,
     pub updated_at: String,
     pub updated_by: String,
+    pub created_by: String,
     pub active_lock: Option<LeaseDto>,
 }
 
@@ -49,6 +51,7 @@ fn map_profile(row: &rusqlite::Row<'_>) -> rusqlite::Result<Profile> {
         snapshot_size: row.get(6)?,
         updated_by: row.get(7)?,
         updated_at: row.get(8)?,
+        created_by: row.get(9)?,
     })
 }
 
@@ -121,9 +124,16 @@ pub fn upsert(
             conn.execute(
                 "INSERT INTO profiles (
                     profile_id, group_name, revision, encrypted_metadata, snapshot_revision,
-                    snapshot_sha256, snapshot_size, updated_by, updated_at
-                 ) VALUES (?1, ?2, 1, ?3, 0, NULL, 0, ?4, ?5)",
-                params![profile_id, group_name, encrypted_metadata, actor.id, now],
+                    snapshot_sha256, snapshot_size, created_by, updated_by, updated_at
+                 ) VALUES (?1, ?2, 1, ?3, 0, NULL, 0, ?4, ?5, ?6)",
+                params![
+                    profile_id,
+                    group_name,
+                    encrypted_metadata,
+                    actor.id,
+                    actor.id,
+                    now
+                ],
             )?;
         }
     }
@@ -156,6 +166,7 @@ pub fn meta(conn: &Connection, profile: &Profile) -> Result<ProfileMeta, AppErro
         snapshot_size: profile.snapshot_size,
         updated_at: profile.updated_at.clone(),
         updated_by: profile.updated_by.clone(),
+        created_by: profile.created_by.clone(),
         active_lock,
     })
 }

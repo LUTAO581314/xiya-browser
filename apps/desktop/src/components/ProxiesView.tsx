@@ -29,6 +29,12 @@ import {
 import type { CreateProxyInput, Profile, ProxyView, TeamStatus } from '../types';
 import { inferProxyCountry, normalizeCountryCode } from '../utils/proxyParser';
 import { formatReadableError } from '../utils/readableError';
+import {
+  allowedShareGroups,
+  canUploadOwnStatus,
+  isTeamAdmin,
+  teamShareBlockedReason
+} from '../utils/teamPermissions';
 import { ProxyFilterBar, type ProxyStatusFilter } from './proxies/ProxyFilterBar';
 import { ProxyForm } from './proxies/ProxyForm';
 import { ProxyImportPanel } from './proxies/ProxyImportPanel';
@@ -319,12 +325,21 @@ export function ProxiesView({
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<ProxyStatusFilter>('all');
 
-  const teamManager = Boolean(
-    teamStatus?.enabled &&
-      teamStatus.loggedIn &&
-      (teamStatus.role === 'owner' || teamStatus.role === 'admin')
-  );
-  const shareableGroups = groups.filter((g) => g.trim() && g.trim() !== '*');
+  const teamConnected = Boolean(teamStatus?.enabled && teamStatus.loggedIn);
+  const teamAdmin = isTeamAdmin(teamStatus);
+  const canUploadOwn = canUploadOwnStatus(teamStatus);
+  const teamOperator = Boolean(teamConnected && teamStatus?.role === 'operator');
+  const shareableGroups = allowedShareGroups(teamStatus, groups);
+  const shareBlockedReason = teamShareBlockedReason(teamStatus);
+  const ownsProxyResource = (proxyId: string): boolean => {
+    if (teamAdmin) return true;
+    if (!teamResourceCreators.has(proxyId)) return true;
+    return Boolean(teamStatus?.userId) && teamResourceCreators.get(proxyId) === teamStatus?.userId;
+  };
+  const canShareProxy = (proxyId: string): boolean => {
+    if (!teamConnected || !canUploadOwn || !onShareProxy) return false;
+    return ownsProxyResource(proxyId);
+  };
 
   const [testingId, setTestingId] = useState<string | null>(null);
 
@@ -430,13 +445,16 @@ export function ProxiesView({
       return;
     }
     const boundGroup = profiles.find((p) => p.proxyId === px.id && p.group && p.group !== '*')?.group;
-    setShareGroup(boundGroup || shareableGroups[0] || 'default');
+    const allowedBoundGroup = boundGroup && (teamAdmin || shareableGroups.includes(boundGroup));
+    setShareGroup(allowedBoundGroup ? boundGroup : shareableGroups[0] || 'default');
     setSharingProxyId(px.id);
   };
 
   const confirmShareProxy = async (proxyId: string) => {
     if (!onShareProxy || sharingBusy) return;
-    const targetGroup = shareGroup.trim() || 'default';
+    const targetGroup = teamAdmin
+      ? (shareGroup.trim() || 'default')
+      : (shareableGroups.includes(shareGroup) ? shareGroup : (shareableGroups[0] || 'default'));
     setSharingBusy(true);
     try {
       await onShareProxy(proxyId, targetGroup);
@@ -490,6 +508,16 @@ export function ProxiesView({
         vpnNodeCount={vpnNodes.filter((n) => !(n.isInfo || isInfoNode(n.name))).length}
         boundCloudCount={edgeInstances.filter((i) => Boolean(i.proxyLabel)).length}
       />
+
+      {teamOperator && shareBlockedReason && (
+        <div
+          role="status"
+          className="xiya-subtle px-3 py-2 border text-xs"
+          style={{ background: 'var(--warning-soft)', borderColor: 'rgba(245, 158, 11, 0.35)' }}
+        >
+          {shareBlockedReason}
+        </div>
+      )}
 
       {/* Header Action Bar */}
       <ProxyToolbar
@@ -578,7 +606,9 @@ export function ProxiesView({
                     boundCount={boundCounts.get(px.id) ?? 0}
                     boundPhones={boundPhonesByProxyId[px.id] ?? []}
                     teamResourceCreators={teamResourceCreators}
-                    canShare={Boolean(teamManager && onShareProxy)}
+                    canShare={canShareProxy(px.id)}
+                    shareDisabledReason={teamAdmin ? '' : shareBlockedReason}
+                    allowCustomGroup={teamAdmin}
                     sharing={sharingProxyId === px.id}
                     shareGroup={shareGroup}
                     shareableGroups={shareableGroups}

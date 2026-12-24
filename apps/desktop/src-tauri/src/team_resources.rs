@@ -11,8 +11,9 @@ use crate::{extensions, team_extension_archive, AppContext, CreateProxyInput};
 
 use super::{
     auth_header, base_url, can_register_profile, config, decode, decrypt_payload, devices,
-    encrypt_payload, fetch_profiles, http_for_cfg, merge_profile_into, require_login,
-    same_team_session, Envelope, TeamConfig,
+    encrypt_payload, fetch_profiles, group_allowed, has_allowed_group, http_for_cfg,
+    is_team_admin, merge_profile_into, require_login, same_team_session, team_action_error,
+    vault_key_missing_error, Envelope, TeamConfig,
 };
 
 #[cfg(test)]
@@ -324,6 +325,15 @@ async fn publish_payload(
                     .cloned()
                     .ok_or_else(|| "找不到要发布的本地环境".to_string())
             })?;
+            if !is_team_admin(&cfg.role) {
+                profile.extension_ids.retain(|id| {
+                    resources.iter().any(|meta| {
+                        meta.kind == ResourceKind::Extension
+                            && canonical_local_id(&meta.resource_id) == id
+                            && meta.group == group
+                    })
+                });
+            }
             check_shared_dependencies(&profile, group, resources)?;
             sanitize_profile(&mut profile, group);
             serde_json::to_vec(&profile).map_err(|e| format!("序列化环境配置失败：{e}"))
@@ -372,9 +382,33 @@ async fn publish_resource_in(
     resource_id: String,
     group: String,
 ) -> Result<ResourceMeta, String> {
-    let cfg = super::ensure_admin_role_async(ctx, "仅 Owner 或 Admin 可以发布团队资源").await?;
+    let cfg = super::ensure_can_upload_own_async(ctx, "当前团队角色无权发布团队资源").await?;
+    let group = group.trim();
+    if !is_team_admin(&cfg.role) {
+        if kind == ResourceKind::Extension {
+            return Err(team_action_error(
+                "resource_kind_forbidden",
+                "扩展需由 Owner/Admin 统一共享到团队",
+            ));
+        }
+        if cfg.vault_key_base64.trim().is_empty() {
+            return Err(vault_key_missing_error(&cfg.role));
+        }
+        if !has_allowed_group(&cfg) {
+            return Err(team_action_error(
+                "group_not_allowed",
+                "当前账号未授权任何团队分组，请联系管理员分配分组",
+            ));
+        }
+        if !group_allowed(&cfg, group) {
+            return Err(team_action_error(
+                "group_not_allowed",
+                "无权上传到未授权分组",
+            ));
+        }
+    }
     let client = http_for_cfg(&cfg, 120)?;
-    let meta = publish_one(ctx, &cfg, &client, kind, &resource_id, group.trim(), None).await?;
+    let meta = publish_one(ctx, &cfg, &client, kind, &resource_id, group, None).await?;
     align_other_groups(ctx, &cfg, &client, &meta).await;
     Ok(meta)
 }
@@ -382,7 +416,7 @@ async fn publish_resource_in(
 /// 同一个代理/扩展已经发布到其它分组时，一并更新那些分组的副本，
 /// 否则各分组成员会拿到不同版本的同一资源。内容未变化的副本会被跳过。
 async fn align_other_groups(ctx: &AppContext, cfg: &TeamConfig, client: &Client, published: &ResourceMeta) {
-    if published.kind == ResourceKind::Profile {
+    if published.kind == ResourceKind::Profile || !is_team_admin(&cfg.role) {
         return;
     }
     let Ok(resources) = list_resources(client, cfg).await else {
@@ -457,6 +491,28 @@ async fn publish_one(
     let existing = resources
         .iter()
         .find(|meta| meta.kind == kind && meta.resource_id == resource_id);
+    if !is_team_admin(&cfg.role) {
+        if !group_allowed(cfg, group) {
+            return Err(team_action_error(
+                "group_not_allowed",
+                "无权上传到未授权分组",
+            ));
+        }
+        if kind == ResourceKind::Extension {
+            return Err(team_action_error(
+                "resource_kind_forbidden",
+                "扩展需由 Owner/Admin 统一共享到团队",
+            ));
+        }
+        if let Some(meta) = existing {
+            if meta.created_by != cfg.user_id {
+                return Err(team_action_error(
+                    "resource_not_owned",
+                    "无权修改他人创建的团队资源",
+                ));
+            }
+        }
+    }
     if existing.is_some_and(|meta| meta.group != group) {
         return Err("已发布资源的授权分组保持不变".into());
     }

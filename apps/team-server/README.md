@@ -4,7 +4,7 @@
 服务端只存储客户端的**密文**，不持有 Team Vault Key，因此无法解读团队保险库内容。
 
 - 许可证：AGPL-3.0
-- 版本：0.3.0
+- 版本：0.8.1
 - 默认监听：`0.0.0.0:18900`
 - 数据目录：`./team-data`（`team.db` + `blobs/`）
 
@@ -41,10 +41,12 @@ curl -s http://127.0.0.1:18900/api/v1/auth/bootstrap \
 
 角色：`owner` > `admin` > `operator` > `viewer`。
 
-- `owner` / `admin`：可见全部档案，可管理成员与档案。
+- `owner` / `admin`：可见全部档案，可管理成员与档案，可上传扩展、删除/取消共享团队资产。
 - `operator`：`allowedGroups` 为空时无任何分组；包含 `"*"` 时可见全部；否则仅可见
-  `group` 在 `allowedGroups` 中的档案。可持锁上传/下载快照，但不能管理成员或档案。
-- `viewer`：与 operator 相同的分组可见性，但只读，且不能申请独占锁或读写快照。
+  `group` 在 `allowedGroups` 中的档案。可持锁上传/下载快照，可在授权分组内创建并更新**自己创建**
+  的环境与 profile/proxy 资源（`created_by == user.id`，新建时服务端写入 `created_by`）；
+  不能覆盖他人或管理员创建的环境/资源、不能上传扩展、不能删除资源或管理成员。
+- `viewer`：与 operator 相同的分组可见性，但只读，且不能申请独占锁、读写快照或上传任何资源。
 
 ## HTTP API
 
@@ -71,7 +73,11 @@ curl -s http://127.0.0.1:18900/api/v1/auth/bootstrap \
 | POST | `/api/v1/profiles/:id/lock/heartbeat` | 持锁者 | 心跳续租 |
 | DELETE | `/api/v1/profiles/:id/lock` | 持锁者；owner/admin 可 `?force=true` | 释放/强制释放锁 |
 | GET | `/api/v1/sync/profiles` | 已认证 | 档案元数据列表（按分组过滤） |
-| PUT | `/api/v1/sync/profiles/:id` | owner/admin | 乐观锁创建/更新档案元数据 |
+| GET | `/api/v1/sync/resources` | 已认证 | 团队资源目录（按分组过滤） |
+| PUT | `/api/v1/sync/resources/:kind/:id` | owner/admin；profile/proxy 允许 operator 自有资源 | 发布加密资源；`extension` 仅 owner/admin |
+| GET | `/api/v1/sync/resources/:kind/:id` | 已认证（分组可见） | 下载加密资源 |
+| DELETE | `/api/v1/sync/resources/:kind/:id` | owner/admin | 删除团队资源 |
+| PUT | `/api/v1/sync/profiles/:id` | owner/admin；operator 仅授权分组内自己创建的环境 | 乐观锁创建/更新档案元数据；越权返回 `403 profile_not_owned` |
 | DELETE | `/api/v1/sync/profiles/:id` | owner/admin | 删除档案与快照 |
 | GET | `/api/v1/sync/profiles/:id/snapshot` | operator+ | 下载密文快照 |
 | PUT | `/api/v1/sync/profiles/:id/snapshot?expectedRevision=N&leaseId=...` | 持锁者 | 上传密文快照 |

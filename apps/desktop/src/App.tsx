@@ -25,6 +25,12 @@ import {
 import { api } from './api';
 import { formatReadableError } from './utils/readableError';
 import {
+  canUploadOwnStatus,
+  hasAllowedGroups,
+  isTeamAdmin,
+  ownsTeamProfile
+} from './utils/teamPermissions';
+import {
   areRunningSessionsUiEqual,
   runningSessionsSignature
 } from './utils/runningSessions';
@@ -368,9 +374,9 @@ export default function App() {
         res.extensionsShared ? `扩展 ${res.extensionsShared} 个` : ''
       ].filter(Boolean).join('、');
       if (res.errors.length > 0) {
-        notify(`已共享 ${parts}，但有 ${res.errors.length} 项失败：${res.errors[0]}`, 'err');
+        notify(`已共享 ${parts}，但有 ${res.errors.length} 项失败：${formatReadableError(res.errors[0])}`, 'err');
       } else if (res.skipped.length > 0) {
-        notify(`已共享 ${parts}；${res.skipped[0]}`);
+        notify(`已共享 ${parts}；${formatReadableError(res.skipped[0])}`);
       } else {
         notify(`已一键共享到团队：${parts}`);
       }
@@ -472,11 +478,16 @@ export default function App() {
     try {
       await save;
       const teamProfiles = teamStatus?.profiles ?? [];
+      const teamMeta = teamProfiles.find((m) => m.profileId === id);
+      const teamAdmin = isTeamAdmin(teamStatus);
+      const canAutoSyncOwnedProfile = Boolean(
+        teamMeta &&
+        (teamAdmin || (canUploadOwnStatus(teamStatus) && ownsTeamProfile(teamStatus, teamMeta)))
+      );
       if (
         teamLoggedIn &&
-        (teamStatus?.role === 'owner' || teamStatus?.role === 'admin') &&
         teamStatus?.vaultKeySet &&
-        teamProfiles.some((m) => m.profileId === id)
+        canAutoSyncOwnedProfile
       ) {
         void api.teamShareProfiles([id]).then((res) => {
           ++teamRefreshVersion.current;
@@ -1148,7 +1159,12 @@ export default function App() {
           defaultGroup={activeGroup}
           proxies={proxies}
           useSystemFontFallback={settings.useSystemFontFallback}
-          teamCanShare={Boolean(teamLoggedIn && (teamStatus?.role === 'owner' || teamStatus?.role === 'admin'))}
+          teamCanShare={Boolean(
+            teamLoggedIn &&
+            canUploadOwnStatus(teamStatus) &&
+            hasAllowedGroups(teamStatus) &&
+            (isTeamAdmin(teamStatus) || teamStatus?.vaultKeySet)
+          )}
           onClose={() => setShowNewProfile(false)}
           onCreate={handleCreateProfile}
           onTestProxy={handleTestProxy}

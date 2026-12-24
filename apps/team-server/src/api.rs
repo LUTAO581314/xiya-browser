@@ -979,7 +979,9 @@ async fn upsert_profile(
     Path(profile_id): Path<String>,
     Json(request): Json<UpsertProfileRequest>,
 ) -> Result<Json<sync::ProfileMeta>, AppError> {
-    rbac::require_admin(&authed.user)?;
+    if rbac::is_viewer(&authed.user) {
+        return Err(AppError::forbidden("forbidden", "viewer 不能上传团队环境"));
+    }
     rbac::validate_profile_id(&profile_id)?;
     if request.encrypted_metadata.len() > MAX_METADATA_BYTES {
         return Err(AppError::bad_request(
@@ -987,8 +989,38 @@ async fn upsert_profile(
             "加密元数据超过 256 KiB 上限",
         ));
     }
+    if !rbac::is_admin(&authed.user) {
+        let group = request.group.as_str();
+        let valid_group = group == group.trim()
+            && !group.is_empty()
+            && group != "*"
+            && group.len() <= 128
+            && !group.chars().any(char::is_control);
+        if !valid_group || !rbac::can_view_group(&authed.user, group) {
+            return Err(AppError::forbidden(
+                "forbidden",
+                "无权上传到未授权分组",
+            ));
+        }
+    }
 
     let conn = state.conn()?;
+    if !rbac::is_admin(&authed.user) {
+        if let Some(existing) = sync::get(&conn, &profile_id)? {
+            if existing.created_by != authed.user.id {
+                return Err(AppError::forbidden(
+                    "profile_not_owned",
+                    "无权修改他人创建的团队环境配置",
+                ));
+            }
+            if !rbac::can_view_group(&authed.user, &existing.group_name) {
+                return Err(AppError::forbidden(
+                    "forbidden",
+                    "无权访问该团队环境的原分组",
+                ));
+            }
+        }
+    }
     let profile = sync::upsert(
         &conn,
         &profile_id,
@@ -1005,6 +1037,8 @@ async fn upsert_profile(
         Some(json!({
             "revision": profile.revision,
             "group": &profile.group_name,
+            "createdBy": &profile.created_by,
+            "actorRole": &authed.user.role,
         })),
         &meta.context(),
     )?;

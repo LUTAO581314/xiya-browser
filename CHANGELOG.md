@@ -1,5 +1,21 @@
 # 更新记录
 
+## 0.5.3（2026-12-24）
+
+- **Team Server v0.8.1：operator 可上传并共享自己创建的环境/代理，同时收紧防越权红线**
+  - `profiles` 新增 `created_by`（旧库启动时幂等补列并用原 `updated_by` 回填，存量环境不丢数据）；`ProfileMeta` 返回 `createdBy`，兼容旧客户端忽略新字段。
+  - `PUT /api/v1/sync/profiles/:id`：`viewer` 一律 `403`；`owner/admin` 保持全量权限；`operator` 仅可在 `allowedGroups` 授权分组创建自己创建的环境，更新自己创建的环境（`created_by == user.id`），尝试覆盖他人/管理员环境返回 `403 profile_not_owned`。
+  - `PUT /api/v1/sync/resources/:kind/:id`：`extension` 仍仅 `owner/admin` 可上传；`profile` / `proxy` 允许 `operator` 在授权分组上传且仅更新 `created_by == user.id` 的资源，新建资源写入 `created_by = user.id`，越权返回 `403 resource_not_owned`；`DELETE` 与取消共享仍仅 `owner/admin`。
+  - 保持 `operator` 先登记自己创建的环境后可正常申请独占锁并上传首次快照；审计日志记录 operator 的创建/上传/快照行为。
+- **Desktop v0.5.3：运行权限成员（operator）自有环境/代理共享**
+  - 拆分管理员管理权限与上传权限：`operator` 可共享自己创建的未共享环境，并随环境加密共享其本地新建且尚未共享的代理到授权分组；未共享扩展自动跳过并提示「扩展需由 Owner/Admin 统一共享到团队」，不阻断环境上传。
+  - `operator` 缺少团队 `vault_key` 时拒绝共享并返回结构化错误（`vault_key_missing`），绝不擅自生成新团队主密钥；需联系 Owner/Admin 初始化或通过接入码/设备授权获取。
+  - 对他人/管理员已创建的团队环境：`operator` 的共享/推送跳过元数据 `upsert`，仅持锁上传最新会话快照；显式覆盖尝试由桌面端与服务端双重拒绝。
+  - 代理/Profile 模板资源发布增加统一所有权、分组与类型守卫；扩展发布仍仅 Owner/Admin；批量重发、取消共享、团队密钥生成仍仅 Owner/Admin。
+  - UI 更新环境列表/详情/代理页权限与分组选择器：operator 仅能看到并选择授权分组、仅对自己的环境或未共享本机环境显示共享/上传更新入口，他人环境保留启动与快照同步但不显示覆盖/删除/取消共享；扩展页仍仅 Owner/Admin 显示共享；团队页与帮助说明同步更新。
+- **兼容性**：桌面端 **v0.5.3** 与 Team Server **v0.8.1** 配套支持 operator 上传；Team Server v0.8.0 仍可读但会拒绝 operator 写操作。旧 `profiles` 行回填 `created_by` 依赖历史 `updated_by`（老库无法恢复真正创建者，按最后修改者归属），管理员仍可管理全部历史环境。
+- **测试**：Team Server 集成测试覆盖 operator 创建/更新/锁/首次快照、越权覆盖/未授权分组/扩展/删除/viewer 拒绝、旧库迁移回填与历史管理员环境保护；Desktop Rust 覆盖 operator 自建环境+本地代理、跳过未共享扩展、缺 Vault Key 拒绝自造密钥、他人环境快照-only、资源所有权守卫；前端构建与质量门禁通过。
+
 ## 0.5.2（2026-12-21）
 
 - **统一 Relay + Exit 网络模型（零本机 VPN 依赖）**：

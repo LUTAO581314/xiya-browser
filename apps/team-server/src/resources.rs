@@ -156,8 +156,13 @@ pub(crate) async fn upload(
     Query(query): Query<UploadQuery>,
     request: Request,
 ) -> Result<Response, AppError> {
-    rbac::require_admin(&authed.user)?;
+    if rbac::is_viewer(&authed.user) {
+        return Err(AppError::forbidden("forbidden", "viewer 不能上传团队资源"));
+    }
     validate_resource(&kind, &resource_id)?;
+    if kind == "extension" {
+        rbac::require_admin(&authed.user)?;
+    }
     if query.expected_revision < 0 {
         return Err(AppError::bad_request(
             "invalid_request",
@@ -174,6 +179,12 @@ pub(crate) async fn upload(
         return Err(AppError::bad_request(
             "invalid_group",
             "请选择具体的团队分组",
+        ));
+    }
+    if !rbac::is_admin(&authed.user) && !rbac::can_view_group(&authed.user, group) {
+        return Err(AppError::forbidden(
+            "forbidden",
+            "无权上传到未授权分组",
         ));
     }
 
@@ -208,6 +219,22 @@ pub(crate) async fn upload(
     let mut conn = state.conn()?;
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let prior = find_meta(&tx, &kind, &resource_id)?;
+    if !rbac::is_admin(&authed.user) {
+        if let Some(entry) = &prior {
+            if entry.created_by != authed.user.id {
+                return Err(AppError::forbidden(
+                    "resource_not_owned",
+                    "无权修改他人创建的团队资源",
+                ));
+            }
+            if !rbac::can_view_group(&authed.user, &entry.group) {
+                return Err(AppError::forbidden(
+                    "resource_not_owned",
+                    "无权访问或修改该团队资源的原分组",
+                ));
+            }
+        }
+    }
     let current_revision = prior.as_ref().map_or(0, |meta| meta.revision);
     if query.expected_revision != current_revision {
         return Err(sync::revision_conflict(current_revision));
@@ -222,12 +249,13 @@ pub(crate) async fn upload(
         .checked_add(1)
         .ok_or_else(|| AppError::internal("资源版本号超出范围"))?;
     let username = authed.user.username.clone();
+    let creator_id = authed.user.id.clone();
     let meta = ResourceMeta {
         kind,
         resource_id,
         group: group.to_owned(),
         revision,
-        created_by: prior.map_or_else(|| username.clone(), |entry| entry.created_by),
+        created_by: prior.map_or_else(|| creator_id, |entry| entry.created_by),
         updated_by: username,
         updated_at: now_string(),
     };

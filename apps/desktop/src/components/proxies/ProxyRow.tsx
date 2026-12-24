@@ -24,6 +24,8 @@ interface Props {
   boundPhones: string[];
   teamResourceCreators: ReadonlyMap<string, string>;
   canShare: boolean;
+  shareDisabledReason: string;
+  allowCustomGroup: boolean;
   sharing: boolean;
   shareGroup: string;
   shareableGroups: string[];
@@ -49,6 +51,8 @@ export function ProxyRow({
   boundPhones,
   teamResourceCreators,
   canShare,
+  shareDisabledReason,
+  allowCustomGroup,
   sharing,
   shareGroup,
   shareableGroups,
@@ -148,16 +152,46 @@ export function ProxyRow({
               {proxy.hasPassword ? ' · 已存密' : ''}
             </div>
           )}
+          {canShare && shareDisabledReason && !sharing && (
+            <div className="text-[11px] text-[var(--warning)]">{shareDisabledReason}</div>
+          )}
           {canShare && sharing && (
             <div className="flex flex-wrap items-center gap-1.5 pt-1">
               <span className="text-[var(--muted)]">目标分组：</span>
-              {shareableGroups.length > 0 && (
+              {allowCustomGroup ? (
+                <>
+                  {shareableGroups.length > 0 && (
+                    <select
+                      aria-label="代理共享分组"
+                      value={shareableGroups.includes(shareGroup) ? shareGroup : '__custom__'}
+                      onChange={(e) => {
+                        if (e.target.value !== '__custom__') onShareGroupChange(e.target.value);
+                      }}
+                      className="xiya-select px-2 py-1 text-xs"
+                    >
+                      {shareableGroups.map((g) => (
+                        <option key={g} value={g} style={{ background: 'var(--bg-surface)', color: 'var(--text)' }}>
+                          {g}
+                        </option>
+                      ))}
+                      <option value="__custom__" style={{ background: 'var(--bg-surface)', color: 'var(--text)' }}>
+                        自定义…
+                      </option>
+                    </select>
+                  )}
+                  <input
+                    type="text"
+                    value={shareGroup}
+                    onChange={(e) => onShareGroupChange(e.target.value)}
+                    placeholder="分组名（如 default）"
+                    className="xiya-input w-28 px-2 py-1 text-xs"
+                  />
+                </>
+              ) : shareableGroups.length > 0 ? (
                 <select
                   aria-label="代理共享分组"
-                  value={shareableGroups.includes(shareGroup) ? shareGroup : '__custom__'}
-                  onChange={(e) => {
-                    if (e.target.value !== '__custom__') onShareGroupChange(e.target.value);
-                  }}
+                  value={shareableGroups.includes(shareGroup) ? shareGroup : (shareableGroups[0] ?? '')}
+                  onChange={(e) => onShareGroupChange(e.currentTarget.value)}
                   className="xiya-select px-2 py-1 text-xs"
                 >
                   {shareableGroups.map((g) => (
@@ -165,23 +199,15 @@ export function ProxyRow({
                       {g}
                     </option>
                   ))}
-                  <option value="__custom__" style={{ background: 'var(--bg-surface)', color: 'var(--text)' }}>
-                    自定义…
-                  </option>
                 </select>
+              ) : (
+                <span className="font-mono text-[var(--muted)]">default（按原分组）</span>
               )}
-              <input
-                type="text"
-                value={shareGroup}
-                onChange={(e) => onShareGroupChange(e.target.value)}
-                placeholder="分组名（如 default）"
-                className="xiya-input w-28 px-2 py-1 text-xs"
-              />
               <button
                 type="button"
-                disabled={sharingBusy}
+                disabled={sharingBusy || Boolean(shareDisabledReason)}
                 onClick={() => onConfirmShare(proxy.id)}
-                className="xiya-btn xiya-btn-primary px-2.5 py-1 font-medium cursor-pointer disabled:opacity-50"
+                className="xiya-btn xiya-btn-primary px-2.5 py-1 font-medium cursor-pointer disabled:opacity-50 disabled:cursor-default"
               >
                 {sharingBusy ? '共享中…' : '确认共享'}
               </button>
@@ -333,11 +359,11 @@ export function ProxyRow({
           {canShare && (
             <button
               type="button"
-              disabled={sharingBusy}
+              disabled={sharingBusy || Boolean(shareDisabledReason)}
               onClick={() => onOpenSharePrompt(proxy)}
-              className="xiya-btn xiya-btn-ghost inline-flex items-center gap-1 px-2 py-1 font-medium cursor-pointer disabled:opacity-50"
+              className="xiya-btn xiya-btn-ghost inline-flex items-center gap-1 px-2 py-1 font-medium cursor-pointer disabled:opacity-50 disabled:cursor-default"
               style={{ color: 'var(--accent)' }}
-              title="加密共享代理节点及账密到团队"
+              title={shareDisabledReason || '加密共享代理节点及账密到团队'}
             >
               <CloudUpload className="w-3.5 h-3.5" />
               共享

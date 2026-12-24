@@ -3,6 +3,7 @@ import { useState, type FormEvent } from 'react';
 import { CloudUpload, FolderOpen, FolderPlus, Puzzle, Trash2 } from 'lucide-react';
 import { api } from '../api';
 import type { ExtensionItem, TeamStatus } from '../types';
+import { isTeamAdmin } from '../utils/teamPermissions';
 
 interface Props {
   extensions: ExtensionItem[];
@@ -34,11 +35,8 @@ export function ExtensionsView({
   const [shareGroup, setShareGroup] = useState('');
   const [sharingBusy, setSharingBusy] = useState(false);
   const canBrowse = api.isTauri();
-  const teamManager = Boolean(
-    teamStatus?.enabled &&
-      teamStatus.loggedIn &&
-      (teamStatus.role === 'owner' || teamStatus.role === 'admin')
-  );
+  const teamConnected = Boolean(teamStatus?.enabled && teamStatus.loggedIn);
+  const teamAdmin = isTeamAdmin(teamStatus);
   const shareableGroups = groups.filter((g) => g.trim() && g.trim() !== '*');
 
   const scopes: { id: string; label: string }[] = [
@@ -106,6 +104,11 @@ export function ExtensionsView({
             <div className="text-[var(--muted)]">
               选择或输入已解压的扩展文件夹。文件夹中须包含 <code className="font-mono">manifest.json</code>。
             </div>
+            {teamConnected && !teamAdmin && (
+              <div className="text-[var(--muted)]">
+                扩展共享仅 Owner / Admin 可操作；当前角色可在本机挂载已同步的扩展，不能共享或覆盖团队扩展。
+              </div>
+            )}
           </div>
           <span className="xiya-badge bg-[var(--bg-chip)] font-mono tabular-nums text-[var(--muted)]">
             已挂载 {extensions.filter((e) => e.enabled).length} / {extensions.length}
@@ -191,7 +194,7 @@ export function ExtensionsView({
                     </span>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
-                    {teamManager && onShareExtension && (
+                    {teamAdmin && onShareExtension && (
                       <button
                         type="button"
                         disabled={sharingBusy}
@@ -234,7 +237,7 @@ export function ExtensionsView({
                 <div className="xiya-subtle px-2.5 py-1.5 font-mono text-[11px] text-[var(--muted)] break-all">
                   {ext.path}
                 </div>
-                {teamManager && onShareExtension && sharingExtId === ext.id && (
+                {teamAdmin && onShareExtension && sharingExtId === ext.id && (
                   <div className="flex flex-wrap items-center gap-1.5 pt-1">
                     <span className="text-[var(--muted)]">目标分组：</span>
                     {shareableGroups.length > 0 && (

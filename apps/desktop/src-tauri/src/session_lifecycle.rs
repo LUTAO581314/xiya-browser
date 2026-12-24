@@ -708,6 +708,7 @@ mod tests {
             snapshot_size: 1,
             updated_at: String::new(),
             updated_by: "owner".to_string(),
+            created_by: "owner".to_string(),
             active_lock: None,
         });
         let child = spawn_sleeper();

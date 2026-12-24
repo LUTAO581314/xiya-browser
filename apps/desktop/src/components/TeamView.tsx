@@ -57,6 +57,7 @@ import type {
   TeamUser
 } from '../types';
 import { cleanLocalTeamLanUrls, isLoopbackBindHost } from '../utils/localTeamUrls';
+import { isTeamAdmin } from '../utils/teamPermissions';
 
 interface Props {
   status: TeamStatus | null;
@@ -970,6 +971,9 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
                       '所有环境数据保存在本机；连接 Team Server 后可共享 Cookie/历史快照、独占锁与全链路审计追踪。'
                     )}
                   </p>
+                  <p className="text-xs text-[var(--muted)]">
+                    权限说明：Owner / Admin 可管理成员、生成团队密钥、共享扩展并取消共享/删除团队资源；Operator 支持启动、同步快照、上传自己创建的环境与代理（授权分组内）；Viewer 仅可查看。扩展共享、取消共享/删除团队资源、生成团队密钥仍仅 Owner / Admin 可操作。
+                  </p>
                 </div>
                 <span
                   className="xiya-badge inline-flex items-center gap-1.5 border"
@@ -1304,10 +1308,19 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
                 </span>
               </div>
               <p className="text-xs text-[var(--muted)]">
-                首次共享环境或生成团队接入码时会自动生成；成员通过接入码加入或「设备授权」获批即可自动获得。
+                Owner / Admin 首次共享环境或生成团队接入码时会自动生成团队密钥；Operator 不会自动生成，需通过团队接入码加入或在「设备授权」获批后获取。尚未获得密钥时无法共享或上传。
               </p>
+              {connected && status?.role === 'operator' && !status.vaultKeySet && (
+                <div
+                  role="status"
+                  className="xiya-subtle p-2.5 border text-xs"
+                  style={{ background: 'var(--warning-soft)', borderColor: 'rgba(245, 158, 11, 0.35)' }}
+                >
+                  当前 Operator 账号尚未获得团队加密密钥，请通过团队接入码加入或联系 Owner / Admin 在「设备授权」中获批后再共享/上传。
+                </div>
+              )}
               <div className="flex flex-wrap items-center gap-2">
-                {(status?.role === 'owner' || status?.role === 'admin') && (
+                {isTeamAdmin(status) && (
                   <button type="button" className={button} disabled={busy} onClick={() => void generateVaultKey()}>
                     <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
                     生成新密钥
