@@ -598,7 +598,7 @@ export function BindProxyToEdgeModal({
                 type="text"
                 value={bypassIps}
                 onChange={(e) => setBypassIps(e.target.value)}
-                placeholder="例如 192.168.1.0/24（按宿主机网段自动填入）"
+                placeholder="例如 198.51.100.0/24（按宿主机网段自动填入）"
                 className="w-full rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] px-2.5 py-1.5 font-mono text-[var(--text)]"
               />
             </label>

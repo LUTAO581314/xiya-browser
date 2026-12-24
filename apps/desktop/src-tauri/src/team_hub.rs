@@ -974,6 +974,20 @@ pub(crate) async fn download_hub_media_in(
     claim_for_profile_id: Option<String>,
     save_as_path: Option<String>,
 ) -> Result<HubDownloadedMedia, String> {
+    // Validate saveAsPath locally before checking team login/standalone mode
+    // so invalid traversal paths always fail deterministically with INVALID_INPUT.
+    let validated_custom_path = match save_as_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(custom) => Some(
+            resolve_safe_media_save_path(&ctx.data_dir, custom)
+                .map_err(|msg| format!("INVALID_INPUT: {msg}"))?,
+        ),
+        None => None,
+    };
+
     let cfg = team_sync::config(ctx)?;
     team_sync::require_login(&cfg)?;
     let client = team_sync::http_for_cfg(&cfg, MEDIA_TRANSFER_TIMEOUT_SECS)?;
@@ -996,12 +1010,8 @@ pub(crate) async fn download_hub_media_in(
             format!("media.{ext}")
         });
 
-    let dest_path = match save_as_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(custom) => resolve_safe_media_save_path(&ctx.data_dir, custom)?,
+    let dest_path = match validated_custom_path {
+        Some(custom) => custom,
         None => cache_file_path(&ctx.data_dir, &resolved_media_id, &fallback_name),
     };
 

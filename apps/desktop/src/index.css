@@ -77,118 +77,135 @@ body,
 }
 
 /* Buttons */
-.xiya-btn {
-  border-radius: var(--btn-radius);
-  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, box-shadow 140ms ease, opacity 140ms ease, transform 100ms ease;
-}
+@layer components {
+  .xiya-btn {
+    border-radius: var(--btn-radius);
+    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, box-shadow 140ms ease, opacity 140ms ease, transform 100ms ease;
+  }
 
-.xiya-btn:focus-visible,
-.xiya-btn-primary:focus-visible,
-.xiya-btn-secondary:focus-visible,
-.xiya-btn-ghost:focus-visible,
-.xiya-btn-danger:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 3px var(--accent-ring);
-}
+  .xiya-btn:focus-visible,
+  .xiya-btn-primary:focus-visible,
+  .xiya-btn-secondary:focus-visible,
+  .xiya-btn-ghost:focus-visible,
+  .xiya-btn-danger:focus-visible {
+    outline: none;
+    box-shadow: 0 0 0 3px var(--accent-ring);
+  }
 
-.xiya-btn-primary {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 0.375rem;
-  border-radius: var(--btn-radius);
-  background: var(--accent);
-  color: var(--accent-fg);
-  border: 1px solid transparent;
-  font-weight: 500;
-  cursor: pointer;
-  transition: filter 140ms ease, box-shadow 140ms ease, opacity 140ms ease, transform 100ms ease;
-}
+  .xiya-btn-primary {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.375rem;
+    padding: 0.375rem 0.75rem;
+    min-height: 2rem;
+    line-height: 1.25;
+    white-space: nowrap;
+    border-radius: var(--btn-radius);
+    background: var(--accent);
+    color: var(--accent-fg);
+    border: 1px solid transparent;
+    font-weight: 500;
+    cursor: pointer;
+    transition: filter 140ms ease, box-shadow 140ms ease, opacity 140ms ease, transform 100ms ease;
+  }
 
-.xiya-btn-primary:hover:not(:disabled) {
-  filter: brightness(1.08);
-  box-shadow: 0 4px 14px -2px var(--accent-ring);
-}
+  .xiya-btn-primary:hover:not(:disabled) {
+    filter: brightness(1.08);
+    box-shadow: 0 4px 14px -2px var(--accent-ring);
+  }
 
-.xiya-btn-primary:active:not(:disabled) {
-  transform: translateY(0.5px);
-}
+  .xiya-btn-primary:active:not(:disabled) {
+    transform: translateY(0.5px);
+  }
 
-.xiya-btn-primary:disabled {
-  opacity: 0.55;
-  cursor: not-allowed;
-}
+  .xiya-btn-primary:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
 
-.xiya-btn-secondary {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 0.375rem;
-  border-radius: var(--btn-radius);
-  background: var(--bg-chip);
-  color: var(--text);
-  border: 1px solid var(--border);
-  font-weight: 500;
-  cursor: pointer;
-  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, opacity 140ms ease;
-}
+  .xiya-btn-secondary {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.375rem;
+    padding: 0.375rem 0.75rem;
+    min-height: 2rem;
+    line-height: 1.25;
+    white-space: nowrap;
+    border-radius: var(--btn-radius);
+    background: var(--bg-chip);
+    color: var(--text);
+    border: 1px solid var(--border);
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, opacity 140ms ease;
+  }
 
-.xiya-btn-secondary:hover:not(:disabled) {
-  background: var(--bg-hover);
-  border-color: var(--border-strong, var(--border));
-}
+  .xiya-btn-secondary:hover:not(:disabled) {
+    background: var(--bg-hover);
+    border-color: var(--border-strong, var(--border));
+  }
 
-.xiya-btn-secondary:disabled {
-  opacity: 0.55;
-  cursor: not-allowed;
-}
+  .xiya-btn-secondary:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
 
-.xiya-btn-ghost {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 0.375rem;
-  border-radius: var(--btn-radius);
-  background: transparent;
-  color: var(--muted);
-  border: 1px solid transparent;
-  font-weight: 500;
-  cursor: pointer;
-  transition: background-color 140ms ease, color 140ms ease, opacity 140ms ease;
-}
+  .xiya-btn-ghost {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.375rem;
+    padding: 0.25rem 0.5rem;
+    line-height: 1.25;
+    white-space: nowrap;
+    border-radius: var(--btn-radius);
+    background: transparent;
+    color: var(--muted);
+    border: 1px solid transparent;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color 140ms ease, color 140ms ease, opacity 140ms ease;
+  }
 
-.xiya-btn-ghost:hover:not(:disabled) {
-  background: var(--bg-hover);
-  color: var(--text);
-}
+  .xiya-btn-ghost:hover:not(:disabled) {
+    background: var(--bg-hover);
+    color: var(--text);
+  }
 
-.xiya-btn-ghost:disabled {
-  opacity: 0.55;
-  cursor: not-allowed;
-}
+  .xiya-btn-ghost:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
 
-.xiya-btn-danger {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 0.375rem;
-  border-radius: var(--btn-radius);
-  background: var(--danger-soft, rgba(239, 68, 68, 0.15));
-  color: var(--danger);
-  border: 1px solid rgba(239, 68, 68, 0.35);
-  font-weight: 500;
-  cursor: pointer;
-  transition: background-color 140ms ease, border-color 140ms ease, opacity 140ms ease;
-}
+  .xiya-btn-danger {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.375rem;
+    padding: 0.375rem 0.75rem;
+    min-height: 2rem;
+    line-height: 1.25;
+    white-space: nowrap;
+    border-radius: var(--btn-radius);
+    background: var(--danger-soft, rgba(239, 68, 68, 0.15));
+    color: var(--danger);
+    border: 1px solid rgba(239, 68, 68, 0.35);
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color 140ms ease, border-color 140ms ease, opacity 140ms ease;
+  }
 
-.xiya-btn-danger:hover:not(:disabled) {
-  border-color: var(--danger);
-  background: rgba(239, 68, 68, 0.22);
-}
+  .xiya-btn-danger:hover:not(:disabled) {
+    border-color: var(--danger);
+    background: rgba(239, 68, 68, 0.22);
+  }
 
-.xiya-btn-danger:disabled {
-  opacity: 0.55;
-  cursor: not-allowed;
+  .xiya-btn-danger:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
 }
 
 /* Inputs & Form Controls */

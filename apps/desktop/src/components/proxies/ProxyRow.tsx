@@ -354,14 +354,14 @@ export function ProxyRow({
           ))}
         </div>
       </td>
-      <td className="py-2.5 px-3 whitespace-nowrap text-right">
-        <div className="inline-flex items-center gap-1.5">
+      <td className="py-2.5 px-2.5 whitespace-nowrap text-right sticky right-0 z-[1] bg-[var(--bg-elevated)] border-l border-[var(--border)]/60">
+        <div className="inline-flex items-center gap-1">
           {canShare && (
             <button
               type="button"
               disabled={sharingBusy || Boolean(shareDisabledReason)}
               onClick={() => onOpenSharePrompt(proxy)}
-              className="xiya-btn xiya-btn-ghost inline-flex items-center gap-1 px-2 py-1 font-medium cursor-pointer disabled:opacity-50 disabled:cursor-default"
+              className="xiya-btn xiya-btn-ghost inline-flex items-center gap-1 px-1.5 py-1 font-medium cursor-pointer disabled:opacity-50 disabled:cursor-default"
               style={{ color: 'var(--accent)' }}
               title={shareDisabledReason || '加密共享代理节点及账密到团队'}
             >
@@ -401,7 +401,7 @@ export function ProxyRow({
               onClick={() => {
                 if (!relay) onBindEdge(proxy);
               }}
-              className="xiya-btn xiya-btn-ghost inline-flex items-center gap-1 px-2 py-1 font-medium cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+              className="xiya-btn xiya-btn-ghost inline-flex items-center gap-1 px-1.5 py-1 font-medium cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
               title={
                 relay
                   ? RELAY_K30_HINT
@@ -416,7 +416,7 @@ export function ProxyRow({
             type="button"
             disabled={testDisabled}
             onClick={() => onTest(proxy.id)}
-            className="xiya-btn xiya-btn-secondary inline-flex items-center gap-1 px-2.5 py-1 font-medium cursor-pointer disabled:opacity-50"
+            className="xiya-btn xiya-btn-secondary inline-flex items-center gap-1 px-2 py-1 font-medium cursor-pointer disabled:opacity-50"
             style={{ color: 'var(--accent)' }}
           >
             <Activity className="w-3.5 h-3.5" />
@@ -426,7 +426,7 @@ export function ProxyRow({
             type="button"
             disabled={editDisabled}
             onClick={() => onEdit(proxy)}
-            className="xiya-btn xiya-btn-secondary inline-flex items-center gap-1 px-2.5 py-1 cursor-pointer"
+            className="xiya-btn xiya-btn-secondary inline-flex items-center gap-1 px-2 py-1 cursor-pointer"
             aria-label={`编辑代理 ${proxy.label}`}
           >
             <Pencil className="w-3.5 h-3.5" />

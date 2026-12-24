@@ -1751,32 +1751,50 @@ async fn audit_logs_cover_actions_and_respect_visibility() {
         .expect("operator id")
         .to_string();
     let operator_token = login_token(&server, "operator", MEMBER_PASSWORD).await;
+    create_member(&server, &owner_token, "audit-viewer", "viewer", vec!["team"]).await;
+    let viewer_token = login_token(&server, "audit-viewer", MEMBER_PASSWORD).await;
+    create_member(&server, &owner_token, "audit-admin", "admin", vec![]).await;
+    let admin_token = login_token(&server, "audit-admin", MEMBER_PASSWORD).await;
     acquire_ok(&server, &operator_token, "audited", "operator-device").await;
 
-    let audit = expect_json(
-        server
-            .get("/api/v1/audit-logs", Some(&operator_token))
-            .await,
+    // K30-SEC-001: GET /api/v1/audit-logs is restricted to owner/admin.
+    for (role, tok) in [("operator", &operator_token), ("viewer", &viewer_token)] {
+        let status = server.get("/api/v1/audit-logs", Some(tok)).await.status();
+        assert_eq!(status, StatusCode::FORBIDDEN, "{role} must receive 403 on audit-logs");
+    }
+    let admin_audit = expect_json(
+        server.get("/api/v1/audit-logs", Some(&admin_token)).await,
         StatusCode::OK,
     )
     .await;
-    let logs = audit["logs"].as_array().expect("logs");
-    assert!(!logs.is_empty());
-    for log in logs {
-        let actor = log["actorId"].as_str();
-        let target = log["targetId"].as_str();
-        let visible = actor == Some(operator_id.as_str()) || target == Some("audited");
-        assert!(
-            visible,
-            "operator saw an audit entry outside its visibility: {log}"
-        );
-        assert_ne!(log["action"], "auth_bootstrap");
-    }
     assert!(
-        logs.iter()
+        admin_audit["logs"]
+            .as_array()
+            .expect("admin logs")
+            .iter()
             .any(|log| log["action"] == "lock_acquired" && log["actorId"] == operator_id),
-        "operator should see its own lock_acquired audit"
+        "admin should see full audit log including operator lock_acquired"
     );
+
+    // Direct audit::list scoping for non-admins must only ever return actor_id = viewer.id.
+    {
+        let conn = rusqlite::Connection::open(server.dir.path().join("team.db")).expect("open team.db");
+        let op_user = xiya_team_server::auth::User {
+            id: operator_id.clone(),
+            username: "operator".to_string(),
+            role: "operator".to_string(),
+            allowed_groups: vec!["team".to_string()],
+            disabled: false,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+        };
+        let scoped = xiya_team_server::audit::list(&conn, &op_user, None, None, None, 100)
+            .expect("audit::list scoped");
+        assert!(!scoped.is_empty());
+        assert!(
+            scoped.iter().all(|log| log.actor_id.as_deref() == Some(operator_id.as_str())),
+            "non-admin audit::list must not leak another actor's records: {scoped:?}"
+        );
+    }
 }
 
 #[test]
@@ -2058,32 +2076,28 @@ async fn team_resource_delete_download_audit_and_device_audit_events() {
         .unwrap();
     assert_eq!(dl.status(), StatusCode::OK);
 
-    // team-a operator sees team_resource_published & team_resource_downloaded for proxy-a;
-    // team-b operator does NOT see them.
-    let op_logs = expect_json(
-        server.get("/api/v1/audit-logs", Some(&op_token)).await,
+    // Non-admins cannot read /api/v1/audit-logs; owner/admin see the resource audit entries.
+    assert_eq!(
+        server.get("/api/v1/audit-logs", Some(&op_token)).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        server.get("/api/v1/audit-logs", Some(&other_token)).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    let owner_logs = expect_json(
+        server.get("/api/v1/audit-logs", Some(&owner_token)).await,
         StatusCode::OK,
     )
     .await;
-    let op_actions: Vec<&str> = op_logs["logs"]
+    let owner_actions: Vec<&str> = owner_logs["logs"]
         .as_array()
         .unwrap()
         .iter()
         .filter_map(|l| l["action"].as_str())
         .collect();
-    assert!(op_actions.contains(&"team_resource_published"));
-    assert!(op_actions.contains(&"team_resource_downloaded"));
-
-    let other_logs = expect_json(
-        server.get("/api/v1/audit-logs", Some(&other_token)).await,
-        StatusCode::OK,
-    )
-    .await;
-    assert!(other_logs["logs"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|l| l["targetId"] != "proxy-a"));
+    assert!(owner_actions.contains(&"team_resource_published"));
+    assert!(owner_actions.contains(&"team_resource_downloaded"));
 
     // Non-admin cannot delete resource; missing resource returns 404
     assert_eq!(

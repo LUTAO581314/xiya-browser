@@ -2708,3 +2708,99 @@ async fn live_k30_proxy_replace_and_egress_probe() {
         "live probe must include exitCity from ip_geo"
     );
 }
+
+#[tokio::test]
+async fn host_overview_in_strips_adi_pass_and_s5_text_everywhere() {
+    use axum::routing::{get, post};
+
+    let router = Router::new()
+        .route("/v1/heartbeat", get(|| async { Json(ok_envelope()) }))
+        .route(
+            "/v1/get_adi_list",
+            get(|| async {
+                Json(serde_json::json!({
+                    "code": 200,
+                    "data": {
+                        "list": [{ "id": 1, "name": "adi-1", "adi_pass": "secret-adi", "adiPass": "secret-adi2" }]
+                    }
+                }))
+            }),
+        )
+        .route(
+            "/container_api/v1/list_names",
+            get(|| async {
+                Json(serde_json::json!({ "code": 200, "data": ["EDGE_1"] }))
+            }),
+        )
+        .route(
+            "/container_api/v1/get_db",
+            post(|| async {
+                Json(serde_json::json!({
+                    "code": 200,
+                    "data": [{
+                        "db_id": "EDGE_1",
+                        "user_name": "phone-01",
+                        "adi_pass": "secret-inst-1",
+                        "adiPass": "secret-inst-2",
+                        "s5_text": "socks5://u:p@198.51.100.10:1080"
+                    }]
+                }))
+            }),
+        )
+        .fallback(|| async { Json(ok_envelope()) });
+    let base_url = spawn_mock(router).await;
+    let data_dir = std::env::temp_dir().join(format!("xiya-k30-ov-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&data_dir).expect("create temp data_dir");
+    let ctx = crate::AppContext {
+        data_dir: data_dir.clone(),
+        persisted: std::sync::Arc::new(std::sync::Mutex::new(Ok(crate::storage::default_state()))),
+        sessions: Default::default(),
+        profile_lifecycle: Default::default(),
+        local_api: Default::default(),
+        remote_console: Default::default(),
+        relay: Default::default(),
+        local_team_server: Default::default(),
+        team: Default::default(),
+    };
+    super::commands::save_host_in(
+        &ctx,
+        K30HostConfig {
+            id: "mock-k30".to_string(),
+            name: "Mock K30".to_string(),
+            base_url,
+            is_default: true,
+            ..Default::default()
+        },
+    )
+    .expect("save host");
+
+    let ov = super::commands::host_overview_in(&ctx, Some("mock-k30"))
+        .await
+        .expect("host_overview_in");
+    let serialized = serde_json::to_string(&ov).expect("serialize overview");
+    for needle in [
+        "adi_pass",
+        "adiPass",
+        "s5_text",
+        "secret-adi",
+        "secret-inst-1",
+        "secret-inst-2",
+    ] {
+        assert!(
+            !serialized.contains(needle),
+            "overview leaked {needle}: {serialized}"
+        );
+    }
+
+    let nested = sanitize_overview_json(serde_json::json!({
+        "data": {
+            "instances": [{ "db_id": "EDGE_2", "adi_pass": "leak-nested", "s5Text": "leak-s5" }],
+            "adiList": [{ "id": 2, "adiPass": "leak-adi-nested" }]
+        }
+    }));
+    let nested_str = serde_json::to_string(&nested).expect("serialize nested");
+    assert!(!nested_str.contains("leak-nested"));
+    assert!(!nested_str.contains("leak-s5"));
+    assert!(!nested_str.contains("leak-adi-nested"));
+    let _ = std::fs::remove_dir_all(&data_dir);
+}

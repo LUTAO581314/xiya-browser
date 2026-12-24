@@ -9,9 +9,11 @@ use crate::k30::commands::{
 };
 use crate::k30::egress::{build_relay_exit_request, vpn_node_to_proxy_request};
 use crate::k30::models::{
-    normalize_user_prop_value, sanitize_instance_json, validate_k30_proxy_request,
-    K30CreateInstanceInput, K30Error, K30InstanceAction, K30ProxyRequest,
+    normalize_user_prop_value, sanitize_instance_json, sanitize_overview_json, validate_db_id,
+    validate_k30_proxy_request, K30CreateInstanceInput, K30Error, K30InstanceAction,
+    K30ProxyRequest,
 };
+use crate::k30::validation::{join_clean_db_ids, validate_gps_payload, validate_http_url, validate_upload_target_path};
 use crate::k30::probe_store::{self, K30GpsRecord};
 use crate::AppContext;
 
@@ -360,12 +362,8 @@ pub(super) async fn dispatch_edge_tool(
             Ok(client) => client
                 .host_overview()
                 .await
-                .map(|mut ov| {
-                    if let Some(arr) = ov.get_mut("instances").and_then(Value::as_array_mut) {
-                        for item in arr.iter_mut() {
-                            *item = sanitize_instance_json(item);
-                        }
-                    }
+                .map(|ov| {
+                    let mut ov = sanitize_overview_json(ov);
                     attach_probes_to_overview(ctx, opt_str(args, "hostId").as_deref(), &mut ov);
                     ov
                 })
@@ -438,19 +436,27 @@ pub(super) async fn dispatch_edge_tool(
                 }
             };
             let db_ids = opt_str_list(args, "dbIds");
+            if let Err(err) = join_clean_db_ids(&db_ids) {
+                return Some(Err(err_str(err)));
+            }
+            for id in &db_ids {
+                if let Err(err) = validate_db_id(id) {
+                    return Some(Err(err_str(err)));
+                }
+            }
             match client_for(ctx, args) {
                 Ok(client) => client.instance_action(action, &db_ids).await.map_err(err_str),
                 Err(e) => Err(e),
             }
         }
-        "edge_proxy_get" => match req_str(args, "dbId") {
+        "edge_proxy_get" => match req_str(args, "dbId").and_then(|d| validate_db_id(&d).map_err(err_str)) {
             Ok(db_id) => get_proxy_in(ctx, opt_str(args, "hostId").as_deref(), &db_id)
                 .await
                 .map_err(err_str),
             Err(e) => Err(e),
         },
         "edge_proxy_set" => {
-            let db_id = match req_str(args, "dbId") {
+            let db_id = match req_str(args, "dbId").and_then(|d| validate_db_id(&d).map_err(err_str)) {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
@@ -586,7 +592,7 @@ pub(super) async fn dispatch_edge_tool(
         }
         "edge_proxy_stop" => {
             let legacy = args.get("legacy").and_then(Value::as_bool).unwrap_or(false);
-            match req_str(args, "dbId") {
+            match req_str(args, "dbId").and_then(|d| validate_db_id(&d).map_err(err_str)) {
                 Ok(db_id) => stop_proxy_in(
                     ctx,
                     opt_str(args, "hostId").as_deref(),
@@ -598,42 +604,61 @@ pub(super) async fn dispatch_edge_tool(
                 Err(e) => Err(e),
             }
         }
-        "edge_proxy_probe_egress" => match req_str(args, "dbId") {
+        "edge_proxy_probe_egress" => match req_str(args, "dbId").and_then(|d| validate_db_id(&d).map_err(err_str)) {
             Ok(db_id) => probe_and_persist_in(ctx, opt_str(args, "hostId").as_deref(), &db_id)
                 .await
                 .map_err(err_str),
             Err(e) => Err(e),
         },
-        "edge_screenshot" => match (req_str(args, "dbId"), client_for(ctx, args)) {
-            (Ok(db_id), Ok(client)) => client.screenshot_data_url(&db_id).await.map_err(err_str),
-            (Err(e), _) | (_, Err(e)) => Err(e),
+        "edge_screenshot" => match req_str(args, "dbId").and_then(|d| validate_db_id(&d).map_err(err_str)) {
+            Ok(db_id) => match client_for(ctx, args) {
+                Ok(client) => client.screenshot_data_url(&db_id).await.map_err(err_str),
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
         },
-        "edge_adb_info" => match (req_str(args, "dbId"), host_and_client_for(ctx, args)) {
-            (Ok(db_id), Ok((host, client))) => client
-                .adb_info(&db_id)
-                .await
-                .map(|mut val| {
-                    let url = build_vmos_mcp_sse_url(&host.base_url, &db_id, None);
-                    if let Some(obj) = val.as_object_mut() {
-                        obj.insert("mcpSseUrl".to_string(), Value::String(url));
-                    }
-                    val
-                })
-                .map_err(err_str),
-            (Err(e), _) | (_, Err(e)) => Err(e),
+        "edge_adb_info" => match req_str(args, "dbId").and_then(|d| validate_db_id(&d).map_err(err_str)) {
+            Ok(db_id) => match host_and_client_for(ctx, args) {
+                Ok((host, client)) => client
+                    .adb_info(&db_id)
+                    .await
+                    .map(|mut val| {
+                        let url = build_vmos_mcp_sse_url(&host.base_url, &db_id, None);
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert("mcpSseUrl".to_string(), Value::String(url));
+                        }
+                        val
+                    })
+                    .map_err(err_str),
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
         },
-        "edge_exec_shell" => match (req_str(args, "dbId"), req_str(args, "cmd"), client_for(ctx, args)) {
-            (Ok(db_id), Ok(cmd), Ok(client)) => client.exec_shell(&db_id, &cmd).await.map_err(err_str),
-            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Err(e),
+        "edge_exec_shell" => match (
+            req_str(args, "dbId").and_then(|d| validate_db_id(&d).map_err(err_str)),
+            req_str(args, "cmd"),
+        ) {
+            (Ok(db_id), Ok(cmd)) => match client_for(ctx, args) {
+                Ok(client) => client.exec_shell(&db_id, &cmd).await.map_err(err_str),
+                Err(e) => Err(e),
+            },
+            (Err(e), _) | (_, Err(e)) => Err(e),
         },
         "edge_gps_inject" => {
+            let db_id = match req_str(args, "dbId").and_then(|d| validate_db_id(&d).map_err(err_str)) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
             let mut payload = Value::Object(args.clone());
             if let Some(obj) = payload.as_object_mut() {
                 obj.remove("hostId");
                 obj.remove("dbId");
             }
-            match (req_str(args, "dbId"), client_for(ctx, args)) {
-                (Ok(db_id), Ok(client)) => match client.gps_inject(&db_id, &payload).await {
+            if let Err(err) = validate_gps_payload(&payload) {
+                return Some(Err(err_str(err)));
+            }
+            match client_for(ctx, args) {
+                Ok(client) => match client.gps_inject(&db_id, &payload).await {
                     Ok(value) => {
                         if let (Some(latitude), Some(longitude)) = (
                             payload.get("latitude").and_then(Value::as_f64),
@@ -656,32 +681,71 @@ pub(super) async fn dispatch_edge_tool(
                     }
                     Err(err) => Err(err_str(err)),
                 },
-                (Err(e), _) | (_, Err(e)) => Err(e),
+                Err(e) => Err(e),
             }
         }
         "edge_install_apk_batch" => {
             let db_ids = opt_str_list(args, "dbIds");
-            match (req_str(args, "url"), client_for(ctx, args)) {
-                (Ok(url), Ok(client)) => client
+            if let Err(err) = join_clean_db_ids(&db_ids) {
+                return Some(Err(err_str(err)));
+            }
+            for id in &db_ids {
+                if let Err(err) = validate_db_id(id) {
+                    return Some(Err(err_str(err)));
+                }
+            }
+            let url = match req_str(args, "url")
+                .and_then(|u| validate_http_url(&u, "APK URL").map_err(err_str))
+            {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            match client_for(ctx, args) {
+                Ok(client) => client
                     .install_apk_from_url_batch(&db_ids, &url)
                     .await
                     .map_err(err_str),
-                (Err(e), _) | (_, Err(e)) => Err(e),
+                Err(e) => Err(e),
             }
         }
         "edge_upload_file_batch" => {
             let db_ids = opt_str_list(args, "dbIds");
+            if let Err(err) = join_clean_db_ids(&db_ids) {
+                return Some(Err(err_str(err)));
+            }
+            for id in &db_ids {
+                if let Err(err) = validate_db_id(id) {
+                    return Some(Err(err_str(err)));
+                }
+            }
+            let url = match req_str(args, "url")
+                .and_then(|u| validate_http_url(&u, "文件 URL").map_err(err_str))
+            {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
             let path = opt_str(args, "path");
-            match (req_str(args, "url"), client_for(ctx, args)) {
-                (Ok(url), Ok(client)) => client
+            if let Err(err) = validate_upload_target_path(path.as_deref()) {
+                return Some(Err(err_str(err)));
+            }
+            match client_for(ctx, args) {
+                Ok(client) => client
                     .upload_file_from_url_batch(&db_ids, &url, path.as_deref())
                     .await
                     .map_err(err_str),
-                (Err(e), _) | (_, Err(e)) => Err(e),
+                Err(e) => Err(e),
             }
         }
         "edge_update_user_prop" => {
             let db_ids = opt_str_list(args, "dbIds");
+            if let Err(err) = join_clean_db_ids(&db_ids) {
+                return Some(Err(err_str(err)));
+            }
+            for id in &db_ids {
+                if let Err(err) = validate_db_id(id) {
+                    return Some(Err(err_str(err)));
+                }
+            }
             let user_prop = match normalize_user_prop_arg(args) {
                 Ok(Some(value)) => value,
                 Ok(None) => {

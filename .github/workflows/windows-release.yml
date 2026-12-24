@@ -51,6 +51,12 @@ jobs:
           if (-not (Test-Path -LiteralPath (Join-Path $destination $asset.executableRelativePath) -PathType Leaf)) {
             throw "Chromium $version executable is missing after extracting the verified archive"
           }
+          if ($version -eq '148.0.7778.215') {
+            & pwsh -NoProfile -File 'tools/patch-kernel-148-textmetrics.ps1' -KernelPath $destination
+            if ($LASTEXITCODE -ne 0) {
+              throw "Chromium $version TextMetrics patch failed"
+            }
+          }
       - name: Install desktop frontend dependencies
         run: pnpm --dir apps/desktop install --frozen-lockfile
       - name: Build Tauri Windows MSI

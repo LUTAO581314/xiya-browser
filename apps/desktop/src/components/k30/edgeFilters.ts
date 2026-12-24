@@ -1,4 +1,4 @@
-/** 从 baseUrl 中提取主机 IP/域名，如 http://192.168.1.106:18182 -> 192.168.1.106。 */
+/** 从 baseUrl 中提取主机 IP/域名，如 http://198.51.100.10:18182 -> 198.51.100.10。 */
 export function extractHostIp(baseUrl: string): string {
   const trimmed = (baseUrl || '').trim();
   if (!trimmed) return '';

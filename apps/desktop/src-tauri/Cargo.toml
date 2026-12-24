@@ -1,6 +1,6 @@
 [package]
 name = "xiya-browser"
-version = "0.5.3"
+version = "0.5.4"
 description = "Open-source multi-user anti-detect browser desktop client"
 authors = ["Xiya Browser Contributors"]
 edition = "2021"
@@ -39,6 +39,7 @@ hmac = "0.12"
 sha1 = "0.10"
 rusqlite = { version = "0.32", features = ["bundled", "backup", "serialize"] }
 flate2 = "1"
+zstd = "0.13"
 tar = "0.4"
 zip = { version = "0.6", default-features = false, features = ["deflate"] }
 axum = { version = "0.8", features = ["ws"] }

@@ -1,13 +1,14 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
-use futures_util::future::join_all;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, watch, Semaphore};
@@ -542,23 +543,32 @@ async fn relay_http_exchange(
     remaining: &[u8],
     body: RequestBody,
 ) -> std::io::Result<()> {
+    let _ = client.set_nodelay(true);
+    let _ = upstream.set_nodelay(true);
     let (client_reader, mut client_writer) = client.split();
     let (mut upstream_reader, mut upstream_writer) = upstream.split();
-    let mut request = BufReader::new(remaining.chain(client_reader));
-    // Only the framed body of the initial request may cross this origin tunnel.
-    let upload = async {
-        copy_request_body(&mut request, &mut upstream_writer, body).await?;
-        upstream_writer.shutdown().await
-    };
-    let response = tokio::io::copy(&mut upstream_reader, &mut client_writer);
-    tokio::pin!(response);
-    tokio::select! {
-        result = &mut response => result.map(|_| ()),
-        result = upload => {
-            result?;
-            response.await.map(|_| ())
+    let res = {
+        let mut request = BufReader::new(remaining.chain(client_reader));
+        // Only the framed body of the initial request may cross this origin tunnel.
+        // Flush without sending an early TCP FIN because strict SOCKS5 / sing-box
+        // relays may abort the response stream upon seeing client half-close.
+        let upload = async {
+            copy_request_body(&mut request, &mut upstream_writer, body).await?;
+            upstream_writer.flush().await
+        };
+        let response = tokio::io::copy(&mut upstream_reader, &mut client_writer);
+        tokio::pin!(response);
+        tokio::select! {
+            result = &mut response => result.map(|_| ()),
+            result = upload => {
+                result?;
+                response.await.map(|_| ())
+            }
         }
-    }
+    };
+    let _ = client_writer.shutdown().await;
+    let _ = upstream_writer.shutdown().await;
+    res
 }
 
 async fn write_kill_switch_502(
@@ -1106,6 +1116,61 @@ pub(crate) fn aggregate_geo_hits(
     })
 }
 
+const PROBE_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(10);
+const PROBE_QUORUM_HITS: usize = 2;
+const PROBE_SECOND_HIT_GRACE: Duration = Duration::from_millis(750);
+
+type ProbeNegCache = Mutex<HashMap<String, (Instant, IpCheckResult)>>;
+
+fn probe_neg_cache() -> &'static ProbeNegCache {
+    static CACHE: OnceLock<ProbeNegCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn proxy_probe_cache_key(proxy: &ProxyConfig) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(proxy.proxy_type.trim().to_ascii_lowercase().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(proxy.host.trim().to_ascii_lowercase().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(proxy.port.to_string().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(proxy.username.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(proxy.password.as_bytes());
+    hasher.update(b"\0");
+    let relay_json = proxy
+        .relay
+        .as_ref()
+        .and_then(|r| serde_json::to_vec(r).ok())
+        .unwrap_or_default();
+    hasher.update(&relay_json);
+    hex::encode(hasher.finalize())
+}
+
+fn get_cached_negative_probe(key: &str, now: Instant) -> Option<IpCheckResult> {
+    let mut cache = probe_neg_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let (stored_at, result) = cache.get(key)?;
+    if now.duration_since(*stored_at) < PROBE_NEGATIVE_CACHE_TTL {
+        return Some(result.clone());
+    }
+    cache.remove(key);
+    None
+}
+
+fn store_negative_probe(key: String, result: IpCheckResult, now: Instant) {
+    let mut cache = probe_neg_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() > 128 {
+        cache.retain(|_, (stored_at, _)| now.duration_since(*stored_at) < PROBE_NEGATIVE_CACHE_TTL);
+    }
+    cache.insert(key, (now, result));
+}
+
+fn clear_negative_probe(key: &str) {
+    let mut cache = probe_neg_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.remove(key);
+}
+
 pub async fn check_proxy_ip(proxy: &ProxyConfig) -> IpCheckResult {
     let data_dir = crate::storage::resolve_data_dir();
     check_proxy_ip_in_dir(proxy, &data_dir).await
@@ -1116,6 +1181,10 @@ pub async fn check_proxy_ip_in_dir(
     data_dir: &std::path::Path,
 ) -> IpCheckResult {
     let started = Instant::now();
+    let cache_key = proxy_probe_cache_key(proxy);
+    if let Some(cached) = get_cached_negative_probe(&cache_key, started) {
+        return cached;
+    }
     let checked_at = chrono::Utc::now().to_rfc3339();
     let mut _tunnel: Option<crate::relay_sidecar::RelayTunnel> = None;
     let mut via_relay = false;
@@ -1192,9 +1261,10 @@ pub async fn check_proxy_ip_in_dir(
     };
 
     let per_req_timeout = std::time::Duration::from_secs(6);
-    let futures = GEO_PROVIDERS.iter().map(|&(name, url)| {
+    let mut race = FuturesUnordered::new();
+    for &(name, url) in GEO_PROVIDERS.iter() {
         let client = &client;
-        async move {
+        race.push(async move {
             let req_started = Instant::now();
             let resp = client
                 .get(url)
@@ -1216,20 +1286,54 @@ pub async fn check_proxy_ip_in_dir(
             let mut hit = parse_provider(name, &json).ok_or(GeoProbeFailureKind::InvalidResponse)?;
             hit.latency_ms = req_started.elapsed().as_millis() as u64;
             Ok::<ProviderHit, GeoProbeFailureKind>(hit)
-        }
-    });
+        });
+    }
 
-    let results = join_all(futures).await;
     let mut hits: Vec<ProviderHit> = Vec::new();
     let mut failures: Vec<GeoProbeFailureKind> = Vec::new();
-    for res in results {
-        match res {
-            Ok(hit) => hits.push(hit),
-            Err(kind) => failures.push(kind),
+    let mut auth_failures = 0usize;
+    let mut first_hit_at: Option<tokio::time::Instant> = None;
+    loop {
+        let next = if let Some(hit_time) = first_hit_at {
+            let remaining = (hit_time + PROBE_SECOND_HIT_GRACE)
+                .saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match timeout(remaining, race.next()).await {
+                Ok(Some(res)) => res,
+                Ok(None) | Err(_) => break,
+            }
+        } else {
+            match race.next().await {
+                Some(res) => res,
+                None => break,
+            }
+        };
+        match next {
+            Ok(hit) => {
+                if first_hit_at.is_none() {
+                    first_hit_at = Some(tokio::time::Instant::now());
+                }
+                hits.push(hit);
+                if hits.len() >= PROBE_QUORUM_HITS {
+                    break;
+                }
+            }
+            Err(kind) => {
+                if kind == GeoProbeFailureKind::Authentication {
+                    auth_failures += 1;
+                }
+                failures.push(kind);
+                if hits.is_empty() && auth_failures >= 2 {
+                    break;
+                }
+            }
         }
     }
 
     if let Some(mut consensus) = aggregate_geo_hits(&hits, &proxy.expected_country, &checked_at) {
+        clear_negative_probe(&cache_key);
         consensus.via_relay = via_relay;
         consensus.relay_name = relay_name.clone();
         if consensus.geo_confidence == "partial" || consensus.geo_confidence == "conflict" {
@@ -1247,25 +1351,28 @@ pub async fn check_proxy_ip_in_dir(
         return consensus;
     }
 
+    let failure_summary = summarize_geo_probe_failures(&failures, GEO_PROVIDERS.len());
     crate::logging::warn(
         "proxy_bridge",
         "proxy_probe_failed",
         serde_json::json!({
             "proxyId": proxy.id,
             "viaRelay": via_relay,
-            "error": summarize_geo_probe_failures(&failures, GEO_PROVIDERS.len()),
+            "error": failure_summary,
         }),
     );
-    IpCheckResult {
+    let failed = IpCheckResult {
         ok: false,
         latency_ms: started.elapsed().as_millis() as u64,
         checked_at,
-        error: Some(summarize_geo_probe_failures(&failures, GEO_PROVIDERS.len())),
+        error: Some(failure_summary),
         via_relay,
         relay_name,
         geo_confidence: "conflict".to_string(),
         ..Default::default()
-    }
+    };
+    store_negative_probe(cache_key, failed.clone(), Instant::now());
+    failed
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1837,5 +1944,198 @@ mod tests {
         assert!(error.contains("代理认证失败"), "unexpected summary: {error}");
         assert!(!error.contains("http://"), "summary leaked URL: {error}");
         assert!(!error.contains("ipwho"), "summary leaked provider: {error}");
+    }
+
+    #[tokio::test]
+    async fn socks5_plain_http_get_succeeds_without_premature_half_close() {
+        // Strict mock origin server.
+        let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_port = origin_listener.local_addr().unwrap().port();
+        let origin = tokio::spawn(async move {
+            let (mut sock, _) = origin_listener.accept().await.unwrap();
+            let mut req_buf = vec![0u8; 4096];
+            let n = timeout(Duration::from_secs(3), sock.read(&mut req_buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(n > 0);
+            let body = b"socks5-plain-http-ok";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            sock.write_all(body).await.unwrap();
+            let _ = sock.shutdown().await;
+        });
+
+        // Strict mock SOCKS5 server that checks for premature client TCP FIN before replying.
+        let socks_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_port = socks_listener.local_addr().unwrap().port();
+        let socks = tokio::spawn(async move {
+            let (mut client, _) = socks_listener.accept().await.unwrap();
+            let mut greeting = [0u8; 3];
+            client.read_exact(&mut greeting).await.unwrap();
+            client.write_all(&[0x05, 0x00]).await.unwrap();
+            let mut req_hdr = [0u8; 4];
+            client.read_exact(&mut req_hdr).await.unwrap();
+            let mut addr_buf = [0u8; 4];
+            client.read_exact(&mut addr_buf).await.unwrap();
+            let mut port_buf = [0u8; 2];
+            client.read_exact(&mut port_buf).await.unwrap();
+            let target_port = u16::from_be_bytes(port_buf);
+            client
+                .write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0])
+                .await
+                .unwrap();
+
+            let mut target = TcpStream::connect(("127.0.0.1", target_port)).await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = timeout(Duration::from_secs(3), client.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(n > 0);
+            target.write_all(&buf[..n]).await.unwrap();
+
+            // Simulate strict SOCKS5/sing-box relay: if client sent FIN early right after GET, abort!
+            let mut probe = [0u8; 1];
+            match timeout(Duration::from_millis(80), client.read(&mut probe)).await {
+                Ok(Ok(0)) => {
+                    // Premature half-close observed -> drop without returning response!
+                    return;
+                }
+                _ => {}
+            }
+            let _ = tokio::io::copy(&mut target, &mut client).await;
+            let _ = client.shutdown().await;
+        });
+
+        let proxy = ProxyConfig {
+            id: "socks5-plain-test".to_string(),
+            label: "socks5-plain-test".to_string(),
+            proxy_type: "socks5".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: socks_port,
+            username: String::new(),
+            password: String::new(),
+            expected_country: String::new(),
+            last_check: None,
+            relay: None,
+        };
+        let bridge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bridge_port = bridge_listener.local_addr().unwrap().port();
+        let bridge_task = tokio::spawn(async move {
+            let (sock, _) = bridge_listener.accept().await.unwrap();
+            let _ = handle_client_connection(
+                sock,
+                proxy,
+                Arc::new(AtomicU32::new(0)),
+                true,
+                None,
+            )
+            .await;
+        });
+
+        let mut client = TcpStream::connect(("127.0.0.1", bridge_port)).await.unwrap();
+        let raw_req = format!(
+            "GET http://127.0.0.1:{origin_port}/hello HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\nConnection: close\r\n\r\n"
+        );
+        client.write_all(raw_req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        timeout(Duration::from_secs(5), client.read_to_end(&mut resp))
+            .await
+            .unwrap()
+            .unwrap();
+        let resp_text = String::from_utf8_lossy(&resp);
+        assert!(resp_text.contains("200 OK"), "unexpected response: {resp_text:?}");
+        assert!(
+            resp_text.contains("socks5-plain-http-ok"),
+            "missing body (likely premature half-close): {resp_text:?}"
+        );
+
+        let _ = bridge_task.await;
+        let _ = socks.await;
+        let _ = origin.await;
+    }
+
+    #[tokio::test]
+    async fn socks5_plain_http_dead_upstream_returns_502_kill_switch() {
+        let unused = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_port = unused.local_addr().unwrap().port();
+        drop(unused);
+
+        let proxy = ProxyConfig {
+            id: "socks5-dead-test".to_string(),
+            label: "socks5-dead-test".to_string(),
+            proxy_type: "socks5".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: dead_port,
+            username: String::new(),
+            password: String::new(),
+            expected_country: String::new(),
+            last_check: None,
+            relay: None,
+        };
+        let bridge_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bridge_port = bridge_listener.local_addr().unwrap().port();
+        let bridge_task = tokio::spawn(async move {
+            let (sock, _) = bridge_listener.accept().await.unwrap();
+            let _ = handle_client_connection(
+                sock,
+                proxy,
+                Arc::new(AtomicU32::new(0)),
+                true,
+                None,
+            )
+            .await;
+        });
+
+        let mut client = TcpStream::connect(("127.0.0.1", bridge_port)).await.unwrap();
+        client
+            .write_all(b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        timeout(Duration::from_secs(5), client.read_to_end(&mut resp))
+            .await
+            .unwrap()
+            .unwrap();
+        let resp_text = String::from_utf8_lossy(&resp);
+        assert!(resp_text.starts_with("HTTP/1.1 502 Bad Gateway"), "got: {resp_text}");
+        assert!(resp_text.contains("X-Xiya-Kill-Switch: engaged"), "got: {resp_text}");
+        let _ = bridge_task.await;
+    }
+
+    #[test]
+    fn negative_probe_cache_stores_expires_and_invalidates_on_config_change() {
+        let base_proxy = ProxyConfig {
+            id: "neg-test".to_string(),
+            label: "neg-test".to_string(),
+            proxy_type: "socks5".to_string(),
+            host: "198.51.100.10".to_string(),
+            port: 1080,
+            username: "u".to_string(),
+            password: "p1".to_string(),
+            expected_country: String::new(),
+            last_check: None,
+            relay: None,
+        };
+        let mut updated_proxy = base_proxy.clone();
+        updated_proxy.password = "p2".to_string();
+        let key1 = proxy_probe_cache_key(&base_proxy);
+        let key2 = proxy_probe_cache_key(&updated_proxy);
+        assert_ne!(key1, key2);
+
+        let now = Instant::now();
+        let failed = IpCheckResult {
+            ok: false,
+            error: Some("连接被拒绝".to_string()),
+            ..Default::default()
+        };
+        store_negative_probe(key1.clone(), failed, now);
+        assert!(get_cached_negative_probe(&key1, now + Duration::from_secs(5)).is_some());
+        assert!(get_cached_negative_probe(&key1, now + PROBE_NEGATIVE_CACHE_TTL + Duration::from_secs(1)).is_none());
+        clear_negative_probe(&key1);
     }
 }

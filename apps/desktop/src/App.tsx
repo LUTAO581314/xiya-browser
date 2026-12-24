@@ -151,6 +151,7 @@ export default function App() {
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const refreshVersion = useRef(0);
   const profileUpdates = useRef(new Map<string, Promise<void>>());
+  const shareDebounceTimers = useRef(new Map<string, ReturnType<typeof setTimeout>>());
 
   const notify = useCallback((msg: string, kind: 'ok' | 'err' = 'ok') => {
     if (toastTimer.current !== null) clearTimeout(toastTimer.current);
@@ -159,6 +160,40 @@ export default function App() {
       setToast(null);
       toastTimer.current = null;
     }, 3500);
+  }, []);
+
+  const runProfileShare = useCallback((id: string) => {
+    void api.teamShareProfiles([id]).then((res) => {
+      ++teamRefreshVersion.current;
+      setTeamStatus(res.status);
+    }).catch((error) => {
+      notify(`环境已保存，但同步到团队失败：${formatReadableError(error)}`, 'err');
+    });
+  }, [notify]);
+
+  const scheduleDebouncedShare = useCallback((id: string) => {
+    const existing = shareDebounceTimers.current.get(id);
+    if (existing !== undefined) clearTimeout(existing);
+    const timer = setTimeout(() => {
+      shareDebounceTimers.current.delete(id);
+      runProfileShare(id);
+    }, 800);
+    shareDebounceTimers.current.set(id, timer);
+  }, [runProfileShare]);
+
+  const flushPendingShare = useCallback((id: string) => {
+    const existing = shareDebounceTimers.current.get(id);
+    if (existing === undefined) return;
+    clearTimeout(existing);
+    shareDebounceTimers.current.delete(id);
+    runProfileShare(id);
+  }, [runProfileShare]);
+
+  const cancelPendingShare = useCallback((id: string) => {
+    const existing = shareDebounceTimers.current.get(id);
+    if (existing === undefined) return;
+    clearTimeout(existing);
+    shareDebounceTimers.current.delete(id);
   }, []);
 
   const handleViewNotify = useCallback((msg: string, tone?: 'info' | 'success' | 'error') => {
@@ -173,6 +208,10 @@ export default function App() {
 
   useEffect(() => () => {
     if (toastTimer.current !== null) clearTimeout(toastTimer.current);
+    for (const timer of shareDebounceTimers.current.values()) {
+      clearTimeout(timer);
+    }
+    shareDebounceTimers.current.clear();
   }, []);
 
   useEffect(() => {
@@ -489,12 +528,7 @@ export default function App() {
         teamStatus?.vaultKeySet &&
         canAutoSyncOwnedProfile
       ) {
-        void api.teamShareProfiles([id]).then((res) => {
-          ++teamRefreshVersion.current;
-          setTeamStatus(res.status);
-        }).catch((error) => {
-          notify(`环境已保存，但同步到团队失败：${formatReadableError(error)}`, 'err');
-        });
+        scheduleDebouncedShare(id);
       }
     } catch (e) {
       notify(formatReadableError(e), 'err');
@@ -525,6 +559,7 @@ export default function App() {
       items: selected.length > 1 ? selected.map((profile) => profile.name) : undefined,
       action: async () => {
         const profileIds = selected.map((profile) => profile.id);
+        for (const profileId of profileIds) cancelPendingShare(profileId);
         await Promise.allSettled(profileIds.map((id) => profileUpdates.current.get(id)));
         await api.deleteProfiles(profileIds);
         await refresh();
@@ -538,6 +573,7 @@ export default function App() {
   const handleLaunchProfile = async (id: string, mode?: string, restartIfRunning?: boolean) => {
     try {
       await profileUpdates.current.get(id);
+      flushPendingShare(id);
       const sess = await api.launchProfile(id, mode, restartIfRunning);
       await refresh();
       notify(`环境已启动（PID ${sess.pid}${sess.bridgePort ? ` · 代理桥 :${sess.bridgePort}` : ''}）`);
@@ -1226,10 +1262,10 @@ export default function App() {
         </dialog>
       )}
       {toast && (
-        <div className="pointer-events-none fixed inset-x-0 top-3 z-[70] flex justify-center px-4">
+        <div className="pointer-events-none fixed bottom-9 right-4 z-[70] flex justify-end px-2">
           <div
             role={toast.kind === 'err' ? 'alert' : 'status'}
-            className="xiya-card-elevated xiya-modal-enter pointer-events-auto max-w-lg px-3.5 py-2 text-xs font-medium flex items-center gap-2.5"
+            className="xiya-card-elevated xiya-modal-enter pointer-events-auto max-w-md px-3.5 py-2 text-xs font-medium flex items-center gap-2.5"
             style={{
               borderColor: toast.kind === 'err' ? 'var(--danger)' : 'var(--success)',
               color: toast.kind === 'err' ? 'var(--danger)' : 'var(--success)',

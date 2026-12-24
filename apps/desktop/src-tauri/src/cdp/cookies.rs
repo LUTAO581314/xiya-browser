@@ -454,10 +454,55 @@ pub async fn export_cookies_ws(ws_endpoint: &str) -> Result<String, String> {
         .map_err(|e| format!("序列化导出 Cookie 失败: {e}"))
 }
 
+/// 等待本机 CDP 就绪并导出 Cookie（标准 JSON 数组字符串）。
+/// 当 `expect_persisted == true`（本地 Cookies 库非空）且浏览器刚启动尚未完成
+/// 网络进程装载时，会回退页面级 `Network.getAllCookies` 并短暂重试最多 5 次，
+/// 避免返回瞬时空数组或 null。
+pub async fn export_cookies_with_readiness(
+    cdp_port: u16,
+    expect_persisted: bool,
+) -> Result<String, String> {
+    let browser_ws = wait_cdp_ready(cdp_port, DEFAULT_CDP_TIMEOUT).await?;
+    let max_attempts = if expect_persisted { 6 } else { 1 };
+    let mut last_json = "[]".to_string();
+    let mut last_err: Option<String> = None;
+
+    for attempt in 0..max_attempts {
+        match export_cookies_ws(&browser_ws).await {
+            Ok(json_text) => {
+                let count = count_exported_cookies(&json_text);
+                if count > 0 || !expect_persisted {
+                    return Ok(json_text);
+                }
+                last_json = json_text;
+                last_err = None;
+            }
+            Err(err) => {
+                last_err = Some(err);
+            }
+        }
+        // Try page-level Network.getAllCookies fallback if browser returned 0 or errored.
+        if let Ok(page_ws) = wait_page_ws(cdp_port, Duration::from_secs(2)).await {
+            if let Ok(page_json) = export_cookies_ws(&page_ws).await {
+                if count_exported_cookies(&page_json) > 0 || (!expect_persisted && last_err.is_some()) {
+                    return Ok(page_json);
+                }
+            }
+        }
+        if attempt + 1 < max_attempts {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    match last_err {
+        Some(err) if count_exported_cookies(&last_json) == 0 => Err(err),
+        _ => Ok(last_json),
+    }
+}
+
 /// 等待本机 CDP 就绪后导出 Cookie（标准 JSON 数组字符串）。
 pub async fn export_cookies(cdp_port: u16) -> Result<String, String> {
-    let ws = wait_cdp_ready(cdp_port, DEFAULT_CDP_TIMEOUT).await?;
-    export_cookies_ws(&ws).await
+    export_cookies_with_readiness(cdp_port, false).await
 }
 
 /// 统计导出 JSON 中的 Cookie 条数（解析失败时返回 0）。

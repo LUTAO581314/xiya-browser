@@ -1452,6 +1452,7 @@ async fn list_audit_logs(
     authed: AuthedUser,
     Query(query): Query<AuditLogQuery>,
 ) -> Result<Json<AuditLogsResponse>, AppError> {
+    rbac::require_admin(&authed.user)?;
     let action = query
         .action
         .as_deref()

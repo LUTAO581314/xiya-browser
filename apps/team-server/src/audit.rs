@@ -1,5 +1,3 @@
-use std::collections::BTreeSet;
-
 use rusqlite::{params, params_from_iter, Connection, ToSql};
 use serde::Serialize;
 use serde_json::Value;
@@ -93,8 +91,9 @@ pub fn record(
 
 /// List audit logs for `viewer` with optional action / target / actor filters.
 ///
-/// owner/admin see everything. operator/viewer only see records they performed
-/// themselves or records targeting a profile or team resource visible to them.
+/// owner/admin see everything. Non-admin callers are strictly scoped to rows
+/// where `actor_id = viewer.id` so no cross-user record can ever leak even if
+/// called directly.
 pub fn list(
     conn: &Connection,
     viewer: &User,
@@ -125,21 +124,8 @@ pub fn list(
     }
 
     if !rbac::is_admin(viewer) {
-        sql.push_str(" AND (actor_id = ?");
+        sql.push_str(" AND actor_id = ?");
         query_params.push(Box::new(viewer.id.clone()));
-        let visible_ids = visible_target_ids(conn, viewer)?;
-        if !visible_ids.is_empty() {
-            sql.push_str(" OR target_id IN (");
-            for (index, id) in visible_ids.iter().enumerate() {
-                if index > 0 {
-                    sql.push(',');
-                }
-                sql.push('?');
-                query_params.push(Box::new(id.clone()));
-            }
-            sql.push(')');
-        }
-        sql.push(')');
     }
 
     sql.push_str(" ORDER BY id DESC LIMIT ?");
@@ -162,25 +148,4 @@ pub fn list(
         });
     }
     Ok(logs)
-}
-
-fn visible_target_ids(conn: &Connection, viewer: &User) -> Result<Vec<String>, AppError> {
-    let mut ids = BTreeSet::new();
-    for sql in [
-        "SELECT profile_id, group_name FROM profiles",
-        "SELECT resource_id, group_name FROM team_resources",
-        "SELECT id, group_name FROM team_posts",
-        "SELECT id, group_name FROM team_media",
-    ] {
-        let mut stmt = conn.prepare(sql)?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let id: String = row.get(0)?;
-            let group_name: String = row.get(1)?;
-            if group_name == "*" || rbac::can_view_group(viewer, &group_name) {
-                ids.insert(id);
-            }
-        }
-    }
-    Ok(ids.into_iter().collect())
 }

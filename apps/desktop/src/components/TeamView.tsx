@@ -789,9 +789,9 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
           <div className="space-y-3">
             {/* Visual 3-Step Setup Summary Indicator */}
             <section className="xiya-card-elevated p-3.5" aria-label="团队接入向导进度">
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+              <div className="grid grid-cols-1 lg:grid-cols-3 gap-2.5">
                 <div
-                  className="xiya-subtle p-2.5 flex items-center justify-between gap-2 border"
+                  className="xiya-subtle p-2.5 flex flex-wrap items-center justify-between gap-2 border"
                   style={{
                     borderColor: step1Done ? 'rgba(34, 197, 94, 0.35)' : 'var(--accent-border)',
                     background: step1Done ? 'var(--success-soft)' : 'var(--accent-soft)'
@@ -807,7 +807,7 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
                     >
                       {step1Done ? '✓' : '1'}
                     </span>
-                    <span className="font-semibold truncate">1. 服务连接与本机开服</span>
+                    <span className="font-semibold truncate" title="1. 服务连接与本机开服">1. 服务连接</span>
                   </div>
                   <span
                     className="xiya-badge shrink-0 border"
@@ -822,7 +822,7 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
                 </div>
 
                 <div
-                  className="xiya-subtle p-2.5 flex items-center justify-between gap-2 border"
+                  className="xiya-subtle p-2.5 flex flex-wrap items-center justify-between gap-2 border"
                   style={{
                     borderColor: step2Done ? 'rgba(34, 197, 94, 0.35)' : step1Done ? 'var(--accent-border)' : 'var(--border)',
                     background: step2Done ? 'var(--success-soft)' : step1Done ? 'var(--accent-soft)' : 'var(--bg-subtle)'
@@ -838,7 +838,7 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
                     >
                       {step2Done ? '✓' : '2'}
                     </span>
-                    <span className="font-semibold truncate">2. 成员认证与微信邀请码接入</span>
+                    <span className="font-semibold truncate" title="2. 成员认证与微信邀请码接入">2. 成员认证</span>
                   </div>
                   <span
                     className="xiya-badge shrink-0 border"
@@ -853,7 +853,7 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
                 </div>
 
                 <div
-                  className="xiya-subtle p-2.5 flex items-center justify-between gap-2 border"
+                  className="xiya-subtle p-2.5 flex flex-wrap items-center justify-between gap-2 border"
                   style={{
                     borderColor: step3Done ? 'rgba(34, 197, 94, 0.35)' : step2Done ? 'var(--warning)' : 'var(--border)',
                     background: step3Done ? 'var(--success-soft)' : step2Done ? 'var(--warning-soft)' : 'var(--bg-subtle)'
@@ -869,7 +869,7 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
                     >
                       {step3Done ? '✓' : '3'}
                     </span>
-                    <span className="font-semibold truncate">3. Team Vault 零知识密钥</span>
+                    <span className="font-semibold truncate" title="3. Team Vault 零知识密钥">3. Team Vault 密钥</span>
                   </div>
                   <span
                     className="xiya-badge shrink-0 border"
@@ -1450,7 +1450,7 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
                     <X className="w-4 h-4" />
                   </button>
                 </div>
-                <pre className="xiya-subtle p-2.5 text-xs font-mono whitespace-pre-wrap break-all">
+                <pre className="xiya-subtle max-h-60 overflow-y-auto px-2.5 pt-2.5 pb-3.5 text-xs font-mono whitespace-pre-wrap break-all">
                   {generatedInvite.messageText}
                 </pre>
                 <div className="flex flex-wrap items-center gap-2">
@@ -1768,7 +1768,15 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
           </section>
         )}
 
-        {tab === 'audit' && connected && (
+        {tab === 'audit' && connected && !manager && (
+          <section className="xiya-card space-y-2 p-8 text-center text-xs">
+            <ScrollText className="mx-auto h-6 w-6 text-[var(--muted)]" aria-hidden="true" />
+            <div className="text-sm font-medium">仅团队管理员（owner / admin）可查看审计日志</div>
+            <p className="text-[var(--muted)]">为防止跨成员操作记录泄露，责任追踪审计接口已收敛为管理员权限。</p>
+          </section>
+        )}
+
+        {tab === 'audit' && connected && manager && (
           <div className="space-y-3">
             <form
               className="xiya-card-elevated space-y-2.5 p-3.5"
@@ -1945,10 +1953,10 @@ export function TeamView({ status, onRefresh, onSyncAll, resourcePanel, onOpenHy
       </div>
 
       {message && (
-        <div className="pointer-events-none fixed inset-x-0 top-3 z-[70] flex justify-center px-4">
+        <div className="pointer-events-none fixed bottom-9 right-4 z-[70] flex justify-end px-2">
           <div
             role={message.tone === 'error' ? 'alert' : 'status'}
-            className="pointer-events-auto max-w-lg rounded-xl px-3.5 py-2 text-xs font-medium border shadow-2xl flex items-start gap-2.5"
+            className="pointer-events-auto max-w-md rounded-xl px-3.5 py-2 text-xs font-medium border shadow-2xl flex items-start gap-2.5"
             style={{
               background: 'var(--bg-surface)',
               backdropFilter: 'blur(12px)',

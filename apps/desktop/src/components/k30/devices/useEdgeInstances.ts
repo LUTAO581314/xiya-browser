@@ -32,7 +32,7 @@ import {
 } from '../edgeUiState';
 import type { EdgeNotify, ScheduleProbeOptions } from './types';
 
-const PROBE_CONCURRENCY = 2;
+const PROBE_CONCURRENCY = 5;
 
 function probeCheckedAtValue(probe: K30ProxyProbeResult | null | undefined): number | null {
   const raw = probe?.checkedAt;

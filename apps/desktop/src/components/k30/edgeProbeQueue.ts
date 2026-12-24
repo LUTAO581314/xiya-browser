@@ -64,7 +64,7 @@ export interface ProbeQueueEnqueueOptions {
 
 /**
  * K30 拨测有界并发队列：
- * - 最大并发数默认 2，避免批量绑定后同时向 K30 宿主机发起大量 shell/curl；
+ * - 最大并发数默认 5，将 8 台云机拨测耗时由串行/低并发大幅缩短，同时避免瞬时打满宿主机；
  * - 不同 key 的排队任务按 FIFO 启动，同一 key 不会同时执行两个任务；
  * - 同一 key 出现更新的 token 时取消旧排队任务，正在运行的旧任务仍会结束但由序号守卫丢弃结果；
  * - 相同 key + token 的重复入队会复用已有任务（除非 force=true）。
@@ -76,7 +76,7 @@ export class BoundedProbeQueue {
   private readonly pendingByKey = new Map<string, ProbeQueueEntry>();
   private readonly runningByKey = new Map<string, ProbeQueueEntry>();
 
-  constructor(maxConcurrency = 2) {
+  constructor(maxConcurrency = 5) {
     this.maxConcurrency = Math.max(1, Math.floor(maxConcurrency));
   }
 

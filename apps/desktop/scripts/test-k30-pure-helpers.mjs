@@ -889,6 +889,42 @@ test('BoundedProbeQueue caps batch probe concurrency at 2 across 8 tasks', async
   assert.equal(queue.pendingCount, 0);
 });
 
+test('BoundedProbeQueue defaults to concurrency 5 across 10 tasks', async () => {
+  const queue = new edgeUtils.BoundedProbeQueue();
+  const gates = Array.from({ length: 10 }, () => deferred());
+  const started = [];
+  let active = 0;
+  let maxActive = 0;
+  const runs = gates.map((gate, index) =>
+    queue.enqueue(
+      `host-1\u0000default-${index}`,
+      async () => {
+        started.push(index);
+        active++;
+        maxActive = Math.max(maxActive, active);
+        await gate.promise;
+        active--;
+      },
+      { token: index + 1 }
+    )
+  );
+
+  await flushMicrotasks();
+  assert.deepEqual(started, [0, 1, 2, 3, 4]);
+  assert.equal(active, 5);
+  assert.equal(queue.runningCount, 5);
+  assert.equal(queue.pendingCount, 5);
+
+  for (let i = 0; i < 10; i++) {
+    gates[i].resolve();
+    await flushMicrotasks();
+  }
+  await Promise.all(runs);
+  assert.equal(maxActive, 5);
+  assert.equal(queue.runningCount, 0);
+  assert.equal(queue.pendingCount, 0);
+});
+
 test('BoundedProbeQueue starts pending tasks in FIFO order', async () => {
   const queue = new edgeUtils.BoundedProbeQueue(2);
   const gates = [deferred(), deferred(), deferred(), deferred()];

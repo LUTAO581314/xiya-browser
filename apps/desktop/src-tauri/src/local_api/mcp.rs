@@ -624,9 +624,26 @@ async fn mcp_hub_tools(
                             Err(reason) => return Err(rpc_error(id.clone(), -32602, reason)),
                         };
                     let save_as_path = match args_optional_string(&args, "saveAsPath", 1024) {
-                        Ok(Some(p)) if !p.trim().is_empty() => Some(p),
+                        Ok(Some(p)) if !p.trim().is_empty() => {
+                            if let Err(msg) =
+                                crate::team_hub::resolve_safe_media_save_path(&ctx.data_dir, &p)
+                            {
+                                return Err(rpc_error(
+                                    id.clone(),
+                                    -32602,
+                                    &format!("INVALID_INPUT: {msg}"),
+                                ));
+                            }
+                            Some(p)
+                        }
                         Ok(None) => None,
-                        _ => return Err(rpc_error(id.clone(), -32602, "saveAsPath 必须是非空字符串")),
+                        _ => {
+                            return Err(rpc_error(
+                                id.clone(),
+                                -32602,
+                                "INVALID_INPUT: saveAsPath 必须是非空字符串",
+                            ))
+                        }
                     };
                     crate::team_hub::download_hub_media_in(
                         ctx,

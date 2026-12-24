@@ -1,4 +1,4 @@
-# Xiya Browser 本地接口与 41-MCP 文档（v0.5.3）
+# Xiya Browser 本地接口与 41-MCP 文档（v0.5.4）
 
 Xiya 在桌面端进程内同时提供 **Local REST API (v1)** 与 **MCP (Model Context Protocol, JSON-RPC 2.0 over HTTP)**；成员、独占锁、团队加密同步、Team Hub 媒体协同与团队中继云手机由 `Team Server v0.8.0` 提供（旧版 v0.7.1 不包含 `/api/v1/relay/edge/*` 云手机中继接口）。
 
@@ -132,3 +132,8 @@ node --test tools/local-api/xiya-agent-sdk.test.mjs
   - 对他人/管理员创建的已共享环境：`operator` 的共享/推送跳过元数据 `upsert`，仅持锁上传最新会话快照；显式覆盖元数据由桌面端与服务端双重拒绝（`profile_not_owned`）。
   - 资源发布同样校验扩展仅管理员、自有资源与授权分组（`resource_not_owned` / `group_not_allowed` / `resource_kind_forbidden`）；`operator` 不具备生成团队密钥、取消共享、删除团队资产与批量重发权限。
 - **前端权限**：区分 `isTeamAdmin`（`owner/admin`）与 `canShareOwnProfile`（`owner/admin/operator`）；`operator` 仅在未共享本机环境或 `createdBy === userId` 的自建环境显示共享/上传更新入口，分组选择器仅展示授权分组（空则禁用并提示联系管理员）；他人环境保留启动、快照同步，不显示覆盖/删除/取消共享；扩展页仍仅 `owner/admin` 显示共享；代理页允许 `operator` 共享自己新建/未共享代理到授权分组。
+
+## 8. v0.5.4 安全加固与参数校验前置（MCP-ORD-001 / K30-SEC-001）
+
+- **`MCP-ORD-001` 参数校验前置**：`download_team_media`（`saveAsPath` 路径穿越）、`edge_upload_file_batch`（目标路径穿越）、`edge_gps_inject`（经纬度越界）、`edge_proxy_get`（非法 `dbId`）在单机模式或宿主机存在性检查之前执行本地参数校验，任何状态下均稳定返回 `INVALID_INPUT`。
+- **`K30-SEC-001` 出口脱敏与审计权限**：K30 概览与全部 IPC / Local API / MCP 出口剥离 `adi_pass` / `adiPass` / `s5_text` / `s5Text`；配套 Team Server `v0.8.2` 将 `GET /api/v1/audit-logs` 收紧为仅 `owner/admin` 可访问。

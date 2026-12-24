@@ -247,8 +247,8 @@ export function EdgeToolbar({
             type="text"
             value={search}
             onChange={(e) => onSearchChange(e.target.value)}
-            placeholder="搜索云机名 / ID / ADB / 节点…"
-            className="w-48 sm:w-56 rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] pl-8 pr-2.5 py-1 text-xs text-[var(--text)]"
+            placeholder="搜索云机 / ID / 节点…"
+            className="w-56 rounded-lg border border-[var(--border)] bg-[var(--bg-subtle)] pl-8 pr-2.5 py-1 text-xs text-[var(--text)]"
           />
         </div>
         <select
@@ -284,7 +284,7 @@ export function EdgeToolbar({
         <button
           type="button"
           className="xiya-btn xiya-btn-secondary py-1 px-2 text-xs cursor-pointer"
-          title="对选中（或全部）已绑定代理的云机执行真实出网拨测（队列并发上限 2，结果含出口 IP、归属国家、延迟与失败原因）"
+          title="对选中（或全部）已绑定代理的云机执行真实出网拨测（队列并发上限 5，结果含出口 IP、归属国家、延迟与失败原因）"
           disabled={batchProbeTargets.length === 0}
           onClick={() => onBatchProbe(batchProbeTargets)}
         >

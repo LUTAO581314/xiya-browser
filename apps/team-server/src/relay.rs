@@ -29,8 +29,9 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Map, Value};
 use tokio::sync::{mpsc, oneshot, watch, Notify};
 
-use crate::auth::AuthedUser;
+use crate::auth::{self, AuthedUser};
 use crate::rbac;
+use crate::relay_guard;
 use crate::state::AppState;
 
 /// Largest single tunnel frame (text) accepted from either side.
@@ -57,8 +58,8 @@ const BIN_KIND_HOST_TO_VIEWER_TEXT: u8 = 0x04;
 const BIN_KIND_VIEWER_TO_HOST_ORDERED_BIN: u8 = 0x05;
 const BIN_KIND_HOST_TO_VIEWER_ORDERED_BIN: u8 = 0x06;
 /// Bounded ordered link budgets (shared by both directions).
-pub(crate) const ORDERED_MAX_FRAMES: usize = 512;
-pub(crate) const ORDERED_MAX_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const ORDERED_MAX_FRAMES: usize = 256;
+pub(crate) const ORDERED_MAX_BYTES: usize = 8 * 1024 * 1024;
 /// A continuously full ordered queue is closed instead of growing without bound.
 pub(crate) const ORDERED_SLOW_TIMEOUT: Duration = Duration::from_secs(5);
 /// WebSocket close code used when an ordered stream is dropped for backpressure.
@@ -199,6 +200,8 @@ impl OrderedDownQueue {
     pub(crate) fn try_push(&self, frame: Bytes) -> bool {
         let mut guard = lock_unpoisoned(&self.state);
         if guard.poisoned {
+            drop(guard);
+            self.notify.notify_one();
             return false;
         }
         if guard.frames.len() >= ORDERED_MAX_FRAMES
@@ -208,6 +211,8 @@ impl OrderedDownQueue {
                 guard.full_since = Some(Instant::now());
             }
             guard.poisoned = true;
+            drop(guard);
+            self.notify.notify_one();
             return false;
         }
         guard.bytes = guard.bytes.saturating_add(frame.len());
@@ -217,6 +222,7 @@ impl OrderedDownQueue {
         true
     }
 
+    #[cfg(test)]
     fn try_pop(&self) -> Option<Bytes> {
         let mut guard = lock_unpoisoned(&self.state);
         let frame = guard.frames.pop_front()?;
@@ -224,18 +230,36 @@ impl OrderedDownQueue {
         Some(frame)
     }
 
-    async fn next_frame(&self) -> Bytes {
+    async fn next_frame_or_poisoned(&self) -> Option<Bytes> {
         loop {
-            if let Some(frame) = self.try_pop() {
-                return frame;
+            {
+                let mut guard = lock_unpoisoned(&self.state);
+                if guard.poisoned {
+                    return None;
+                }
+                if let Some(frame) = guard.frames.pop_front() {
+                    guard.bytes = guard.bytes.saturating_sub(frame.len());
+                    return Some(frame);
+                }
             }
             let notified = self.notify.notified();
             tokio::pin!(notified);
-            if let Some(frame) = self.try_pop() {
-                return frame;
+            {
+                let mut guard = lock_unpoisoned(&self.state);
+                if guard.poisoned {
+                    return None;
+                }
+                if let Some(frame) = guard.frames.pop_front() {
+                    guard.bytes = guard.bytes.saturating_sub(frame.len());
+                    return Some(frame);
+                }
             }
             notified.await;
         }
+    }
+
+    pub(crate) fn is_poisoned(&self) -> bool {
+        lock_unpoisoned(&self.state).poisoned
     }
 
     pub(crate) fn is_overloaded(&self, now: Instant) -> bool {
@@ -1267,17 +1291,38 @@ pub(crate) async fn relay_http(
         );
         return relay_error(StatusCode::PAYLOAD_TOO_LARGE, "body_too_large");
     }
+    let path = forward_path(&uri, &host_id);
+    let (path_no_query, raw_query) = relay_guard::split_path_and_query(&path);
+    let mut headers_json = forwarded_headers(&headers);
+    let is_public_login = relay_guard::is_public_static_login_page(&method, path_no_query);
+    if !is_public_login || headers.contains_key(header::AUTHORIZATION) {
+        let authed = match auth::authenticate_headers(&state, &headers) {
+            Ok(authed) => authed,
+            Err(error) => return error.into_response(),
+        };
+        if let Err((status, code)) = relay_guard::authorize_relay_request(
+            &state,
+            &host_id,
+            &authed.user,
+            &method,
+            path_no_query,
+            raw_query,
+            false,
+        ) {
+            return relay_error(status, code);
+        }
+        inject_trusted_team_headers(&mut headers_json, &authed.user);
+    }
     let client_ip = crate::api::extract_actor_ip_from_headers(
         &headers,
         connect_info.map(|ConnectInfo(addr)| addr.ip()),
     );
-    let path = forward_path(&uri, &host_id);
     forward_http_request(
         &state,
         &host_id,
         &method,
         path,
-        forwarded_headers(&headers),
+        headers_json,
         client_ip,
         &body,
         forwarded_proto_is_https(&headers),
@@ -1415,10 +1460,47 @@ pub(crate) async fn relay_ws(
         return relay_error(StatusCode::BAD_REQUEST, "invalid_host_id");
     }
     let path = forward_path(&uri, &host_id);
-    let headers = forwarded_headers(&headers);
+    let (path_no_query, raw_query) = relay_guard::split_path_and_query(&path);
+    let authed = match auth::authenticate_headers(&state, &headers) {
+        Ok(authed) => authed,
+        Err(error) => return error.into_response(),
+    };
+    if let Err((status, code)) = relay_guard::authorize_relay_request(
+        &state,
+        &host_id,
+        &authed.user,
+        &Method::GET,
+        path_no_query,
+        raw_query,
+        true,
+    ) {
+        return relay_error(status, code);
+    }
+    let mut headers_json = forwarded_headers(&headers);
+    if let Some(object) = headers_json.as_object_mut() {
+        object.retain(|k, _| !k.eq_ignore_ascii_case("authorization"));
+    }
+    let identity = TeamRelayIdentity {
+        user_id: authed.user.id.clone(),
+        username: authed.user.username.clone(),
+        role: authed.user.role.clone(),
+    };
+    let ordered = state
+        .relay
+        .resolve(&host_id)
+        .is_some_and(|handle| handle.supports_ordered())
+        && !relay_guard::is_coalesced_media_ws_path(path_no_query);
     let relay = state.relay.clone();
     ws.on_upgrade(move |socket| {
-        public_ws(socket, relay, host_id, path, headers, false, None)
+        public_ws(
+            socket,
+            relay,
+            host_id,
+            path,
+            headers_json,
+            ordered,
+            Some(identity),
+        )
     })
 }
 
@@ -1578,11 +1660,13 @@ pub(crate) async fn public_ws(
     };
 
     let writer_fut = {
+        let handle = handle.clone();
         let host_closed = &host_closed;
         let close_reason = close_reason.clone();
         let ordered_queue = ordered_queue.clone();
         let mut stop_rx = stop_rx;
         async move {
+            let mut slow_notified_host = false;
             if let Some(queue) = ordered_queue {
                 let mut slow_tick = tokio::time::interval(Duration::from_millis(250));
                 slow_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1612,7 +1696,25 @@ pub(crate) async fn public_ws(
                         _ = stop_rx.changed() => {
                             break;
                         }
-                        ordered_payload = queue.next_frame() => {
+                        _ = slow_tick.tick() => {
+                            if queue.is_poisoned() || queue.is_overloaded(Instant::now()) {
+                                eprintln!(
+                                    "[relay] ordered stream slow consumer queue full id={id}; closing stream"
+                                );
+                                *lock_unpoisoned(&close_reason) =
+                                    Some(ORDERED_SLOW_CLOSE_REASON.to_string());
+                                break;
+                            }
+                        }
+                        ordered_payload = queue.next_frame_or_poisoned() => {
+                            let Some(ordered_payload) = ordered_payload else {
+                                eprintln!(
+                                    "[relay] ordered stream queue poisoned id={id}; closing stream with 1013"
+                                );
+                                *lock_unpoisoned(&close_reason) =
+                                    Some(ORDERED_SLOW_CLOSE_REASON.to_string());
+                                break;
+                            };
                             let send_result = tokio::time::timeout(
                                 ORDERED_SLOW_TIMEOUT,
                                 sender.send(Message::Binary(ordered_payload.to_vec())),
@@ -1633,16 +1735,6 @@ pub(crate) async fn public_ws(
                                     );
                                     break;
                                 }
-                            }
-                        }
-                        _ = slow_tick.tick() => {
-                            if queue.is_overloaded(Instant::now()) {
-                                eprintln!(
-                                    "[relay] ordered stream slow consumer queue full id={id}; closing stream"
-                                );
-                                *lock_unpoisoned(&close_reason) =
-                                    Some(ORDERED_SLOW_CLOSE_REASON.to_string());
-                                break;
                             }
                         }
                     }
@@ -1688,6 +1780,14 @@ pub(crate) async fn public_ws(
             let reason = lock_unpoisoned(&close_reason).clone();
             let close = match reason {
                 Some(reason) => {
+                    if !host_closed.load(Ordering::Acquire) {
+                        let _ = handle.send_ctrl_json(&json!({
+                            "type": "ws_close",
+                            "id": id,
+                            "reason": reason,
+                        }));
+                        slow_notified_host = true;
+                    }
                     eprintln!("[relay] closing ordered stream id={id} reason={reason}");
                     Message::Close(Some(axum::extract::ws::CloseFrame {
                         code: ORDERED_SLOW_CLOSE_CODE,
@@ -1696,9 +1796,13 @@ pub(crate) async fn public_ws(
                 }
                 None => Message::Close(None),
             };
+            if slow_notified_host {
+                host_closed.store(true, Ordering::Release);
+            }
             // A slow consumer may also stop reading at close time; bound the
-            // final close write so cleanup still runs.
-            let _ = tokio::time::timeout(Duration::from_secs(5), sender.send(close)).await;
+            // final close write and flush so cleanup still runs.
+            let _ = tokio::time::timeout(Duration::from_secs(10), sender.send(close)).await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), sender.flush()).await;
         }
     };
 
@@ -1706,7 +1810,11 @@ pub(crate) async fn public_ws(
 
     lock_unpoisoned(&handle.pending).remove(&id);
     if !host_closed.load(Ordering::Acquire) {
-        let _ = handle.send_ctrl_json(&json!({"type": "ws_close", "id": id}));
+        let mut frame = json!({"type": "ws_close", "id": id});
+        if lock_unpoisoned(&close_reason).as_deref() == Some(ORDERED_SLOW_CLOSE_REASON) {
+            frame["reason"] = json!(ORDERED_SLOW_CLOSE_REASON);
+        }
+        let _ = handle.send_ctrl_json(&frame);
     }
     eprintln!("[relay] public websocket closed id={id} hostId={host_id}");
 }
@@ -1749,12 +1857,14 @@ pub(crate) fn forwarded_headers(headers: &HeaderMap) -> Value {
     let mut map = Map::new();
     for (name, value) in headers.iter() {
         let key = name.as_str();
+        let lower = key.to_ascii_lowercase();
         if key.eq_ignore_ascii_case("host")
             || HOP_BY_HOP_HEADERS
                 .iter()
                 .any(|hop| key.eq_ignore_ascii_case(hop))
             || is_handshake_header(key)
-            || key.to_ascii_lowercase().starts_with("x-xiya-team-")
+            || lower.starts_with("x-xiya-team-")
+            || lower.starts_with("x-xiya-relay-")
         {
             continue;
         }
@@ -1776,6 +1886,25 @@ pub(crate) fn forwarded_headers(headers: &HeaderMap) -> Value {
         map.insert(key.to_string(), Value::String(joined));
     }
     Value::Object(map)
+}
+
+fn inject_trusted_team_headers(headers_json: &mut Value, user: &crate::auth::User) {
+    let Some(object) = headers_json.as_object_mut() else {
+        return;
+    };
+    object.retain(|k, _| !k.eq_ignore_ascii_case("authorization"));
+    object.insert(
+        "x-xiya-team-user-id".to_string(),
+        Value::String(user.id.clone()),
+    );
+    object.insert(
+        "x-xiya-team-username".to_string(),
+        Value::String(user.username.clone()),
+    );
+    object.insert(
+        "x-xiya-team-role".to_string(),
+        Value::String(user.role.clone()),
+    );
 }
 
 fn is_handshake_header(name: &str) -> bool {
@@ -2336,6 +2465,7 @@ mod tests {
         let client = reqwest::Client::builder().no_proxy().build().expect("http client");
         let response = client
             .get(format!("http://{addr}/relay/my-pc/remote/api/overview"))
+            .bearer_auth(&token)
             .header("x-forwarded-proto", "HTTPS, http")
             .send()
             .await
@@ -2440,7 +2570,7 @@ mod tests {
         }
         let mut received = Vec::new();
         for _ in 0..50 {
-            received.push(down.next_frame().await);
+            received.push(down.next_frame_or_poisoned().await.expect("ordered frame"));
         }
         for (sequence, frame) in received.iter().enumerate() {
             assert_eq!(frame.as_ref(), &(sequence as u32).to_be_bytes());

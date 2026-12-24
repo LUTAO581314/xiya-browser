@@ -399,6 +399,8 @@ pub(crate) async fn probe_and_persist_in(
     host_id: Option<&str>,
     db_id: &str,
 ) -> Result<Value, K30Error> {
+    let db_id_owned = validate_db_id(db_id)?;
+    let db_id = db_id_owned.as_str();
     let host_key = probe_host_key_in(ctx, host_id);
     let binding = ctx
         .read(|state| {
@@ -591,6 +593,8 @@ pub(crate) async fn bind_request_in(
     skip_probe: bool,
     meta: BindingMeta,
 ) -> Result<Value, K30Error> {
+    let db_id_owned = validate_db_id(db_id)?;
+    let db_id = db_id_owned.as_str();
     if let Some(target) = relay_target(host_id)? {
         validate_k30_proxy_request(&request)?;
         let mut payload = serde_json::to_value(&request)
@@ -658,6 +662,8 @@ pub(crate) async fn get_proxy_in(
     host_id: Option<&str>,
     db_id: &str,
 ) -> Result<Value, K30Error> {
+    let db_id_owned = validate_db_id(db_id)?;
+    let db_id = db_id_owned.as_str();
     let mut value = if let Some(target) = relay_target(host_id)? {
         relay_request_data(
             ctx,
@@ -683,6 +689,8 @@ pub(crate) async fn stop_proxy_in(
     db_id: &str,
     legacy: bool,
 ) -> Result<Value, K30Error> {
+    let db_id_owned = validate_db_id(db_id)?;
+    let db_id = db_id_owned.as_str();
     let value = if let Some(target) = relay_target(host_id)? {
         relay_request_data(
             ctx,
@@ -827,30 +835,38 @@ pub async fn k30_delete_host(
     Ok(hosts)
 }
 
-#[tauri::command]
-pub async fn k30_host_overview(
-    ctx: State<'_, AppContext>,
-    host_id: Option<String>,
-) -> Result<Value, String> {
-    if let Some(target) = relay_target(host_id.as_deref()).map_err(ipc_err)? {
+pub(crate) async fn host_overview_in(
+    ctx: &AppContext,
+    host_id: Option<&str>,
+) -> Result<Value, K30Error> {
+    if let Some(target) = relay_target(host_id)? {
         let value = relay_request_data(
-            &ctx,
+            ctx,
             &target,
             reqwest::Method::GET,
             "/host/status",
             &[],
             None,
         )
-        .await
-        .map_err(ipc_err)?;
-        let mut value = relay_overview_value(value, &target);
-        attach_probes_to_overview(&ctx, host_id.as_deref(), &mut value);
+        .await?;
+        let mut value = sanitize_overview_json(relay_overview_value(value, &target));
+        attach_probes_to_overview(ctx, host_id, &mut value);
         return Ok(value);
     }
-    let client = client_for(&ctx, host_id.as_deref()).map_err(ipc_err)?;
-    let mut value = client.host_overview().await.map_err(ipc_err)?;
-    attach_probes_to_overview(&ctx, host_id.as_deref(), &mut value);
+    let client = client_for(ctx, host_id)?;
+    let mut value = sanitize_overview_json(client.host_overview().await?);
+    attach_probes_to_overview(ctx, host_id, &mut value);
     Ok(value)
+}
+
+#[tauri::command]
+pub async fn k30_host_overview(
+    ctx: State<'_, AppContext>,
+    host_id: Option<String>,
+) -> Result<Value, String> {
+    host_overview_in(&ctx, host_id.as_deref())
+        .await
+        .map_err(ipc_err)
 }
 
 #[tauri::command]
@@ -898,11 +914,12 @@ pub async fn k30_list_adi(
         return Ok(overview
             .get("adiList")
             .and_then(Value::as_array)
-            .cloned()
+            .map(|items| items.iter().map(sanitize_instance_json).collect())
             .unwrap_or_default());
     }
     let client = client_for(&ctx, host_id.as_deref()).map_err(ipc_err)?;
-    client.list_adi().await.map_err(ipc_err)
+    let items = client.list_adi().await.map_err(ipc_err)?;
+    Ok(items.iter().map(sanitize_instance_json).collect())
 }
 
 #[tauri::command]
@@ -921,11 +938,12 @@ pub async fn k30_list_instances(
         )
         .await
         .map_err(ipc_err)?;
-        let mut items = match value {
-            Value::Array(items) => items,
+        let mut items: Vec<Value> = match value {
+            Value::Array(items) => items.iter().map(sanitize_instance_json).collect(),
             Value::Object(mut object) => object
                 .remove("instances")
                 .and_then(|value| value.as_array().cloned())
+                .map(|items| items.iter().map(sanitize_instance_json).collect())
                 .unwrap_or_default(),
             _ => Vec::new(),
         };
@@ -933,7 +951,13 @@ pub async fn k30_list_instances(
         return Ok(items);
     }
     let client = client_for(&ctx, host_id.as_deref()).map_err(ipc_err)?;
-    let mut items = client.list_instances().await.map_err(ipc_err)?;
+    let mut items: Vec<Value> = client
+        .list_instances()
+        .await
+        .map_err(ipc_err)?
+        .iter()
+        .map(sanitize_instance_json)
+        .collect();
     attach_probes_to_instances(&ctx, host_id.as_deref(), &mut items);
     Ok(items)
 }

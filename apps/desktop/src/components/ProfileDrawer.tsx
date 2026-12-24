@@ -1556,7 +1556,7 @@ export function ProfileDrawer({
           </div>
           <div className="xiya-subtle p-2.5 space-y-1">
             <div className="text-[var(--muted)]">实际内核启动参数预览</div>
-            <pre className="font-mono text-xs overflow-x-auto whitespace-pre-wrap break-all text-[var(--text)]">
+            <pre className="max-h-48 overflow-y-auto overflow-x-auto pb-2 font-mono text-xs whitespace-pre-wrap break-all text-[var(--text)]">
               {cliPreview || '加载中...'}
             </pre>
           </div>

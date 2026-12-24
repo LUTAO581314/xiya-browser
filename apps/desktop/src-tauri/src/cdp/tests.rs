@@ -1034,3 +1034,84 @@
         let _ = std::fs::remove_dir_all(&dir);
         outcome.expect("真实 Chromium 后台标签页/最小化窗口截图应通过激活重试恢复");
     }
+
+    #[tokio::test]
+    async fn export_cookies_with_readiness_retries_when_persisted_and_returns_array() {
+        use axum::extract::ws::Message as WsMsg;
+        use axum::extract::WebSocketUpgrade;
+        use axum::routing::get;
+        use axum::Router;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let calls_ws = calls.clone();
+        let app = Router::new()
+            .route(
+                "/json/version",
+                get(move || async move {
+                    axum::Json(json!({
+                        "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/browser/mock")
+                    }))
+                }),
+            )
+            .route(
+                "/json/list",
+                get(|| async { axum::Json(json!([])) }),
+            )
+            .route(
+                "/devtools/browser/mock",
+                get(move |ws: WebSocketUpgrade| {
+                    let calls_ws = calls_ws.clone();
+                    async move {
+                        ws.on_upgrade(move |mut socket| async move {
+                            while let Some(Ok(WsMsg::Text(text))) = socket.recv().await {
+                                let req: Value = serde_json::from_str(&text).unwrap();
+                                let id = req["id"].as_u64().unwrap_or(1);
+                                let attempt = calls_ws.fetch_add(1, Ordering::SeqCst);
+                                let cookies = if attempt == 0 {
+                                    json!([])
+                                } else {
+                                    json!([{
+                                        "name": "sid",
+                                        "value": "restored-123",
+                                        "domain": ".example.com",
+                                        "path": "/",
+                                        "secure": true,
+                                        "httpOnly": true,
+                                        "session": true
+                                    }])
+                                };
+                                let reply = json!({ "id": id, "result": { "cookies": cookies } });
+                                let _ = socket.send(WsMsg::Text(reply.to_string().into())).await;
+                            }
+                        })
+                    }
+                }),
+            );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let retried = export_cookies_with_readiness(port, true)
+            .await
+            .expect("export_cookies_with_readiness(true)");
+        let parsed: Value = serde_json::from_str(&retried).expect("valid json array");
+        assert!(parsed.is_array(), "must always return JSON array, got: {retried}");
+        assert_eq!(parsed[0]["name"], "sid");
+        assert_eq!(parsed[0]["value"], "restored-123");
+        assert!(calls.load(Ordering::SeqCst) >= 2, "expected retry when first read was empty");
+
+        // Reset to 0 -> expect_persisted=false returns [] immediately (never null).
+        calls.store(0, Ordering::SeqCst);
+        let empty = export_cookies_with_readiness(port, false)
+            .await
+            .expect("export_cookies_with_readiness(false)");
+        let empty_parsed: Value = serde_json::from_str(&empty).expect("valid empty json array");
+        assert_eq!(empty_parsed, json!([]));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        server.abort();
+    }
