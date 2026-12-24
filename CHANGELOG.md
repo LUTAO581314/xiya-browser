@@ -1,5 +1,22 @@
 # 更新记录
 
+## 0.5.4（2026-12-24）
+
+- **Team Server v0.8.2：P0 安全加固、`ws_bin_v2` 背压保护与审计权限收紧**
+  - `TS-SEC-001`：`/relay/:host_id/remote/*` 与 `/relay/:host_id/remote/ws/*` 强制 Bearer 会话鉴权（仅保留 `GET`/`HEAD` `/remote` / `/remote/` 静态登录页公开）；无条件剥离外部伪造 `x-xiya-team-*` / `x-xiya-relay-*` 请求头并由服务端注入可信身份上下文；网关层强制执行 RBAC（`viewer` 禁止写方法与 `touch`/`input`，非管理员禁止 `/shell` 与 `/adb`，跨组/未共享宿主返回 `403`），阻断全部非法透传。
+  - `TS-PERF-001`：`ws_bin_v2` 有序无损流严格与可丢帧媒体流分离（有界有序队列 `256` 帧 / `8 MiB`，绝不被 `LatestFrameSlot` 覆盖），50 帧零延迟突发 `50/50` 严格有序零丢帧；慢消费者队列满时主动发送 WebSocket `1013 ordered_stream_slow` 关闭并通知宿主回收连接。
+  - `K30-SEC-001`：`GET /api/v1/audit-logs` 收紧为仅 `owner/admin` 可访问（`viewer`/`operator` 返回 `403`），服务端底层查询同步收紧非管理员可见范围。
+- **Desktop v0.5.4：防检测内核补丁、信息脱敏、GUI 修复、网络/MCP 健壮性与性能 Phase 1**
+  - `S1-BUG-001`：新增构建期 Chromium 148 `chrome.dll` TextMetrics 补丁脚本 `tools/patch-kernel-148-textmetrics.ps1` 并接入 `windows-release.yml`（发版 MSI 出厂即已补丁）；运行期若目标 `chrome.dll` 未补丁且所在目录只读（如 `Program Files`），不再静默忽略，自动暂存至用户可写短路径目录 `kr/<hash>/` 清除只读位并完成补丁，仍失败则 fail-closed 返回 `KERNEL_HOTFIX_FAILED`。
+  - `K30-SEC-001`：`k30_host_overview` 及全部 K30 IPC / Local API / MCP 出口统一执行 `sanitize_overview_json` / `sanitize_instance_json`，彻底剥离 `adi_pass` / `adiPass` / `s5_text` / `s5Text` 等敏感字段。
+  - `VIS-01` ~ `VIS-07`：云手机行操作 `...` 菜单改为 `createPortal(..., document.body)` + `fixed` 动态定位与视口翻转（11 项完整可见不被滚动容器裁切）；统一 `.xiya-btn-*` 按钮内边距/高度与间距；代理列表与云手机列表在 1024px / 1280px 下表头水平不竖排、操作列 sticky 固定防裁切、Toast 移至右下角不遮挡页头、代理诊断 `<pre>` 支持滚动、团队 3 步条窄屏适配、示例文案静态私网 IP 与 `.local` 替换为 RFC 5737 / `example.com`。
+  - `S1-NOTE-002`：修复 `proxy_bridge` 明文 HTTP GET 转发后过早 `upstream_writer.shutdown()` 导致经 SOCKS5 / `sing-box` 路径回包 0 字节的问题（保留 502 Kill-Switch 防漏红线）。
+  - `MCP-ORD-001`：将 `download_team_media`（`saveAsPath` 路径穿越）、`edge_upload_file_batch`、`edge_gps_inject`、`edge_proxy_get` 的参数校验前置到单机模式/宿主机存在性检查之前，稳定返回 `INVALID_INPUT`。
+  - Cookie 同步与性能 Phase 1：`export_cookies` 新增持久化 Cookie 库就绪重试并确保返回 JSON 数组；代理测活改 Happy Eyeballs 首包竞速 + 10s 负缓存；团队会话快照改用 `zstd` level 3 压缩（向下兼容读取旧 `gzip` 快照）并增加上传并发合并与 800ms 自动共享防抖；K30 批量出网拨测默认并发度由 2 提升至 5。
+- **兼容性说明**：
+  - **强烈建议同步升级 Team Server 至 v0.8.2** 以启用中继网关鉴权/RBAC（`TS-SEC-001`）、审计权限收紧（`K30-SEC-001`）与 `ws_bin_v2` 背压保护（`TS-PERF-001`）。
+  - 桌面端 **v0.5.4** 使用 `zstd` 写入团队快照并向下兼容读取旧版 `gzip` 快照；同一团队共享快照时建议全员升级至 **v0.5.4**（旧版桌面端无法解压 `zstd` 快照）。
+
 ## 0.5.3（2026-12-24）
 
 - **Team Server v0.8.1：operator 可上传并共享自己创建的环境/代理，同时收紧防越权红线**

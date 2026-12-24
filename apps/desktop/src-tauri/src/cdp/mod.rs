@@ -26,7 +26,7 @@ pub(crate) use client::{extract_cdp_exception_message, evaluate_json};
 #[cfg(test)]
 use client::{no_proxy_client, page_ws_from_list, target_ws};
 mod cookies;
-pub(crate) use cookies::{is_http_url, parse_cookies_input, inject_browser_then_page, inject_cookies_text, export_cookies, count_exported_cookies, count_browser_cookies};
+pub(crate) use cookies::{is_http_url, parse_cookies_input, inject_browser_then_page, inject_cookies_text, export_cookies, export_cookies_with_readiness, count_exported_cookies, count_browser_cookies};
 #[cfg(test)]
 pub(crate) use cookies::{CookieSpec, normalize_same_site, inject_cookies_ws, inject_cookies_via_page, export_cookies_ws};
 mod human;

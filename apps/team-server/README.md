@@ -4,7 +4,7 @@
 服务端只存储客户端的**密文**，不持有 Team Vault Key，因此无法解读团队保险库内容。
 
 - 许可证：AGPL-3.0
-- 版本：0.8.1
+- 版本：0.8.2
 - 默认监听：`0.0.0.0:18900`
 - 数据目录：`./team-data`（`team.db` + `blobs/`）
 
@@ -81,7 +81,8 @@ curl -s http://127.0.0.1:18900/api/v1/auth/bootstrap \
 | DELETE | `/api/v1/sync/profiles/:id` | owner/admin | 删除档案与快照 |
 | GET | `/api/v1/sync/profiles/:id/snapshot` | operator+ | 下载密文快照 |
 | PUT | `/api/v1/sync/profiles/:id/snapshot?expectedRevision=N&leaseId=...` | 持锁者 | 上传密文快照 |
-| GET | `/api/v1/audit-logs?action=&targetId=&limit=` | 已认证 | 审计日志（按可见性过滤） |
+| GET | `/api/v1/audit-logs?action=&targetId=&limit=` | owner/admin | 团队审计日志（非管理员返回 `403`） |
+| ANY | `/relay/:host_id/remote/*` 与 `/relay/:host_id/remote/ws/*` | 已认证 + RBAC | 强制 Bearer 鉴权（仅 `GET`/`HEAD` `/remote` 与 `/remote/` 登录页公开），剥离外部伪造 `x-xiya-team-*` / `x-xiya-relay-*` 头并注入可信身份上下文；`viewer` 禁止写操作与 `touch`/`input`，非管理员禁止 `/shell` 与 `/adb`，跨组/未共享宿主返回 `403` |
 
 所有时间字段为 RFC3339 UTC 毫秒精度字符串（如 `2026-01-01T00:00:00.000Z`），JSON 字段均为 camelCase。
 

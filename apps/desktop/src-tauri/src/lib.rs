@@ -1016,7 +1016,14 @@ pub(crate) async fn export_profile_cookies_in(
             .ok_or_else(|| format!("找不到环境: {profile_id}"))
     })?;
     let port = launcher::active_agent_port(&ctx.sessions, profile_id).await?;
-    let json_text = cdp::export_cookies(port).await?;
+    let profile_dir = ctx.data_dir.join("profiles").join(profile_id);
+    let expect_persisted = [
+        profile_dir.join("Default/Network/Cookies"),
+        profile_dir.join("Default/Cookies"),
+    ]
+    .iter()
+    .any(|path| std::fs::metadata(path).is_ok_and(|meta| meta.len() > 0));
+    let json_text = cdp::export_cookies_with_readiness(port, expect_persisted).await?;
     let count = cdp::count_exported_cookies(&json_text);
     let parsed: serde_json::Value =
         serde_json::from_str(&json_text).unwrap_or_else(|_| serde_json::Value::Array(Vec::new()));

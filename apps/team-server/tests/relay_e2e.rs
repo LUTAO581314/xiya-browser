@@ -196,7 +196,7 @@ async fn relay_end_to_end_http_websocket_and_offline_targets() {
     let ws_ok = Arc::new(Mutex::new(false));
     let host = spawn_host_stub(
         server.addr.clone(),
-        token,
+        token.clone(),
         seen.clone(),
         ws_ok.clone(),
     )
@@ -229,10 +229,14 @@ async fn relay_end_to_end_http_websocket_and_offline_targets() {
     let body = page.text().await.expect("page body");
     assert!(body.contains("relay-ok"));
 
-    // 2) API call with query string keeps the path intact host-side.
+    // 2) API call with query string keeps the path intact host-side (authenticated).
     let api = server
-        .get(&format!("/relay/{HOST_ID}/remote/api/health?probe=1"))
-        .await;
+        .client
+        .get(format!("{}/relay/{HOST_ID}/remote/api/health?probe=1", server.base))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("api request");
     assert_eq!(api.status(), StatusCode::OK);
     {
         let paths = seen.lock().unwrap();
@@ -266,16 +270,11 @@ async fn relay_end_to_end_http_websocket_and_offline_targets() {
         other => panic!("expected 401 handshake rejection, got {other:?}"),
     }
 
-    // 5) Browser-side WebSocket is bridged both ways.
-    let browser_ws = format!(
-        "ws://{}/relay/{HOST_ID}/remote/ws/screencast/page1?quality=65",
-        server.addr
-    );
-    let (stream, _) = tokio_tungstenite::connect_async(
-        browser_ws.into_client_request().expect("browser ws request"),
-    )
-    .await
-    .expect("browser websocket connect");
+    // 5) Browser-side WebSocket is bridged both ways (authenticated).
+    let browser_ws_path = format!("/relay/{HOST_ID}/remote/ws/screencast/page1?quality=65");
+    let stream = connect_ws_with_token(&server.addr, &browser_ws_path, &token)
+        .await
+        .expect("browser websocket connect");
     let (mut browser_sink, mut browser_in) = stream.split();
     let first = tokio::time::timeout(Duration::from_secs(5), browser_in.next())
         .await
@@ -443,18 +442,11 @@ async fn relay_ws_bin_v1_negotiation_and_xyf1_binary_roundtrip() {
     assert_eq!(ack["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(ack["caps"], json!(["ws_bin_v1"]));
 
-    // 2) Connect viewer WebSocket
-    let browser_url = format!(
-        "ws://{}/relay/{host_id}/remote/ws/screencast/tab1",
-        server.addr
-    );
-    let (browser_ws, _) = tokio_tungstenite::connect_async(
-        browser_url
-            .into_client_request()
-            .expect("browser ws request"),
-    )
-    .await
-    .expect("browser ws connect");
+    // 2) Connect viewer WebSocket (authenticated)
+    let browser_ws_path = format!("/relay/{host_id}/remote/ws/screencast/tab1");
+    let browser_ws = connect_ws_with_token(&server.addr, &browser_ws_path, &owner)
+        .await
+        .expect("browser ws connect");
     let (mut browser_sink, mut browser_in) = browser_ws.split();
 
     // Host receives ws_open and responds ws_open_result
@@ -572,14 +564,10 @@ async fn relay_legacy_host_without_hello_uses_json_ws_frame() {
         .expect("legacy host connect");
 
     // Deliberately do NOT send `hello` (<= v0.2.5 compatibility).
-    let browser_url = format!("ws://{}/relay/{host_id}/remote/ws/legacy", server.addr);
-    let (browser_ws, _) = tokio_tungstenite::connect_async(
-        browser_url
-            .into_client_request()
-            .expect("browser ws request"),
-    )
-    .await
-    .expect("browser ws connect");
+    let browser_ws_path = format!("/relay/{host_id}/remote/ws/legacy");
+    let browser_ws = connect_ws_with_token(&server.addr, &browser_ws_path, &owner)
+        .await
+        .expect("browser ws connect");
     let (mut browser_sink, mut browser_in) = browser_ws.split();
 
     let open_msg = tokio::time::timeout(Duration::from_secs(5), host_ws.next())
@@ -660,14 +648,10 @@ async fn relay_high_priority_text_not_blocked_by_queued_binary_frames() {
         .await
         .expect("hello_ack timeout");
 
-    let browser_url = format!("ws://{}/relay/{host_id}/remote/ws/stream", server.addr);
-    let (browser_ws, _) = tokio_tungstenite::connect_async(
-        browser_url
-            .into_client_request()
-            .expect("browser ws request"),
-    )
-    .await
-    .expect("browser ws connect");
+    let browser_ws_path = format!("/relay/{host_id}/remote/ws/stream");
+    let browser_ws = connect_ws_with_token(&server.addr, &browser_ws_path, &owner)
+        .await
+        .expect("browser ws connect");
     let (mut browser_sink, mut browser_in) = browser_ws.split();
 
     let open_msg = tokio::time::timeout(Duration::from_secs(5), host_ws.next())
@@ -1275,13 +1259,10 @@ async fn relay_edge_ws_bin_v2_ordered_lossless_both_directions() {
     }
 
     // Legacy coalesced WS stream runs concurrently without touching ordered flow.
-    let (mut legacy_ws, _) = tokio_tungstenite::connect_async(
-        format!(
-            "ws://{}/relay/k30-stream-host/remote/ws/screencast/pc1",
-            server.addr
-        )
-        .into_client_request()
-        .expect("legacy ws request"),
+    let mut legacy_ws = connect_ws_with_token(
+        &server.addr,
+        "/relay/k30-stream-host/remote/ws/screencast/pc1",
+        &owner,
     )
     .await
     .expect("legacy ws");
@@ -1406,6 +1387,382 @@ async fn relay_edge_ordered_slow_consumer_is_closed_without_blocking_other_calls
     }
     let close = close_seen.expect("expected explicit slow-consumer close frame");
     let close = close.expect("expected close code/reason");
+    assert_eq!(u16::from(close.code), 1013, "expected WS 1013 Try Again Later");
+    assert!(
+        close.reason.to_string().contains("ordered_stream_slow"),
+        "unexpected close reason: {}",
+        close.reason
+    );
+    host.abort();
+}
+
+async fn create_member_with_groups(
+    server: &TestServer,
+    owner: &str,
+    username: &str,
+    role: &str,
+    allowed_groups: Vec<&str>,
+) -> (String, String) {
+    let created = server
+        .client
+        .post(format!("{}/api/v1/members", server.base))
+        .bearer_auth(owner)
+        .json(&json!({
+            "username": username,
+            "password": "relaypass456",
+            "role": role,
+            "allowedGroups": allowed_groups,
+        }))
+        .send()
+        .await
+        .expect("create member request");
+    assert_eq!(created.status(), StatusCode::CREATED, "create member failed");
+    let created_json: Value = created.json().await.expect("member json");
+    let user_id = created_json["id"].as_str().expect("member id").to_string();
+    let login = server
+        .client
+        .post(format!("{}/api/v1/auth/login", server.base))
+        .json(&json!({ "username": username, "password": "relaypass456" }))
+        .send()
+        .await
+        .expect("member login request");
+    assert_eq!(login.status(), StatusCode::OK, "member login failed");
+    let body: Value = login.json().await.expect("member login json");
+    let token = body["token"].as_str().expect("member token").to_string();
+    (user_id, token)
+}
+
+#[tokio::test]
+async fn relay_gateway_blocks_unauth_forged_headers_and_rbac_violations_with_zero_host_forwards() {
+    let server = TestServer::start().await;
+    let owner = server.login_owner().await;
+    let (op_id, operator) =
+        create_member_with_groups(&server, &owner, "sec-op", "operator", vec!["team-a"]).await;
+    let (_viewer_id, viewer) =
+        create_member_with_groups(&server, &owner, "sec-viewer", "viewer", vec!["team-a"]).await;
+
+    // Seed two profiles in different groups via team sync API.
+    for (id, group) in [("prof-team-a", "team-a"), ("prof-team-b", "team-b")] {
+        let put = server
+            .client
+            .put(format!("{}/api/v1/sync/profiles/{id}", server.base))
+            .bearer_auth(&owner)
+            .json(&json!({
+                "group": group,
+                "expectedRevision": 0,
+                "encryptedMetadata": "enc-meta",
+            }))
+            .send()
+            .await
+            .expect("seed profile");
+        assert_eq!(put.status(), StatusCode::OK, "seed {id} failed");
+    }
+
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let ws_frames = Arc::new(Mutex::new(Vec::new()));
+    let up_bin = Arc::new(Mutex::new(Vec::new()));
+    let host = spawn_shared_edge_host(
+        &server.addr,
+        &owner,
+        "sec-host",
+        recorded.clone(),
+        ws_frames.clone(),
+        up_bin,
+        0,
+        0,
+    )
+    .await;
+
+    // Wait for host registration via discovery.
+    let discovery_url = format!("{}/api/v1/relay/edge/hosts", server.base);
+    for _ in 0..60 {
+        let response = server
+            .client
+            .get(&discovery_url)
+            .bearer_auth(&owner)
+            .send()
+            .await
+            .expect("discovery");
+        if response.status() == StatusCode::OK {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // 1) Unauthenticated requests to API, login endpoint, ADB, overview, and WS must return 401.
+    for path in [
+        "/relay/sec-host/remote/api/overview",
+        "/relay/sec-host/remote/api/adb",
+        "/relay/sec-host/remote/api/shell",
+        "/relay/sec-host/remote/api/login",
+    ] {
+        let resp = server.get(path).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "expected 401 for {path}");
+    }
+    let bad_bearer_login_page = server
+        .client
+        .get(format!("{}/relay/sec-host/remote", server.base))
+        .bearer_auth("invalid-token")
+        .send()
+        .await
+        .expect("bad bearer on static page");
+    assert_eq!(bad_bearer_login_page.status(), StatusCode::UNAUTHORIZED);
+
+    for ws_path in [
+        "/relay/sec-host/remote/ws/adb",
+        "/relay/sec-host/remote/ws/shell",
+        "/relay/sec-host/remote/ws/edge/EDGE1/touch?hostId=edge-a",
+        "/relay/sec-host/remote/ws/screencast/prof-team-a",
+    ] {
+        let status = connect_ws_with_headers(&server.addr, ws_path, &[])
+            .await
+            .expect_err("unauth WS must fail");
+        assert_eq!(status, 401, "expected 401 WS for {ws_path}");
+    }
+
+    // 2) Viewer forbidden from writes, K30 write proxy, and touch WS -> 403.
+    for (method, path) in [
+        (reqwest::Method::POST, "/relay/sec-host/remote/api/edge/instances/EDGE1/proxy?hostId=edge-a"),
+        (reqwest::Method::PUT, "/relay/sec-host/remote/api/profiles/prof-team-a/launch"),
+        (reqwest::Method::PATCH, "/relay/sec-host/remote/api/edge/instances/EDGE1?hostId=edge-a"),
+        (reqwest::Method::DELETE, "/relay/sec-host/remote/api/profiles/prof-team-a"),
+    ] {
+        let resp = server
+            .client
+            .request(method.clone(), format!("{}{path}", server.base))
+            .bearer_auth(&viewer)
+            .json(&json!({"action": "write"}))
+            .send()
+            .await
+            .expect("viewer write");
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "viewer {method} {path}");
+    }
+    assert_eq!(
+        connect_ws_with_token(
+            &server.addr,
+            "/relay/sec-host/remote/ws/edge/EDGE1/touch?hostId=edge-a",
+            &viewer
+        )
+        .await
+        .expect_err("viewer touch WS must be forbidden"),
+        403
+    );
+
+    // 3) Viewer & operator forbidden from /shell, /adb, encoded variants (HTTP & WS) -> 403.
+    for role_token in [&viewer, &operator] {
+        for path in [
+            "/relay/sec-host/remote/api/shell",
+            "/relay/sec-host/remote/api/adb",
+            "/relay/sec-host/remote/api/%61%64%62",
+            "/relay/sec-host/remote/api/edge/instances/EDGE1/adb_exec?hostId=edge-a",
+            "/relay/sec-host/remote/api/edge/instances/EDGE1/adb-shell?hostId=edge-a",
+        ] {
+            let resp = server
+                .client
+                .get(format!("{}{path}", server.base))
+                .bearer_auth(role_token)
+                .send()
+                .await
+                .expect("non-admin shell/adb http");
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "path={path}");
+        }
+        for ws_path in [
+            "/relay/sec-host/remote/ws/shell",
+            "/relay/sec-host/remote/ws/adb",
+            "/relay/sec-host/remote/ws/%61%64%62",
+        ] {
+            assert_eq!(
+                connect_ws_with_token(&server.addr, ws_path, role_token)
+                    .await
+                    .expect_err("non-admin shell/adb ws must be forbidden"),
+                403,
+                "ws_path={ws_path}"
+            );
+        }
+    }
+
+    // 4) Cross-group profile / query / unshared edge hostId -> 403.
+    for path in [
+        "/relay/sec-host/remote/api/profiles/prof-team-b/launch",
+        "/relay/sec-host/remote/api/profiles/unshared-local-id/launch",
+        "/relay/sec-host/remote/api/overview?group=team-b",
+        "/relay/sec-host/remote/api/edge/host/status?hostId=edge-unshared",
+    ] {
+        let resp = server
+            .client
+            .get(format!("{}{path}", server.base))
+            .bearer_auth(&operator)
+            .send()
+            .await
+            .expect("cross-group http");
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN, "cross-group path={path}");
+    }
+    assert_eq!(
+        connect_ws_with_token(
+            &server.addr,
+            "/relay/sec-host/remote/ws/screencast/prof-team-b",
+            &operator
+        )
+        .await
+        .expect_err("cross-group screencast ws must be forbidden"),
+        403
+    );
+
+    // Zero illegal requests or WS upgrades reached the mock host!
+    assert_eq!(recorded.lock().unwrap().len(), 0, "illegal HTTP leaked to host");
+    assert_eq!(ws_frames.lock().unwrap().len(), 0, "illegal WS leaked to host");
+
+    // 5) Allowed operator call strips forged x-xiya-team-* and x-xiya-relay-* headers and injects verified identity.
+    let ok = server
+        .client
+        .get(format!("{}/relay/sec-host/remote/api/overview?group=team-a", server.base))
+        .bearer_auth(&operator)
+        .header("x-xiya-team-role", "owner")
+        .header("x-xiya-team-username", "forged-owner")
+        .header("x-xiya-team-user-id", "forged-id")
+        .header("x-xiya-relay-via", "1")
+        .header("x-xiya-relay-internal", "forged-secret")
+        .send()
+        .await
+        .expect("allowed operator overview");
+    assert_eq!(ok.status(), StatusCode::OK);
+    let forwarded = recorded.lock().unwrap().clone();
+    assert_eq!(forwarded.len(), 1);
+    let headers = &forwarded[0]["headers"];
+    assert_eq!(headers["x-xiya-team-role"], "operator");
+    assert_eq!(headers["x-xiya-team-username"], "sec-op");
+    assert_eq!(headers["x-xiya-team-user-id"], op_id);
+    assert!(headers.get("authorization").is_none());
+    assert!(headers.get("x-xiya-relay-via").is_none());
+    assert!(headers.get("x-xiya-relay-internal").is_none());
+
+    host.abort();
+}
+
+#[tokio::test]
+async fn relay_ws_bin_v2_50_frame_zero_delay_burst_lossless() {
+    let server = TestServer::start().await;
+    let owner = server.login_owner().await;
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let ws_frames = Arc::new(Mutex::new(Vec::new()));
+    let up_bin = Arc::new(Mutex::new(Vec::new()));
+    let host = spawn_shared_edge_host(
+        &server.addr,
+        &owner,
+        "burst-host",
+        recorded,
+        ws_frames,
+        up_bin,
+        50,
+        0,
+    )
+    .await;
+
+    let discovery_url = format!("{}/api/v1/relay/edge/hosts", server.base);
+    for _ in 0..60 {
+        let response = server
+            .client
+            .get(&discovery_url)
+            .bearer_auth(&owner)
+            .send()
+            .await
+            .expect("discovery");
+        if response.status() == StatusCode::OK {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let mut ws = connect_ws_with_token(
+        &server.addr,
+        "/relay/burst-host/remote/ws/edge/EDGE1/touch?hostId=edge-a",
+        &owner,
+    )
+    .await
+    .expect("ordered relay ws connect");
+    let mut received = Vec::with_capacity(50);
+    for _ in 0..50 {
+        let msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await
+            .expect("ordered burst frame timeout")
+            .expect("ordered burst closed early")
+            .expect("ordered burst ws error");
+        match msg {
+            Message::Binary(data) => received.push(String::from_utf8_lossy(&data).to_string()),
+            other => panic!("expected ordered binary frame, got {other:?}"),
+        }
+    }
+    let expected: Vec<String> = (1..=50).map(|n| format!("ordered-{n}")).collect();
+    assert_eq!(received, expected, "expected 50/50 strictly ordered zero-loss frames");
+    host.abort();
+}
+
+#[tokio::test]
+async fn relay_ws_bin_v2_300x64kib_slow_consumer_triggers_1013() {
+    let server = TestServer::start().await;
+    let owner = server.login_owner().await;
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let ws_frames = Arc::new(Mutex::new(Vec::new()));
+    let up_bin = Arc::new(Mutex::new(Vec::new()));
+    // 300 * 64 KiB = 19.2 MiB, exceeding ORDERED_MAX_FRAMES (256) and ORDERED_MAX_BYTES (8 MiB).
+    let host = spawn_shared_edge_host(
+        &server.addr,
+        &owner,
+        "slow-300-host",
+        recorded,
+        ws_frames,
+        up_bin,
+        300,
+        64 * 1024,
+    )
+    .await;
+
+    let discovery_url = format!("{}/api/v1/relay/edge/hosts", server.base);
+    for _ in 0..60 {
+        let response = server
+            .client
+            .get(&discovery_url)
+            .bearer_auth(&owner)
+            .send()
+            .await
+            .expect("discovery");
+        if response.status() == StatusCode::OK {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let mut slow_ws = connect_ws_with_token(
+        &server.addr,
+        "/relay/slow-300-host/remote/ws/edge/EDGE1/touch?hostId=edge-a",
+        &owner,
+    )
+    .await
+    .expect("slow relay ws connect");
+
+    // Pause reader while host floods 300 x 64 KiB frames.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let mut close_seen = None;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, slow_ws.next()).await {
+            Ok(Some(Ok(Message::Close(frame)))) => {
+                close_seen = Some(frame);
+                break;
+            }
+            Ok(Some(Ok(_))) => continue,
+            Ok(Some(Err(_))) | Ok(None) => break,
+            Err(_) => break,
+        }
+    }
+    let close = close_seen
+        .expect("expected WS Close frame on slow consumer")
+        .expect("expected close code and reason");
     assert_eq!(u16::from(close.code), 1013, "expected WS 1013 Try Again Later");
     assert!(
         close.reason.to_string().contains("ordered_stream_slow"),

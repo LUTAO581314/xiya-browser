@@ -99,7 +99,7 @@ export function ProxiesView({
   const probeGuardRef = useRef<ProbeSequenceGuard | null>(null);
   if (!probeGuardRef.current) probeGuardRef.current = new ProbeSequenceGuard();
   const probeQueueRef = useRef<BoundedProbeQueue | null>(null);
-  if (!probeQueueRef.current) probeQueueRef.current = new BoundedProbeQueue(2);
+  if (!probeQueueRef.current) probeQueueRef.current = new BoundedProbeQueue(5);
   const prevTestingAllRef = useRef(testingAll);
 
   const reloadEdgeBindings = async () => {
@@ -587,15 +587,15 @@ export function ProxiesView({
       ) : (
         <div className="xiya-card-elevated overflow-hidden">
           <div className="overflow-x-auto max-h-[calc(100vh-20rem)]">
-            <table className="xiya-table w-full text-left border-collapse text-xs">
+            <table className="xiya-table w-full min-w-[740px] text-left border-collapse text-xs">
               <thead className="sticky top-0 bg-[var(--bg-elevated)]">
                 <tr className="border-b border-[var(--border)] text-[var(--muted)]">
-                  <th className="py-2.5 px-3 font-medium">节点别名 / 地址</th>
-                  <th className="py-2.5 px-3 font-medium">协议</th>
-                  <th className="py-2.5 px-3 font-medium">国家 / 出口 IP</th>
-                  <th className="py-2.5 px-3 font-medium">测活延迟</th>
-                  <th className="py-2.5 px-3 font-medium">绑定环境 / 云手机</th>
-                  <th className="py-2.5 px-3 font-medium" style={{ textAlign: 'right' }}>操作</th>
+                  <th className="py-2.5 px-2.5 font-medium whitespace-nowrap">节点别名 / 地址</th>
+                  <th className="py-2.5 px-2 font-medium whitespace-nowrap">协议</th>
+                  <th className="py-2.5 px-2.5 font-medium whitespace-nowrap">国家 / 出口 IP</th>
+                  <th className="py-2.5 px-2 font-medium whitespace-nowrap">测活延迟</th>
+                  <th className="py-2.5 px-2 font-medium whitespace-nowrap">绑定环境 / 云手机</th>
+                  <th className="py-2.5 px-2.5 font-medium whitespace-nowrap sticky right-0 z-[12] bg-[var(--bg-elevated)] border-l border-[var(--border)]/60" style={{ textAlign: 'right' }}>操作</th>
                 </tr>
               </thead>
               <tbody>

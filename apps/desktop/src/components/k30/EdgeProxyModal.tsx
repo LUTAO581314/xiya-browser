@@ -543,7 +543,7 @@ export default function EdgeProxyModal({
                 type="button"
                 onClick={() => void refreshCurrent()}
                 disabled={loadingCurrent}
-                className="text-[11px] text-[var(--text-secondary)] hover:text-[var(--text)] disabled:opacity-50"
+                className="xiya-btn xiya-btn-ghost px-2 py-1 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text)] disabled:opacity-50"
               >
                 {loadingCurrent ? '读取中…' : '刷新'}
               </button>
@@ -602,7 +602,7 @@ export default function EdgeProxyModal({
               </div>
             ) : redactedSummary ? (
               <pre
-                className="max-h-40 overflow-auto rounded-md border border-[var(--border)] p-2 text-[11px] leading-relaxed"
+                className="max-h-40 overflow-auto rounded-md border border-[var(--border)] px-2 pt-2 pb-3 text-[11px] leading-relaxed"
                 style={{
                   background: 'var(--bg-subtle)',
                   color: 'var(--text-secondary)',
@@ -770,7 +770,7 @@ export default function EdgeProxyModal({
                   <textarea
                     className={inputCls}
                     rows={3}
-                    placeholder="10.0.0.0/8, 192.168.1.10"
+                    placeholder="198.51.100.0/24, 203.0.113.10"
                     value={xiyaBypassIps}
                     onChange={(e) => setXiyaBypassIps(e.target.value)}
                   />
@@ -780,7 +780,7 @@ export default function EdgeProxyModal({
                   <textarea
                     className={inputCls}
                     rows={3}
-                    placeholder="example.com, *.local"
+                    placeholder="example.com, internal.example.com"
                     value={xiyaBypassDomains}
                     onChange={(e) => setXiyaBypassDomains(e.target.value)}
                   />
@@ -846,7 +846,7 @@ export default function EdgeProxyModal({
                   className={inputCls}
                   value={uriBypassIps}
                   onChange={(e) => setUriBypassIps(e.target.value)}
-                  placeholder="例如 192.168.1.0/24（按宿主机网段自动填入）"
+                  placeholder="例如 198.51.100.0/24（按宿主机网段自动填入）"
                   spellCheck={false}
                 />
               </div>
@@ -988,7 +988,7 @@ export default function EdgeProxyModal({
                   <textarea
                     className={inputCls}
                     rows={3}
-                    placeholder="10.0.0.0/8, 192.168.1.10"
+                    placeholder="198.51.100.0/24, 203.0.113.10"
                     value={advBypassIps}
                     onChange={(e) => setAdvBypassIps(e.target.value)}
                   />
@@ -998,7 +998,7 @@ export default function EdgeProxyModal({
                   <textarea
                     className={inputCls}
                     rows={3}
-                    placeholder="example.com, *.local"
+                    placeholder="example.com, internal.example.com"
                     value={advBypassDomains}
                     onChange={(e) => setAdvBypassDomains(e.target.value)}
                   />

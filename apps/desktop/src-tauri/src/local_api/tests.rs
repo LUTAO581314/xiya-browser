@@ -1809,3 +1809,88 @@
         outcome.expect("真实浏览器截图端到端验证应成功");
         assert!(close.is_ok(), "close_profile 失败: {close:?}");
     }
+
+    #[tokio::test]
+    async fn mcp_ord_001_validates_params_before_standalone_or_host_checks() {
+        let ctx = context(); // standalone mode, 0 configured K30 hosts
+        let token = settings(&ctx).unwrap().api_token;
+
+        // 1) download_team_media rejects traversal and outside-sandbox absolute paths with -32602 INVALID_INPUT.
+        let outside_abs = if cfg!(windows) {
+            r"C:\Windows\System32\evil.mp4"
+        } else {
+            "/etc/evil.mp4"
+        };
+        for bad_path in ["../escape.mp4", outside_abs] {
+            let call = request(
+                Method::POST,
+                "/mcp",
+                Some(&token),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 10,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "download_team_media",
+                        "arguments": { "mediaId": "med-1", "saveAsPath": bad_path }
+                    }
+                }),
+            );
+            let result = json_body(handle(&ctx, call, 18801).await).await;
+            assert_eq!(result["error"]["code"], -32602, "bad_path={bad_path}: {result}");
+            let msg = result["error"]["message"].as_str().unwrap_or_default();
+            assert!(msg.contains("INVALID_INPUT"), "expected INVALID_INPUT for {bad_path}, got: {msg}");
+            assert!(!msg.contains("单机模式"), "must validate before standalone check: {msg}");
+        }
+
+        // Also verify REST download_hub_media_in rejects before standalone check.
+        let rest_err = crate::team_hub::download_hub_media_in(
+            &ctx,
+            None,
+            Some("med-1".to_string()),
+            None,
+            Some("../escape.mp4".to_string()),
+        )
+        .await
+        .expect_err("download_hub_media_in should reject traversal first");
+        assert!(rest_err.contains("INVALID_INPUT"), "got: {rest_err}");
+        assert!(!rest_err.contains("单机模式"), "got: {rest_err}");
+
+        // 2) K30 MCP tools reject invalid arguments with INVALID_INPUT even when 0 hosts exist.
+        for (tool, args) in [
+            (
+                "edge_upload_file_batch",
+                json!({
+                    "dbIds": ["EDGE_1"],
+                    "url": "https://example.com/a.bin",
+                    "path": "/storage/emulated/0/../evil"
+                }),
+            ),
+            (
+                "edge_gps_inject",
+                json!({ "dbId": "EDGE_1", "latitude": 95.0, "longitude": 10.0 }),
+            ),
+            (
+                "edge_gps_inject",
+                json!({ "dbId": "EDGE_1", "latitude": 10.0, "longitude": 185.0 }),
+            ),
+            ("edge_proxy_get", json!({ "dbId": "../bad" })),
+        ] {
+            let call = request(
+                Method::POST,
+                "/mcp",
+                Some(&token),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 11,
+                    "method": "tools/call",
+                    "params": { "name": tool, "arguments": args }
+                }),
+            );
+            let result = json_body(handle(&ctx, call, 18801).await).await;
+            let text = result["result"]["content"][0]["text"].as_str().unwrap_or_default();
+            assert_eq!(result["result"]["isError"], true, "{tool} {args}: {result}");
+            assert!(text.contains("INVALID_INPUT"), "{tool} {args}: expected INVALID_INPUT, got: {text}");
+            assert!(!text.contains("HOST_NOT_FOUND"), "{tool} {args}: must validate before host lookup: {text}");
+        }
+    }

@@ -208,7 +208,7 @@ export function EdgeDevicesView({ proxies, onNotify, onOpenRelay }: EdgeDevicesV
     for (const dbId of targets) {
       scheduleProbe(activeHost.id, dbId, { force: true });
     }
-    notify(`已加入批量出网拨测队列（${targets.length} 台，最大并发 2）`, 'info');
+    notify(`已加入批量出网拨测队列（${targets.length} 台，最大并发 5）`, 'info');
   };
 
   const openBatchOp = (mode: BatchOpMode, targets: K30InstanceView[]) => {
@@ -263,7 +263,7 @@ export function EdgeDevicesView({ proxies, onNotify, onOpenRelay }: EdgeDevicesV
           <div className="space-y-1">
             <h2 className="text-base font-semibold text-[var(--text)]">接入第一台 VMOS Edge K30</h2>
             <p className="text-xs text-[var(--muted)]">
-              配置局域网内 K30 边缘实机地址（如 http://192.168.1.106:18182），即可统一管理虚拟 Android 云手机与一机一 IP 透明代理。
+              配置局域网内 K30 边缘实机地址（如 http://198.51.100.10:18182），即可统一管理虚拟 Android 云手机与一机一 IP 透明代理。
             </p>
             <p className="text-xs text-[var(--muted)]">
               团队成员无需填写局域网 IP，等待宿主机开启「通过 Team Server 反向中继共享」且反向中继在线后点击刷新即可

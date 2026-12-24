@@ -2833,9 +2833,11 @@ function run(argv) {
 
     #[tokio::test]
     async fn e2e_static_fingerprint_anti_detect_148() {
-        let Ok(chrome_exe) = crate::kernel::resolve_kernel_executable("148.0.7778.215") else {
+        let Ok(resolved_exe) = crate::kernel::resolve_kernel_executable("148.0.7778.215") else {
             return;
         };
+        let chrome_exe = crate::kernel::prepare_kernel_for_launch(&resolved_exe)
+            .expect("prepare_kernel_for_launch must stage and hotfix readonly kernel 148");
 
         // Start minimal local HTTP server so Window/Worker run in SecureContext
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

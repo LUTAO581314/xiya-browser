@@ -541,7 +541,7 @@ export function ProfilesView({
             </div>
 
             <div className="flex flex-wrap items-center gap-2 grow sm:grow-0 sm:min-w-[300px] md:min-w-[360px]">
-              <label className="relative flex-1 min-w-[200px]">
+              <label className="relative flex-1 min-w-[240px]">
                 <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-[var(--muted)] pointer-events-none" aria-hidden="true" />
                 <input
                   type="search"
@@ -550,7 +550,7 @@ export function ProfilesView({
                   onChange={(event) => setSearch(event.target.value)}
                   aria-label="搜索环境"
                   placeholder="搜索名称、平台、账号、标签或代理"
-                  className="xiya-input w-full pl-8 pr-16 py-1.5 text-xs"
+                  className="xiya-input w-full pl-8 pr-8 xl:pr-16 py-1.5 text-xs"
                 />
                 <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-1">
                   {search ? (
@@ -563,7 +563,7 @@ export function ProfilesView({
                       <X className="w-3.5 h-3.5" />
                     </button>
                   ) : (
-                    <kbd className="xiya-kbd pointer-events-none">Ctrl+K</kbd>
+                    <kbd className="xiya-kbd hidden xl:inline-flex pointer-events-none">Ctrl+K</kbd>
                   )}
                 </div>
               </label>

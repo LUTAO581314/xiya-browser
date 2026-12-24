@@ -555,6 +555,27 @@ pub fn sanitize_instance_json(val: &Value) -> Value {
     }
 }
 
+fn sanitize_array_field(obj: &mut Map<String, Value>, key: &str) {
+    if let Some(arr) = obj.get_mut(key).and_then(Value::as_array_mut) {
+        for item in arr.iter_mut() {
+            *item = sanitize_instance_json(item);
+        }
+    }
+}
+
+/// 对 K30 宿主机 overview JSON 统一脱敏，覆盖 `instances`、`adiList` 及嵌套 `data.*`。
+pub fn sanitize_overview_json(mut value: Value) -> Value {
+    if let Some(obj) = value.as_object_mut() {
+        sanitize_array_field(obj, "instances");
+        sanitize_array_field(obj, "adiList");
+        if let Some(data) = obj.get_mut("data").and_then(Value::as_object_mut) {
+            sanitize_array_field(data, "instances");
+            sanitize_array_field(data, "adiList");
+        }
+    }
+    value
+}
+
 /// 返回一份脱敏后的 `K30ProxyRequest` JSON 视图，用于日志与 UI 回显。
 pub fn redact_proxy_request(req: &K30ProxyRequest) -> Value {
     match serde_json::to_value(req) {

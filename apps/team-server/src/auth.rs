@@ -8,7 +8,7 @@ use argon2::{
 use axum::extract::FromRequestParts;
 use axum::http::header::AUTHORIZATION;
 use axum::http::request::Parts;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -246,6 +246,37 @@ pub struct AuthedUser {
     pub token_hash: String,
 }
 
+/// Authenticate a request using the `Authorization: Bearer <token>` header.
+pub fn authenticate_headers(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<AuthedUser, AppError> {
+    let token = headers
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .ok_or_else(|| AppError::unauthorized("unauthorized", "缺少或无效的认证令牌"))?;
+
+    let token_hash = hash_token(token);
+    let conn = state.conn()?;
+    let now = state::now_string();
+    let sql = "SELECT u.id, u.username, u.role, u.allowed_groups, u.disabled, u.created_at
+         FROM sessions s JOIN users u ON u.id = s.user_id
+         WHERE s.token_hash = ?1 AND s.revoked = 0 AND s.expires_at > ?2";
+    let user = conn
+        .query_row(sql, params![token_hash, now], map_user)
+        .optional()?
+        .ok_or_else(|| AppError::unauthorized("unauthorized", "会话不存在或已过期"))?;
+
+    if user.disabled {
+        return Err(AppError::forbidden("account_disabled", "账号已被停用"));
+    }
+
+    Ok(AuthedUser { user, token_hash })
+}
+
 #[axum::async_trait]
 impl FromRequestParts<AppState> for AuthedUser {
     type Rejection = AppError;
@@ -254,30 +285,6 @@ impl FromRequestParts<AppState> for AuthedUser {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        let token = parts
-            .headers
-            .get(AUTHORIZATION)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.strip_prefix("Bearer "))
-            .map(str::trim)
-            .filter(|token| !token.is_empty())
-            .ok_or_else(|| AppError::unauthorized("unauthorized", "缺少或无效的认证令牌"))?;
-
-        let token_hash = hash_token(token);
-        let conn = state.conn()?;
-        let now = state::now_string();
-        let sql = "SELECT u.id, u.username, u.role, u.allowed_groups, u.disabled, u.created_at
-             FROM sessions s JOIN users u ON u.id = s.user_id
-             WHERE s.token_hash = ?1 AND s.revoked = 0 AND s.expires_at > ?2";
-        let user = conn
-            .query_row(sql, params![token_hash, now], map_user)
-            .optional()?
-            .ok_or_else(|| AppError::unauthorized("unauthorized", "会话不存在或已过期"))?;
-
-        if user.disabled {
-            return Err(AppError::forbidden("account_disabled", "账号已被停用"));
-        }
-
-        Ok(Self { user, token_hash })
+        authenticate_headers(state, &parts.headers)
     }
 }

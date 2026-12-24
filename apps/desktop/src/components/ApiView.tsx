@@ -555,7 +555,7 @@ console.log(await page.title());` : '';
                 <strong>MCP Streamable HTTP{mcpToolCount > 0 ? `（${mcpToolCount} 工具闭环）` : '（工具闭环）'}</strong>
                 <button type="button" className={button} disabled={busy} onClick={() => void copy(mcpConfig, '已复制 MCP 配置')}>复制配置</button>
               </div>
-              <pre className="xiya-subtle overflow-x-auto p-3 text-xs font-mono">{mcpConfig}</pre>
+              <pre className="xiya-subtle max-h-80 overflow-auto px-3 pt-3 pb-4 text-xs font-mono">{mcpConfig}</pre>
             </section>
           )}
 
@@ -619,7 +619,7 @@ console.log(await page.title());` : '';
                 <button type="button" className={button} disabled={busy} onClick={() => void copy(cdpExample, '已复制 CDP 连接示例')}>复制示例</button>
               </div>
               <p className="text-xs text-[var(--muted)]">先用 <code>/launch</code> 以 <code>agent</code> 模式启动环境，再通过 <code>wsEndpoint</code> 连接浏览器。</p>
-              <pre className="xiya-subtle overflow-x-auto p-3 text-xs font-mono">{cdpExample}</pre>
+              <pre className="xiya-subtle max-h-80 overflow-auto px-3 pt-3 pb-4 text-xs font-mono">{cdpExample}</pre>
             </section>
           )}
 
@@ -1236,7 +1236,7 @@ function RemoteMonitoringPanel() {
                 type="text"
                 className={field}
                 value={bindHost}
-                placeholder="例如 192.168.1.104"
+                placeholder="例如 198.51.100.10"
                 disabled={busy || !status}
                 onChange={(event) => setBindHost(event.currentTarget.value)}
               />

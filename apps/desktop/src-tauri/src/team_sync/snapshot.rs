@@ -1085,6 +1085,30 @@ pub(super) async fn push_profile_snapshot_with_lease_retry(
         .map_err(SnapshotUploadError::from_request)
 }
 
+struct SnapshotUploadGuard<'a> {
+    ctx: &'a AppContext,
+    profile_id: String,
+}
+
+impl<'a> SnapshotUploadGuard<'a> {
+    fn try_acquire(ctx: &'a AppContext, profile_id: &str) -> Option<Self> {
+        if ctx.team.try_begin_snapshot_upload(profile_id) {
+            Some(Self {
+                ctx,
+                profile_id: profile_id.to_string(),
+            })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for SnapshotUploadGuard<'_> {
+    fn drop(&mut self) {
+        self.ctx.team.end_snapshot_upload(&self.profile_id);
+    }
+}
+
 pub(super) async fn push_profile_snapshot_with_lease(
     ctx: &AppContext,
     client: &reqwest::Client,
@@ -1092,6 +1116,12 @@ pub(super) async fn push_profile_snapshot_with_lease(
     profile: &Profile,
     lease_id: &str,
 ) -> Result<(bool, String), TeamRequestError> {
+    let Some(_upload_guard) = SnapshotUploadGuard::try_acquire(ctx, &profile.id) else {
+        return Ok((
+            false,
+            format!("环境「{}」快照正在上传中，已合并本次请求", profile.name),
+        ));
+    };
     let key = decode_key(&cfg.vault_key_base64)?;
     let session_dir = ctx.data_dir.join("profiles").join(&profile.id);
     if !session_dir.is_dir() {

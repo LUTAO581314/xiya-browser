@@ -31,6 +31,8 @@ pub(super) struct RuntimeInner {
     pub(super) dirty_metadata: HashSet<String>,
     /// 正在心跳的 leaseId。同一租约只保留一个心跳任务。
     pub(super) heartbeats: HashSet<String>,
+    /// 正在上传快照的 profileId，防止同一环境并发重复打包上传。
+    pub(super) uploading_snapshots: HashSet<String>,
     /// profileId -> (revision, sha256 of encrypted metadata) already merged.
     applied_metadata: HashMap<String, (u64, String)>,
 }
@@ -185,6 +187,19 @@ impl TeamRuntime {
             .is_some_and(|inner| inner.heartbeats.contains(lease_id))
     }
 
+    pub(super) fn try_begin_snapshot_upload(&self, profile_id: &str) -> bool {
+        self.inner
+            .lock()
+            .ok()
+            .is_some_and(|mut inner| inner.uploading_snapshots.insert(profile_id.to_string()))
+    }
+
+    pub(super) fn end_snapshot_upload(&self, profile_id: &str) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.uploading_snapshots.remove(profile_id);
+        }
+    }
+
     pub(crate) fn rotate_heartbeat_lease(
         &self,
         profile_id: &str,
@@ -273,6 +288,7 @@ impl TeamRuntime {
             inner.last_error = None;
             inner.leases.clear();
             inner.heartbeats.clear();
+            inner.uploading_snapshots.clear();
         }
     }
 }

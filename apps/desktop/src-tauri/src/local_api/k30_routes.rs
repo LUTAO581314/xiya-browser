@@ -11,8 +11,8 @@ use crate::k30::commands::{
 };
 use crate::k30::egress::{build_relay_exit_request, vpn_node_to_proxy_request};
 use crate::k30::models::{
-    sanitize_instance_json, K30CreateInstanceInput, K30Error, K30ErrorCode, K30InstanceAction,
-    K30ProxyRequest,
+    sanitize_instance_json, sanitize_overview_json, K30CreateInstanceInput, K30Error,
+    K30ErrorCode, K30InstanceAction, K30ProxyRequest,
 };
 use crate::AppContext;
 
@@ -77,12 +77,8 @@ pub(super) async fn handle_edge_rest(
         ("GET", ["", "api", "v1", "edge", "host", "status"]) => {
             match client_for(ctx, host_id.as_deref()) {
                 Ok(client) => match client.host_overview().await {
-                    Ok(mut data) => {
-                        if let Some(arr) = data.get_mut("instances").and_then(Value::as_array_mut) {
-                            for item in arr.iter_mut() {
-                                *item = sanitize_instance_json(item);
-                            }
-                        }
+                    Ok(data) => {
+                        let mut data = sanitize_overview_json(data);
                         attach_probes_to_overview(ctx, host_id.as_deref(), &mut data);
                         success(data)
                     }

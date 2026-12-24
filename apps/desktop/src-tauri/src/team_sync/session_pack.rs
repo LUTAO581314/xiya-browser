@@ -9,8 +9,26 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use flate2::read::GzDecoder;
+#[cfg(test)]
 use flate2::write::GzEncoder;
+#[cfg(test)]
 use flate2::Compression;
+
+const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
+const GZIP_MAGIC: [u8; 2] = [0x1F, 0x8B];
+const ZSTD_LEVEL: i32 = 3;
+
+fn open_snapshot_decoder<'a>(bytes: &'a [u8]) -> Result<Box<dyn Read + 'a>, String> {
+    if bytes.starts_with(&ZSTD_MAGIC) {
+        let decoder = zstd::stream::Decoder::new(bytes)
+            .map_err(|error| format!("初始化 zstd 快照解压器失败：{error}"))?;
+        Ok(Box::new(decoder))
+    } else if bytes.starts_with(&GZIP_MAGIC) {
+        Ok(Box::new(GzDecoder::new(bytes)))
+    } else {
+        Err("无法识别的快照压缩格式（仅支持 zstd / gzip）".to_string())
+    }
+}
 
 /// 会话快照白名单只包含运行会话所需数据，不包含 Chromium 保存的密码库。
 pub(crate) const SESSION_WHITELIST: &[&str] = &[
@@ -175,7 +193,8 @@ where
         return Ok(());
     }
 
-    let encoder = GzEncoder::new(Vec::new(), Compression::default());
+    let encoder = zstd::stream::Encoder::new(Vec::new(), ZSTD_LEVEL)
+        .map_err(|error| format!("初始化 zstd 快照压缩器失败：{error}"))?;
     let mut builder = tar::Builder::new(encoder);
     for (relative, kind) in portable::DATABASES {
         if let Some(bytes) = portable::make_portable_db(user_data_dir, relative, *kind)? {
@@ -409,7 +428,8 @@ pub(crate) fn pack_session(user_data_dir: &Path) -> Result<(Vec<u8>, Vec<String>
         }
     }
 
-    let encoder = GzEncoder::new(Vec::new(), Compression::default());
+    let encoder = zstd::stream::Encoder::new(Vec::new(), ZSTD_LEVEL)
+        .map_err(|error| format!("初始化 zstd 快照压缩器失败：{error}"))?;
     let mut builder = tar::Builder::new(encoder);
     let mut packed_paths: Vec<String> = Vec::new();
     for (full, relative) in &files {
@@ -527,7 +547,7 @@ where
 {
     recovery::recover_interrupted_unpack(user_data_dir)
         .map_err(|error| format!("恢复上次中断的解包失败：{error}"))?;
-    let decoder = GzDecoder::new(bytes);
+    let decoder = open_snapshot_decoder(bytes)?;
     let mut archive = tar::Archive::new(decoder);
     archive.set_ignore_zeros(true);
     let mut staged_dirs: Vec<String> = Vec::new();
@@ -759,7 +779,7 @@ mod os_key_tests {
     }
 
     fn has_legacy_key_entry(bytes: &[u8]) -> bool {
-        let decoder = GzDecoder::new(bytes);
+        let decoder = open_snapshot_decoder(bytes).expect("snapshot decoder");
         let mut archive = tar::Archive::new(decoder);
         archive
             .entries()
@@ -878,5 +898,62 @@ mod os_key_tests {
         assert!(!dst.join(UNPACK_BACKUP_DIR).exists());
         assert!(!dst.join(UNPACK_STAGE_DIR).exists());
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn pack_uses_zstd_and_unpack_supports_both_zstd_and_legacy_gzip() {
+        let root = std::env::temp_dir().join(format!("xiya-zstd-{}", uuid::Uuid::new_v4()));
+        let src = root.join("src");
+        let dst_zstd = root.join("dst_zstd");
+        let dst_gzip = root.join("dst_gzip");
+        fs::create_dir_all(src.join("Default/Local Storage/leveldb")).unwrap();
+        fs::create_dir_all(&dst_zstd).unwrap();
+        fs::create_dir_all(&dst_gzip).unwrap();
+        // Create synthetic repetitive session payload to verify round-trip and compare ratios.
+        let synthetic = serde_json::json!({
+            "entries": (0..1200).map(|i| format!("session-token-entry-{i:04}-abcdefghijklmnopqrstuvwxyz")).collect::<Vec<_>>()
+        })
+        .to_string()
+        .into_bytes();
+        fs::write(src.join("Default/Preferences"), &synthetic).unwrap();
+        fs::write(src.join("Default/Local Storage/leveldb/000003.log"), &synthetic).unwrap();
+
+        let zstd_start = std::time::Instant::now();
+        let (zstd_bytes, files) = pack_session(&src).expect("pack zstd");
+        let zstd_ms = zstd_start.elapsed().as_secs_f64() * 1000.0;
+        assert!(zstd_bytes.starts_with(&ZSTD_MAGIC), "pack_session must emit zstd magic");
+        assert!(files.iter().any(|p| p == "Default/Preferences"));
+
+        let gzip_start = std::time::Instant::now();
+        let gzip_bytes = {
+            let encoder = GzEncoder::new(Vec::new(), Compression::default());
+            let mut builder = tar::Builder::new(encoder);
+            for rel in ["Default/Preferences", "Default/Local Storage/leveldb/000003.log"] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(synthetic.len() as u64);
+                header.set_mode(0o600);
+                header.set_cksum();
+                builder.append_data(&mut header, rel, synthetic.as_slice()).unwrap();
+            }
+            builder.into_inner().unwrap().finish().unwrap()
+        };
+        let gzip_ms = gzip_start.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "snapshot compression benchmark: raw={}B zstd={}B ({zstd_ms:.2}ms) gzip={}B ({gzip_ms:.2}ms)",
+            synthetic.len() * 2,
+            zstd_bytes.len(),
+            gzip_bytes.len()
+        );
+
+        unpack_session(&dst_zstd, &zstd_bytes).expect("unpack zstd");
+        assert_eq!(fs::read(dst_zstd.join("Default/Preferences")).unwrap(), synthetic);
+
+        unpack_session(&dst_gzip, &gzip_bytes).expect("unpack legacy gzip");
+        assert_eq!(fs::read(dst_gzip.join("Default/Preferences")).unwrap(), synthetic);
+
+        let err = unpack_session(&dst_zstd, b"not-a-snapshot").expect_err("reject unknown magic");
+        assert!(err.contains("压缩格式"), "unexpected error: {err}");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
