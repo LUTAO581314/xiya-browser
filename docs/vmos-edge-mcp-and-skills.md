@@ -23,13 +23,13 @@
   "mcpServers": {
     "vmos-edge-phone-01": {
       "type": "sse",
-      "url": "http://192.168.1.106:18182/android_api/v2/{db_id}/mcp/sse"
+      "url": "http://198.51.100.10:18182/android_api/v2/{db_id}/mcp/sse"
     }
   }
 }
 ```
 
-> **安全红线**：`18182` 与 `18185` 端口仅限受信任局域网内访问，严禁直接暴露到公网。远程团队协作请通过 Xiya 反向中继（`/relay/<hostId>/remote`）。团队共享云手机（v0.5.2 新增）需将 Team Server 同步升级到 v0.8.0，成员经 `ws_bin_v2` 有序无损通道看 H.264 投屏/触控；1 路 H.264 建议带宽 ≥2 Mbps，小带宽可降级截图操控；`viewer` 只读且 `touch` 返回 `403 REMOTE_ROLE_FORBIDDEN`，`operator` 持 90s TTL 独占锁；老 Team Server v0.7.1 会返回 `requires Team Server v0.8.0` 结构化升级提示。
+> **安全红线**：`18182` 与 `18185` 端口仅限受信任局域网内访问，严禁直接暴露到公网。远程团队协作请通过 Xiya 反向中继（`/relay/<hostId>/remote`）。团队共享云手机（v0.5.0 新增，v0.5.4 / Team Server v0.8.2 完成强鉴权、RBAC 与背压加固）**最低需 Team Server v0.8.0，强烈建议同步升级到 v0.8.2**：网关层强制 Bearer 鉴权并剥离伪造 `x-xiya-team-*` / `x-xiya-relay-*` 头；成员经 `ws_bin_v2` 有序无损通道（`256` 帧 / `8 MiB` FIFO，慢消费者 `1013 ordered_stream_slow` 关闭）看 H.264 投屏/触控；1 路 H.264 建议带宽 ≥2 Mbps，小带宽可降级截图操控；`viewer` 只读且 `touch`/`input` 返回 `403 REMOTE_ROLE_FORBIDDEN`，非管理员访问 `/shell` 与 `/adb` 返回 `403 REMOTE_ADMIN_REQUIRED`，`operator` 持 90s TTL 独占锁；老 Team Server v0.7.1 会返回 `requires Team Server v0.8.0` 结构化升级提示。
 
 ---
 
@@ -54,6 +54,14 @@ npx skills add https://github.com/vmos-dev/vmos-edge-skills --skill vmos-edge-fl
 ```
 
 若需要内置 LangGraph 任务规划与工作流生成，可在独立编排项目（如 `ai-huoke`）中按需安装官方 `@vmosedge/workflow-agent-sdk`（MIT），无需增大 Xiya 桌面端安装包体积。
+
+---
+
+## 三、v0.5.4 安全边界、出口脱敏与参数校验
+
+- **凭据出口脱敏（`K30-SEC-001`）**：`k30_host_overview` 以及全部 K30 Tauri IPC / Local REST API / MCP 出口统一剥离 `adi_pass`、`adiPass`、`s5_text`、`s5Text` 等凭据字段，防止密码泄露给前端或 Agent。
+- **参数校验前置（`MCP-ORD-001`）**：`edge_upload_file_batch`（目标路径穿越）、`edge_gps_inject`（经纬度越界 `[-90, 90]` / `[-180, 180]`）、`edge_proxy_get`（非法 `dbId`）均在宿主机存在性检查之前完成本地校验，稳定返回 `INVALID_INPUT`（`download_team_media` 的 `saveAsPath` 穿越在单机/登录态检查前返回 `-32602` + `INVALID_INPUT`）。
+- **交互与并发体验（`VIS-01` / Phase 1）**：桌面端云手机列表行右侧 `...` 菜单改为 `createPortal(..., document.body)` + `fixed` 定位与视口翻转，11 项操作（含「复制官方 MCP 配置 (SSE)」）完整可见不被裁切；「批量测出网」队列默认并发度由 `2` 提升至 `5`。
 
 ---
 

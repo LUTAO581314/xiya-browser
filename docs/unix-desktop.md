@@ -1,6 +1,6 @@
 # Linux 与 macOS 桌面端
 
-这两个版本使用独立的桌面安装包（当前版本 Xiya Browser **v0.5.4**），强烈建议同步升级 Team Server 至 **v0.8.2**（启用中继网关强鉴权/RBAC、`ws_bin_v2` 慢消费者 `1013` 背压保护与审计权限收紧）；老服务端 v0.7.1 仅支持既有 PC 反向中继与团队协作；1 路 H.264 建议带宽 ≥2 Mbps，小带宽/慢消费者可一键降级低带宽截图操控；视频/触控使用 `ws_bin_v2` 有序无损通道，`viewer` 只读且 `touch` 返回 403，`operator` 持 90s TTL 独占锁。
+这两个版本使用独立的桌面安装包（当前版本 Xiya Browser **v0.5.4**），强烈建议同步升级 Team Server 至 **v0.8.2**（启用中继网关强鉴权/RBAC、`ws_bin_v2` 有序无损流 `256 帧 / 8 MiB` + 慢消费者 `1013 ordered_stream_slow` 背压保护与 `owner/admin` 专属审计日志）；老服务端 v0.7.1 仅支持既有 PC 反向中继与团队协作；1 路 H.264 建议带宽 ≥2 Mbps，小带宽/慢消费者可一键降级低带宽截图操控；视频/触控使用 `ws_bin_v2` 有序无损通道，`viewer` 只读且 `touch` 返回 `403 REMOTE_ROLE_FORBIDDEN`，`operator` 持 90s TTL 独占锁。
 
 ## Linux x64
 
@@ -21,6 +21,8 @@ macOS 上 Chromium 默认把 Cookie 的 `os_crypt` 密钥放在系统 Keychain�
 团队快照只同步运行登录态所需的 Cookies、历史记录、书签、站点存储及其他白名单会话数据；Chromium 的 `Login Data`（已保存密码）和 `Web Data` 不会上传或覆盖接收端本地文件。新快照不携带 Windows `os_crypt` 主密钥；旧快照中的密钥仅用于在内存中转换旧版 Windows Cookie，不会导入或覆盖接收端自己的 `Local State` 密钥。Cookie 数据库由 SQLite online backup 复制到内存后转换，任何未知格式、损坏数据、错误密钥或无法迁移的有效记录都会使整个快照失败，不会以部分成功上传。解包会在内存中重新加密 Cookie 后才写入原子暂存目录。旧 Linux basic-store `v10` Cookie 只用于读取兼容，仍使用固定 `peanuts` 派生密钥，因此不应视为本机安全加密；新 Linux Cookie 使用 Secret Service 的 Safe Storage 密钥（Chromium `v11`）。若 keyring 未解锁或浏览器内核不支持所请求的 libsecret 后端，应先修复系统 keyring，而不要手动改用 basic。
 
 macOS 的 mock keychain 密钥是确定性的，不应视为本机秘密；请依赖磁盘加密与系统账户权限。Linux 不再使用固定口令。升级时，检测到的旧 basic-store `v10` Cookie 会在启动前经内存转换，并通过解包的原子暂存/回滚流程迁移到 Secret Service；未知格式、损坏数据或缺失密钥会中止启动并保留原始文件。迁移前请确保系统 keyring 已解锁且可用。
+
+自 **v0.5.4** 起，团队会话快照写入改用 **`zstd`（level 3）** 压缩，解包自动识别魔数并向下兼容读取旧版 `gzip` 快照。由于旧版桌面端无法解压 `zstd`，在 Windows / macOS / Linux 之间共享快照的团队成员应统一升级至 **v0.5.4+**。
 
 ## 配置和备份
 

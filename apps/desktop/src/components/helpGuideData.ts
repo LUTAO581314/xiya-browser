@@ -46,7 +46,7 @@ export const GUIDE_STEPS: GuideStep[] = [
     imageAlt: 'Xiya Browser 网络代理健康看板、VPN 订阅导入与国别测活界面截图',
     points: [
       '顶部 5 卡代理健康 KPI（代理节点 / 测活可用 / 平均延迟 / VPN 订阅节点 / 国家 / 已绑云机）与「全部 / 可用 / 失败 / 未测」筛选条实时呈现节点质量；批量粘贴导入自动解析 socks5:// / http:// 及多种账号密码格式，支持「按代理 IP 自动同步时区 / 语言 / 地理坐标」及期望国家防串线校验。',
-      '支持粘贴 VPN / 机场订阅链接（仅允许 http:// 或 https://，拒绝 file:// 与回环地址）、明文 URI、Base64、Clash 单行/多行块级 YAML；节点加密保存在本机。当前 VPN 节点用于云手机内置 mihomo，PC Chromium 仍走 HTTP / SOCKS5 代理桥。',
+      '支持粘贴 VPN / 机场订阅链接（仅允许 http:// 或 https://，拒绝 file:// 与回环地址）、明文 URI、Base64、Clash 单行/多行块级 YAML；节点加密保存在本机。PC Chromium 支持 HTTP / SOCKS5 代理桥与统一 Relay + Exit（VLESS + Reality 经受管 sing-box，零本机 VPN/TUN），其余订阅协议（hysteria2 / shadowsocks / vmess）仅用于云手机内置 mihomo。',
       '「网络代理」行内可把代理 / VPN 节点批量绑定到多台云手机并默认附带局域网直连白名单；在云手机场景可配置「高速中转 transit + 静态住宅落地 exit」双跳：VPN 订阅节点作为中转、静态 SOCKS5 作为出口，K30 自动注入 dialer-proxy，落地 IP 更干净、链路更稳。v0.5.2 起提供统一的 Relay + Exit 出口模型（Relay 节点可选 relay 直出或 chain 链式本地落地），浏览器与云手机共用同一套出口配置。',
       '内置 Proxy Kill-Switch（断流硬熔断）与「无有效代理禁止启动」门禁：内置 Rust 本地代理桥在运行前或运行中检测到出口失效时硬阻断流量，严防真实本地 IP 暴露给海外平台；云手机代理为 fail-close，失败时不回退宿主机直连。'
     ],
@@ -63,7 +63,7 @@ export const GUIDE_STEPS: GuideStep[] = [
     points: [
       '在左侧栏「云手机」添加局域网内的 VMOS Edge K30（示例：http://198.51.100.10:18182），即可查看在线心跳、CPU / 内存 / 主存储（/userdata）/ 温度 / 实例数，创建、启停、重启、克隆、一键新机、重置与复制 ADB 命令。',
       'H.264 实时投屏工作台支持 1~4 路并排、原生多指触控与一键群控，经本地 Loopback WS 桥安全透传；无需把 K30 的 18182 / 18185 暴露到公网。',
-      '团队共享云手机（v0.5.0 新增，需 Team Server v0.8.0）：在宿主机配里勾选「通过 Team Server 反向中继共享给团队成员」并连接反向中继后，成员在自己桌面端的「云手机」页选择「团队中继共享（经 Team Server）」宿主即可零配置使用 H.264 实时投屏与触控；`viewer` 默认只读观看且触控被拒 403，`operator` 通过 90s 独占锁防撞车，断开自动释放。1 路 H.264 建议带宽 ≥2 Mbps，小带宽或慢消费者断开时自动提示一键切换低带宽截图模式。',
+      '团队共享云手机（v0.5.0 新增，强烈建议 Team Server v0.8.2，最低 v0.8.0）：在宿主机配置里勾选「通过 Team Server 反向中继共享给团队成员」并连接反向中继后，成员在自己桌面端的「云手机」页选择「团队中继共享（经 Team Server）」宿主即可零配置使用 H.264 实时投屏与触控；网关层强制 Bearer 鉴权与 RBAC，`viewer` 默认只读观看且触控/输入被拒 403，`operator` 通过 90s 独占锁防撞车，断开自动释放。1 路 H.264 建议带宽 ≥2 Mbps，`ws_bin_v2` 有序无损通道采用 256 帧 / 8 MiB 有界 FIFO，慢消费者队列满时以 WebSocket 1013 关闭并提示一键切换低带宽截图模式。',
       '一机一 IP 的 K30 内置 mihomo TPROXY 透明代理（每实例独立 FFI mihomo，fail-close、容器禁 IPv6），在「代理节点（点击快选）」中切换单跳或双跳代理：先用「VPN 订阅节点」作为 transit 高速中转，再用静态住宅 SOCKS5 作为落地出口；批量绑定时可一键应用到多台。',
       '通过 `k30_proxy_probe_egress` 做真实出网拨测，结果显示出口 IP、归属国家/地区/城市、延迟与失败原因；工具栏「批量测出网」按队列并发 5 自动轮询，区分「已下发(未拨测) / 正常 / 失败」，并把固件 `engineType=1 / appliedRev=0` 的 legacy 回读保留为黄色诊断提示（以真实拨测为准）。',
       '宿主机运维提示：CBS 的 `mmc_*` 字段在主存储卡片上展示，标注为「主存储 (/userdata)」，可能是系统 NVMe SSD 或板载 eMMC；未挂载额外扩展盘时显示 trial 提示，挂载后显示扩展数据盘状态。Swap 满时按内存水位分级提示：zram 场景优先停掉闲置云机，不建议盲目扩容 zram。'
@@ -94,9 +94,9 @@ export const GUIDE_STEPS: GuideStep[] = [
     image: '/guide/guide-team.png',
     imageAlt: 'Xiya Browser 本机 Team 服务与团队管理界面截图',
     points: [
-      '零门槛开服：在「团队管理 → 连接与同步」点击「在本机运行 Team 服务」即可拉起内置 Team Server（v0.8.0，默认 18900 端口），也支持通过 install-linux-1c1g.sh 在 1核1G Linux VPS 一键部署静态二进制服务端。',
-      '管理员创建成员后自动生成微信 1-Click 邀请消息（xiya-team://v1/...），同事整段粘贴即可自动登录、写入零知识 Team Vault Key 并拉取授权分组资源。',
-      `有状态同步涵盖 Cookies、历史记录（History）、书签、站点存储、绑定代理与扩展：关闭浏览器（含窗口 [X]、删除环境或退出应用）自动回传会话快照，另一台设备下次启动时拉起。每 ${METADATA_SYNC_INTERVAL_SEC} 秒后台同步的是环境配置、代理与扩展，不包含正在打开的 Cookie/历史快照。环境档案中的账号会随配置加密同步；浏览器里保存的密码数据库（Login Data / Web Data）不会进入团队快照，并保留在本机。Linux Cookie 密钥由桌面 Secret Service 保护；服务不可用时不会降级到 basic 密码存储。配合环境独占锁（TTL ${LEASE_TTL_SEC}s / ${LEASE_HEARTBEAT_INTERVAL_SEC}s 心跳续租）与 29 类责任追踪审计表（含 UTF-8 BOM CSV 报表导出），减少多人撞号与操作扯皮。`
+      '零门槛开服：在「团队管理 → 连接与同步」点击「在本机运行 Team 服务」即可拉起内置 Team Server（v0.8.2，默认 18900 端口），也支持通过 install-linux-1c1g.sh 在 1核1G Linux VPS 一键部署静态二进制服务端。',
+      '管理员创建成员后自动生成微信 1-Click 邀请消息（xiya-team://v1/...），同事整段粘贴即可自动登录、写入零知识 Team Vault Key 并拉取授权分组资源；Team Server v0.8.2 中 `GET /api/v1/audit-logs` 仅限 owner/admin 查看。',
+      `有状态同步涵盖 Cookies、历史记录（History）、书签、站点存储、绑定代理与扩展：v0.5.4 起团队快照采用 zstd（level 3）压缩并向下兼容读取旧版 gzip 快照（团队共享建议全员升级至 v0.5.4+），关闭浏览器（含窗口 [X]、删除环境或退出应用）自动回传会话快照，另一台设备下次启动时拉起。每 ${METADATA_SYNC_INTERVAL_SEC} 秒后台同步的是环境配置、代理与扩展，不包含正在打开的 Cookie/历史快照。环境档案中的账号会随配置加密同步；浏览器里保存的密码数据库（Login Data / Web Data）不会进入团队快照，并保留在本机。Linux Cookie 密钥由桌面 Secret Service 保护；服务不可用时不会降级到 basic 密码存储。配合环境独占锁（TTL ${LEASE_TTL_SEC}s / ${LEASE_HEARTBEAT_INTERVAL_SEC}s 心跳续租）与 29 类责任追踪审计表（含 UTF-8 BOM CSV 报表导出），减少多人撞号与操作扯皮。`
     ],
     tip: '外贸团队建议：1 台主力主机开服 + Tailscale 组网，或 1 台百元级 1H1G 轻量服务器即可支撑全团队端到端加密协同。'
   },

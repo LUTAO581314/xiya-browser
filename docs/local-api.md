@@ -1,8 +1,8 @@
 # Xiya Browser 本地接口与 41-MCP 文档（v0.5.4）
 
-Xiya 在桌面端进程内同时提供 **Local REST API (v1)** 与 **MCP (Model Context Protocol, JSON-RPC 2.0 over HTTP)**；成员、独占锁、团队加密同步、Team Hub 媒体协同与团队中继云手机由 `Team Server v0.8.0` 提供（旧版 v0.7.1 不包含 `/api/v1/relay/edge/*` 云手机中继接口）。
+Xiya 在桌面端进程内同时提供 **Local REST API (v1)** 与 **MCP (Model Context Protocol, JSON-RPC 2.0 over HTTP)**；成员、独占锁、团队加密同步、Team Hub 媒体协同与团队中继云手机由 **`Team Server v0.8.2`** 提供（`v0.8.0+` 起支持 `/api/v1/relay/edge/*` 与 `ws_bin_v2`，`v0.8.1+` 起支持 `operator` 自有环境/代理上传，**强烈建议升级至 `v0.8.2`** 以启用中继网关强鉴权/RBAC、`ws_bin_v2` `256` 帧 / `8 MiB` 背压与 `owner/admin` 专属审计日志；旧版 `v0.7.1` 不包含云手机中继接口）。
 
-团队共享云手机（v0.5.0 新增，需 Team Server v0.8.0）：`GET /api/v1/relay/edge/hosts`、`ANY /api/v1/relay/edge/{relay_host_id}/{*rest}`、`GET /api/v1/relay/edge/{relay_host_id}/ws/*rest` 均走 `Authorization: Bearer`；video/touch 使用 `ws_bin_v2` 有序无损通道，1 路 H.264 建议带宽 ≥2 Mbps，小带宽/慢消费者可降级低带宽截图操控；`viewer` 只读且 `touch` 返回 `403 REMOTE_ROLE_FORBIDDEN`，`operator` 持 90s TTL 独占锁；老 Team Server v0.7.1 返回 `requires Team Server v0.8.0` 升级提示。
+团队共享云手机（v0.5.0 新增，强烈建议 Team Server v0.8.2）：`GET /api/v1/relay/edge/hosts`、`ANY /api/v1/relay/edge/{relay_host_id}/{*rest}`、`GET /api/v1/relay/edge/{relay_host_id}/ws/*rest` 均走 `Authorization: Bearer`；video/touch 等有序流使用 `ws_bin_v2` 有序无损通道（`256` 帧 / `8 MiB` 有界 FIFO，慢消费者主动发送 WebSocket `1013 ordered_stream_slow` 关闭），1 路 H.264 建议带宽 ≥2 Mbps，小带宽/慢消费者可降级低带宽截图操控；`viewer` 只读且 `touch` 返回 `403 REMOTE_ROLE_FORBIDDEN`，`operator` 持 90s TTL 独占锁；老 Team Server v0.7.1 返回 `requires Team Server v0.8.0` 升级提示。
 
 ---
 
@@ -76,6 +76,10 @@ Xiya 在桌面端进程内同时提供 **Local REST API (v1)** 与 **MCP (Model 
 - **常驻 CDP 仿真守护**：`agent` 会话启动后后台维持长驻 CDP 连接保持 `Emulation.setFocusEmulationEnabled`、经纬度与时区持续生效，并结合 Kernel 148 原生 `--timezone` 与 `--webrtc-ip-handling-policy=disable_non_proxied_udp`（v0.3.1 起已移除内核零引用的 `--fingerprint-location` 参数，地理坐标由 CDP 仿真守护维持）。
 - **错误码与重试准则**：遇到 `409 NEEDS_HUMAN_TAKEOVER` 或 `429 RATE_LIMIT_COOLDOWN` 必须立即停手交由人工接管或等待冷却；`xiya-agent-sdk.mjs` 默认仅对只读接口自动退避重试，不对点击/输入/上传等非幂等动作在超时后重放。
 
+---
+
+## 5. 官方 SDK 与 CLI 自测
+
 ```powershell
 node tools/local-api/xiya-client.mjs health
 node tools/local-api/xiya-client.mjs tools
@@ -133,7 +137,29 @@ node --test tools/local-api/xiya-agent-sdk.test.mjs
   - 资源发布同样校验扩展仅管理员、自有资源与授权分组（`resource_not_owned` / `group_not_allowed` / `resource_kind_forbidden`）；`operator` 不具备生成团队密钥、取消共享、删除团队资产与批量重发权限。
 - **前端权限**：区分 `isTeamAdmin`（`owner/admin`）与 `canShareOwnProfile`（`owner/admin/operator`）；`operator` 仅在未共享本机环境或 `createdBy === userId` 的自建环境显示共享/上传更新入口，分组选择器仅展示授权分组（空则禁用并提示联系管理员）；他人环境保留启动、快照同步，不显示覆盖/删除/取消共享；扩展页仍仅 `owner/admin` 显示共享；代理页允许 `operator` 共享自己新建/未共享代理到授权分组。
 
-## 8. v0.5.4 安全加固与参数校验前置（MCP-ORD-001 / K30-SEC-001）
+## 8. v0.5.4 安全加固、协议契约与性能 Phase 1（Team Server v0.8.2）
 
-- **`MCP-ORD-001` 参数校验前置**：`download_team_media`（`saveAsPath` 路径穿越）、`edge_upload_file_batch`（目标路径穿越）、`edge_gps_inject`（经纬度越界）、`edge_proxy_get`（非法 `dbId`）在单机模式或宿主机存在性检查之前执行本地参数校验，任何状态下均稳定返回 `INVALID_INPUT`。
-- **`K30-SEC-001` 出口脱敏与审计权限**：K30 概览与全部 IPC / Local API / MCP 出口剥离 `adi_pass` / `adiPass` / `s5_text` / `s5Text`；配套 Team Server `v0.8.2` 将 `GET /api/v1/audit-logs` 收紧为仅 `owner/admin` 可访问。
+- **`TS-SEC-001` 反向中继网关鉴权与 RBAC**：
+  - 仅 `GET` / `HEAD` `/remote` 与 `/remote/` 保留公开（静态登录壳）；所有 `/relay/:host_id/remote/api/*`、`/relay/:host_id/remote/ws/*` 与其他路径必须携带有效 `Authorization: Bearer` Team Session Token（缺失/无效返回 `401`）。
+  - 路径规范化拒绝 `..`、`\`、`\0`、`//` 与编码穿越（`%2e`、`%2f`、`%5c`、`%00`），统一返回 `400`。
+  - 网关无条件剥离客户端伪造的 `x-xiya-team-*` 与 `x-xiya-relay-*` 请求头，并由服务端按认证主体注入可信 `x-xiya-team-user-id`、`x-xiya-team-username`、`x-xiya-team-role`。
+  - 网关 RBAC 拦截（非法透传到达宿主机次数为 `0`）：`viewer` 写方法（`POST`/`PUT`/`PATCH`/`DELETE`）与 `touch`/`input` 返回 `403 REMOTE_ROLE_FORBIDDEN`；非管理员访问 `/shell`、`/adb`、`adb_*`、`adb-*` 返回 `403 REMOTE_ADMIN_REQUIRED`；跨组 `group=`/`profiles/{id}`/`screencast/{id}`/`resources/{kind}/{id}` 返回 `403 REMOTE_GROUP_FORBIDDEN`；未共享云机宿主返回 `403 edge_host_not_shared`。
+- **`TS-PERF-001` `ws_bin_v2` 有序无损流与慢消费者背压**：
+  - 有序流与合并丢帧媒体流严格分离：`/remote/ws/screencast/` 走 `LatestFrameSlot`；`ws_bin_v2` 有序通道（如 K30 video/touch）使用有界 FIFO（`ORDERED_MAX_FRAMES = 256`、`ORDERED_MAX_BYTES = 8 MiB`，上游等待超时 `ORDERED_SLOW_TIMEOUT = 5s`），绝不覆盖或丢弃中间帧。
+  - 当慢消费者出站队列满时，流进入 poisoned 状态，通知宿主机 `ws_close`（`ordered_stream_slow`），并向客户端发送 WebSocket Close **`1013 ordered_stream_slow`** 后回收连接。
+- **`K30-SEC-001` 出口脱敏与审计权限收紧**：
+  - `k30_host_overview` 与全部 K30 IPC / Local API / MCP 出口统一执行脱敏，彻底剥离 `adi_pass`、`adiPass`、`s5_text`、`s5Text`。
+  - Team Server `v0.8.2` 将 `GET /api/v1/audit-logs` 收紧为仅 `owner`/`admin` 可访问（`viewer`/`operator` 返回 `403`）；底层 `audit::list` 亦严格将非管理员查询范围限定为 `actor_id = viewer.id`。
+- **`MCP-ORD-001` 参数校验前置**：
+  - `download_team_media`（`saveAsPath` 路径穿越或超出沙箱目录）在单机模式/登录态检查前返回 JSON-RPC `-32602` + `INVALID_INPUT`。
+  - `edge_upload_file_batch`（目标路径穿越）、`edge_gps_inject`（经纬度越界 `[-90, 90]` / `[-180, 180]`）、`edge_proxy_get`（非法 `dbId`）在宿主机存在性检查前返回工具错误（`isError: true`）+ `INVALID_INPUT`。
+- **`S1-BUG-001` Chromium 148 TextMetrics 补丁与只读兜底**：
+  - 构建期脚本 `tools/patch-kernel-148-textmetrics.ps1` 已接入 `windows-release.yml`（发版 MSI 内置已补丁 `chrome.dll`）。
+  - 运行期若检测到目标 `chrome.dll` 未补丁且原目录只读（如 `Program Files`），不再静默忽略，自动暂存至可写短路径 `%LOCALAPPDATA%\XiyaBrowser\kr\<hash>\`、清除只读位并完成补丁校验；仍失败则 fail-closed 返回 `KERNEL_HOTFIX_FAILED`。
+- **`S1-NOTE-002` `proxy_bridge` 明文 HTTP 半关闭修复**：
+  - 明文 HTTP GET 经 SOCKS5 / `sing-box` 转发时启用 `TCP_NODELAY`，发送完请求体后执行 `flush()` 而非过早 `upstream_writer.shutdown()`，待完整响应回传后再关闭双向连接；保留 `502` + `X-Xiya-Kill-Switch: engaged` 硬熔断红线。
+- **Cookie 同步就绪与性能 Phase 1 契约**：
+  - `export_cookies_with_readiness`：当持久化 Cookies 库非空时最多重试 `6` 次（间隔 `200ms`）并回退页面级 `Network.getAllCookies`，始终返回标准 JSON 数组（不返回 `null`）。
+  - 代理测活采用 Happy Eyeballs 并发竞速（`PROBE_QUORUM_HITS = 2`、`750ms` 次包宽限期）+ `10s` SHA-256 负缓存。
+  - 团队会话快照改用 **`zstd` level 3** 编码（解码自动识别 `zstd` 与旧版 `gzip` 魔数；同一团队共享快照需统一升级至 `v0.5.4+`），并增加在途上传并发合并与 `800ms` 自动共享防抖。
+  - K30 批量出网拨测队列（`BoundedProbeQueue`）默认并发度由 `2` 提升至 `5`。

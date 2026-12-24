@@ -44,11 +44,11 @@ Xiya Browser 的选择是：**把执行底座做成开源、免费、可商用�
 
 ### 1. PC + 物理云手机统一防关联阵地
 
-- **PC 指纹浏览器**：内置 **FingerprintChromium 148**（`148.0.7778.215`），为每个环境生成独立用户目录、独立 `--fingerprint` 种子、6 源 GeoIP 多数投票时区/语言对齐，以及本地代理硬熔断（Proxy Kill-Switch）——代理失效时直接阻断，绝不回退真实本地 IP。
+- **PC 指纹浏览器**：内置 **FingerprintChromium 148**（`148.0.7778.215`），构建期预置 `chrome.dll` TextMetrics 补丁（`tools/patch-kernel-148-textmetrics.ps1`）并在只读安装目录下提供可写短路径兜底（`S1-BUG-001`）；为每个环境生成独立用户目录、独立 `--fingerprint` 种子、6 源 GeoIP 多数投票时区/语言对齐、Happy Eyeballs 并发测活竞速（`10s` 负缓存），支持统一 `Relay + Exit`（`VLESS + Reality` 经受管 `sing-box 1.14.8`，零本机 VPN/TUN），以及本地代理硬熔断（Proxy Kill-Switch）——代理失效时直接阻断，绝不回退真实本地 IP。
 - **VMOS Edge K30 物理云手机**：把局域网内的 K30 边缘实机接入同一个控制台，统一管理实例生命周期（创建/启停/重启/克隆/重置/一键新机/ADB）、**H.264 实时投屏（1~4 路并排）、原生多指触控与一键群控**。
 - **一机一双跳纯净 IP**：云手机实例使用 K30 内置 mihomo TPROXY 透明代理（每实例独立 FFI mihomo；fail-close、容器禁 IPv6）；支持「VPN 订阅节点作为高速中转 `transit` + 静态住宅 SOCKS5 作为落地出口」双跳链路，并可通过真实出网拨测显示**出口 IP、归属国家/地区/城市、延迟与失败原因**。
 - **宿主机运维可视化**：K30 的 CPU / 内存 / **主存储 `/userdata`** / 温度 / Swap 水位 / 实例数一屏可见；Swap 按压力分级提示（zram 场景优先停闲置云机，不建议盲目扩容）；内置「批量测出网」。
-- **团队共享云手机中继（v0.5.0 新增）**：宿主机在「云手机」页勾选「通过 Team Server 反向中继共享给团队成员」后，异地成员在自己桌面端的「云手机」页直接选择「团队中继共享」宿主机即可使用，**无需暴露 K30 内网地址或任何公网端口**；新 `ws_bin_v2` 有序无损二进制通道（512 帧 / 16 MiB 有界队列）承载 H.264 视频与触控，同一云机只允许 1 名成员持有触控独占锁，`viewer` 只读观看。**该功能需 Team Server 同步升级到 v0.8.0**；1 路 H.264 投屏建议带宽 ≥2 Mbps，小带宽或慢消费者断开时可一键降级到截图操控模式。中继模式下成员端不提供 ADB 连接（`403 EDGE_RELAY_UNSUPPORTED`，不下发宿主内网地址）；远程 Shell 仅团队 owner/admin 可执行（operator 返回 `403 REMOTE_ADMIN_REQUIRED`，viewer 返回 `403 REMOTE_ROLE_FORBIDDEN`），截图操控兜底走受控输入接口；实时投屏顶栏的「中继延迟」仅表示本机桥接 ↔ Team Server 的 WebSocket RTT，不代表 K30 端到端或解码延迟。
+- **团队共享云手机中继（v0.5.0 新增，强烈建议 Team Server v0.8.2）**：宿主机在「云手机」页勾选「通过 Team Server 反向中继共享给团队成员」后，异地成员在自己桌面端的「云手机」页直接选择「团队中继共享」宿主机即可使用，**无需暴露 K30 内网地址或任何公网端口**；`ws_bin_v2` 有序无损二进制通道（`256` 帧 / `8 MiB` 有界 FIFO，慢消费者触发 WebSocket `1013 ordered_stream_slow` 关闭）承载 H.264 视频与触控，同一云机只允许 1 名成员持有触控独占锁，`viewer` 只读观看；网关层强制 Bearer 鉴权、剥离伪造 `x-xiya-team-*` / `x-xiya-relay-*` 头并执行 RBAC。**最低需 Team Server v0.8.0，强烈建议同步升级至 v0.8.2**（启用 `TS-SEC-001`、`TS-PERF-001` 与 `K30-SEC-001`）；1 路 H.264 投屏建议带宽 ≥2 Mbps，小带宽或慢消费者断开时可一键降级到截图操控模式。中继模式下成员端不提供 ADB 连接（`403 EDGE_RELAY_UNSUPPORTED`，不下发宿主内网地址）；远程 Shell 仅团队 owner/admin 可执行（operator 返回 `403 REMOTE_ADMIN_REQUIRED`，viewer 返回 `403 REMOTE_ROLE_FORBIDDEN`），截图操控兜底走受控输入接口；实时投屏顶栏的「中继延迟」仅表示本机桥接 ↔ Team Server 的 WebSocket RTT，不代表 K30 端到端或解码延迟。
 
 ### 2. 原生 AI 自动化“机械手”（41 工具 MCP）
 
@@ -60,8 +60,8 @@ Xiya Browser 的选择是：**把执行底座做成开源、免费、可商用�
 ### 3. 数据私有的低成本团队协作
 
 - **1 核 1G 自托管**：Team Server 纯 Rust 单二进制 + SQLite，1 核 1G Linux VPS 一键安装；桌面端也可本机一键开服。
-- **端到端加密（E2EE）**：服务端不接收 Vault Key 或明文 Cookie；桌面端以 AES-256-GCM 加密白名单会话文件；**团队快照只同步会话白名单数据（Cookies、历史记录 History、书签 Bookmarks、Visited Links、Local Storage / Session Storage / IndexedDB、扩展设置与 Preferences），不同步浏览器保存的密码数据库 `Login Data` 与 `Web Data`**。
-- **防撞号与可追溯**：环境独占锁（TTL 90s + 心跳续租）、4 角色 RBAC、29 类责任追踪审计 + CSV 导出、微信一键邀请码接入。
+- **端到端加密（E2EE）**：服务端不接收 Vault Key 或明文 Cookie；桌面端以 `zstd` level 3 压缩（向下兼容读取旧版 `gzip` 快照，团队共享建议全员升级至 **v0.5.4+**）并以 AES-256-GCM 加密白名单会话文件，支持上传并发合并与 `800ms` 自动共享防抖；**团队快照只同步会话白名单数据（Cookies、历史记录 History、书签 Bookmarks、Visited Links、Local Storage / Session Storage / IndexedDB、扩展设置与 Preferences），不同步浏览器保存的密码数据库 `Login Data` 与 `Web Data`**。
+- **防撞号与可追溯**：环境独占锁（TTL 90s + 心跳续租）、4 角色 RBAC（`v0.5.3` / `v0.8.1` 起允许 `operator` 在授权分组内上传自有环境与代理，扩展共享/删除/密钥生成仍限 Owner/Admin）、29 类责任追踪审计（`v0.8.2` 起 `GET /api/v1/audit-logs` 仅 `owner/admin` 可查）+ CSV 导出、微信一键邀请码接入。
 - **零公网端口远程监工台 3.0**：PC 与云手机远程面板（`/remote/api/edge/*`），优先经 Team Server `ws_bin_v1` / `ws_bin_v2` 反向中继让主机主动外连；**无需把 K30 的 `18182` / `18185` 暴露到公网**。团队中继云手机完整使用说明见下方「团队共享云手机」。
 
 <a id="value"></a>
@@ -117,7 +117,7 @@ Xiya Browser 的选择是：**把执行底座做成开源、免费、可商用�
 > 示例中：`SG-Transit-VLESS`（订阅节点，作为中转）→ `TH-Residential-SOCKS5`（静态住宅 SOCKS5，作为落地出口，示例 IP `203.0.113.42`）。
 > K30 会在下发时自动为 exit 注入 `dialer-proxy` 指向 transit；实机直接出网的是落地 IP，而不是你的真实网络或中转节点 IP。
 
-1. **添加宿主机**：打开左侧栏「**云手机**」，添加局域网内的 VMOS Edge K30 地址（示例 `http://192.168.1.106:18182`），即可看到心跳、CPU / 内存 / 主存储（`/userdata`）/ 温度、镜像与机型（ADI）。
+1. **添加宿主机**：打开左侧栏「**云手机**」，添加局域网内的 VMOS Edge K30 地址（示例 `http://198.51.100.10:18182`），即可看到心跳、CPU / 内存 / 主存储（`/userdata`）/ 温度、镜像与机型（ADI）。
 2. **创建或管理实例**：点击「+ 创建云机」拉取镜像与 ADI 机型列表；对已有实例可启停、重启、重置、克隆、一键新机、实时截图预览、复制 ADB 命令，以及打开 H.264 投屏/群控工作台。
 3. **准备节点**：在「**网络代理**」管理中导入 HTTP / SOCKS5 静态代理，或打开「VPN 订阅导入」粘贴订阅链接 / 明文节点 URI / Base64 / Clash YAML（支持明文 URI、Base64、Clash 单行/多行块级 YAML；仅允许 `http://` / `https://`，拒绝 `file://` 与回环地址，节点加密保存在本机）。
 4. **绑定一机一双跳代理**：在「网络代理」行内点击「**云手机**」批量绑定，或在云手机行内「代理节点（点击快选）」选择：先把 VPN 订阅节点作为 `transit`，再选择静态住宅 SOCKS5 作为 `exit`（示例 `SG-Transit-VLESS` → `TH-Residential-SOCKS5`），默认附带局域网直连白名单；遇到旧版 `409 legacy proxy in use` 时界面会提示确认后再清理旧版代理并切换。
@@ -129,7 +129,7 @@ Xiya Browser 的选择是：**把执行底座做成开源、免费、可商用�
 > - `cbs_proxy_get` 恒报 `engineType=1 / applied_rev=0` 仅作固件诊断；真实生效字段是请求中的 `nodes`（单跳 `[exit]`，双跳 `[transit, exit]`）。当前版本已修复 `ws-opts` / `skip-cert-verify` / SOCKS5 `username` 等字段透传。
 > - **不要手动点击「停止代理」来切换节点**：停止代理是 fail-open，会把实例恢复宿主机直连；直接选新节点即可。客户端会按固件引擎能力安全重绑（`engineType=2` 原子覆盖；`engineType=1` 固件先清理旧绑定再下发，避免直接覆盖造成直连回落）。
 > - 宿主机运维：主存储 `/userdata` 由 CBS `mmc_*` 字段展示（可能是系统 NVMe SSD 或板载 eMMC）；只有挂载额外扩展数据盘时才显示扩展盘。Swap 满时先看内存水位，zram 场景优先停闲置云机，不建议盲目扩容 zram。
-> - **团队中继与 v0.5.0 体验修复**：经 Team Server 中继共享的云手机，成员端访问 ADB 返回 `403 EDGE_RELAY_UNSUPPORTED`、Shell 仅 owner/admin 可用（operator 返回 `403 REMOTE_ADMIN_REQUIRED`，viewer 返回 `403 REMOTE_ROLE_FORBIDDEN`），投屏顶栏「中继延迟」仅是本机桥接 ↔ Team Server 的 WebSocket RTT。v0.5.0 同时修复 Windows 超长内核路径启动（自动缓存到 `%LOCALAPPDATA%\XiyaBrowser\kr` 并给出退出码诊断）、弹窗 Esc 统一关闭（含 IME/写操作保护）、宿主机离线误报「尚未导入镜像」、代理拨测错误分类汇总与长文本截断、本机 Team Server 回环绑定误列局域网地址、以及原始 JSON/IPC 错误直接展示等问题。
+> - **团队中继与 v0.5.4 体验加固**：经 Team Server 中继共享的云手机，成员端访问 ADB 返回 `403 EDGE_RELAY_UNSUPPORTED`、Shell 仅 owner/admin 可用（operator 返回 `403 REMOTE_ADMIN_REQUIRED`，viewer 返回 `403 REMOTE_ROLE_FORBIDDEN`），投屏顶栏「中继延迟」仅是本机桥接 ↔ Team Server 的 WebSocket RTT。`v0.5.4` 新增 K30 批量出网拨测默认并发度 `5`、Portal 化 `...` 行操作菜单（11 项完整可见不被裁切）、`adi_pass` / `s5_text` 全出口脱敏、`proxy_bridge` SOCKS5 / `sing-box` 明文 HTTP GET 半关闭修复，以及 `MCP-ORD-001` 参数校验前置（`INVALID_INPUT`）；并保留超长内核路径短路径缓存（`%LOCALAPPDATA%\XiyaBrowser\kr`）、弹窗 Esc 保护、代理拨测错误分类与 `formatReadableError` 可读错误解包。
 
 <a id="mcp"></a>
 ## AI 41-MCP 接入
@@ -141,10 +141,10 @@ Xiya Browser 的选择是：**把执行底座做成开源、免费、可商用�
 - **官方 VMOS Control MCP SSE**：云手机工具与配置会自动附带官方 SSE 地址，见 [docs/vmos-edge-mcp-and-skills.md](docs/vmos-edge-mcp-and-skills.md)。
 
 <a id="team"></a>
-## 自托管团队协作（Team Server v0.8.0）
+## 自托管团队协作（Team Server v0.8.2）
 
-- **Team Server**（`apps/team-server`，纯 Rust 单二进制 + 内嵌 SQLite，AGPL-3.0）：4 角色 RBAC（服务端强制）、Argon2id 密码、Session Token 仅存 SHA-256、环境独占锁（TTL 90s + 心跳续租 + 管理员强制解锁）、乐观锁（`expectedRevision`）、29 类责任追踪审计 + CSV 导出。
-- **明确同步边界**：服务端绝不接收 Vault Key 或明文 Cookie；桌面端使用 AES-256-GCM 加密白名单会话文件（Cookies / History / Bookmarks / Visited Links / Local Storage / Session Storage / IndexedDB / Preferences 等）。**浏览器「保存的密码」（`Login Data`）与 `Web Data` 不属于团队会话快照，始终保留在各设备本机**。
+- **Team Server**（`apps/team-server`，纯 Rust 单二进制 + 内嵌 SQLite，AGPL-3.0）：4 角色 RBAC（服务端强制，支持 `operator` 上传自有环境/代理，扩展共享与删除资产限 Owner/Admin）、Argon2id 密码、Session Token 仅存 SHA-256、环境独占锁（TTL 90s + 心跳续租 + 管理员强制解锁）、乐观锁（`expectedRevision`）、29 类责任追踪审计（`GET /api/v1/audit-logs` 仅 `owner/admin` 可访问，`viewer`/`operator` 返回 `403`）+ CSV 导出。
+- **明确同步边界**：服务端绝不接收 Vault Key 或明文 Cookie；桌面端使用 `zstd` level 3 压缩（向下兼容读取旧版 `gzip` 快照；同一团队建议全员升级至 **v0.5.4+**）与 AES-256-GCM 加密白名单会话文件（Cookies / History / Bookmarks / Visited Links / Local Storage / Session Storage / IndexedDB / Preferences 等），并启用上传并发合并与 `800ms` 自动共享防抖。**浏览器「保存的密码」（`Login Data`）与 `Web Data` 不属于团队会话快照，始终保留在各设备本机**。
 - **跨平台 Cookie 便携传输**：Cookies 上传前在内存 SQLite 副本中转换为便携格式，解包时先在内存中按目标系统重新加密再原子暂存；Linux 使用桌面 Secret Service（服务不可用时拒绝启动，不降级 basic store），旧 `v10` Cookie 仅用于兼容迁移读取并保留原数据。
 - **默认关闭与一键开服**：默认 `team.enabled = false`；「团队管理 → 连接与同步」内置免命令行一键启停内嵌 Team 服务。
 
@@ -179,19 +179,19 @@ curl http://127.0.0.1:18900/health
 2. **启用反向中继（推荐）**：先在「团队管理」登录 Team Server，再开启「经 Team Server 反向中继」并填写唯一 `hostId`（如 `my-pc`）。状态变为「已连接」后，复制 `https://<team-server>/relay/<hostId>/remote` 给手机或团队成员访问。
 3. **排障**：主机离线返回 `404 host_offline`，隧道超时返回 `504 relay_timeout`；可在桌面端查看「最近错误」与「累计重连次数」。
 4. **远程云手机面板**：`/remote/api/edge/*` 复用 `check_auth` 与写操作 CSRF 校验；`viewer` 角色写操作返回 `403`；内存级独占锁 TTL 90s；自动剔除 `adi_pass` 并脱敏代理凭据。
-5. **团队中继云手机（v0.5.0 + Team Server v0.8.0）**：宿主机 `hello` 仅上报脱敏的 `sharedEdgeHosts` 摘要；成员通过 Bearer 鉴权的 `GET /api/v1/relay/edge/hosts` 发现共享宿主机，HTTP 走 `ANY /api/v1/relay/edge/{relay_host_id}/{*rest}`，投屏/触控 WebSocket 走 `GET /api/v1/relay/edge/{relay_host_id}/ws/*rest`（Token 只在 Authorization 头，不放 URL）；Team Server 剥离外部伪造的 `x-xiya-team-*` 头并注入可信成员身份，宿主机只信任本机中继隧道内带内部令牌的请求。团队中继成员访问 `/instances/{db_id}/adb` 返回 `403 EDGE_RELAY_UNSUPPORTED`（不下发宿主 LAN ADB 地址），`/instances/{db_id}/shell` 仅团队 owner/admin 可执行（operator 返回 `403 REMOTE_ADMIN_REQUIRED`，viewer 返回 `403 REMOTE_ROLE_FORBIDDEN`），operator 截图操控兜底改走受控 `POST /instances/{db_id}/input`（成员端 Tauri `k30_relay_input`）。
+5. **团队中继与网关强鉴权（v0.5.0+ / Team Server v0.8.2，最低 v0.8.0）**：`/relay/:host_id/remote/*` 与 `/relay/:host_id/remote/ws/*` 仅保留 `GET`/`HEAD` `/remote` 与 `/remote/` 登录页公开，其余全部接口强制校验 `Authorization: Bearer` 会话（未鉴权返回 `401`），路径规范化拦截 `..` / `\` / `\0` / `//` / 编码穿越（`400`），无条件剥离外部伪造 `x-xiya-team-*` / `x-xiya-relay-*` 头并由服务端注入可信身份上下文。网关层直接执行 RBAC：`viewer` 禁写操作与 `touch`/`input`（`403 REMOTE_ROLE_FORBIDDEN`），非管理员禁 `/shell` 与 `/adb`（`403 REMOTE_ADMIN_REQUIRED`），跨组资源访问返回 `403 REMOTE_GROUP_FORBIDDEN`，未共享云机宿主返回 `403 edge_host_not_shared`。宿主机 `hello` 仅上报脱敏的 `sharedEdgeHosts` 摘要；成员通过 Bearer 鉴权的 `GET /api/v1/relay/edge/hosts` 发现共享宿主机，HTTP 走 `ANY /api/v1/relay/edge/{relay_host_id}/{*rest}`，投屏/触控 WebSocket 走 `GET /api/v1/relay/edge/{relay_host_id}/ws/*rest`（Token 只在 `Authorization` 头，不放 URL）。团队中继成员访问 `/instances/{db_id}/adb` 返回 `403 EDGE_RELAY_UNSUPPORTED`（不下发宿主 LAN ADB 地址），operator 截图操控兜底改走受控 `POST /instances/{db_id}/input`（成员端 Tauri `k30_relay_input`）。
 
-## 团队共享云手机（v0.5.0 新增，需 Team Server v0.8.0）
+## 团队共享云手机（v0.5.0 新增，强烈建议 Team Server v0.8.2）
 
 让异地成员直接使用你局域网里的 K30 物理云手机，同时不暴露内网 IP、不开放公网端口、不共享代理密码：
 
-1. **升级并登录**：桌面端升级到 v0.5.0，Team Server 升级到 v0.8.0；主控电脑在「团队管理」登录并连接 Team Server。
+1. **升级并登录**：桌面端升级到 **v0.5.4**，Team Server **强烈建议升级到 v0.8.2**（最低 v0.8.0，v0.8.1 支持 operator 自有环境/代理上传，v0.8.2 补齐中继网关鉴权/RBAC、`ws_bin_v2` 背压与审计收紧）；主控电脑在「团队管理」登录并连接 Team Server。
 2. **开启远程监工与反向中继**：在「API → 远程监工」启用本地远程监工（仅监听 `127.0.0.1:18950`），再到「API → 反向中继」启用并设置唯一 `hostId`；同时在 K30 宿主机配置里勾选「通过 Team Server 反向中继共享给团队成员」。
 3. **成员零配置接入**：成员登录同一 Team Server 后打开「云手机」，宿主机下拉框的「团队中继共享（经 Team Server）」分组会出现 `中继 · @owner` 的共享宿主机；选中后即可查看实例、执行真实出网拨测、打开 H.264 实时投屏与触控，无需知道宿主局域网 IP，也无需输入远程口令。
-4. **权限与防撞车**：`viewer` 角色默认只读观看（host 端 `touch` 通道返回 `403 REMOTE_ROLE_FORBIDDEN`）；`operator` 建立 `touch` 后持有 90s TTL 独占锁（自动续租，断开自动释放），其他成员看到占用者后只读旁观；`owner / admin` 可强制接管解锁。写操作复用既有团队审计机制记录操作成员 `teamUsername`。团队中继成员端不提供 ADB 连接（返回 `403 EDGE_RELAY_UNSUPPORTED`，避免宿主局域网地址外泄）；远程 Shell 仅团队 owner/admin 可执行，operator 返回 `403 REMOTE_ADMIN_REQUIRED`、viewer 返回 `403 REMOTE_ROLE_FORBIDDEN`，低带宽截图操控兜底改走受控输入接口，不再下发任意 Shell。
-5. **带宽与降级**：1 路 H.264 投屏建议 ≥2 Mbps；Team Server 对云手机 `video/touch` 使用 `ws_bin_v2` 有序无损有界 FIFO（512 帧 / 16 MiB，不丢帧、不乱序），慢消费者队列持续打满 5s 会以 `1013 ordered_stream_slow` 明确关闭该流并释放上游连接，界面提示一键切换「低带宽截图操控模式」，不会拖垮整个主机隧道或导致 OOM。实时中继会话顶栏显示「中继延迟 xx ms」，仅标注成员本机桥接 ↔ Team Server 的 WebSocket 往返时延（无新鲜采样显示 `— ms`），不代表 K30 端到端或解码延迟。
+4. **权限与防撞车**：`viewer` 角色默认只读观看（网关与 host 端 `touch`/`input` 通道返回 `403 REMOTE_ROLE_FORBIDDEN`）；`operator` 建立 `touch` 后持有 90s TTL 独占锁（自动续租，断开自动释放），其他成员看到占用者后只读旁观；`owner / admin` 可强制接管解锁。写操作复用既有团队审计机制记录操作成员 `teamUsername`。团队中继成员端不提供 ADB 连接（返回 `403 EDGE_RELAY_UNSUPPORTED`，避免宿主局域网地址外泄）；远程 Shell 仅团队 owner/admin 可执行，operator 返回 `403 REMOTE_ADMIN_REQUIRED`、viewer 返回 `403 REMOTE_ROLE_FORBIDDEN`，低带宽截图操控兜底改走受控输入接口，不再下发任意 Shell。
+5. **带宽与降级**：1 路 H.264 投屏建议 ≥2 Mbps；Team Server v0.8.2 对 `ws_bin_v2` 有序无损通道（`video/touch` 等，与 `/remote/ws/screencast/` 的 `LatestFrameSlot` 严格分离）使用 `256` 帧 / `8 MiB` 有界 FIFO（不丢帧、不乱序，上游等待超时 `5s`），慢消费者出站队列满时主动发送 WebSocket `1013 ordered_stream_slow` 关闭并通知宿主释放上游连接，界面提示一键切换「低带宽截图操控模式」，不会拖垮整个主机隧道或导致 OOM。实时中继会话顶栏显示「中继延迟 xx ms」，仅标注成员本机桥接 ↔ Team Server 的 WebSocket 往返时延（无新鲜采样显示 `— ms`），不代表 K30 端到端或解码延迟。
 
-> 兼容性：老宿主机（仅 `ws_bin_v1`）连接 Team Server v0.8.0 不会崩溃，但共享云手机只读展示升级提示；新成员客户端连接 v0.7.1 老 Team Server 时会收到 `requires Team Server v0.8.0` 结构化升级提示。
+> 兼容性：老宿主机（仅 `ws_bin_v1`）连接 Team Server v0.8.2 不会崩溃，但共享云手机只读展示升级提示；新成员客户端连接 v0.7.1 老 Team Server 时会收到 `requires Team Server v0.8.0` 结构化升级提示。
 
 <a id="architecture"></a>
 ## 技术架构、本地开发与质量门禁
@@ -200,10 +200,10 @@ curl http://127.0.0.1:18900/health
 flowchart LR
   Desktop["Xiya 桌面端 (Tauri 2 + Rust + React)"]
   Desktop --> Kernel["FingerprintChromium 148 (独立环境 + MV3)"]
-  Desktop --> Proxy["Rust 本地代理桥 (HTTP / SOCKS5 · Kill-Switch)"]
+  Desktop --> Proxy["Rust 本地代理桥 (HTTP / SOCKS5 / Relay+Exit · Kill-Switch)"]
   Desktop --> Edge["局域网 VMOS Edge K30 (:18182 云手机 + mihomo · H.264 投屏)"]
   Desktop --> LocalAPI["Local REST API / MCP (127.0.0.1 · 41 工具)"]
-  Desktop <-->|"E2EE 同步 / 独占锁 / ws_bin_v1+v2 / edge relay"| TeamServer["自托管 Team Server v0.8.0 (Axum + SQLite)"]
+  Desktop <-->|"E2EE 同步 / 独占锁 / ws_bin_v1+v2 / edge relay"| TeamServer["自托管 Team Server v0.8.2 (Axum + SQLite)"]
   Mobile["手机 / 出差笔记本 (浏览器直连)"] <-->|"HTTPS / WSS · /relay/{hostId}/remote"| TeamServer
   Mobile -.->|"局域网 / Tailscale 直连 · :18950/remote"| Desktop
 ```
@@ -237,14 +237,14 @@ node --test apps/desktop/scripts/test-k30-pure-helpers.mjs
 <details>
 <summary><strong>底层能力明细与安全边界</strong></summary>
 
-- **单机指纹浏览器**：双主题 UI（暗夜 / 日照）、无限本地隔离环境、动态自定义分组、固定 `--fingerprint` 种子、7 标签详情抽屉；Rust 本地代理桥为每环境分配动态无密码本地端口，透明转发至带账密的上游 HTTP / SOCKS5 代理；启动前并发比对 6 家地理库（`ipwho.is` / `ip-api.com` / `ipinfo.io` / `geojs.io` / `ipquery.io` / `country.is`）按多数投票对齐时区/语言；代理连通性失败即阻断启动，启用硬代理熔断后转发桥返回 `502 X-Xiya-Kill-Switch: engaged`，绝不回退直连。Chrome 扩展库 & 内核清单：导入已解压 MV3 扩展并按平台自动挂载；`kernel/manifest.json` 记录推荐版本与下载 SHA-256。本机加密存储：Windows 走 DPAPI，Linux 走 Secret Service，macOS 走 `--use-mock-keychain`；内置六项环境自检与保留 Cookie / 登录态的无损清洗；内置 `canvas-text-fix` 扩展校准 Chromium 148 上被指纹噪声缩小的 `measureText` 文本宽度。
-- **Local REST API / MCP & 物理级 AI 拟人化**：41 工具 MCP（25 浏览器/团队 + 16 云手机 `edge_*`）；AI 频控护栏按环境配置每小时/每日动作上限、每日启动上限、静默时段与自动冷却；遇到掉线、2FA/SMS、CAPTCHA/Turnstile 或限流弹窗时立即触发 `NEEDS_HUMAN_TAKEOVER` 并推送 Webhook。详见 [docs/local-api.md](docs/local-api.md)。
-- **自托管 E2EE 团队协作**：见上方「自托管团队协作」；服务端不接收 Vault Key 或明文 Cookie；`Login Data` / `Web Data` 不在团队快照范围内。
+- **单机指纹浏览器**：双主题 UI（暗夜 / 日照）、无限本地隔离环境、动态自定义分组、固定 `--fingerprint` 种子、7 标签详情抽屉；Rust 本地代理桥为每环境分配动态无密码本地端口，支持 HTTP / SOCKS5 与统一 `Relay + Exit`（`VLESS + Reality` 经受管 `sing-box 1.14.8`，零本机 VPN/TUN），已修复明文 HTTP GET 经 SOCKS5 / `sing-box` 过早半关闭导致的 `0` 字节响应（`S1-NOTE-002`）；启动前测活采用 Happy Eyeballs 并发竞速（`PROBE_QUORUM_HITS=2`、`750ms` 宽限期）+ `10s` SHA-256 负缓存，并发比对 6 家地理库（`ipwho.is` / `ip-api.com` / `ipinfo.io` / `geojs.io` / `ipquery.io` / `country.is`）按多数投票对齐时区/语言；代理连通性失败即阻断启动，启用硬代理熔断后转发桥返回 `502 X-Xiya-Kill-Switch: engaged`，绝不回退直连。Chrome 扩展库 & 内核清单：导入已解压 MV3 扩展并按平台自动挂载；`kernel/manifest.json` 记录推荐版本与下载 SHA-256。本机加密存储：Windows 走 DPAPI，Linux 走 Secret Service，macOS 走 `--use-mock-keychain`；内置六项环境自检与保留 Cookie / 登录态的无损清洗；Chromium 148 的 TextMetrics 问题已由构建期 `tools/patch-kernel-148-textmetrics.ps1` 出厂预补丁，运行期遇到只读未补丁 `chrome.dll` 自动暂存至可写短路径 `%LOCALAPPDATA%\XiyaBrowser\kr\<hash>\` 补丁并校验（失败 fail-closed 返回 `KERNEL_HOTFIX_FAILED`），同时保留 `canvas-text-fix` 扩展。
+- **Local REST API / MCP & 物理级 AI 拟人化**：41 工具 MCP（25 浏览器/团队 + 16 云手机 `edge_*`）；`MCP-ORD-001` 前置校验保证非法路径/越界坐标/非法 `dbId` 稳定返回 `INVALID_INPUT`；AI 频控护栏按环境配置每小时/每日动作上限、每日启动上限、静默时段与自动冷却；遇到掉线、2FA/SMS、CAPTCHA/Turnstile 或限流弹窗时立即触发 `NEEDS_HUMAN_TAKEOVER` 并推送 Webhook。详见 [docs/local-api.md](docs/local-api.md)。
+- **自托管 E2EE 团队协作**：见上方「自托管团队协作」；服务端不接收 Vault Key 或明文 Cookie；`Login Data` / `Web Data` 不在团队快照范围内；`GET /api/v1/audit-logs` 仅 `owner/admin` 可查。
 - **远程监工台 3.0**：主机内置远程监工服务默认关闭，仅监听本机 / 局域网 / Tailscale；常量时间口令比对 + IP 限流 + `HttpOnly; SameSite=Strict` 会话 Cookie；单文件内嵌 HTML（`remote_ui.html`），零外部 CDN；PC 浏览器缩略图巡检墙、`XYF1` 二进制帧推送、触屏/键鼠/中文输入透传、标签页切换、清晰度调节与 5 渠道手机 Webhook 告警（飞书 / 企业微信 / Telegram / Bark / 自定义）。
-- **反向中继（PC + 云手机）**：主机仅监听 `127.0.0.1:18950`，通过团队 Token 主动外连 `/api/v1/relay/host`，公网零端口暴露；直连 `/remote` 与中继 `/relay/<hostId>/remote` 复用同一份前端页面；云手机远程接管挂载 `/remote/api/edge/*`，自动剔除 `adi_pass` 并脱敏代理凭据，`/proxies` 仅返回不含账密的节点摘要。v0.5.0 新增团队共享云手机与 `ws_bin_v2` 有序无损通道（`0x05/0x06`，512 帧 / 16 MiB 有界 FIFO，约覆盖 30fps 17 秒跨洋抖动；慢消费者 5s 断开），云手机视频/触控经 Team Server 鉴权、成员身份注入与独占锁端到端转发；宿主机严格只绑定 `127.0.0.1` 本地桥，不把 `18182` / `18185` 或 `25001` / `29001` 暴露公网。团队中继成员端不提供 ADB（`403 EDGE_RELAY_UNSUPPORTED`），Shell 仅 owner/admin（operator 返回 `403 REMOTE_ADMIN_REQUIRED`，viewer 返回 `403 REMOTE_ROLE_FORBIDDEN`），operator 截图操控走受控 `/input`；投屏顶栏「中继延迟」仅表示本机桥接 ↔ Team Server 的 WebSocket RTT，上游 K30 WebSocket 已禁用 Nagle（`disable_nagle=true`）以降低小帧/关键帧延迟。
-- **K30 云手机代理口径**：CBS `1.1.9.3.1` bridge 实例实际由 `engineType=1` 的 FFI 单实例 mihomo 承载（并非 `shared-mihomo`，每实例独立 `mihomo.json`）；`cbs_proxy_get` 恒报 `engineType=1 / applied_rev=0` 仅作诊断；真实生效字段是请求中的 `nodes`（单跳 `[exit]`，双跳 `[transit, exit]`，K30 自动为 exit 注入 `dialer-proxy`）；已修复 `ws-opts` / `skip-cert-verify` / SOCKS5 `username` 等字段透传，并支持「VPN 订阅节点中转 → 静态 SOCKS5 落地」双跳链路。
+- **反向中继（PC + 云手机）**：主机仅监听 `127.0.0.1:18950`，通过团队 Token 主动外连 `/api/v1/relay/host`，公网零端口暴露；直连 `/remote` 与中继 `/relay/<hostId>/remote` 复用同一份前端页面；Team Server v0.8.2 在网关层强制 Bearer 鉴权（仅 `GET`/`HEAD` `/remote` 与 `/remote/` 公开）、路径穿越校验、剥离伪造 `x-xiya-team-*` / `x-xiya-relay-*` 头与 RBAC；云手机远程接管挂载 `/remote/api/edge/*`，所有 IPC / Local API / MCP 出口统一剥离 `adi_pass` / `adiPass` / `s5_text` / `s5Text`。`ws_bin_v2` 有序无损通道（`0x05/0x06`）严格与 `/remote/ws/screencast/` 合并丢帧槽分离，使用 `256` 帧 / `8 MiB` 有界 FIFO（上游等待超时 `5s`），慢消费者触发 WebSocket `1013 ordered_stream_slow` 关闭并通知宿主回收；宿主机严格只绑定 `127.0.0.1` 本地桥，不把 `18182` / `18185` 或 `25001` / `29001` 暴露公网。团队中继成员端不提供 ADB（`403 EDGE_RELAY_UNSUPPORTED`），Shell 仅 owner/admin（operator 返回 `403 REMOTE_ADMIN_REQUIRED`，viewer 返回 `403 REMOTE_ROLE_FORBIDDEN`），operator 截图操控走受控 `/input`；投屏顶栏「中继延迟」仅表示本机桥接 ↔ Team Server 的 WebSocket RTT，上游 K30 WebSocket 已禁用 Nagle（`disable_nagle=true`）以降低小帧/关键帧延迟。
+- **K30 云手机代理口径**：CBS `1.1.9.3.1` bridge 实例实际由 `engineType=1` 的 FFI 单实例 mihomo 承载（并非 `shared-mihomo`，每实例独立 `mihomo.json`）；`cbs_proxy_get` 恒报 `engineType=1 / applied_rev=0` 仅作诊断；真实生效字段是请求中的 `nodes`（单跳 `[exit]`，双跳 `[transit, exit]`，K30 自动为 exit 注入 `dialer-proxy`）；已修复 `ws-opts` / `skip-cert-verify` / SOCKS5 `username` 等字段透传，并支持「VPN 订阅节点中转 → 静态 SOCKS5 落地」双跳链路；批量出网拨测默认并发度为 `5`。
 - **应用更新与多语言字体兼容**：检查更新对照 GitHub Releases 最新版本；Windows x64 支持下载并校验 SHA-256；多语言字体兼容默认开启，使用系统字体回退，避免字体过滤导致中日韩及南亚/东南亚文字方框。
-- **诚实限制声明**：macOS 包临时签名、未通过 Apple 公证、不支持 Intel；Linux Cookie 依赖 Secret Service；当前 VPN 节点用于云手机内置 mihomo，PC Chromium 仍走 HTTP / SOCKS5 代理桥；不要将 K30 的 `18182` / `18185` 暴露公网。
+- **诚实限制声明**：macOS 包临时签名、未通过 Apple 公证、不支持 Intel；Linux Cookie 依赖 Secret Service；PC Chromium 支持 HTTP / SOCKS5 代理桥与统一 `Relay + Exit`（`VLESS + Reality` 经受管 `sing-box 1.14.8`，零本机 VPN/TUN），其余 VPN 订阅协议（`hysteria2` / `shadowsocks` / `vmess`）仍仅用于云手机内置 mihomo；`v0.5.4` 写入 `zstd` 快照并兼容读取旧版 `gzip` 快照，团队成员间共享快照需统一升级至 `v0.5.4+`；不要将 K30 的 `18182` / `18185` 暴露公网。
 
 </details>
 

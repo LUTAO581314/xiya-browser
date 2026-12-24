@@ -16,6 +16,7 @@
 - **兼容性说明**：
   - **强烈建议同步升级 Team Server 至 v0.8.2** 以启用中继网关鉴权/RBAC（`TS-SEC-001`）、审计权限收紧（`K30-SEC-001`）与 `ws_bin_v2` 背压保护（`TS-PERF-001`）。
   - 桌面端 **v0.5.4** 使用 `zstd` 写入团队快照并向下兼容读取旧版 `gzip` 快照；同一团队共享快照时建议全员升级至 **v0.5.4**（旧版桌面端无法解压 `zstd` 快照）。
+- **测试**：本地门禁全绿（`apps/team-server` `cargo test --locked` 59 通过 / 1 忽略，`apps/desktop/src-tauri` 403 通过 / 11 忽略，前端 `tsc + vite build` 与纯函数测试 46/46，Local API SDK 10 通过 / 1 跳过，质量门禁 9/9 单测通过）；PR #22 `CI`、`windows-release.yml`、`unix.yml`（Ubuntu 24.04 + macOS ARM64）及 `publish-release.yml`（静态 musl + 5 资产上传）均通过；真实局域网 K30 写操作与 8 机并发-5 墙钟实测、忽略式真机 E2E 与 `relay_http_roundtrip_e2e` 未运行。
 
 ## 0.5.3（2026-12-24）
 

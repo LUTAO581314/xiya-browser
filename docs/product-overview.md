@@ -41,8 +41,8 @@ Xiya Browser 把执行底座做成**开源、免费、可商用（AGPL-3.0）**�
 ### 形态一：单机免费版（PC 指纹浏览器）
 
 - 开源、免费、可商用（遵守 AGPL-3.0 开源义务），安装即可在本地使用。
-- 内置 **FingerprintChromium 148**，每个环境独立用户目录、独立指纹种子、时区/语言/硬件指纹自动对齐。
-- 本地代理硬熔断（Proxy Kill-Switch）：代理失效即阻断，不把真实本地 IP 暴露给海外平台。
+- 内置 **FingerprintChromium 148**（出厂预置 TextMetrics 防检测补丁，只读目录自动短路径兜底），每个环境独立用户目录、独立指纹种子、时区/语言/硬件指纹自动对齐。
+- 支持 HTTP / SOCKS5 代理桥与统一 `Relay + Exit`（`VLESS + Reality`，零本机 VPN/TUN），配合并发测活竞速与本地代理硬熔断（Proxy Kill-Switch）：代理失效即阻断，不把真实本地 IP 暴露给海外平台。
 - 本机加密存储（Windows DPAPI / Linux Secret Service / macOS 本地密钥），配置与 Cookie 不依赖任何第三方云服务。
 - 适用：需要先把 PC 账号环境安全隔离、自己掌握登录态的团队。
 
@@ -52,24 +52,24 @@ Xiya Browser 把执行底座做成**开源、免费、可商用（AGPL-3.0）**�
 - **H.264 实时投屏工作台**：支持 1~4 路并排、原生多指触控与一键群控。
 - **一机一双跳纯净 IP**：云手机实例默认使用 fail-close TPROXY 透明代理；支持「VPN 订阅节点作为高速中转 `transit` + 静态住宅 SOCKS5 作为落地出口」双跳链路。
 - 宿主机可视化：CPU / 内存 / 主存储 `/userdata` / 温度 / Swap 水位 / 实例数；Swap 告警按内存压力分级，zram 场景优先停闲置云机而非盲目扩容。
-- **真实出网拨测**：显示脱敏出口 IP、归属国家/地区/城市、延迟与失败原因，支持批量测出网；`anytls` / `trojan` 固件不兼容会红标提示。
-- **团队共享云手机中继（v0.5.2 新增，需 Team Server v0.8.0）**：宿主机显式开启「通过 Team Server 反向中继共享给团队成员」后，异地成员在自己的桌面端「云手机」页即可看到共享宿主机，零配置打开 H.264 实时投屏与触控，无需暴露 K30 内网 IP 或公网端口；`viewer` 只读观看且 `touch` 返回 `403 REMOTE_ROLE_FORBIDDEN`，`operator` 通过 90s 独占锁防撞车，`owner/admin` 可强制接管；视频/触控走 Team Server v0.8.0 的 `ws_bin_v2` 有序无损通道。1 路 H.264 建议带宽 ≥2 Mbps，小带宽可一键降级截图操控；老 Team Server v0.7.1 仅支持既有 PC 反向中继与团队协作，成员端会收到 `requires Team Server v0.8.0` 结构化升级提示。
+- **真实出网拨测与凭据脱敏**：显示脱敏出口 IP、归属国家/地区/城市、延迟与失败原因，支持并发 5 批量测出网；`adi_pass` / `s5_text` 等敏感字段在全部出口自动剥离；`anytls` / `trojan` 固件不兼容会红标提示。
+- **团队共享云手机中继（v0.5.0 新增，v0.5.4 / Team Server v0.8.2 完成强鉴权与背压加固）**：宿主机显式开启「通过 Team Server 反向中继共享给团队成员」后，异地成员在自己的桌面端「云手机」页即可看到共享宿主机，零配置打开 H.264 实时投屏与触控，无需暴露 K30 内网 IP 或公网端口；网关强制 Bearer 会话鉴权并剥离伪造身份头，`viewer` 只读观看且 `touch` 返回 `403 REMOTE_ROLE_FORBIDDEN`，`operator` 通过 90s 独占锁防撞车，`owner/admin` 可强制接管；视频/触控走 `ws_bin_v2` 有序无损通道（`256` 帧 / `8 MiB`，慢消费者 `1013 ordered_stream_slow` 主动关闭）。1 路 H.264 建议带宽 ≥2 Mbps，小带宽可一键降级截图操控；老 Team Server v0.7.1 仅支持既有 PC 反向中继与团队协作，成员端会收到 `requires Team Server v0.8.0` 结构化升级提示。
 - 适用：需要真安卓环境（TikTok、WhatsApp 等移动端账号）且希望把 IP 和数据握在自己手里的团队。K30 硬件由客户自备或自行采购，Xiya 不强制绑定云手机租赁。
 
 ### 形态三：私有团队协同（1H1G 自托管 Team Server）
 
 - 纯 Rust 单二进制 + SQLite 的 Team Server，1 核 1G Linux VPS 一键安装，也可在主力电脑本机一键开服。
-- 端到端加密（E2EE）：服务端不接收明文 Cookie 与 Vault Key；团队成员在本地解密后使用。
+- 端到端加密（E2EE）：服务端不接收明文 Cookie 与 Vault Key；桌面端采用 `zstd` 高压缩（兼容读取旧版 `gzip`，团队共享建议全员升级至 **v0.5.4+**）与 AES-256-GCM 加密快照，成员在本地解密后使用。
 - **明确的同步边界**：团队快照只同步会话白名单数据（Cookies、历史记录 History、书签 Bookmarks、Visited Links、站点存储 Local Storage / Session Storage / IndexedDB、扩展设置与 Preferences）；浏览器保存的密码数据库 **`Login Data` / `Web Data` 不会进入团队快照**，始终留在各自本机。
-- 环境独占锁（TTL 90s + 心跳续租）、4 角色权限、29 类责任追踪审计与 CSV 导出、微信一键邀请码。
-- 零公网端口远程监工台：PC 浏览器与云手机面板可经 Team Server 反向中继接管，**无需把 K30 的 18182 / 18185 暴露到公网**。
+- 环境独占锁（TTL 90s + 心跳续租）、4 角色精细权限（`operator` 可共享自有环境与代理，扩展共享/删除/密钥生成仍限 Owner/Admin）、29 类责任追踪审计（`GET /api/v1/audit-logs` 仅 `owner/admin` 可查）与 CSV 导出、微信一键邀请码。
+- 零公网端口远程监工台：PC 浏览器与云手机面板可经 Team Server 反向中继接管（网关层强制鉴权与 RBAC），**无需把 K30 的 18182 / 18185 暴露到公网**。
 - 适用：2 人以上需要分工、防撞号、能追责、又不想把账号数据交给 SaaS 团队。
 
 ### 形态四：AI 自动化接入（41 工具 MCP）
 
 - 提供 Local REST API 与 **41 工具 MCP**：25 个浏览器 / 团队 / 拟人化工具 + 16 个云手机 `edge_*` 工具。
 - 浏览器侧支持无 `Runtime.enable` 的 AXTree 感知、WindMouse / 高斯点击 / 对数正态打字等物理拟人操作；云手机侧支持截图、启停、ADB、Shell、GPS 注入、批量安装 APK/上传文件与真实出网拨测。
-- 可接入 Claude / Cursor 等支持 MCP 的 Agent，也可使用官方零依赖 Agent SDK；提供频控护栏、静默时段与 `NEEDS_HUMAN_TAKEOVER` 人工接管通知（飞书 / 企业微信 / Telegram / Bark）。
+- 可接入 Claude / Cursor 等支持 MCP 的 Agent，也可使用官方零依赖 Agent SDK；关键参数校验前置（非法路径、越界坐标与非法 `dbId` 稳定返回 `INVALID_INPUT`），并提供频控护栏、静默时段与 `NEEDS_HUMAN_TAKEOVER` 人工接管通知（飞书 / 企业微信 / Telegram / Bark）。
 - 附带官方 VMOS Control MCP SSE 地址，方便继续扩展云手机原生能力。
 - 适用：已有或计划引入 AI Agent 做获客、内容发布、巡检，但希望保留风控边界和人工接管能力的团队。
 
@@ -139,7 +139,7 @@ Xiya Browser 的软件费用为 **0**（AGPL-3.0 开源、可商用），主要�
 
 ### 产品演进方向
 
-当前版本（v0.5.4）已经把「**防封执行底座 + 团队共享云手机**」打牢：PC 指纹隔离、K30 物理云手机投屏群控、团队中继 H.264 投屏/触控（强鉴权与 RBAC，配套 Team Server v0.8.2）、双跳代理、41 工具 MCP、私有团队协作与远程接管，以及 operator 在授权分组内上传自己创建的环境与代理（扩展共享、删除团队资产与团队密钥生成仍仅 Owner/Admin）。
+当前版本（**v0.5.4**）已经把「**防封执行底座 + 团队共享云手机**」打牢：Chromium 148 出厂补丁与只读兜底、PC 指纹隔离、K30 物理云手机投屏群控、并发 5 批量真实出网拨测、团队中继强鉴权与 `ws_bin_v2` 背压加固（强烈建议配套 Team Server **v0.8.2**）、统一 `Relay + Exit` 双跳代理、41 工具 MCP、`zstd` 加密团队快照（建议全员升级 **v0.5.4+**）与 `owner/admin` 专属审计日志，以及 `operator` 在授权分组内上传自有环境与代理。
 
 下一步，Xiya Browser 会沿着「**从防封执行底座延伸到 AI 外贸获客工作流**」演进，围绕真实业务闭环持续完善：
 

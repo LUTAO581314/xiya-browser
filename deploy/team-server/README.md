@@ -71,6 +71,8 @@ team.example.com {
 }
 ```
 
+> Reverse proxies must preserve the `Authorization` header (required for authenticated `/relay/:host_id/remote/*` and `/api/v1/relay/edge/*` endpoints) and forward WebSocket upgrades (`Connection` / `Upgrade`) unmodified for `ws_bin_v2`.
+
 4. Optionally tighten `/etc/xiya-team/team-server.env` to bind only localhost:
 
 ```env
@@ -97,3 +99,25 @@ curl -fsS https://team.example.com/health
 - **Service status**: `sudo systemctl status xiya-team-server`
 - **Live logs**: `sudo journalctl -u xiya-team-server -f`
 - **Backup**: Back up `/var/lib/xiya-team` (for consistent SQLite backup while running, run `sqlite3 /var/lib/xiya-team/team.db ".backup '/tmp/team.db.bak'"` and archive `/var/lib/xiya-team/blobs`).
+
+---
+
+## 4. Upgrading from v0.8.0 / v0.8.1 to v0.8.2
+
+Upgrading to **`v0.8.2`** is **strongly recommended** to enable:
+- **`TS-SEC-001`**: Mandatory Bearer auth, forged `x-xiya-team-*` / `x-xiya-relay-*` header stripping, and gateway RBAC on `/relay/:host_id/remote/*` and `/remote/ws/*`.
+- **`TS-PERF-001`**: Strict separation of `ws_bin_v2` ordered streams (`256` frames / `8 MiB` FIFO) with WebSocket `1013 ordered_stream_slow` backpressure closing.
+- **`K30-SEC-001`**: Restricting `GET /api/v1/audit-logs` to `owner` / `admin` (`viewer` / `operator` receive `403`).
+
+SQLite schema migrations are lossless and idempotent (`profiles.created_by` is backfilled automatically if upgrading from `v0.8.0`). Back up first, then upgrade:
+
+```bash
+# 1. Consistent backup
+sudo sqlite3 /var/lib/xiya-team/team.db ".backup '/tmp/team.db.bak'"
+
+# 2. Re-run installer (or replace /usr/local/bin/xiya-team-server with Xiya-Team-Server-0.8.2-linux-x86_64)
+sudo ./install-linux-1c1g.sh
+
+# 3. Verify health reports "version":"0.8.2"
+curl -fsS http://127.0.0.1:18900/health
+```
