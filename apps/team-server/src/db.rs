@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS profiles (
     snapshot_revision INTEGER NOT NULL DEFAULT 0,
     snapshot_sha256 TEXT,
     snapshot_size INTEGER NOT NULL DEFAULT 0,
+    created_by TEXT NOT NULL DEFAULT '',
     updated_by TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -164,6 +165,7 @@ pub fn open(config: &Config) -> Result<Connection, Box<dyn std::error::Error + S
     )?;
     conn.execute_batch(SCHEMA)?;
     migrate_audit_logs(&conn)?;
+    migrate_profiles_created_by(&conn)?;
     // 启动时做一次 best-effort 清理：截断 WAL 并回收空闲页；被占用时仅告警，不阻止启动。
     best_effort_maintenance(&conn);
     Ok(conn)
@@ -252,6 +254,27 @@ fn migrate_audit_logs(conn: &Connection) -> Result<(), rusqlite::Error> {
     }
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_audit_actor ON audit_logs(actor_username)",
+        [],
+    )?;
+    Ok(())
+}
+
+/// Add `profiles.created_by` for existing databases and backfill legacy rows from
+/// `updated_by`, preserving the original creator attribution for existing assets.
+/// Idempotent: safe to run on every startup.
+fn migrate_profiles_created_by(conn: &Connection) -> Result<(), rusqlite::Error> {
+    let mut stmt = conn.prepare("PRAGMA table_info(profiles)")?;
+    let columns = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !columns.iter().any(|col| col == "created_by") {
+        conn.execute(
+            "ALTER TABLE profiles ADD COLUMN created_by TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
+    conn.execute(
+        "UPDATE profiles SET created_by = updated_by WHERE created_by = ''",
         [],
     )?;
     Ok(())

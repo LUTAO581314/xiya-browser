@@ -64,6 +64,10 @@ pub(crate) use permissions::{
     can_register_profile, ensure_admin_role_async,
     ensure_can_register_profile_async,
 };
+pub(crate) use permissions::{
+    can_upload_own, ensure_can_upload_own_async, group_allowed, has_allowed_group,
+    is_team_admin, team_action_error, vault_key_missing_error,
+};
 #[cfg(test)]
 pub(crate) use permissions::{cookie_export_denied, proxy_manage_denied};
 mod invites;
@@ -200,6 +204,8 @@ pub struct ProfileMeta {
     pub snapshot_size: u64,
     pub updated_at: String,
     pub updated_by: String,
+    #[serde(default)]
+    pub created_by: String,
     #[serde(default)]
     pub active_lock: Option<Lease>,
 }
@@ -623,6 +629,43 @@ fn ensure_vault_key_for_admin(ctx: &AppContext, cfg: &mut TeamConfig) -> Result<
         decode_key(&cfg.vault_key_base64)?;
     }
     Ok(())
+}
+
+pub(crate) fn profile_owned_by(cfg: &TeamConfig, meta: Option<&ProfileMeta>) -> bool {
+    if is_team_admin(&cfg.role) {
+        return true;
+    }
+    if cfg.role != "operator" {
+        return false;
+    }
+    match meta {
+        None => true,
+        Some(meta) => !meta.created_by.is_empty() && meta.created_by == cfg.user_id,
+    }
+}
+
+pub(crate) fn can_upsert_profile_metadata(
+    cfg: &TeamConfig,
+    meta: Option<&ProfileMeta>,
+) -> bool {
+    is_team_admin(&cfg.role) || (cfg.role == "operator" && profile_owned_by(cfg, meta))
+}
+
+/// Owner/admin keep the legacy auto-generation behavior; operators must never
+/// bootstrap a new team Vault Key implicitly while publishing.
+pub(crate) fn ensure_vault_key_for_publisher(
+    ctx: &AppContext,
+    cfg: &mut TeamConfig,
+) -> Result<(), String> {
+    if is_team_admin(&cfg.role) {
+        return ensure_vault_key_for_admin(ctx, cfg);
+    }
+    if cfg.vault_key_base64.trim().is_empty() {
+        return Err(vault_key_missing_error(&cfg.role));
+    }
+    decode_key(&cfg.vault_key_base64)
+        .map(|_| ())
+        .map_err(|error| team_action_error("vault_key_invalid", &format!("团队加密密钥无效：{error}")))
 }
 
 

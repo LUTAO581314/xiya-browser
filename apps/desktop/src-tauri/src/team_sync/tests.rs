@@ -433,6 +433,26 @@ fn role_permissions_match_team_rules() {
     assert!(can_register_profile("admin"));
     assert!(!can_register_profile("operator"));
     assert!(!can_register_profile("viewer"));
+    assert!(can_upload_own("owner"));
+    assert!(can_upload_own("admin"));
+    assert!(can_upload_own("operator"));
+    assert!(!can_upload_own("viewer"));
+    let mut cfg = TeamConfig {
+        role: "operator".to_string(),
+        allowed_groups: vec!["team-a".to_string()],
+        ..Default::default()
+    };
+    assert!(has_allowed_group(&cfg));
+    assert!(group_allowed(&cfg, "team-a"));
+    assert!(!group_allowed(&cfg, "team-b"));
+    cfg.allowed_groups = vec!["*".to_string()];
+    assert!(group_allowed(&cfg, "anything"));
+    cfg.allowed_groups.clear();
+    assert!(!has_allowed_group(&cfg));
+    assert!(!group_allowed(&cfg, "team-a"));
+    cfg.role = "admin".to_string();
+    assert!(has_allowed_group(&cfg));
+    assert!(group_allowed(&cfg, "team-a"));
 
     assert!(cookie_export_denied("operator"));
     assert!(cookie_export_denied("viewer"));
@@ -443,6 +463,360 @@ fn role_permissions_match_team_rules() {
     assert!(proxy_manage_denied("viewer"));
     assert!(!proxy_manage_denied("admin"));
     assert!(!proxy_manage_denied("owner"));
+}
+
+#[tokio::test]
+async fn operator_shares_own_profile_with_proxy_and_skips_unshared_extension() {
+    let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let calls_srv = calls.clone();
+    let (origin, srv) = spawn_mock_http(move |method, path| {
+        calls_srv.lock().unwrap().push(format!("{method} {path}"));
+        if method == "GET" && path == "/api/v1/sync/resources" {
+            (200, r#"{"resources":[]}"#.to_string())
+        } else if method == "PUT" && path.starts_with("/api/v1/sync/resources/proxy/px-own") {
+            (
+                200,
+                r#"{"kind":"proxy","resourceId":"px-own","group":"team-a","revision":1,"createdBy":"op-id","updatedBy":"op","updatedAt":"t"}"#.to_string(),
+            )
+        } else if method == "GET" && path == "/api/v1/sync/profiles" {
+            (200, r#"{"profiles":[]}"#.to_string())
+        } else if method == "PUT" && path.starts_with("/api/v1/sync/profiles/p-own") {
+            (200, r#"{"ok":true}"#.to_string())
+        } else if method == "POST" && path == "/api/v1/profiles/p-own/lock" {
+            (
+                200,
+                r#"{"leaseId":"lease-op","profileId":"p-own","holderUserId":"op-id","holderUsername":"op","deviceName":"pc","acquiredAt":"t","expiresAt":"t"}"#.to_string(),
+            )
+        } else if method == "PUT" && path.starts_with("/api/v1/sync/profiles/p-own/snapshot") {
+            (200, r#"{"snapshotRevision":1}"#.to_string())
+        } else if method == "DELETE" && path == "/api/v1/profiles/p-own/lock" {
+            (200, r#"{"ok":true}"#.to_string())
+        } else if method == "GET" && path == "/api/v1/locks" {
+            (200, r#"{"locks":[]}"#.to_string())
+        } else {
+            (404, "{}".to_string())
+        }
+    })
+    .await;
+    let key = generate_vault_key();
+    let mut profile = test_profile("p-own");
+    profile.group = "team-a".to_string();
+    profile.proxy_id = Some("px-own".to_string());
+    profile.extension_ids = vec!["ext-unshared".to_string()];
+    let state = crate::models::PersistedState {
+        profiles: vec![profile],
+        groups: vec!["team-a".to_string()],
+        team: TeamConfig {
+            enabled: true,
+            server_url: origin.clone(),
+            username: "op".to_string(),
+            user_id: "op-id".to_string(),
+            role: "operator".to_string(),
+            allowed_groups: vec!["team-a".to_string()],
+            session_token: "tok-op".to_string(),
+            vault_key_base64: key.clone(),
+            vault_key_server_url: origin.clone(),
+            device_name: "pc".to_string(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (dir, ctx) = make_test_ctx("operator-own-share", state);
+    let ext_dir = dir.join("ext-unshared");
+    fs::create_dir_all(&ext_dir).unwrap();
+    fs::write(
+        ext_dir.join("manifest.json"),
+        br#"{"manifest_version":3,"name":"UnsharedExt","version":"1.0"}"#,
+    )
+    .unwrap();
+    ctx.change(|s| {
+        s.proxies.push(crate::models::ProxyConfig {
+            id: "px-own".to_string(),
+            label: "Own proxy".to_string(),
+            proxy_type: "http".to_string(),
+            host: "proxy.example.test".to_string(),
+            port: 8080,
+            username: String::new(),
+            password: String::new(),
+            expected_country: String::new(),
+            last_check: None,
+            relay: None,
+        });
+        s.extensions.push(crate::models::ExtensionItem {
+            id: "ext-unshared".to_string(),
+            name: "UnsharedExt".to_string(),
+            version: "1.0".to_string(),
+            description: String::new(),
+            path: ext_dir.to_string_lossy().into_owned(),
+            scope: "ALL".to_string(),
+            enabled: true,
+        });
+        Ok(())
+    })
+    .unwrap();
+    let session_dir = dir.join("profiles/p-own/Default");
+    fs::create_dir_all(&session_dir).unwrap();
+    write_cookie_database(&session_dir.join("Cookies"), "operator-cookie");
+
+    let res = team_share_profiles_in(&ctx, vec!["p-own".to_string()], Some("team-a".to_string()))
+        .await
+        .expect("operator should share own profile");
+    assert_eq!(res.profiles_shared, 1);
+    assert_eq!(res.proxies_shared, 1);
+    assert_eq!(res.extensions_shared, 0);
+    assert!(
+        res.errors.is_empty(),
+        "unexpected errors: {:?}",
+        res.errors
+    );
+    assert!(res
+        .skipped
+        .iter()
+        .any(|entry| entry.contains("UnsharedExt") && entry.contains("Owner/Admin")));
+    let seen = calls.lock().unwrap().clone();
+    assert!(seen
+        .iter()
+        .any(|call| call.starts_with("PUT /api/v1/sync/resources/proxy/px-own")));
+    assert!(seen
+        .iter()
+        .any(|call| call.starts_with("PUT /api/v1/sync/profiles/p-own")));
+    assert!(seen
+        .iter()
+        .any(|call| call.starts_with("PUT /api/v1/sync/profiles/p-own/snapshot")));
+    assert!(!seen
+        .iter()
+        .any(|call| call.contains("/api/v1/sync/resources/extension/")));
+    let (extension_ids, group, stored_key) = ctx
+        .read(|s| {
+            Ok((
+                s.profiles[0].extension_ids.clone(),
+                s.profiles[0].group.clone(),
+                s.team.vault_key_base64.clone(),
+            ))
+        })
+        .unwrap();
+    assert!(extension_ids.is_empty());
+    assert_eq!(group, "team-a");
+    assert_eq!(stored_key, key);
+
+    srv.abort();
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn operator_shares_other_profile_snapshot_only_without_metadata_upsert() {
+    let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let calls_srv = calls.clone();
+    let profiles_body = r#"{"profiles":[{"profileId":"p-other","group":"team-a","revision":1,"encryptedMetadata":"","snapshotRevision":0,"snapshotSize":0,"updatedAt":"t","updatedBy":"owner-id","createdBy":"owner-id"}]}"#;
+    let (origin, srv) = spawn_mock_http(move |method, path| {
+        calls_srv.lock().unwrap().push(format!("{method} {path}"));
+        if method == "GET" && path == "/api/v1/sync/resources" {
+            (200, r#"{"resources":[]}"#.to_string())
+        } else if method == "GET" && path == "/api/v1/sync/profiles" {
+            (200, profiles_body.to_string())
+        } else if method == "POST" && path == "/api/v1/profiles/p-other/lock" {
+            (
+                200,
+                r#"{"leaseId":"lease-other","profileId":"p-other","holderUserId":"op-id","holderUsername":"op","deviceName":"pc","acquiredAt":"t","expiresAt":"t"}"#.to_string(),
+            )
+        } else if method == "PUT" && path.starts_with("/api/v1/sync/profiles/p-other/snapshot") {
+            (200, r#"{"snapshotRevision":1}"#.to_string())
+        } else if method == "DELETE" && path == "/api/v1/profiles/p-other/lock" {
+            (200, r#"{"ok":true}"#.to_string())
+        } else if method == "GET" && path == "/api/v1/locks" {
+            (200, r#"{"locks":[]}"#.to_string())
+        } else {
+            (404, "{}".to_string())
+        }
+    })
+    .await;
+    let mut profile = test_profile("p-other");
+    profile.group = "local-group".to_string();
+    profile.proxy_id = None;
+    profile.extension_ids.clear();
+    let state = crate::models::PersistedState {
+        profiles: vec![profile],
+        groups: vec!["local-group".to_string()],
+        team: TeamConfig {
+            enabled: true,
+            server_url: origin.clone(),
+            username: "op".to_string(),
+            user_id: "op-id".to_string(),
+            role: "operator".to_string(),
+            allowed_groups: vec!["team-a".to_string()],
+            session_token: "tok-op".to_string(),
+            vault_key_base64: generate_vault_key(),
+            vault_key_server_url: origin.clone(),
+            device_name: "pc".to_string(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (dir, ctx) = make_test_ctx("operator-other-share", state);
+    let session_dir = dir.join("profiles/p-other/Default");
+    fs::create_dir_all(&session_dir).unwrap();
+    write_cookie_database(&session_dir.join("Cookies"), "other-cookie");
+
+    let res = team_share_profiles_in(&ctx, vec!["p-other".to_string()], Some("team-a".to_string()))
+        .await
+        .expect("snapshot-only path should complete");
+    assert_eq!(res.profiles_shared, 1);
+    assert!(res.errors.is_empty(), "unexpected errors: {:?}", res.errors);
+    assert!(res
+        .skipped
+        .iter()
+        .any(|entry| entry.contains("未修改他人环境配置")));
+    let seen = calls.lock().unwrap().clone();
+    assert!(!seen
+        .iter()
+        .any(|call| call == "PUT /api/v1/sync/profiles/p-other"));
+    assert!(seen
+        .iter()
+        .any(|call| call.starts_with("PUT /api/v1/sync/profiles/p-other/snapshot")));
+    let group = ctx
+        .read(|s| Ok(s.profiles[0].group.clone()))
+        .unwrap();
+    assert_eq!(group, "local-group");
+
+    srv.abort();
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn operator_without_vault_key_cannot_share_or_generate_key() {
+    let state = crate::models::PersistedState {
+        profiles: vec![test_profile("p-nokey")],
+        groups: vec!["team-a".to_string()],
+        team: TeamConfig {
+            enabled: true,
+            server_url: "http://127.0.0.1:9".to_string(),
+            username: "op".to_string(),
+            user_id: "op-id".to_string(),
+            role: "operator".to_string(),
+            allowed_groups: vec!["team-a".to_string()],
+            session_token: "tok-op".to_string(),
+            vault_key_base64: String::new(),
+            vault_key_server_url: String::new(),
+            device_name: "pc".to_string(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (dir, ctx) = make_test_ctx("operator-no-key", state);
+    let error = team_share_profiles_in(&ctx, vec!["p-nokey".to_string()], None)
+        .await
+        .expect_err("operator without vault key must fail");
+    assert!(error.contains("vault_key_missing"), "error: {error}");
+    assert!(error.contains("Owner/Admin"), "error: {error}");
+    let (key, key_server) = ctx
+        .read(|s| Ok((s.team.vault_key_base64.clone(), s.team.vault_key_server_url.clone())))
+        .unwrap();
+    assert!(key.is_empty());
+    assert!(key_server.is_empty());
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn operator_group_restrictions_fail_closed_before_http() {
+    let base_state = |allowed_groups: Vec<String>| crate::models::PersistedState {
+        profiles: vec![test_profile("p-group")],
+        groups: vec!["team-a".to_string(), "team-b".to_string()],
+        team: TeamConfig {
+            enabled: true,
+            server_url: "http://127.0.0.1:9".to_string(),
+            username: "op".to_string(),
+            user_id: "op-id".to_string(),
+            role: "operator".to_string(),
+            allowed_groups,
+            session_token: "tok-op".to_string(),
+            vault_key_base64: generate_vault_key(),
+            vault_key_server_url: "http://127.0.0.1:9".to_string(),
+            device_name: "pc".to_string(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (dir, ctx) = make_test_ctx(
+        "operator-group-denied",
+        base_state(vec!["team-a".to_string()]),
+    );
+    let error = team_share_profiles_in(&ctx, vec!["p-group".to_string()], Some("team-b".to_string()))
+        .await
+        .expect_err("unauthorized group must fail");
+    assert!(error.contains("group_not_allowed"), "error: {error}");
+    let _ = fs::remove_dir_all(dir);
+
+    let (dir, ctx) = make_test_ctx("operator-no-group", base_state(vec![]));
+    let error = team_share_profiles_in(&ctx, vec!["p-group".to_string()], None)
+        .await
+        .expect_err("empty allowed groups must fail");
+    assert!(error.contains("group_not_allowed"), "error: {error}");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn operator_resource_publish_rejects_others_and_extensions() {
+    let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let calls_srv = calls.clone();
+    let (origin, srv) = spawn_mock_http(move |method, path| {
+        calls_srv.lock().unwrap().push(format!("{method} {path}"));
+        if method == "GET" && path == "/api/v1/sync/resources" {
+            (
+                200,
+                r#"{"resources":[{"kind":"proxy","resourceId":"px-admin","group":"team-a","revision":1,"createdBy":"admin-id","updatedBy":"admin","updatedAt":"t"}]}"#.to_string(),
+            )
+        } else {
+            (404, "{}".to_string())
+        }
+    })
+    .await;
+    let state = crate::models::PersistedState {
+        groups: vec!["team-a".to_string()],
+        team: TeamConfig {
+            enabled: true,
+            server_url: origin.clone(),
+            username: "op".to_string(),
+            user_id: "op-id".to_string(),
+            role: "operator".to_string(),
+            allowed_groups: vec!["team-a".to_string()],
+            session_token: "tok-op".to_string(),
+            vault_key_base64: generate_vault_key(),
+            vault_key_server_url: origin.clone(),
+            device_name: "pc".to_string(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let (dir, ctx) = make_test_ctx("operator-resource-guard", state);
+    let cfg = config(&ctx).unwrap();
+    let client = http_for_cfg(&cfg, 5).unwrap();
+    let error = super::resources::publish_scoped_resource(
+        &ctx,
+        &cfg,
+        &client,
+        super::resources::ResourceKind::Proxy,
+        "px-admin",
+        "team-a",
+    )
+    .await
+    .expect_err("operator must not overwrite admin resource");
+    assert!(error.contains("resource_not_owned"), "error: {error}");
+    let error = super::resources::publish_scoped_resource(
+        &ctx,
+        &cfg,
+        &client,
+        super::resources::ResourceKind::Extension,
+        "ext-new",
+        "team-a",
+    )
+    .await
+    .expect_err("operator must not publish extensions");
+    assert!(error.contains("resource_kind_forbidden"), "error: {error}");
+    let seen = calls.lock().unwrap().clone();
+    assert!(!seen.iter().any(|call| call.starts_with("PUT ")));
+
+    srv.abort();
+    let _ = fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -943,6 +1317,7 @@ fn merge_remote_metadata_reports_vault_key_diagnostics() {
         snapshot_size: 0,
         updated_at: String::new(),
         updated_by: "owner".to_string(),
+        created_by: "owner".to_string(),
         active_lock: None,
     };
     let (dir, ctx) = make_test_ctx("merge-diag", Default::default());
@@ -1035,6 +1410,7 @@ fn merge_preserves_runtime_fields_and_skips_dirty_local_edits() {
         snapshot_size: 0,
         updated_at: String::new(),
         updated_by: "owner".to_string(),
+        created_by: "owner".to_string(),
         active_lock: None,
     };
     let mut local = test_profile("prof-merge");
@@ -1193,6 +1569,7 @@ async fn revision_conflict_preserves_local_snapshot_without_retry() {
         snapshot_size: 1,
         updated_at: String::new(),
         updated_by: "owner".to_string(),
+        created_by: "owner".to_string(),
         active_lock: None,
     });
     let cfg = config(&ctx).unwrap();

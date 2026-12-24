@@ -183,7 +183,7 @@ pub(super) async fn resolve_snapshot_conflict(
                 record_applied_snapshot(&dir, remote.snapshot_revision);
             }
             match push_profile_snapshot_outcome(ctx, &cfg, profile_id).await {
-                Ok(PushSnapshotOutcome::Full(message)) => {
+                Ok(PushSnapshotOutcome::Full { message, .. }) => {
                     Ok(format!("已用本地会话覆盖云端：{message}"))
                 }
                 Ok(PushSnapshotOutcome::UploadedWithWarning { warning }) => {

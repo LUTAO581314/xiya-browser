@@ -426,6 +426,8 @@ export interface TeamProfileMeta {
   snapshotSize: number;
   updatedAt: string;
   updatedBy: string;
+  /** 创建者 user.id（旧数据可能缺失；operator 归属判断需 fail-closed） */
+  createdBy?: string;
   activeLock: TeamLease | null;
 }
 

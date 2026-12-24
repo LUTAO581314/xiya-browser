@@ -1,4 +1,12 @@
 import { formatReadableError } from '../utils/readableError';
+import {
+  allowedShareGroups,
+  canUploadOwnStatus,
+  hasAllowedGroups,
+  isTeamAdmin,
+  ownsTeamProfile,
+  teamShareBlockedReason
+} from '../utils/teamPermissions';
 import { useEffect, useState } from 'react';
 import type { ChangeEvent } from 'react';
 import {
@@ -104,6 +112,7 @@ export function ProfileDrawer({
   const [cookieAction, setCookieAction] = useState<'inject' | 'export' | null>(null);
   const [cookieActionMsg, setCookieActionMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [teamSyncBusy, setTeamSyncBusy] = useState(false);
+  const [teamShareGroup, setTeamShareGroup] = useState('');
   const [consistencyBusy, setConsistencyBusy] = useState(false);
   const [consistencyReport, setConsistencyReport] = useState<ConsistencyReport | null>(null);
   const [consistencyError, setConsistencyError] = useState<string | null>(null);
@@ -294,13 +303,31 @@ export function ProfileDrawer({
 
   // 团队协作状态：他人持锁时禁止启动；viewer 只读；operator 禁止导出 Cookie。
   const teamConnected = Boolean(teamStatus?.enabled && teamStatus.loggedIn);
-  const teamManager = Boolean(teamConnected && (teamStatus?.role === 'owner' || teamStatus?.role === 'admin'));
+  const teamAdmin = isTeamAdmin(teamStatus);
+  const canUploadOwn = canUploadOwnStatus(teamStatus);
+  const teamHasAllowedGroups = hasAllowedGroups(teamStatus);
   const teamLock = teamStatus?.locks.find((lock) => lock.profileId === profile.id) ?? null;
   const teamLockedByOther = Boolean(
     teamLock && teamStatus?.username && teamLock.holderUsername !== teamStatus.username
   );
   const teamViewer = Boolean(teamStatus?.enabled && teamStatus.role === 'viewer');
   const teamOperator = Boolean(teamStatus?.enabled && teamStatus.role === 'operator');
+  const teamMeta = (teamStatus?.profiles ?? []).find((meta) => meta.profileId === profile.id) ?? null;
+  const profileOwnedByMe = teamAdmin || (canUploadOwn && (!teamMeta || ownsTeamProfile(teamStatus, teamMeta)));
+  const shareableGroups = allowedShareGroups(teamStatus, groups);
+  const shareBlockedReason = teamShareBlockedReason(teamStatus);
+  const pushSnapshotBlockedReason = !teamAdmin && canUploadOwn ? shareBlockedReason : '';
+  const effectiveAdminShareGroup =
+    teamAdmin && shareableGroups.includes(teamShareGroup) ? teamShareGroup : '';
+  const effectiveTeamShareGroup = teamAdmin
+    ? effectiveAdminShareGroup
+    : (shareableGroups.includes(teamShareGroup)
+        ? teamShareGroup
+        : (shareableGroups.includes(profile.group) ? profile.group : (shareableGroups[0] ?? '')));
+  const canShareInDrawer = Boolean(teamConnected && canUploadOwn && profileOwnedByMe && onShareProfiles);
+  const canPushSnapshotInDrawer = Boolean(
+    teamConnected && canUploadOwn && !teamAdmin && teamMeta && !session && onPushProfileSnapshot
+  );
   const launchBlocked = teamLockedByOther || teamViewer;
   const launchBlockedText = teamLockedByOther
     ? `已被 ${teamLock?.holderUsername ?? '团队成员'} 占用（设备 ${teamLock?.deviceName ?? '未知'}）`
@@ -308,19 +335,22 @@ export function ProfileDrawer({
       ? '当前团队角色为 viewer，仅可查看，禁止启动环境'
       : '';
 
-  const canDrawerTeamSync = Boolean(
-    teamConnected && ((teamManager && onShareProfiles) || (!session && teamOperator && onPushProfileSnapshot))
-  );
-
-  const handleDrawerTeamSync = async () => {
-    if (teamSyncBusy || !canDrawerTeamSync) return;
+  const handleDrawerTeamShare = async () => {
+    if (!canShareInDrawer || teamSyncBusy || shareBlockedReason) return;
     setTeamSyncBusy(true);
     try {
-      if (teamManager && onShareProfiles) {
-        await onShareProfiles([profile.id]);
-      } else if (teamOperator && onPushProfileSnapshot) {
-        await onPushProfileSnapshot(profile.id);
-      }
+      const group = teamAdmin ? (effectiveAdminShareGroup || undefined) : (effectiveTeamShareGroup || undefined);
+      await onShareProfiles?.([profile.id], group);
+    } finally {
+      setTeamSyncBusy(false);
+    }
+  };
+
+  const handleDrawerPushSnapshot = async () => {
+    if (!canPushSnapshotInDrawer || teamSyncBusy || pushSnapshotBlockedReason) return;
+    setTeamSyncBusy(true);
+    try {
+      await onPushProfileSnapshot?.(profile.id);
     } finally {
       setTeamSyncBusy(false);
     }
@@ -583,20 +613,60 @@ export function ProfileDrawer({
           >
             {session?.mode === 'agent' ? '重启为人工模式' : session ? '重启为自动化模式' : '以自动化模式启动'}
           </button>
-          {canDrawerTeamSync && (
-            <button
-              type="button"
-              disabled={teamSyncBusy}
-              onClick={() => void handleDrawerTeamSync()}
-              className="xiya-btn inline-flex items-center gap-1 px-2.5 py-1 text-xs border border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent)] cursor-pointer disabled:opacity-50"
-            >
-              <CloudUpload className="w-3.5 h-3.5" aria-hidden="true" />
-              {teamSyncBusy
-                ? '同步中…'
-                : teamManager
-                  ? '同步到团队（含 Cookie/历史/代理/插件）'
-                  : '回传最新 Cookie/历史'}
-            </button>
+          {canShareInDrawer && (
+            <>
+              {shareableGroups.length > 0 && (
+                <select
+                  aria-label="环境共享目标分组"
+                  value={teamAdmin ? effectiveAdminShareGroup : (effectiveTeamShareGroup || shareableGroups[0] || '')}
+                  disabled={teamSyncBusy || Boolean(shareBlockedReason)}
+                  onChange={(e) => setTeamShareGroup(e.currentTarget.value)}
+                  className="xiya-select px-2 py-1 text-xs cursor-pointer disabled:opacity-40 disabled:cursor-default"
+                  title={shareBlockedReason || (teamAdmin ? '可选指定共享分组；留空则使用环境原分组' : '仅可上传到账号已授权的团队分组')}
+                >
+                  {teamAdmin && <option value="">按环境原分组</option>}
+                  {shareableGroups.map((g) => (
+                    <option key={g} value={g}>{g}</option>
+                  ))}
+                </select>
+              )}
+              <button
+                type="button"
+                disabled={teamSyncBusy || Boolean(shareBlockedReason) || !teamHasAllowedGroups}
+                onClick={() => void handleDrawerTeamShare()}
+                title={shareBlockedReason || (teamOperator ? '共享/上传本人环境配置与快照到团队' : '同步到团队（含 Cookie/历史/代理/插件）')}
+                className="xiya-btn inline-flex items-center gap-1 px-2.5 py-1 text-xs border border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent)] cursor-pointer disabled:opacity-50 disabled:cursor-default"
+              >
+                <CloudUpload className="w-3.5 h-3.5" aria-hidden="true" />
+                {teamSyncBusy
+                  ? '同步中…'
+                  : teamAdmin
+                    ? '同步到团队（含 Cookie/历史/代理/插件）'
+                    : teamMeta
+                      ? '上传更新'
+                      : '共享到团队'}
+              </button>
+            </>
+          )}
+          {canPushSnapshotInDrawer && (
+            <>
+              <button
+                type="button"
+                disabled={teamSyncBusy || Boolean(pushSnapshotBlockedReason)}
+                onClick={() => void handleDrawerPushSnapshot()}
+                title={pushSnapshotBlockedReason || '仅回传最新 Cookie/历史快照，不覆盖他人环境配置'}
+                className="xiya-btn inline-flex items-center gap-1 px-2.5 py-1 text-xs border border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent)] cursor-pointer disabled:opacity-50 disabled:cursor-default"
+              >
+                <CloudUpload className="w-3.5 h-3.5" aria-hidden="true" />
+                {teamSyncBusy ? '同步中…' : '同步快照（Cookie/历史）'}
+              </button>
+              {pushSnapshotBlockedReason && (
+                <span className="text-[11px] text-[var(--warning)]">{pushSnapshotBlockedReason}</span>
+              )}
+            </>
+          )}
+          {canShareInDrawer && shareBlockedReason && (
+            <span className="text-[11px] text-[var(--warning)]">{shareBlockedReason}</span>
           )}
         </div>
 

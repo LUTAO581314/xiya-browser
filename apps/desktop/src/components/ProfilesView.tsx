@@ -26,6 +26,14 @@ import type {
   TeamStatus
 } from '../types';
 import { profileBadgeText } from '../utils/cookieHelper';
+import {
+  allowedShareGroups,
+  canUploadOwnStatus,
+  hasAllowedGroups,
+  isTeamAdmin,
+  ownsTeamProfile,
+  teamShareBlockedReason
+} from '../utils/teamPermissions';
 
 type QuickFilter = 'all' | 'running' | 'human' | 'shared';
 
@@ -119,8 +127,38 @@ export function ProfilesView({
   const teamLocksByProfile = new Map((teamStatus?.locks ?? []).map((lock) => [lock.profileId, lock]));
   const teamProfilesById = new Map((teamStatus?.profiles ?? []).map((meta) => [meta.profileId, meta]));
   const teamConnected = Boolean(teamStatus?.enabled && teamStatus.loggedIn);
-  const teamManager = Boolean(teamConnected && (teamStatus?.role === 'owner' || teamStatus?.role === 'admin'));
+  const teamAdmin = isTeamAdmin(teamStatus);
+  const canUploadOwn = canUploadOwnStatus(teamStatus);
+  const teamHasAllowedGroups = hasAllowedGroups(teamStatus);
   const teamViewer = Boolean(teamStatus?.enabled && teamStatus.role === 'viewer');
+  const teamOperator = canUploadOwn && !teamAdmin;
+  const shareableGroups = allowedShareGroups(teamStatus, groups);
+  const shareBlockedReason = teamShareBlockedReason(teamStatus);
+
+  const ownsProfile = (profileId: string): boolean => {
+    if (!canUploadOwn) return false;
+    if (teamAdmin) return true;
+    const meta = teamProfilesById.get(profileId);
+    const templateCreator = teamResourceCreators.get(profileId);
+    // 已共享环境（含配置模板）严格按 createdBy === userId 判断；仅完全未共享的本地环境视为本人可共享。
+    if (meta) {
+      if (!ownsTeamProfile(teamStatus, meta)) return false;
+      if (templateCreator && templateCreator !== teamStatus?.userId) return false;
+      return true;
+    }
+    if (templateCreator) return Boolean(teamStatus?.userId) && templateCreator === teamStatus?.userId;
+    return true;
+  };
+
+  const canShareOwnProfile = (profileId: string): boolean =>
+    canUploadOwn && ownsProfile(profileId);
+
+  const shareGroupForProfile = (profileId: string): string | undefined => {
+    if (teamAdmin || !teamOperator || shareableGroups.length === 0) return undefined;
+    const group = profiles.find((item) => item.id === profileId)?.group ?? '';
+    if (group && shareableGroups.includes(group)) return group;
+    return shareableGroups[0];
+  };
 
   const lockBlocker = (profileId: string) => {
     const lock = teamLocksByProfile.get(profileId);
@@ -162,6 +200,14 @@ export function ProfilesView({
 
   const selectedProfile = selectedId ? profiles.find((p) => p.id === selectedId) || null : null;
   const selectedForDelete = profiles.filter((profile) => checkedIds.has(profile.id));
+  const selectedShareableForTeam = canUploadOwn
+    ? selectedForDelete.filter((profile) => canShareOwnProfile(profile.id))
+    : [];
+  const effectiveBatchShareGroup = teamAdmin
+    ? batchShareGroup
+    : (shareableGroups.includes(batchShareGroup) ? batchShareGroup : (shareableGroups[0] ?? ''));
+  const batchShareDisabledReason =
+    shareBlockedReason || (!teamHasAllowedGroups ? '当前账号未分配团队分组，请联系管理员' : '');
   const visibleCheckedCount = filtered.filter((profile) => checkedIds.has(profile.id)).length;
   const allVisibleChecked = filtered.length > 0 && visibleCheckedCount === filtered.length;
 
@@ -239,7 +285,7 @@ export function ProfilesView({
       );
     }
     if (!meta) {
-      if (!teamManager) return null;
+      if (!canUploadOwn) return null;
       return (
         <span className="inline-flex items-center gap-1 shrink-0">
           <span
@@ -249,23 +295,23 @@ export function ProfilesView({
           >
             仅本机
           </span>
-          {onShareProfiles && (
+          {onShareProfiles && canShareOwnProfile(profileId) && (
             <button
               type="button"
-              disabled={sharingProfileId !== null}
+              disabled={sharingProfileId !== null || Boolean(shareBlockedReason) || !teamHasAllowedGroups}
               onClick={(e) => {
                 e.stopPropagation();
-                void runShareProfiles([profileId]);
+                void runShareProfiles([profileId], shareGroupForProfile(profileId));
               }}
-              title="一键共享此环境到团队（含绑定代理、Cookie 与指纹）"
-              className="xiya-badge cursor-pointer transition hover:opacity-80 disabled:opacity-40"
+              title={shareBlockedReason || '一键共享此环境到团队（含绑定代理、Cookie 与指纹）'}
+              className="xiya-badge cursor-pointer transition hover:opacity-80 disabled:opacity-40 disabled:cursor-default"
               style={{
                 background: 'var(--accent-soft)',
                 color: 'var(--accent)',
                 borderColor: 'var(--accent-border)'
               }}
             >
-              {sharingProfileId === profileId ? '共享中…' : '共享'}
+              {sharingProfileId === profileId ? '共享中…' : teamOperator ? '共享到团队' : '共享'}
             </button>
           )}
         </span>
@@ -439,6 +485,16 @@ export function ProfilesView({
           </button>
         </div>
       </div>
+
+      {teamConnected && teamOperator && shareBlockedReason && (
+        <div
+          role="status"
+          className="xiya-subtle px-3 py-2 border text-xs"
+          style={{ background: 'var(--warning-soft)', borderColor: 'rgba(245, 158, 11, 0.35)' }}
+        >
+          {shareBlockedReason}
+        </div>
+      )}
 
       {subTab === 'cookiebot' ? (
         <CookieBotPanel profiles={profiles} soundAlert={soundAlert} />
@@ -655,26 +711,65 @@ export function ProfilesView({
                 </span>
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
-                {teamManager && onShareProfiles && (
+                {canUploadOwn && onShareProfiles && (
                   <>
-                    <select
-                      aria-label="共享目标分组"
-                      value={batchShareGroup}
-                      onChange={(e) => setBatchShareGroup(e.currentTarget.value)}
-                      className="xiya-select px-2 py-1 text-xs cursor-pointer"
-                      title="可选指定共享分组；留空则使用环境原分组"
-                    >
-                      <option value="">按原分组共享</option>
-                      {groups.filter((g) => g && g !== '*').map((g) => (
-                        <option key={g} value={g}>{g}</option>
-                      ))}
-                    </select>
+                    {teamAdmin ? (
+                      <select
+                        aria-label="共享目标分组"
+                        value={batchShareGroup}
+                        onChange={(e) => setBatchShareGroup(e.currentTarget.value)}
+                        className="xiya-select px-2 py-1 text-xs cursor-pointer"
+                        title="可选指定共享分组；留空则使用环境原分组"
+                      >
+                        <option value="">按原分组共享</option>
+                        {shareableGroups.map((g) => (
+                          <option key={g} value={g}>{g}</option>
+                        ))}
+                      </select>
+                    ) : (
+                      <select
+                        aria-label="共享目标分组"
+                        value={effectiveBatchShareGroup}
+                        disabled={sharingProfileId !== null || Boolean(shareBlockedReason)}
+                        onChange={(e) => setBatchShareGroup(e.currentTarget.value)}
+                        className="xiya-select px-2 py-1 text-xs cursor-pointer disabled:opacity-40 disabled:cursor-default"
+                        title={shareBlockedReason || '仅可上传到账号已授权的团队分组'}
+                      >
+                        {shareableGroups.length === 0 && (
+                          <option value="">
+                            {teamHasAllowedGroups ? '按原分组共享' : '未授权分组'}
+                          </option>
+                        )}
+                        {shareableGroups.map((g) => (
+                          <option key={g} value={g}>{g}</option>
+                        ))}
+                      </select>
+                    )}
+                    {teamOperator && selectedForDelete.length > selectedShareableForTeam.length && (
+                      <span className="text-[11px] text-[var(--muted)]">仅共享本人创建或未共享的环境</span>
+                    )}
                     <button
                       type="button"
-                      disabled={selectedForDelete.length === 0 || sharingProfileId !== null}
-                      onClick={() => void runShareProfiles(selectedForDelete.map((profile) => profile.id), batchShareGroup || undefined)}
+                      disabled={
+                        selectedShareableForTeam.length === 0 ||
+                        sharingProfileId !== null ||
+                        Boolean(batchShareDisabledReason)
+                      }
+                      onClick={() =>
+                        void runShareProfiles(
+                          selectedShareableForTeam.map((profile) => profile.id),
+                          teamAdmin
+                            ? (batchShareGroup || undefined)
+                            : (effectiveBatchShareGroup || undefined)
+                        )
+                      }
                       className="xiya-btn inline-flex items-center gap-1.5 px-2.5 py-1 border border-[var(--accent-border)] text-[var(--accent)] bg-[var(--accent-soft)] cursor-pointer disabled:opacity-40 disabled:cursor-default"
-                      title="一键共享选中环境及其 Cookie、历史、档案账号、代理与扩展到团队（不含浏览器已存密码）"
+                      title={
+                        batchShareDisabledReason ||
+                        (teamOperator
+                          ? '上传本人创建或未共享的环境及其快照到授权分组'
+                          : '一键共享选中环境及其 Cookie、历史、档案账号、代理与扩展到团队（不含浏览器已存密码）')
+                      }
                     >
                       <CloudUpload className="w-3.5 h-3.5" aria-hidden="true" />
                       {sharingProfileId === '__batch__' ? '共享中…' : '共享到团队'}
@@ -753,6 +848,7 @@ export function ProfilesView({
                         const isSel = selectedProfile?.id === p.id;
                         const teamBlock = lockBlocker(p.id);
                         const creator = teamResourceCreators.get(p.id);
+                        const meta = teamProfilesById.get(p.id);
                         const subMeta = [
                           p.platform ? p.platform : null,
                           p.accountUsername ? `@${p.accountUsername}` : null,
@@ -856,17 +952,32 @@ export function ProfilesView({
                                 >
                                   {sess?.mode === 'agent' ? '转人工' : sess ? '转自动化' : '自动化'}
                                 </button>
-                                {teamManager && onShareProfiles && (
+                                {onShareProfiles && canUploadOwn && canShareOwnProfile(p.id) && (
                                   <button
                                     type="button"
-                                    disabled={sharingProfileId !== null}
-                                    onClick={() => void runShareProfiles([p.id])}
-                                    title="一键共享并同步配置、Cookie、历史、档案账号、代理与扩展到团队（不含浏览器已存密码）"
-                                    className="xiya-btn xiya-btn-ghost inline-flex items-center gap-1 px-2 py-1 text-xs cursor-pointer disabled:opacity-40"
+                                    disabled={
+                                      sharingProfileId !== null ||
+                                      Boolean(shareBlockedReason) ||
+                                      !teamHasAllowedGroups
+                                    }
+                                    onClick={() => void runShareProfiles([p.id], shareGroupForProfile(p.id))}
+                                    title={
+                                      shareBlockedReason ||
+                                      (teamOperator
+                                        ? meta
+                                          ? '上传本人环境的最新配置与快照到授权分组'
+                                          : '共享本人环境及其快照到授权分组'
+                                        : '一键共享并同步配置、Cookie、历史、档案账号、代理与扩展到团队（不含浏览器已存密码）')
+                                    }
+                                    className="xiya-btn xiya-btn-ghost inline-flex items-center gap-1 px-2 py-1 text-xs cursor-pointer disabled:opacity-40 disabled:cursor-default"
                                     style={{ color: 'var(--accent)' }}
                                   >
                                     <CloudUpload className="w-3 h-3" aria-hidden="true" />
-                                    {sharingProfileId === p.id ? '同步中…' : '同步'}
+                                    {sharingProfileId === p.id
+                                      ? '同步中…'
+                                      : teamOperator
+                                        ? (meta ? '上传更新' : '共享到团队')
+                                        : '同步'}
                                   </button>
                                 )}
                                 {cloneButton(p)}
@@ -903,6 +1014,7 @@ export function ProfilesView({
                   const isSel = selectedProfile?.id === p.id;
                   const teamBlock = lockBlocker(p.id);
                   const creator = teamResourceCreators.get(p.id);
+                  const meta = teamProfilesById.get(p.id);
                   return (
                     <div
                       key={p.id}
@@ -978,17 +1090,32 @@ export function ProfilesView({
                           >
                             {sess?.mode === 'agent' ? '重启为人工' : sess ? '重启为自动化' : '自动化启动'}
                           </button>
-                          {teamManager && onShareProfiles && (
+                          {onShareProfiles && canUploadOwn && canShareOwnProfile(p.id) && (
                             <button
                               type="button"
-                              disabled={sharingProfileId !== null}
-                              onClick={() => void runShareProfiles([p.id])}
-                              title="一键共享并同步配置、Cookie、历史、档案账号、代理与扩展到团队（不含浏览器已存密码）"
-                              className="xiya-btn xiya-btn-ghost inline-flex items-center gap-1 px-2 py-1 text-xs cursor-pointer disabled:opacity-40"
+                              disabled={
+                                sharingProfileId !== null ||
+                                Boolean(shareBlockedReason) ||
+                                !teamHasAllowedGroups
+                              }
+                              onClick={() => void runShareProfiles([p.id], shareGroupForProfile(p.id))}
+                              title={
+                                shareBlockedReason ||
+                                (teamOperator
+                                  ? meta
+                                    ? '上传本人环境的最新配置与快照到授权分组'
+                                    : '共享本人环境及其快照到授权分组'
+                                  : '一键共享并同步配置、Cookie、历史、档案账号、代理与扩展到团队（不含浏览器已存密码）')
+                              }
+                              className="xiya-btn xiya-btn-ghost inline-flex items-center gap-1 px-2 py-1 text-xs cursor-pointer disabled:opacity-40 disabled:cursor-default"
                               style={{ color: 'var(--accent)' }}
                             >
                               <CloudUpload className="w-3 h-3" aria-hidden="true" />
-                              {sharingProfileId === p.id ? '同步中…' : '同步到团队'}
+                              {sharingProfileId === p.id
+                                ? '同步中…'
+                                : teamOperator
+                                  ? (meta ? '上传更新' : '共享到团队')
+                                  : '同步到团队'}
                             </button>
                           )}
                           {cloneButton(p)}

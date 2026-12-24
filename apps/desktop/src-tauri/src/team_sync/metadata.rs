@@ -196,7 +196,8 @@ pub(super) fn profile_metadata_envelope(
     serde_json::to_string(&envelope).map_err(|error| format!("序列化加密元数据失败：{error}"))
 }
 
-/// owner/admin 登记或更新团队环境元数据，并刷新本地团队目录缓存。
+/// 登记或更新团队环境元数据，并刷新本地团队目录缓存。
+/// owner/admin 可更新任意环境；operator 仅可登记自己创建的环境。
 pub(super) async fn register_profile_metadata(
     ctx: &AppContext,
     client: &reqwest::Client,
@@ -205,6 +206,12 @@ pub(super) async fn register_profile_metadata(
     profile: &Profile,
     known: Option<&ProfileMeta>,
 ) -> Result<ProfileMeta, String> {
+    if !super::can_upsert_profile_metadata(cfg, known) {
+        return Err(super::team_action_error(
+            "profile_not_owned",
+            "无权修改他人创建的团队环境配置",
+        ));
+    }
     let revision = known.map(|meta| meta.revision).unwrap_or(0) + 1;
     let mut group = if !profile.group.trim().is_empty() {
         profile.group.trim().to_string()
@@ -242,6 +249,10 @@ pub(super) async fn register_profile_metadata(
         snapshot_size: known.map(|meta| meta.snapshot_size).unwrap_or(0),
         updated_at: chrono::Local::now().to_rfc3339(),
         updated_by: cfg.username.clone(),
+        created_by: known
+            .map(|meta| meta.created_by.clone())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| cfg.user_id.clone()),
         active_lock: None,
     };
     with_current_team_session(ctx, cfg, || ctx.team.upsert_profile(meta.clone()))?;

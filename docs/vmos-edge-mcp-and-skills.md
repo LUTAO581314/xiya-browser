@@ -1,6 +1,6 @@
 # VMOS Edge 原生 MCP SSE 与官方 Skills 轻量复用指南
 
-> Xiya Browser `v0.5.2` 采用**轻量双 MCP 协同架构**：不向桌面端打包重型 LangChain / `better-sqlite3` 依赖，而是让任意 AI Agent / `ai-huoke` 同时连接：
+> Xiya Browser `v0.5.3` 采用**轻量双 MCP 协同架构**：不向桌面端打包重型 LangChain / `better-sqlite3` 依赖，而是让任意 AI Agent / `ai-huoke` 同时连接：
 > 1. **Xiya 41 工具 MCP**：负责宿主机管理、建机/克隆/一键新机、透明代理（K30 内置 mihomo TPROXY，每实例独立 FFI mihomo + `transit` 链式 + 真实出网拨测）、PC 指纹浏览器与团队派单。
 > 2. **VMOS Edge 每台云机原生 Control MCP SSE**：直接暴露 Android 官方 UI 节点树检查、控件点击/输入、页面观察与自动化原语。
 

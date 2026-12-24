@@ -34,6 +34,15 @@ impl TestServer {
         configure: impl FnOnce(&mut Config),
     ) -> Self {
         let dir = TempDir::new().expect("create temp dir");
+        Self::start_in_dir(dir, lock_ttl_secs, max_snapshot_bytes, configure).await
+    }
+
+    async fn start_in_dir(
+        dir: TempDir,
+        lock_ttl_secs: u64,
+        max_snapshot_bytes: usize,
+        configure: impl FnOnce(&mut Config),
+    ) -> Self {
         let mut config = Config::for_test(
             dir.path().to_path_buf(),
             lock_ttl_secs,
@@ -272,7 +281,8 @@ fn error_code(body: &Value) -> &str {
 #[tokio::test]
 async fn team_resources_enforce_roles_exact_groups_creator_and_revisions() {
     let server = TestServer::start().await;
-    let (owner, _) = bootstrap_owner(&server).await;
+    let (owner, owner_user) = bootstrap_owner(&server).await;
+    let owner_id = owner_user["id"].as_str().expect("owner id").to_string();
     create_member(&server, &owner, "resource-admin", "admin", vec![]).await;
     create_member(&server, &owner, "resource-operator", "operator", vec!["team-blue"]).await;
     create_member(&server, &owner, "resource-viewer", "viewer", vec!["Team-Blue"]).await;
@@ -285,8 +295,26 @@ async fn team_resources_enforce_roles_exact_groups_creator_and_revisions() {
     let second_path = format!("{detail}?expectedRevision=1&group=team-blue");
 
     assert_eq!(server.get(list, None).await.status(), StatusCode::UNAUTHORIZED);
-    let unauthorized = server.put_bytes(&first_path, Some(&operator), vec![0x01]).await;
-    assert_eq!(unauthorized.status(), StatusCode::FORBIDDEN);
+    let operator_extension = server
+        .put_bytes(
+            "/api/v1/sync/resources/extension/ext-one?expectedRevision=0&group=team-blue",
+            Some(&operator),
+            vec![0x01],
+        )
+        .await;
+    assert_eq!(operator_extension.status(), StatusCode::FORBIDDEN);
+    let unauthorized = expect_json(
+        server
+            .put_bytes(
+                "/api/v1/sync/resources/profile/profile-one?expectedRevision=0&group=team-other",
+                Some(&operator),
+                vec![0x01],
+            )
+            .await,
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    assert_eq!(error_code(&unauthorized), "forbidden");
     let first = expect_json(
         server.put_bytes(&first_path, Some(&owner), vec![0x00, 0xff]).await,
         StatusCode::OK,
@@ -295,16 +323,23 @@ async fn team_resources_enforce_roles_exact_groups_creator_and_revisions() {
     assert_eq!(first["resourceId"], "profile-one");
     assert_eq!(first["group"], "team-blue");
     assert_eq!(first["revision"], 1);
-    assert_eq!(first["createdBy"], OWNER_USERNAME);
+    assert_eq!(first["createdBy"], owner_id);
     assert_eq!(first["updatedBy"], OWNER_USERNAME);
     assert!(first["updatedAt"].as_str().is_some());
+
+    let own_denied = expect_json(
+        server.put_bytes(&second_path, Some(&operator), vec![0x01]).await,
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    assert_eq!(error_code(&own_denied), "resource_not_owned");
 
     let second = expect_json(
         server.put_bytes(&second_path, Some(&admin), vec![0x88, 0x00, 0xfe]).await,
         StatusCode::OK,
     ).await;
     assert_eq!(second["revision"], 2);
-    assert_eq!(second["createdBy"], OWNER_USERNAME);
+    assert_eq!(second["createdBy"], owner_id);
     assert_eq!(second["updatedBy"], "resource-admin");
 
     let stale = expect_json(
@@ -387,6 +422,14 @@ fn adding_team_resources_preserves_the_existing_database() {
         "SELECT encrypted_metadata FROM profiles WHERE profile_id = 'existing'", [], |row| row.get(0),
     ).unwrap();
     assert_eq!(existing, "opaque");
+    let legacy_created_by: String = upgraded
+        .query_row(
+            "SELECT created_by FROM profiles WHERE profile_id = 'existing'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(legacy_created_by, "owner");
     let count: i64 = upgraded.query_row("SELECT COUNT(*) FROM team_resources", [], |row| row.get(0)).unwrap();
     assert_eq!(count, 0);
 }
@@ -1086,6 +1129,7 @@ async fn profile_revisions_are_optimistic() {
     assert_eq!(created["snapshotSize"], 0);
     assert_eq!(created["activeLock"], Value::Null);
     assert_eq!(created["updatedBy"], owner_id);
+    assert_eq!(created["createdBy"], owner_id);
 
     let body = expect_json(
         server
@@ -1121,6 +1165,7 @@ async fn profile_revisions_are_optimistic() {
     )
     .await;
     assert_eq!(updated["revision"], 2);
+    assert_eq!(updated["createdBy"], owner_id);
 
     let body = expect_json(
         server
@@ -1155,7 +1200,7 @@ async fn profile_revisions_are_optimistic() {
         StatusCode::FORBIDDEN,
     )
     .await;
-    assert_eq!(error_code(&body), "forbidden");
+    assert_eq!(error_code(&body), "profile_not_owned");
 
     let body = expect_json(
         server
@@ -3043,4 +3088,511 @@ async fn hub_not_found_errors_use_unified_codes_and_messages() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(error_code(&body), "media_not_found");
     assert_eq!(body["error"]["message"], "媒体文件不存在");
+}
+
+#[tokio::test]
+async fn operator_uploads_own_profile_lock_and_first_snapshot() {
+    let server = TestServer::start().await;
+    let (owner, _) = bootstrap_owner(&server).await;
+    let admin = create_member(&server, &owner, "admin-user", "admin", vec![]).await;
+    let admin_id = admin["id"].as_str().expect("admin id").to_string();
+    let operator = create_member(&server, &owner, "op-one", "operator", vec!["team-a"]).await;
+    let operator_id = operator["id"].as_str().expect("operator id").to_string();
+    let other_operator = create_member(&server, &owner, "op-two", "operator", vec!["team-a"]).await;
+    let other_operator_id = other_operator["id"].as_str().expect("other operator id").to_string();
+    create_member(&server, &owner, "op-none", "operator", vec![]).await;
+    create_member(&server, &owner, "viewer-one", "viewer", vec!["team-a"]).await;
+
+    let admin_token = login_token(&server, "admin-user", MEMBER_PASSWORD).await;
+    let operator_token = login_token(&server, "op-one", MEMBER_PASSWORD).await;
+    let other_operator_token = login_token(&server, "op-two", MEMBER_PASSWORD).await;
+    let empty_operator_token = login_token(&server, "op-none", MEMBER_PASSWORD).await;
+    let viewer_token = login_token(&server, "viewer-one", MEMBER_PASSWORD).await;
+
+    create_profile(&server, &owner, "owner-prof", "team-a").await;
+    let created = expect_json(
+        server
+            .put_json(
+                "/api/v1/sync/profiles/op-prof",
+                Some(&operator_token),
+                json!({
+                    "expectedRevision": 0,
+                    "group": "team-a",
+                    "encryptedMetadata": "{\"v\":1}",
+                }),
+            )
+            .await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(created["profileId"], "op-prof");
+    assert_eq!(created["createdBy"], operator_id);
+    assert_eq!(created["updatedBy"], operator_id);
+    assert_eq!(created["group"], "team-a");
+    assert_eq!(created["revision"], 1);
+
+    let updated = expect_json(
+        server
+            .put_json(
+                "/api/v1/sync/profiles/op-prof",
+                Some(&operator_token),
+                json!({
+                    "expectedRevision": 1,
+                    "group": "team-a",
+                    "encryptedMetadata": "{\"v\":2}",
+                }),
+            )
+            .await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(updated["revision"], 2);
+    assert_eq!(updated["createdBy"], operator_id);
+    assert_eq!(updated["updatedBy"], operator_id);
+
+    let lease = acquire_ok(&server, &operator_token, "op-prof", "op-device").await;
+    let lease_id = lease["leaseId"].as_str().expect("operator lease");
+    let snapshot = expect_json(
+        server
+            .put_bytes(
+                &format!(
+                    "/api/v1/sync/profiles/op-prof/snapshot?expectedRevision=0&leaseId={lease_id}"
+                ),
+                Some(&operator_token),
+                b"operator-first-snapshot".to_vec(),
+            )
+            .await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(snapshot["snapshotRevision"], 1);
+
+    // Admin can update metadata, but creator attribution stays with the operator.
+    let admin_updated = expect_json(
+        server
+            .put_json(
+                "/api/v1/sync/profiles/op-prof",
+                Some(&admin_token),
+                json!({
+                    "expectedRevision": 2,
+                    "group": "team-a",
+                    "encryptedMetadata": "{\"v\":3}",
+                }),
+            )
+            .await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(admin_updated["createdBy"], operator_id);
+    assert_eq!(admin_updated["updatedBy"], admin_id);
+
+    let own_again = expect_json(
+        server
+            .put_json(
+                "/api/v1/sync/profiles/op-prof",
+                Some(&operator_token),
+                json!({
+                    "expectedRevision": 3,
+                    "group": "team-a",
+                    "encryptedMetadata": "{\"v\":4}",
+                }),
+            )
+            .await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(own_again["createdBy"], operator_id);
+    let _ = other_operator_id;
+
+    // Another operator / admin-owned profiles cannot be overwritten.
+    let denied_owner_profile = expect_json(
+        server
+            .put_json(
+                "/api/v1/sync/profiles/owner-prof",
+                Some(&operator_token),
+                json!({
+                    "expectedRevision": 1,
+                    "group": "team-a",
+                    "encryptedMetadata": "{}",
+                }),
+            )
+            .await,
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    assert_eq!(error_code(&denied_owner_profile), "profile_not_owned");
+    let denied_same_group_operator = expect_json(
+        server
+            .put_json(
+                "/api/v1/sync/profiles/op-prof",
+                Some(&other_operator_token),
+                json!({
+                    "expectedRevision": 4,
+                    "group": "team-a",
+                    "encryptedMetadata": "{}",
+                }),
+            )
+            .await,
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    assert_eq!(error_code(&denied_same_group_operator), "profile_not_owned");
+
+    for body in [
+        json!({
+            "expectedRevision": 0,
+            "group": "team-b",
+            "encryptedMetadata": "{}",
+        }),
+        json!({
+            "expectedRevision": 0,
+            "group": "team-a",
+            "encryptedMetadata": "{}",
+        }),
+    ] {
+        let token = if body["group"] == "team-b" {
+            &operator_token
+        } else {
+            &empty_operator_token
+        };
+        let denied = expect_json(
+            server
+                .put_json(
+                    "/api/v1/sync/profiles/denied-by-group",
+                    Some(token),
+                    body,
+                )
+                .await,
+            StatusCode::FORBIDDEN,
+        )
+        .await;
+        assert_eq!(error_code(&denied), "forbidden");
+    }
+
+    let viewer_denied = expect_json(
+        server
+            .put_json(
+                "/api/v1/sync/profiles/viewer-prof",
+                Some(&viewer_token),
+                json!({
+                    "expectedRevision": 0,
+                    "group": "team-a",
+                    "encryptedMetadata": "{}",
+                }),
+            )
+            .await,
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    assert_eq!(error_code(&viewer_denied), "forbidden");
+
+    // Deletion and extension publishing stay admin-only even for own assets.
+    let delete_denied = expect_json(
+        server
+            .delete("/api/v1/sync/profiles/op-prof", Some(&operator_token))
+            .await,
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    assert_eq!(error_code(&delete_denied), "forbidden");
+    let extension_denied = server
+        .put_bytes(
+            "/api/v1/sync/resources/extension/op-ext?expectedRevision=0&group=team-a",
+            Some(&operator_token),
+            vec![1, 2, 3],
+        )
+        .await;
+    assert_eq!(extension_denied.status(), StatusCode::FORBIDDEN);
+
+    // Audit trail includes operator creation/upload with actor id and target.
+    let audit = expect_json(
+        server
+            .get("/api/v1/audit-logs?limit=300", Some(&owner))
+            .await,
+        StatusCode::OK,
+    )
+    .await;
+    let logs = audit["logs"].as_array().expect("audit logs");
+    assert!(logs.iter().any(|log| {
+        log["action"] == "profile_upserted"
+            && log["actorId"] == operator_id
+            && log["targetId"] == "op-prof"
+    }));
+    assert!(logs.iter().any(|log| {
+        log["action"] == "snapshot_uploaded"
+            && log["actorId"] == operator_id
+            && log["targetId"] == "op-prof"
+    }));
+}
+
+#[tokio::test]
+async fn operator_uploads_only_own_profile_and_proxy_resources() {
+    let server = TestServer::start().await;
+    let (owner, owner_user) = bootstrap_owner(&server).await;
+    let owner_id = owner_user["id"].as_str().expect("owner id").to_string();
+    let operator = create_member(&server, &owner, "proxy-op", "operator", vec!["team-a", "team-b"]).await;
+    let operator_id = operator["id"].as_str().expect("operator id").to_string();
+    let other_operator =
+        create_member(&server, &owner, "proxy-op-2", "operator", vec!["team-a"]).await;
+    let other_id = other_operator["id"].as_str().expect("other operator id").to_string();
+    create_member(&server, &owner, "proxy-no-group", "operator", vec![]).await;
+    create_member(&server, &owner, "proxy-viewer", "viewer", vec!["team-a"]).await;
+    let operator_token = login_token(&server, "proxy-op", MEMBER_PASSWORD).await;
+    let other_token = login_token(&server, "proxy-op-2", MEMBER_PASSWORD).await;
+    let no_group_token = login_token(&server, "proxy-no-group", MEMBER_PASSWORD).await;
+    let viewer_token = login_token(&server, "proxy-viewer", MEMBER_PASSWORD).await;
+
+    let owner_resource = expect_json(
+        server
+            .put_bytes(
+                "/api/v1/sync/resources/proxy/owner-proxy?expectedRevision=0&group=team-a",
+                Some(&owner),
+                vec![0x01],
+            )
+            .await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(owner_resource["createdBy"], owner_id);
+
+    let own_proxy = expect_json(
+        server
+            .put_bytes(
+                "/api/v1/sync/resources/proxy/op-proxy?expectedRevision=0&group=team-a",
+                Some(&operator_token),
+                vec![0x02],
+            )
+            .await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(own_proxy["createdBy"], operator_id);
+    assert_eq!(own_proxy["updatedBy"], "proxy-op");
+    let own_proxy_updated = expect_json(
+        server
+            .put_bytes(
+                "/api/v1/sync/resources/proxy/op-proxy?expectedRevision=1&group=team-a",
+                Some(&operator_token),
+                vec![0x03],
+            )
+            .await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(own_proxy_updated["revision"], 2);
+    assert_eq!(own_proxy_updated["createdBy"], operator_id);
+
+    let own_profile_resource = expect_json(
+        server
+            .put_bytes(
+                "/api/v1/sync/resources/profile/op-profile-res?expectedRevision=0&group=team-a",
+                Some(&operator_token),
+                vec![0x04],
+            )
+            .await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(own_profile_resource["createdBy"], operator_id);
+
+    let other_denied = expect_json(
+        server
+            .put_bytes(
+                "/api/v1/sync/resources/proxy/op-proxy?expectedRevision=2&group=team-a",
+                Some(&other_token),
+                vec![0x05],
+            )
+            .await,
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    assert_eq!(error_code(&other_denied), "resource_not_owned");
+    let owner_denied = expect_json(
+        server
+            .put_bytes(
+                "/api/v1/sync/resources/proxy/owner-proxy?expectedRevision=1&group=team-a",
+                Some(&operator_token),
+                vec![0x06],
+            )
+            .await,
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    assert_eq!(error_code(&owner_denied), "resource_not_owned");
+    let _ = other_id;
+
+    for (path, token, expected) in [
+        (
+            "/api/v1/sync/resources/proxy/op-unauthorized?expectedRevision=0&group=team-c",
+            &operator_token,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "/api/v1/sync/resources/proxy/op-empty?expectedRevision=0&group=team-a",
+            &no_group_token,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "/api/v1/sync/resources/proxy/viewer-proxy?expectedRevision=0&group=team-a",
+            &viewer_token,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "/api/v1/sync/resources/extension/op-ext?expectedRevision=0&group=team-a",
+            &operator_token,
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        let response = server.put_bytes(path, Some(token), vec![0x07]).await;
+        assert_eq!(response.status(), expected, "path: {path}");
+    }
+
+    let group_conflict = expect_json(
+        server
+            .put_bytes(
+                "/api/v1/sync/resources/proxy/op-proxy?expectedRevision=2&group=team-b",
+                Some(&operator_token),
+                vec![0x08],
+            )
+            .await,
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert_eq!(error_code(&group_conflict), "resource_group_conflict");
+    let delete_denied = expect_json(
+        server
+            .delete("/api/v1/sync/resources/proxy/op-proxy", Some(&operator_token))
+            .await,
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    assert_eq!(error_code(&delete_denied), "forbidden");
+
+    let audit = expect_json(
+        server
+            .get("/api/v1/audit-logs?limit=300", Some(&owner))
+            .await,
+        StatusCode::OK,
+    )
+    .await;
+    let logs = audit["logs"].as_array().expect("audit logs");
+    assert!(logs.iter().any(|log| {
+        log["action"] == "team_resource_published"
+            && log["actorId"] == operator_id
+            && log["targetId"] == "op-proxy"
+    }));
+}
+
+#[tokio::test]
+async fn legacy_profiles_created_by_migration_backfills_and_protects_rows() {
+    let dir = TempDir::new().expect("temp dir");
+    let config = Config::for_test(dir.path().to_path_buf(), 30, 1024 * 1024);
+    std::fs::create_dir_all(config.data_dir.clone()).expect("create data dir");
+    {
+        let conn = rusqlite::Connection::open(config.db_path()).expect("open raw legacy db");
+        conn.execute_batch(
+            "CREATE TABLE profiles (
+                profile_id TEXT PRIMARY KEY,
+                group_name TEXT NOT NULL,
+                revision INTEGER NOT NULL,
+                encrypted_metadata TEXT NOT NULL,
+                snapshot_revision INTEGER NOT NULL DEFAULT 0,
+                snapshot_sha256 TEXT,
+                snapshot_size INTEGER NOT NULL DEFAULT 0,
+                updated_by TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            INSERT INTO profiles
+              (profile_id, group_name, revision, encrypted_metadata, snapshot_revision,
+               snapshot_sha256, snapshot_size, updated_by, updated_at)
+            VALUES
+              ('legacy-admin', 'team-a', 1, 'opaque-legacy', 0, NULL, 0,
+               'legacy-owner-id', '2026-01-01T00:00:00.000Z');",
+        )
+        .expect("seed legacy profiles");
+    }
+
+    // First open migrates schema and backfills; second open must be idempotent.
+    let first = xiya_team_server::db::open(&config).expect("first migration open");
+    let columns: Vec<String> = {
+        let mut stmt = first.prepare("PRAGMA table_info(profiles)").unwrap();
+        stmt.query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect()
+    };
+    assert!(columns.iter().any(|col| col == "created_by"));
+    let backfilled: String = first
+        .query_row(
+            "SELECT created_by FROM profiles WHERE profile_id = 'legacy-admin'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(backfilled, "legacy-owner-id");
+    let integrity: String = first
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(integrity, "ok");
+    drop(first);
+    let second = xiya_team_server::db::open(&config).expect("second idempotent open");
+    let preserved: String = second
+        .query_row(
+            "SELECT encrypted_metadata FROM profiles WHERE profile_id = 'legacy-admin'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(preserved, "opaque-legacy");
+    drop(second);
+
+    let server = TestServer::start_in_dir(dir, 30, 1024 * 1024, |_| {}).await;
+    let (owner, owner_user) = bootstrap_owner(&server).await;
+    let owner_id = owner_user["id"].as_str().expect("owner id").to_string();
+    create_member(&server, &owner, "legacy-operator", "operator", vec!["team-a"]).await;
+    let operator_token = login_token(&server, "legacy-operator", MEMBER_PASSWORD).await;
+
+    let listed = expect_json(
+        server
+            .get("/api/v1/sync/profiles", Some(&owner))
+            .await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(listed["profiles"][0]["createdBy"], "legacy-owner-id");
+
+    let denied = expect_json(
+        server
+            .put_json(
+                "/api/v1/sync/profiles/legacy-admin",
+                Some(&operator_token),
+                json!({
+                    "expectedRevision": 1,
+                    "group": "team-a",
+                    "encryptedMetadata": "{}",
+                }),
+            )
+            .await,
+        StatusCode::FORBIDDEN,
+    )
+    .await;
+    assert_eq!(error_code(&denied), "profile_not_owned");
+
+    let owner_updated = expect_json(
+        server
+            .put_json(
+                "/api/v1/sync/profiles/legacy-admin",
+                Some(&owner),
+                json!({
+                    "expectedRevision": 1,
+                    "group": "team-a",
+                    "encryptedMetadata": "{\"updated\":true}",
+                }),
+            )
+            .await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(owner_updated["createdBy"], "legacy-owner-id");
+    assert_eq!(owner_updated["updatedBy"], owner_id);
 }

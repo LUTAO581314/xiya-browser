@@ -5401,7 +5401,7 @@ dependencies = [
 
 [[package]]
 name = "xiya-browser"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -5441,7 +5441,7 @@ dependencies = [
 
 [[package]]
 name = "xiya-team-server"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "argon2",
  "axum 0.7.9",

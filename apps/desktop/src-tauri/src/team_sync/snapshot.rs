@@ -20,8 +20,9 @@ use super::metadata::register_profile_metadata;
 use super::resources;
 use super::session_pack::{pack_session, unpack_session, SESSION_WHITELIST};
 use super::{
-    can_register_profile, config, report_audit_event, spill_team_events, with_current_team_session,
-    Envelope, Lease, ProfileMeta, TeamConfig,
+    can_upload_own, can_upsert_profile_metadata, config, report_audit_event, spill_team_events,
+    team_action_error, vault_key_missing_error, with_current_team_session, Envelope, Lease,
+    ProfileMeta, TeamConfig,
 };
 use crate::models::Profile;
 use crate::AppContext;
@@ -250,7 +251,10 @@ impl std::fmt::Display for SnapshotUploadError {
 }
 
 pub(super) enum PushSnapshotOutcome {
-    Full(String),
+    Full {
+        message: String,
+        metadata_only: bool,
+    },
     UploadedWithWarning { warning: String },
     MetadataOnlyWithWarning { warning: String },
 }
@@ -260,8 +264,14 @@ pub(super) async fn push_profile_snapshot_outcome(
     cfg: &TeamConfig,
     profile_id: &str,
 ) -> Result<PushSnapshotOutcome, String> {
-    if cfg.role == "viewer" {
-        return Err("当前团队角色为 viewer，禁止上传会话快照".to_string());
+    if !can_upload_own(&cfg.role) {
+        return Err(team_action_error(
+            "forbidden",
+            &format!("当前团队角色为 {}，禁止上传会话快照", cfg.role),
+        ));
+    }
+    if cfg.vault_key_base64.trim().is_empty() {
+        return Err(vault_key_missing_error(&cfg.role));
     }
     let key = decode_key(&cfg.vault_key_base64)?;
     let profile = ctx.read(|state| {
@@ -284,25 +294,33 @@ pub(super) async fn push_profile_snapshot_outcome(
         .profiles
         .into_iter()
         .find(|meta| meta.profile_id == profile_id);
-    let can_register = can_register_profile(&cfg.role);
+    let can_register = can_upsert_profile_metadata(cfg, known.as_ref());
     if !can_register && known.is_none() {
-        return Err("仅 owner/admin 可首次登记团队环境".to_string());
+        return Err(team_action_error(
+            "profile_not_owned",
+            "无权首次登记他人创建的团队环境，仅可对已登记环境回传快照",
+        ));
     }
-    // owner/admin 上传完整环境配置；operator 跳过元数据 upsert，只对云端已登记环境持锁上传快照。
+    // owner/admin 与自己的环境由 operator 登记元数据；他人环境仅持锁回传快照。
     let mut meta = if can_register {
         register_profile_metadata(ctx, &client, cfg, &key, &profile, known.as_ref()).await?
     } else {
         known
             .clone()
-            .ok_or_else(|| "仅 owner/admin 可首次登记团队环境".to_string())?
+            .ok_or_else(|| {
+                team_action_error("profile_not_owned", "无权首次登记他人创建的团队环境")
+            })?
     };
     let session_dir = ctx.data_dir.join("profiles").join(&profile.id);
     if !session_dir.is_dir() {
         if can_register {
-            return Ok(PushSnapshotOutcome::Full(format!(
-                "已将环境「{}」的完整配置加密登记到团队目录（本地尚未启动，启动一次后再次推送即可上传登录态快照）",
-                profile.name
-            )));
+            return Ok(PushSnapshotOutcome::Full {
+                message: format!(
+                    "已将环境「{}」的完整配置加密登记到团队目录（本地尚未启动，启动一次后再次推送即可上传登录态快照）",
+                    profile.name
+                ),
+                metadata_only: true,
+            });
         }
         return Err("本地会话目录不存在，请先启动一次该环境".to_string());
     }
@@ -315,10 +333,13 @@ pub(super) async fn push_profile_snapshot_outcome(
         return Err("环境正在运行中，请先关闭浏览器后再上传完整会话快照".to_string());
     }
     if is_snapshot_cleared(&session_dir) {
-        return Ok(PushSnapshotOutcome::Full(format!(
-            "环境「{}」的本地会话已按关闭清理策略清除，尚未启动；启动一次拉取云端快照后再上传",
-            profile.name
-        )));
+        return Ok(PushSnapshotOutcome::Full {
+            message: format!(
+                "环境「{}」的本地会话已按关闭清理策略清除，尚未启动；启动一次拉取云端快照后再上传",
+                profile.name
+            ),
+            metadata_only: false,
+        });
     }
     let upload_phase: Result<
         (Vec<u8>, Vec<String>, u64, Option<String>),
@@ -414,13 +435,16 @@ pub(super) async fn push_profile_snapshot_outcome(
                 );
                 return Ok(PushSnapshotOutcome::UploadedWithWarning { warning });
             }
-            Ok(PushSnapshotOutcome::Full(format!(
-                "已推送环境「{}」会话快照：{} 个文件，{} KiB，revision {}",
-                profile.name,
-                files.len(),
-                payload.len() / 1024,
-                next_revision
-            )))
+            Ok(PushSnapshotOutcome::Full {
+                message: format!(
+                    "已推送环境「{}」会话快照：{} 个文件，{} KiB，revision {}",
+                    profile.name,
+                    files.len(),
+                    payload.len() / 1024,
+                    next_revision
+                ),
+                metadata_only: false,
+            })
         }
         Err((err, release_error)) => {
             if err.is_revision_conflict() {
@@ -526,7 +550,8 @@ pub(super) async fn push_profile_snapshot(
     profile_id: &str,
 ) -> Result<String, String> {
     match push_profile_snapshot_outcome(ctx, cfg, profile_id).await? {
-        PushSnapshotOutcome::Full(msg) | PushSnapshotOutcome::UploadedWithWarning { warning: msg } => Ok(msg),
+        PushSnapshotOutcome::Full { message, .. }
+        | PushSnapshotOutcome::UploadedWithWarning { warning: message } => Ok(message),
         PushSnapshotOutcome::MetadataOnlyWithWarning { warning } => Err(warning),
     }
 }
@@ -1137,6 +1162,11 @@ pub(super) async fn push_profile_snapshot_with_lease(
         snapshot_size: payload.len() as u64,
         updated_at: chrono::Local::now().to_rfc3339(),
         updated_by: cfg.username.clone(),
+        created_by: known
+            .as_ref()
+            .map(|meta| meta.created_by.clone())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| cfg.user_id.clone()),
         active_lock: None,
     };
     let _ = with_current_team_session(ctx, cfg, || ctx.team.upsert_profile(meta));

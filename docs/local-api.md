@@ -1,4 +1,4 @@
-# Xiya Browser 本地接口与 41-MCP 文档（v0.5.2）
+# Xiya Browser 本地接口与 41-MCP 文档（v0.5.3）
 
 Xiya 在桌面端进程内同时提供 **Local REST API (v1)** 与 **MCP (Model Context Protocol, JSON-RPC 2.0 over HTTP)**；成员、独占锁、团队加密同步、Team Hub 媒体协同与团队中继云手机由 `Team Server v0.8.0` 提供（旧版 v0.7.1 不包含 `/api/v1/relay/edge/*` 云手机中继接口）。
 
@@ -112,3 +112,23 @@ node --test tools/local-api/xiya-agent-sdk.test.mjs
 | POST | `/api/v1/edge/instances/:db_id/proxy/probe` | 真实出网拨测并持久化 |
 | POST | `/api/v1/edge/instances/:db_id/proxy/stop` | 停止代理并清除旧拨测记录 |
 | GET | `/api/v1/edge/instances/:db_id/screenshot` | 实例截图 |
+
+## 7. v0.5.3 团队权限：operator 自有环境/代理共享（Team Server v0.8.1）
+
+- **版本配对**：桌面端 **v0.5.3** 与 Team Server **v0.8.1** 配套支持 `operator` 上传；Team Server v0.8.0 仍可读取既有数据，但会拒绝 `operator` 写操作。
+- **数据迁移（无损）**：`profiles` 新增 `created_by TEXT NOT NULL DEFAULT ''`；启动时幂等检测缺列并 `ALTER TABLE`，历史空值行用 `updated_by` 回填。`ProfileMeta` / 环境列表新增 `createdBy`（用户 ID），旧客户端忽略新增字段不受影响。历史行无法恢复真正创建者，按最后修改者归属；`owner/admin` 仍可管理全部历史环境。
+- **`PUT /api/v1/sync/profiles/:id` 权限**：
+  - `viewer`：`403 forbidden`。
+  - `owner/admin`：保持全量权限。
+  - `operator`：目标 `group` 必须非空且通过 `can_view_group`（`allowedGroups` 为空不可上传，`"*"` 视为全部）；`expectedRevision == 0` 且不存在时允许创建并写入 `created_by = user.id`；已存在时仅当 `created_by == user.id` 且原/新分组均授权才允许更新，否则返回 `403 profile_not_owned`（“无权修改他人创建的团队环境配置”）。首次登记自己的环境后，可直接申请独占锁并上传首次快照，无需额外特权。
+- **`PUT /api/v1/sync/resources/:kind/:id` 权限**：
+  - `viewer`：一律 `403`。
+  - `extension`：仍仅 `owner/admin` 可上传；`operator` 返回 `403`。
+  - `profile` / `proxy`：`owner/admin` 全量；`operator` 仅可上传到授权分组；新建资源写入 `created_by = user.id`；更新仅当既有资源 `created_by == user.id` 且原/新分组均授权，否则 `403 resource_not_owned`；既有资源分组不可变更（`409 resource_group_conflict`）。
+  - `DELETE /api/v1/sync/resources/:kind/:id` 与 `DELETE /api/v1/sync/profiles/:id`：保持仅 `owner/admin`，防止误删/恶意删除团队资产；桌面端 operator 不显示取消共享/删除团队资源入口。
+- **桌面端行为**：
+  - `operator` 共享自己创建的环境时，可随环境一并加密共享其本地新建且尚未共享的代理到授权分组；挂载的未共享扩展自动跳过并提示「扩展需由 Owner/Admin 统一共享到团队」，不阻断环境本身。
+  - 缺失团队 `vault_key_base64` 时 `operator` 不得自动生成新密钥，返回结构化错误 `{"code":"vault_key_missing","message":"..."}`（需联系 Owner/Admin 初始化或通过加入码/设备授权获取）。
+  - 对他人/管理员创建的已共享环境：`operator` 的共享/推送跳过元数据 `upsert`，仅持锁上传最新会话快照；显式覆盖元数据由桌面端与服务端双重拒绝（`profile_not_owned`）。
+  - 资源发布同样校验扩展仅管理员、自有资源与授权分组（`resource_not_owned` / `group_not_allowed` / `resource_kind_forbidden`）；`operator` 不具备生成团队密钥、取消共享、删除团队资产与批量重发权限。
+- **前端权限**：区分 `isTeamAdmin`（`owner/admin`）与 `canShareOwnProfile`（`owner/admin/operator`）；`operator` 仅在未共享本机环境或 `createdBy === userId` 的自建环境显示共享/上传更新入口，分组选择器仅展示授权分组（空则禁用并提示联系管理员）；他人环境保留启动、快照同步，不显示覆盖/删除/取消共享；扩展页仍仅 `owner/admin` 显示共享；代理页允许 `operator` 共享自己新建/未共享代理到授权分组。
