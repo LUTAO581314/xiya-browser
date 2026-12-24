@@ -1,7 +1,7 @@
 # Xiya Browser（希雅浏览器）
 
 <p>
-  <img src="https://img.shields.io/badge/version-v0.5.3-4f8cff?style=flat-square" alt="Version v0.5.3" />
+  <img src="https://img.shields.io/badge/version-v0.5.4-4f8cff?style=flat-square" alt="Version v0.5.4" />
   <img src="https://img.shields.io/badge/license-AGPL--3.0-22c55e?style=flat-square" alt="License AGPL-3.0" />
   <img src="https://img.shields.io/badge/platform-Windows%20x64%20%2B%20Linux%20x64%20%2B%20macOS%20ARM64-0078d4?style=flat-square" alt="Windows x64, Linux x64, macOS ARM64" />
   <img src="https://img.shields.io/badge/stack-Tauri%202%20%2B%20Rust%20%2B%20React-f59e0b?style=flat-square" alt="Tauri 2 + Rust + React" />
@@ -96,17 +96,17 @@ Xiya Browser 的选择是：**把执行底座做成开源、免费、可商用�
 - **剪辑与运营协同派单**：剪辑上传成片到 1H1G 媒体池，运营或 AI 按派单指令下载、发布、回填链接，团队频道实时同步。
 
 <a id="download"></a>
-## 快速下载与安装（v0.5.3）
+## 快速下载与安装（v0.5.4）
 
-前往 [GitHub Releases 最新版本](https://github.com/LUTAO581314/xiya-browser/releases/tag/v0.5.3) 下载安装包（桌面端 **v0.5.3**，配套 **Team Server v0.8.1**）。v0.5.3 允许运行权限成员（`operator`）在授权分组内上传并共享自己创建的环境与代理，同时保持扩展共享、取消共享/删除团队资产与团队密钥生成为 Owner/Admin 专属；**Team Server v0.8.1** 新增 `profiles.created_by` 无损迁移与精细化所有权校验（旧版 v0.8.0 仍可读但会拒绝 operator 写操作）；统一 Relay + Exit 网络模型、K30 自动拨测/一机一 IP 告警与云手机界面防闪修复继续保留；1 路 H.264 投屏建议带宽 ≥2 Mbps，小带宽可一键切换截图操控模式。
+前往 [GitHub Releases 最新版本](https://github.com/LUTAO581314/xiya-browser/releases/tag/v0.5.4) 下载安装包（桌面端 **v0.5.4**，配套 **Team Server v0.8.2**）。v0.5.4 与 **Team Server v0.8.2** 完成 P0 中继网关强鉴权/RBAC 加固（`TS-SEC-001`）、`ws_bin_v2` 有序流零丢帧与慢消费者 `1013` 背压保护（`TS-PERF-001`）、Chromium 148 TextMetrics 构建期补丁与只读兜底（`S1-BUG-001`）、K30 出口脱敏与审计权限收紧（`K30-SEC-001`）、桌面 GUI 菜单/表格/按钮排版修复（`VIS-01`~`VIS-07`）、`proxy_bridge` SOCKS5 明文 HTTP 半关闭修复（`S1-NOTE-002`）、MCP 参数校验前置（`MCP-ORD-001`），以及 `zstd` 快照压缩、Happy Eyeballs 测活竞速与 K30 并发-5 拨测等 Phase 1 性能优化；**强烈建议同步升级 Team Server 至 v0.8.2**（团队共享 `zstd` 快照需桌面端 **v0.5.4+**，兼容读取旧 `gzip` 快照）。
 
 | 文件 | 平台 | 说明 |
 |---|---|---|
-| [`Xiya-Browser-0.5.3-windows-x64.msi`](https://github.com/LUTAO581314/xiya-browser/releases/download/v0.5.3/Xiya-Browser-0.5.3-windows-x64.msi) | Windows x64 | 一体化桌面安装包，内置 `FingerprintChromium 148.0.7778.215` 与许可证声明，安装后从开始菜单启动 |
-| [`Xiya-Browser-0.5.3-macos-arm64.dmg`](https://github.com/LUTAO581314/xiya-browser/releases/download/v0.5.3/Xiya-Browser-0.5.3-macos-arm64.dmg) | macOS 12+ Apple Silicon | 临时签名，**尚未通过 Apple 公证；不支持 Intel** |
-| [`Xiya-Browser-0.5.3-linux-x64.deb`](https://github.com/LUTAO581314/xiya-browser/releases/download/v0.5.3/Xiya-Browser-0.5.3-linux-x64.deb) | Ubuntu 24.04 x64 | 安装、依赖、备份与安全边界见 [docs/unix-desktop.md](docs/unix-desktop.md) |
-| [`Xiya-Team-Server-0.8.1-linux-x86_64`](https://github.com/LUTAO581314/xiya-browser/releases/download/v0.5.3/Xiya-Team-Server-0.8.1-linux-x86_64) | Linux x86_64（静态 musl） | Team Server v0.8.1 单二进制（operator 自有环境/代理上传与 `created_by` 迁移），配套桌面端 v0.5.3；一键部署见 [deploy/team-server/README.md](deploy/team-server/README.md) |
-| [`SHA256SUMS.txt`](https://github.com/LUTAO581314/xiya-browser/releases/download/v0.5.3/SHA256SUMS.txt) | 全平台 + Team Server | 统一 SHA-256 校验文件（含桌面端 3 个安装包与 Team Server 二进制），可用 `Get-FileHash -Algorithm SHA256` 或 `sha256sum -c` 核对 |
+| [`Xiya-Browser-0.5.4-windows-x64.msi`](https://github.com/LUTAO581314/xiya-browser/releases/download/v0.5.4/Xiya-Browser-0.5.4-windows-x64.msi) | Windows x64 | 一体化桌面安装包，内置已补丁 `FingerprintChromium 148.0.7778.215` 与许可证声明，安装后从开始菜单启动 |
+| [`Xiya-Browser-0.5.4-macos-arm64.dmg`](https://github.com/LUTAO581314/xiya-browser/releases/download/v0.5.4/Xiya-Browser-0.5.4-macos-arm64.dmg) | macOS 12+ Apple Silicon | 临时签名，**尚未通过 Apple 公证；不支持 Intel** |
+| [`Xiya-Browser-0.5.4-linux-x64.deb`](https://github.com/LUTAO581314/xiya-browser/releases/download/v0.5.4/Xiya-Browser-0.5.4-linux-x64.deb) | Ubuntu 24.04 x64 | 安装、依赖、备份与安全边界见 [docs/unix-desktop.md](docs/unix-desktop.md) |
+| [`Xiya-Team-Server-0.8.2-linux-x86_64`](https://github.com/LUTAO581314/xiya-browser/releases/download/v0.5.4/Xiya-Team-Server-0.8.2-linux-x86_64) | Linux x86_64（静态 musl） | Team Server v0.8.2 单二进制（中继强鉴权/RBAC、`ws_bin_v2` 背压与审计权限收紧），配套桌面端 v0.5.4；一键部署见 [deploy/team-server/README.md](deploy/team-server/README.md) |
+| [`SHA256SUMS.txt`](https://github.com/LUTAO581314/xiya-browser/releases/download/v0.5.4/SHA256SUMS.txt) | 全平台 + Team Server | 统一 SHA-256 校验文件（含桌面端 3 个安装包与 Team Server 二进制），可用 `Get-FileHash -Algorithm SHA256` 或 `sha256sum -c` 核对 |
 
 <a id="edge-quickstart"></a>
 ## 云手机与双跳中转 5 步上手

@@ -1,13 +1,13 @@
 # Linux 与 macOS 桌面端
 
-这两个版本使用独立的桌面安装包（当前版本 Xiya Browser **v0.5.3**），团队协议兼容 Team Server v0.8.0；使用新版「团队共享云手机 H.264 投屏/触控」需将 Team Server 同步升级到 v0.8.0，老服务端 v0.7.1 仅支持既有 PC 反向中继与团队协作；1 路 H.264 建议带宽 ≥2 Mbps，小带宽/慢消费者可一键降级低带宽截图操控；视频/触控使用 `ws_bin_v2` 有序无损通道，`viewer` 只读且 `touch` 返回 403，`operator` 持 90s TTL 独占锁。
+这两个版本使用独立的桌面安装包（当前版本 Xiya Browser **v0.5.4**），强烈建议同步升级 Team Server 至 **v0.8.2**（启用中继网关强鉴权/RBAC、`ws_bin_v2` 慢消费者 `1013` 背压保护与审计权限收紧）；老服务端 v0.7.1 仅支持既有 PC 反向中继与团队协作；1 路 H.264 建议带宽 ≥2 Mbps，小带宽/慢消费者可一键降级低带宽截图操控；视频/触控使用 `ws_bin_v2` 有序无损通道，`viewer` 只读且 `touch` 返回 403，`operator` 持 90s TTL 独占锁。
 
 ## Linux x64
 
 面向 Ubuntu 24.04 桌面版。在下载目录中运行以下命令。安装后从应用菜单启动 Xiya Browser，使用普通用户运行。安装包将应用及内核安装到 `/opt/xiya-browser`，并通过 AppArmor 为固定路径下的 Chromium 启用其沙箱需要的用户命名空间。文件选择器使用 Zenity。
 
 ```sh
-sudo apt install ./Xiya-Browser-0.5.3-linux-x64.deb
+sudo apt install ./Xiya-Browser-0.5.4-linux-x64.deb
 ```
 
 ## macOS Apple Silicon
